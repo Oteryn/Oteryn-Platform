@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use crate::{Accounts, Error};
 
+pub(crate) const PAGE_SIZE: usize = 24;
+pub(crate) const MAX_SEARCH_CANDIDATES: usize = 10_000;
+
 /// Independent discovery gates. Enabling the trading core never enables public
 /// projections or account preferences. Keep all gates off pending G-7 qualification.
 #[derive(Debug, Clone, Copy, Default)]
@@ -224,6 +227,22 @@ pub trait SearchProjection: Send + Sync {
         db: &mut PgConnection,
         actor: Option<Uuid>,
     ) -> impl Future<Output = Result<Vec<SearchCandidate>, Error>> + Send;
+
+    /// A watch needs the same publication proof for only one listing.
+    fn watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> impl Future<Output = Result<Option<SearchCandidate>, Error>> + Send {
+        async move {
+            Ok(self
+                .candidates(db, Some(actor))
+                .await?
+                .into_iter()
+                .find(|candidate| candidate.listing.id == listing))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -328,11 +347,11 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         if let Some(actor) = actor {
             self.authorize(&mut tx, actor).await?;
         }
-        let now: OffsetDateTime = sqlx::query_scalar("SELECT transaction_timestamp()")
+        let candidates = self.projection.candidates(&mut tx, actor).await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
-        let candidates = self.projection.candidates(&mut tx, actor).await?;
-        if candidates.len() > 10_000 {
+        if candidates.len() > MAX_SEARCH_CANDIDATES {
             return Err(Error::Denied);
         }
         let candidate_ids: Vec<_> = candidates.iter().map(|r| r.listing.id).collect();
@@ -391,8 +410,8 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         let total = listings.len();
         let listings = listings
             .into_iter()
-            .skip(query.page as usize * 24)
-            .take(24)
+            .skip(query.page as usize * PAGE_SIZE)
+            .take(PAGE_SIZE)
             .collect();
         tx.commit().await?;
         Ok(SearchPage { listings, total })
@@ -409,20 +428,19 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         crate::locking::listing_gate(&mut tx).await?;
         self.authorize(&mut tx, actor).await?;
         if enabled {
-            let now: OffsetDateTime = sqlx::query_scalar("SELECT transaction_timestamp()")
+            let candidate = self
+                .projection
+                .watch_candidate(&mut tx, actor, listing)
+                .await?;
+            let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&mut *tx)
                 .await?;
-            if !self
-                .projection
-                .candidates(&mut tx, Some(actor))
-                .await?
-                .iter()
-                .any(|r| {
-                    r.listing.id == listing
-                        && r.visible(now)
-                        && (self.flags.gold_enabled || r.listing.currency != "gold")
-                })
-            {
+            if !candidate.is_some_and(|r| {
+                r.listing.id == listing
+                    && r.visible(now)
+                    && (r.listing.ended || r.listing.ends_at > now)
+                    && (self.flags.gold_enabled || r.listing.currency != "gold")
+            }) {
                 return Err(Error::NotFound);
             }
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,64005))")
