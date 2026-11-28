@@ -1,4 +1,4 @@
-//! Platform-owned moderation decisions (plan D9). No game commands are emitted.
+//! Platform-owned moderation decisions (plan D9).
 //!
 //! Staff HTTP belongs to T51 and player history/appeals to T34b. Callers pass only
 //! trusted authenticated staff context, never actor/MFA values from request bodies.
@@ -163,6 +163,10 @@ pub struct EffectiveState {
 
 pub mod enforcement;
 pub mod export;
+pub mod issuance;
 
 #[cfg(test)]
 mod last_wait_tests;
+
+#[cfg(test)]
+mod issuance_tests;

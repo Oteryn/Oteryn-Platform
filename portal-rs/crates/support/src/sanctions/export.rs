@@ -160,9 +160,63 @@ pub async fn set_public_reason(
         .bind(sanction).bind(code).bind(reason).execute(&mut **tx).await?;
     Ok(())
 }
-fn valid_reason(reason: &str) -> bool {
+pub(super) fn valid_reason(reason: &str) -> bool {
     (1..=120).contains(&reason.len()) && !reason.chars().any(char::is_control)
 }
+/// The N009 display state of a time-bounded, character-scoped sanction.
+#[derive(sqlx::FromRow)]
+pub(super) struct EnforcementRevision {
+    pub account_id: Uuid,
+    pub character_id: Uuid,
+    pub kind: i16,
+    pub starts_at_ms: i64,
+    pub ends_at_ms: i64,
+    pub revoked: bool,
+}
+
+impl EnforcementRevision {
+    pub async fn latest(tx: &mut Transaction<'_, Postgres>, stream: Uuid) -> Result<Self, Error> {
+        Ok(sqlx::query_as(
+            "SELECT account_id,character_id,kind,starts_at_ms,ends_at_ms,revoked
+             FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 AND kind IN (1,2)
+             ORDER BY decision_revision DESC LIMIT 1",
+        )
+        .bind(stream)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// Append with the existing N009 allocator, then read the exact revision
+    /// assigned under its transaction-held publication lock.
+    pub async fn append(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        stream: Uuid,
+        reason_code: u16,
+        reason: &str,
+    ) -> Result<i64, Error> {
+        sqlx::query("SELECT support_sanction_export_append($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+            .bind(stream)
+            .bind(self.account_id)
+            .bind(self.character_id)
+            .bind(self.kind)
+            .bind(i32::from(reason_code))
+            .bind(reason)
+            .bind(self.starts_at_ms)
+            .bind(self.ends_at_ms)
+            .bind(self.revoked)
+            .execute(&mut **tx)
+            .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT decision_revision FROM support_sanction_export_revisions
+             WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1",
+        )
+        .bind(stream)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+}
+
 fn text(value: impl ToString) -> Value {
     Value::String(value.to_string())
 }
