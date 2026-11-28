@@ -15,6 +15,7 @@ use oteryn_community::profiles::{self, Directory};
 struct ProfileSource {
     directory: Option<Directory>,
     samples: Option<crate::staging::Samples>,
+    evidence: Option<evidence::Evidence>,
 }
 impl Current for ProfileSource {
     fn character(&self, id: Uuid) -> CurrentFuture<'_> {
@@ -44,6 +45,23 @@ impl Current for ProfileSource {
         })
     }
 
+    fn qualified_history<'a>(
+        &'a self,
+        ids: &'a [Uuid],
+        start: Date,
+        end: Date,
+    ) -> HistoryFuture<'a> {
+        Box::pin(async move {
+            if self.samples.is_some() && ids.iter().copied().all(crate::staging::Samples::includes)
+            {
+                return Ok(None);
+            }
+            let evidence = self.evidence.as_ref().ok_or(Error::Unavailable)?;
+            self.directory.as_ref().ok_or(Error::Unavailable)?;
+            evidence.history(self, ids, start, end).await.map(Some)
+        })
+    }
+
     fn by_name<'a>(&'a self, name: &'a str) -> NamedFuture<'a> {
         Box::pin(async move {
             let directory = self.directory.as_ref().ok_or(Error::Unavailable)?;
@@ -58,12 +76,18 @@ impl Current for ProfileSource {
 }
 
 pub fn configured_router(db: PgPool) -> Router {
-    let directory = profiles::enabled().then(|| Directory::configured(db.clone()));
+    let evidence = evidence::Evidence::configured(db.clone());
     let samples = crate::staging::enabled().then(|| crate::staging::Samples::new(db.clone()));
+    let directory = (profiles::enabled() && (evidence.is_some() || samples.is_some()))
+        .then(|| Directory::configured(db.clone()));
     router(Characters {
         db,
         enabled: std::env::var("PORTAL_CHARACTER_STATS_ENABLED").as_deref() == Ok("true"),
-        current: Arc::new(ProfileSource { directory, samples }),
+        current: Arc::new(ProfileSource {
+            directory,
+            samples,
+            evidence,
+        }),
     })
 }
 pub fn router(state: Characters) -> Router {
@@ -241,7 +265,7 @@ fn page(lang: &str, text: &Text) -> Page {
         compare_hint: text.get("compare-hint"),
         selected_metric: "level".into(),
         charts: vec![],
-        metrics: METRICS.map(|key| (key.into(), text.get(key))).to_vec(),
+        metrics: metrics().map(|key| (key.into(), text.get(key))).collect(),
     }
 }
 fn finish(mut page: Page, text: &Text, result: Result<(), Error>) -> Response {
@@ -408,6 +432,19 @@ async fn character(
                         .push((event.day.to_string(), text.get(&event.kind), value));
                 }
             }
+            "progress" => {
+                for observation in &report.history.daily {
+                    for key in metrics() {
+                        if let Some(value) = metric(observation, key) {
+                            page.rows.push((
+                                observation.day.to_string(),
+                                text.get(key),
+                                value.to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
             "rankings" => match report.ranks {
                 Some(rows) => {
                     for (day, rank) in rows {
@@ -429,18 +466,9 @@ async fn character(
     .await;
     finish(page, &text, result)
 }
-const METRICS: [&str; 10] = [
-    "level",
-    "experience",
-    "magic_level",
-    "fist_level",
-    "club_level",
-    "sword_level",
-    "axe_level",
-    "distance_level",
-    "shielding_level",
-    "fishing_level",
-];
+fn metrics() -> impl Iterator<Item = &'static str> {
+    ["level", "experience"].into_iter().chain(SKILL_METRICS)
+}
 
 enum Subjects<'a> {
     Picker(Option<&'a str>),
@@ -526,7 +554,7 @@ async fn compare(
         page.start = start.to_string();
         page.end = end.to_string();
         let metric_name = q.metric.as_deref().unwrap_or("level");
-        if !METRICS.contains(&metric_name) {
+        if !metrics().any(|key| key == metric_name) {
             return Err(Error::Invalid);
         }
         page.selected_metric = metric_name.into();
