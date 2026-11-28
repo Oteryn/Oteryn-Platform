@@ -30,6 +30,21 @@ impl<A, B: Backend> Panel<A, B> {
 }
 const MAX_PAGE: u32 = 10000;
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
+const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
+
+#[derive(Clone, Copy)]
+struct AreaConfig {
+    area: Area,
+    character_enabled: bool,
+}
+
+#[derive(Default)]
+struct RecordView {
+    create: bool,
+    character_cases: bool,
+    character_enabled: bool,
+    character: Option<CharacterEnforcement>,
+}
 
 #[derive(Deserialize, Default)]
 struct Paging {
@@ -61,6 +76,7 @@ pub fn configured_router_from<B: Backend>(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut routes = Router::new();
+    let character_enabled = lookup(CHARACTER_ENFORCEMENT_FLAG).as_deref() == Some("true");
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         // Fence disabled surfaces before staff authorization and form extraction.
         let flag = match area {
@@ -80,7 +96,7 @@ pub fn configured_router_from<B: Backend>(
             game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
         });
         routes = routes.merge(web::configured_guard_from(
-            area_routes(area, state),
+            area_routes(area, state, character_enabled),
             pool.clone(),
             area.permission(),
             lookup,
@@ -106,7 +122,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
             game_enforcement: true,
         });
         routes = routes.merge(web::guarded(
-            area_routes(area, state),
+            area_routes(area, state, false),
             pool.clone(),
             config.clone(),
             identity.clone(),
@@ -126,6 +142,7 @@ fn base(area: Area) -> &'static str {
 fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     area: Area,
     state: Arc<Panel<A, B>>,
+    character_enabled: bool,
 ) -> Router {
     let routes = Router::new();
     let routes = if area == Area::Enforcement {
@@ -145,6 +162,10 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
             get(show::<A, B>).post(change::<A, B>),
         )
         .layer(Extension(area))
+        .layer(Extension(AreaConfig {
+            area,
+            character_enabled,
+        }))
         .with_state(state)
 }
 fn valid_record(area: Area, record: &Record) -> bool {
@@ -371,9 +392,12 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
 
 async fn show<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
-    Extension(area): Extension<Area>,
     Extension(session): Extension<BrowserSession>,
     Extension(context): Extension<CheckContext>,
+    Extension(AreaConfig {
+        area,
+        character_enabled,
+    }): Extension<AreaConfig>,
     Path(id): Path<Uuid>,
     Query(paging): Query<MessagePaging>,
     headers: HeaderMap,
@@ -381,11 +405,24 @@ async fn show<A: AccountStateReader, B: Backend>(
     if id.is_nil() {
         return status(Error::Invalid);
     }
-    let mut record = match s.backend.load(area, id, paging.after).await {
+    let loaded = if area == Area::Enforcement {
+        s.backend.load_enforcement(id, paging.after).await
+    } else {
+        s.backend
+            .load(area, id, paging.after)
+            .await
+            .map(|record| (record, None))
+    };
+    let (mut record, character) = match loaded {
         Ok(v) => v,
         Err(e) => return status(e),
     };
-    if record.id != id || !valid_record(area, &record) {
+    if record.id != id
+        || !valid_record(area, &record)
+        || character
+            .as_ref()
+            .is_some_and(|details| !uuid_v7(details.character_id) || record.enforcement.is_none())
+    {
         return status(Error::Unavailable);
     }
     if record.forum_post.is_some()
@@ -406,11 +443,25 @@ async fn show<A: AccountStateReader, B: Backend>(
             .await,
             Ok(true)
         );
-    render_record(area, record, session, headers, false, character_cases, &[]).await
+    render_record(
+        area,
+        record,
+        session,
+        headers,
+        RecordView {
+            character_cases,
+            character_enabled,
+            character,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await
 }
 async fn create_page<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(session): Extension<BrowserSession>,
+    Extension(config): Extension<AreaConfig>,
     headers: HeaderMap,
 ) -> Response {
     let record = Record {
@@ -429,8 +480,11 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         record,
         session,
         headers,
-        true,
-        false,
+        RecordView {
+            create: true,
+            character_enabled: config.character_enabled,
+            ..Default::default()
+        },
         s.game_profiles(),
     )
     .await
@@ -440,10 +494,15 @@ async fn render_record(
     record: Record,
     session: BrowserSession,
     headers: HeaderMap,
-    create: bool,
-    character_cases: bool,
+    view: RecordView,
     game_profiles: &[GameSanctionProfile],
 ) -> Response {
+    let RecordView {
+        create,
+        character_cases,
+        character_enabled,
+        character,
+    } = view;
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
         Err(_) => return status(Error::Unavailable),
@@ -454,16 +513,37 @@ async fn render_record(
         "<nav class=\"op-row\" aria-label=\"{}\"><a href=\"/admin\">{}</a><a href=\"{}\">{}</a></nav>",
         text(lang, "title"), text(lang, "administration"), base(area), text(lang, area_key(area)),
     ));
+    if let Some(character) = &character {
+        body.push_str(&format!(
+            "<p>{} · <code>{}</code></p><p>{}</p>",
+            text(lang, "character_id"),
+            character.character_id,
+            text(lang, enforcement_outcome_key(&character.outcome)),
+        ));
+    }
     if !create {
-        body.push_str(&format!("<p>{}</p>", escape(&text(lang, &record.status))));
+        let platform_status = escape(&text(lang, &record.status));
+        if character.is_some() {
+            body.push_str(&format!(
+                "<p>{} · {platform_status}</p>",
+                text(lang, "platform-decision")
+            ));
+        } else {
+            body.push_str(&format!("<p>{platform_status}</p>"));
+        }
     }
     if let Some(details) = &record.enforcement {
+        let category = character
+            .as_ref()
+            .map_or(details.category.as_str(), |decision| {
+                decision.profile.as_str()
+            });
         let expiry = details
             .expires_at
             .map_or_else(|| text(lang, "permanent"), |value| value.to_string());
         body.push_str(&format!(
             "<dl><dt>{}</dt><dd><code>{}</code></dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>",
-            text(lang, "target"), details.target, text(lang, "category"), text(lang, &details.category),
+            text(lang, "target"), details.target, text(lang, "category"), text(lang, category),
             text(lang, "effective_at"), details.effective_at, text(lang, "expires_at"), expiry,
         ));
     }
@@ -526,13 +606,23 @@ async fn render_record(
         Area::Tickets => vec![("reply", &["body"]), ("ticket_status", &["status"])],
         Area::Reports if report_status_choices(&record.status).is_empty() => vec![],
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
-        Area::Enforcement if record.status == "pending" => vec![("approve_sanction", &[])],
         Area::Enforcement => {
-            let mut actions = vec![("sanction", SANCTION_FIELDS)];
-            if record
-                .appeal_status
-                .as_deref()
-                .is_some_and(|status| matches!(status, "requested" | "reviewing"))
+            let mut actions = Vec::new();
+            if character.is_none() {
+                if record.status == "pending" {
+                    actions.push(("approve_sanction", &[][..]));
+                } else {
+                    actions.push(("sanction", SANCTION_FIELDS));
+                }
+            }
+            if character_enabled && (create || character.is_some()) {
+                actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
+            }
+            if record.status != "pending"
+                && record
+                    .appeal_status
+                    .as_deref()
+                    .is_some_and(|status| matches!(status, "requested" | "reviewing"))
             {
                 actions.push(("appeal", &["appeal_status", "appeal_outcome"]));
             }
@@ -540,8 +630,15 @@ async fn render_record(
         }
     };
     for (action, fields) in &actions {
+        if *action == "character_sanction" && create {
+            body.push_str(&format!(
+                "<h3>{}</h3>",
+                text(lang, "character-sanction-title")
+            ));
+        }
         body.push_str(&format!("<form method=\"post\" action=\"{}/{}\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"lock_version\" value=\"{}\"><input type=\"hidden\" name=\"action\" value=\"{action}\">",base(area),record.id,escape(&csrf),record.version));
-        if *action == "sanction" {
+        let character_form = *action == "character_sanction";
+        if *action == "sanction" || character_form {
             body.push_str(&format!(
                 "<input type=\"hidden\" name=\"create\" value=\"{create}\">"
             ));
@@ -564,12 +661,19 @@ async fn render_record(
                 },
                 ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
+                ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
             };
             let details = record.enforcement.as_ref();
             let value = match (*field, details) {
                 ("target", Some(details)) => details.target.to_string(),
                 ("category", Some(details)) => details.category.clone(),
+                ("character_id", _) => character
+                    .as_ref()
+                    .map_or_else(String::new, |details| details.character_id.to_string()),
+                ("profile", _) => character
+                    .as_ref()
+                    .map_or_else(String::new, |details| details.profile.as_str().into()),
                 ("effective_at", Some(details)) => details.effective_at.to_string(),
                 ("expires_at", Some(details)) => details
                     .expires_at
@@ -584,10 +688,21 @@ async fn render_record(
                     .unwrap_or_default(),
                 _ => String::new(),
             };
-            if *field == "expires_at" && create {
+            if *field == "expires_at" && create && !character_form {
                 body.push_str(&format!("<p>{}</p>", text(lang, "expiry_hint")));
             }
-            if choices.is_empty() {
+            if character_form && matches!(*field, "target" | "character_id") {
+                let readonly = if create { "" } else { " readonly" };
+                body.push_str(&format!(
+                    "<p><label>{}<br><input class=\"op-input\" name=\"{field}\" value=\"{}\" maxlength=\"36\" required{readonly}></label></p>",
+                    text(lang, field), escape(&value)
+                ));
+            } else if character_form && matches!(*field, "effective_at" | "expires_at") {
+                body.push_str(&format!(
+                    "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"{field}\" value=\"{}\" min=\"1\" required></label></p>",
+                    text(lang, field), escape(&value)
+                ));
+            } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
                 body.push_str(&format!(
@@ -595,6 +710,9 @@ async fn render_record(
                     text(lang, field)
                 ));
                 for choice in choices {
+                    if *field == "profile" && !create && *choice != value {
+                        continue;
+                    }
                     body.push_str(&format!(
                         "<option value=\"{choice}\"{}>{}</option>",
                         if value == *choice { " selected" } else { "" },
@@ -681,6 +799,32 @@ const SANCTION_FIELDS: &[&str] = &[
     "expires_at",
 ];
 
+const CHARACTER_SANCTION_FIELDS: &[&str] = &[
+    "target",
+    "character_id",
+    "profile",
+    "status",
+    "public_reason",
+    "moderator_notes",
+    "effective_at",
+    "expires_at",
+];
+
+fn enforcement_outcome_key(outcome: &EnforcementOutcome) -> &'static str {
+    match outcome {
+        EnforcementOutcome::PlatformLocal => "platform-local",
+        EnforcementOutcome::Pending => "game-pending",
+        EnforcementOutcome::StoredResult(receipt) => match receipt.state {
+            EnforcementResultState::AcceptedPending => "game-pending",
+            EnforcementResultState::Rejected => "game-rejected",
+            EnforcementResultState::Applied
+            | EnforcementResultState::Replaced
+            | EnforcementResultState::Revoked
+            | EnforcementResultState::Expired => "game-confirmed",
+        },
+    }
+}
+
 fn area_key(area: Area) -> &'static str {
     match area {
         Area::Tickets => "tickets",
@@ -691,13 +835,19 @@ fn area_key(area: Area) -> &'static str {
 
 async fn change<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
-    Extension(area): Extension<Area>,
     Extension(context): Extension<CheckContext>,
+    Extension(AreaConfig {
+        area,
+        character_enabled,
+    }): Extension<AreaConfig>,
     Path(id): Path<Uuid>,
     Form(input): Form<Input>,
 ) -> Response {
     if input.command.area() != area {
         return status(Error::Invalid);
+    }
+    if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
+        return status(Error::NotFound);
     }
     let destination = if let Command::IssueGameSanction(sanction) = &input.command {
         if !s.game_profiles().contains(&sanction.profile) {

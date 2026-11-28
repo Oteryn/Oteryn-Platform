@@ -61,3 +61,12 @@ JAIL = Uwięzienie
 character = UUID postaci gracza
 reason_code = Kod publicznego powodu
 game_public_reason = Publiczny powód (do 120 bajtów UTF-8)
+
+character_sanction = Zapisz karę dla postaci
+character-sanction-title = Kary dla postaci
+character_id = UUID postaci gracza
+platform-decision = Decyzja platformy
+platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
+game-pending = Oczekiwanie na potwierdzenie z gry
+game-confirmed = Decyzja potwierdzona przez grę
+game-rejected = Gra odrzuciła polecenie

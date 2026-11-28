@@ -61,3 +61,12 @@ JAIL = Jail
 character = Target character UUID
 reason_code = Public reason code
 game_public_reason = Public reason (up to 120 UTF-8 bytes)
+
+character_sanction = Save character sanction
+character-sanction-title = Character enforcement
+character_id = Target character UUID
+platform-decision = Platform decision
+platform-local = Platform only · Not enforced in Game
+game-pending = Awaiting Game confirmation
+game-confirmed = Decision confirmed by Game
+game-rejected = Game rejected the command
