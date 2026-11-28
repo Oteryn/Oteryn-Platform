@@ -3037,6 +3037,7 @@ dependencies = [
  "totp-rs",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "unic-langid",
  "unicode-general-category",
  "unicode-normalization",

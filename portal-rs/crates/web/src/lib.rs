@@ -282,6 +282,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
             response
         },
     ))
+    .route_layer(TraceLayer::new_for_http().make_span_with(request_span))
     .route_layer(axum::middleware::from_fn(
         oteryn_gameauth::oauth::secure_response,
     ));
