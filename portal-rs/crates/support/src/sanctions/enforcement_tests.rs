@@ -599,6 +599,13 @@ struct Database {
 }
 impl Database {
     async fn new() -> TestResult<Option<Self>> {
+        let db = Self::legacy().await?;
+        if let Some(db) = &db {
+            db.install_generation_fence().await?;
+        }
+        Ok(db)
+    }
+    async fn legacy() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -631,11 +638,25 @@ impl Database {
         ))
         .execute(&pool)
         .await?;
+        for migration in [
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await?;
+        }
         Ok(Some(Self {
             pool,
             admin,
             schema,
         }))
+    }
+    async fn install_generation_fence(&self) -> TestResult {
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"
+        ))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
     async fn record(&self, command: &Command) -> Result<Option<Recorded>, Error> {
         let mut tx = self.pool.begin().await?;
@@ -1012,4 +1033,256 @@ async fn audit_w3_03_terminal_below_pending_refused_on_postgres() -> TestResult 
         started.elapsed()
     );
     Ok(())
+}
+
+async fn insert_restore_notice(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Uuid,
+    restored: u64,
+    generation: u64,
+) -> TestResult {
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut **tx)
+        .await?;
+    let notice = format!(
+        r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn-game/restore","restore_event_id":"{event}","restored_generation":"{restored}","new_recovery_generation":"{generation}","restore_point":"1792757050","backup_label":"game-pitr-2026-10-23T12:04Z"}}"#
+    );
+    sqlx::query("INSERT INTO character_restore_notices(restore_event_id, notice_json, new_recovery_generation) VALUES ($1, $2, $3)")
+        .bind(event)
+        .bind(notice)
+        .bind(format!("{generation:020}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_below_committed_restore_generation_conflicts_on_postgres() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    db.record(&apply()).await?;
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, id(0x601), 1, 2).await?;
+    tx.commit().await?;
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    let result = status(&app, request(RESULTS_PATH, RESULT_APPLIED, Some(RESULTS))).await?;
+    let count = db.count("support_enforcement_results").await?;
+    db.cleanup().await?;
+    assert_eq!(result, StatusCode::CONFLICT);
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+fn receipt_at(generation: u64) -> String {
+    result_with(
+        r#""recovery_generation":1"#,
+        &format!(r#""recovery_generation":{generation}"#),
+    )
+}
+
+async fn reconcile_items(app: &Router) -> TestResult<serde_json::Value> {
+    let (code, bytes, _) = send(
+        app,
+        request(RECONCILE_PATH, RECONCILE_REQUEST, Some(READER)),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(page["items"].clone())
+}
+
+#[tokio::test]
+async fn restore_reopens_inclusive_generation_and_keeps_receipt_history() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::legacy().await?.ok_or("PostgreSQL required")?;
+    db.record(&apply()).await?;
+    db.record(&revoke()).await?;
+    let lost = receipt_at(2);
+    // Backfill legacy A3 bytes, including a late receipt that never changed
+    // the authoritative state of the revoke.
+    let revoked = std::str::from_utf8(RESULT_REVOKED)?;
+    let preserved = revoked.replace(r#""receipt_revision":1"#, r#""receipt_revision":2"#);
+    let late = revoked
+        .replace(
+            r#""state":"REVOKED","result_code":"OK""#,
+            r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,
+        )
+        .replace(r#""recovery_generation":1"#, r#""recovery_generation":2"#);
+    for (command, revision, state, raw) in [
+        (apply(), 1, "APPLIED", lost.as_bytes()),
+        (revoke(), 2, "REVOKED", preserved.as_bytes()),
+        (revoke(), 1, "ACCEPTED_PENDING", late.as_bytes()),
+    ] {
+        sqlx::query(
+            "INSERT INTO support_enforcement_results
+            (operation_id, receipt_revision, state, terminal, result, result_digest)
+            VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(command.operation_id)
+        .bind(revision)
+        .bind(state)
+        .bind(state != "ACCEPTED_PENDING")
+        .bind(raw)
+        .bind(digest(raw))
+        .execute(&db.pool)
+        .await?;
+    }
+    db.install_generation_fence().await?;
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    let original = reconcile_items(&app).await?;
+    assert_eq!(original[0]["result_digest"], digest(lost.as_bytes()));
+    assert_eq!(original[1]["state"], "REVOKED");
+    assert_eq!(original[1]["result_digest"], digest(preserved.as_bytes()));
+
+    let first = id(0x601);
+    let second = id(0x602);
+    for (event, restored, new) in [(first, 2, 3), (second, 3, 4)] {
+        let mut tx = db.pool.begin().await?;
+        insert_restore_notice(&mut tx, event, restored, new).await?;
+        assert_eq!(reopen_in_tx(&mut tx, event, restored, new).await?, 1);
+        assert_eq!(outstanding_count_in_tx(&mut tx, event).await?, 1);
+        tx.commit().await?;
+    }
+    let reopened = reconcile_items(&app).await?;
+    assert_eq!(reopened[0]["state"], "PENDING");
+    assert!(reopened[0]["receipt_revision"].is_null());
+    assert!(reopened[0]["result_digest"].is_null());
+    assert_eq!(reopened[1], original[1]);
+
+    let post = |body| request(RESULTS_PATH, body, Some(RESULTS));
+    for old in [lost.clone(), receipt_at(3)] {
+        assert_eq!(status(&app, post(old)).await?, StatusCode::CONFLICT);
+    }
+    let replacement = receipt_at(4);
+    for _ in 0..2 {
+        let (code, bytes, _) = send(&app, post(replacement.clone())).await?;
+        assert_eq!((code, bytes.as_slice()), (StatusCode::OK, RESULT_ACK));
+    }
+    let changed = replacement.replacen("1700000000500", "1700000000501", 1);
+    assert_eq!(status(&app, post(changed)).await?, StatusCode::CONFLICT);
+    let current = reconcile_items(&app).await?;
+    assert_eq!(current[0]["receipt_revision"], 1);
+    assert_eq!(current[0]["result_digest"], digest(replacement.as_bytes()));
+    assert_eq!(current[1], original[1]);
+    assert_eq!(
+        db.count("support_enforcement_replacement_results").await?,
+        1
+    );
+    let history: (i64, Vec<u8>) = sqlx::query_as(
+        "SELECT recovery_generation, result FROM support_enforcement_results WHERE operation_id=$1",
+    )
+    .bind(apply().operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(history, (2, lost.into_bytes()));
+    assert!(
+        sqlx::query("DELETE FROM support_enforcement_replacement_results")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+
+    let mut retry = db.pool.begin().await?;
+    assert_eq!(reopen_in_tx(&mut retry, second, 3, 4).await?, 1);
+    for event in [first, second] {
+        assert_eq!(outstanding_count_in_tx(&mut retry, event).await?, 0);
+    }
+    retry.commit().await?;
+    assert_eq!(reconcile_items(&app).await?, current);
+    db.cleanup().await
+}
+
+// Poll PostgreSQL's lock graph until the named statement is blocked by the
+// given transaction. The timeout only bounds a failure.
+async fn wait_for_waiter(pool: &PgPool, blocker: i32, prefix: &str) -> TestResult<i32> {
+    Ok(tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE starts_with(query, $1) AND $2=ANY(pg_blocking_pids(pid)) LIMIT 1",
+            )
+            .bind(prefix)
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(pid) = pid {
+                return Ok::<_, sqlx::Error>(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??)
+}
+
+#[tokio::test]
+async fn receipt_and_notice_serialize_on_the_restore_lock() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    db.record(&apply()).await?;
+    let app = router(db.pool.clone(), on(6000), identities()?);
+
+    // Result first: hold A3 behind a command lock after it acquires FOR SHARE.
+    let mut command_lock = db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *command_lock)
+        .await?;
+    sqlx::query(
+        "SELECT operation_id FROM support_enforcement_commands WHERE operation_id=$1 FOR UPDATE",
+    )
+    .bind(apply().operation_id)
+    .fetch_one(&mut *command_lock)
+    .await?;
+    let result = status(&app, request(RESULTS_PATH, RESULT_APPLIED, Some(RESULTS)));
+    let restore = async {
+        let result_pid = wait_for_waiter(
+            &db.pool,
+            blocker,
+            "SELECT sanction_stream_id,intent,command_digest,",
+        )
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        let event = id(0x601);
+        let release_command = async {
+            wait_for_waiter(
+                &db.pool,
+                result_pid,
+                "SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE",
+            )
+            .await?;
+            command_lock.commit().await?;
+            Ok(())
+        };
+        tokio::try_join!(insert_restore_notice(&mut tx, event, 1, 2), release_command)?;
+        assert_eq!(reopen_in_tx(&mut tx, event, 1, 2).await?, 1);
+        tx.commit().await?;
+        Ok(())
+    };
+    let (response, ()) = tokio::try_join!(result, restore)?;
+    assert_eq!(response, StatusCode::OK);
+
+    // Notice first: generation 2 is admissible until this transaction commits.
+    let mut notice_tx = db.pool.begin().await?;
+    let second = id(0x602);
+    insert_restore_notice(&mut notice_tx, second, 2, 3).await?;
+    assert_eq!(reopen_in_tx(&mut notice_tx, second, 2, 3).await?, 1);
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *notice_tx)
+        .await?;
+    let result = status(&app, request(RESULTS_PATH, receipt_at(2), Some(RESULTS)));
+    let commit = async {
+        wait_for_waiter(
+            &db.pool,
+            blocker,
+            "SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE",
+        )
+        .await?;
+        notice_tx.commit().await?;
+        Ok(())
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(result, commit)
+    })
+    .await??;
+    assert_eq!(response, StatusCode::CONFLICT);
+    db.cleanup().await
 }
