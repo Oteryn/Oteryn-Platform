@@ -52,3 +52,14 @@ none = No appeal
 permanent = No expiry
 expiry_hint = Leave the expiry blank for a permanent sanction. A second staff member must approve it.
 approve_sanction = Approve permanent sanction
+
+character_sanction = Save character sanction
+character-sanction-title = Character enforcement
+character_id = Target character UUID
+MUTE = Mute character
+JAIL = Jail character
+platform-decision = Platform decision
+platform-local = Platform only · Not enforced in Game
+game-pending = Awaiting Game confirmation
+game-confirmed = Decision confirmed by Game
+game-rejected = Game rejected the command

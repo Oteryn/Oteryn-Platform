@@ -52,3 +52,14 @@ none = Brak odwołania
 permanent = Bezterminowo
 expiry_hint = Pozostaw pole końca puste, aby zapisać karę bezterminową. Musi ją zatwierdzić inny członek zespołu.
 approve_sanction = Zatwierdź karę bezterminową
+
+character_sanction = Zapisz karę dla postaci
+character-sanction-title = Kary dla postaci
+character_id = UUID postaci gracza
+MUTE = Wyciszenie postaci
+JAIL = Uwięzienie postaci
+platform-decision = Decyzja platformy
+platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
+game-pending = Oczekiwanie na potwierdzenie z gry
+game-confirmed = Decyzja potwierdzona przez grę
+game-rejected = Gra odrzuciła polecenie
