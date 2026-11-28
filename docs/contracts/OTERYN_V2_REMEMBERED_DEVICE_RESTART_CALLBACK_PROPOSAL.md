@@ -1,6 +1,8 @@
 # Oteryn-v2 remembered-device restart recovery callback (U23)
 
-**Status — PROPOSED by Platform 2026-11-28.** Pending acceptance by the coordinator and owner. Implementation not authorized by this document.
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "2 tak" / "6 pisz"; coordinator acceptance after Codex review 6b0b1a85 CLEAN); production acceptance requires a separate owner decision.
+
+Prior status (superseded 2026-11-28): Proposed by Platform 2026-11-28; pending acceptance by the coordinator and owner; implementation not authorized by this document.
 
 Owner decisions (2026-11-28) — I05 = yes. I04 = option B (public WebPKI, no pinning). Option D (per-route SPKI pin) is deferred. Edge = Cloudflare Tunnel. “6 pisz” assigns Platform the listener-key and PITR-fence proposals.
 
