@@ -153,6 +153,9 @@ struct Shop {
     flags: Flags,
 }
 
+#[derive(Clone, Copy)]
+struct GiftCodeLink;
+
 /// Explicit backend injection is required for any authorized mutation. The default
 /// configured composition offers reads and refuses missing policy/provider adapters.
 pub fn router(
@@ -208,15 +211,22 @@ pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps
         .ok()
         .into_iter()
         .collect();
-    router(
+    let routes = router(
         pool.clone(),
         flags,
         backend::configured(pool, topups),
         origins,
-    )
+    );
+    if enabled("OTERYN_STORE_CODES_ENABLED") {
+        routes.layer(Extension(GiftCodeLink))
+    } else {
+        routes
+    }
 }
 async fn private(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
+    private_response(next.run(request).await)
+}
+fn private_response(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -240,6 +250,13 @@ impl Locale {
     }
     fn text(self, key: &str) -> String {
         self.text_args(key, None)
+    }
+    fn gift_codes(self) -> &'static str {
+        if self.0 == "pl" {
+            "Zrealizuj kod"
+        } else {
+            "Redeem a gift code"
+        }
     }
     fn coin_count(self, count: i64) -> String {
         let mut args = FluentArgs::new();
@@ -297,6 +314,51 @@ impl Locale {
             .unwrap_or_default()
     }
 }
+
+#[derive(Template)]
+#[template(path = "store/codes.html", config = "src/web_askama.toml")]
+struct GiftCodePage<'a> {
+    lang: &'static str,
+    title: &'static str,
+    csrf: &'a str,
+    operation: Uuid,
+    message: String,
+    success: bool,
+}
+
+/// Render the private form or the outcome selected by the authenticated adapter.
+pub fn gift_code_page(
+    lang: &str,
+    csrf: &str,
+    operation: Uuid,
+    outcome: Option<StatusCode>,
+) -> Response {
+    let Ok(locale) = Locale::parse(lang) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let success = outcome == Some(StatusCode::OK);
+    let message = match (outcome, locale.0) {
+        (None, _) => String::new(),
+        (Some(StatusCode::OK), "pl") => "Kod został zrealizowany.".into(),
+        (Some(StatusCode::OK), _) => "Gift code redeemed.".into(),
+        (Some(StatusCode::SERVICE_UNAVAILABLE), _) => locale.text("unavailable"),
+        (Some(_), "pl") => "Nie udało się zrealizować kodu.".into(),
+        (Some(_), _) => "The gift code could not be redeemed.".into(),
+    };
+    let mut response = oteryn_web::render(&GiftCodePage {
+        lang: locale.0,
+        title: locale.gift_codes(),
+        csrf,
+        operation,
+        message,
+        success,
+    });
+    if response.status().is_success() {
+        *response.status_mut() = outcome.unwrap_or(StatusCode::OK);
+    }
+    private_response(response)
+}
+
 async fn account(
     shop: &Shop,
     session: &BrowserSession,
@@ -374,6 +436,7 @@ struct PackageView {
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/test-checkout/{{ operation }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_pay }}</button><button class="op-button" name="action" value="reject">{{ test_reject }}</button><button class="op-button" name="action" value="cancel">{{ test_cancel }}</button></form>{% endif %}{% endif %}
 <a href="/{{ lang }}/shop/coins">{{ coins }}</a>
 {% else if section == "shop" %}
+{% if let Some(label) = gift_codes %}<a href="/{{ lang }}/shop/codes">{{ label }}</a>{% endif %}
 {% if let Some(filter) = offer_filter %}
 <form class="op-stack" method="get" action="/{{ lang }}/shop" role="search" aria-label="{{ offer_filter_label }}">
 <div class="op-field">
@@ -440,6 +503,7 @@ struct Page {
     message: String,
     message_role: &'static str,
     focus_message: bool,
+    gift_codes: Option<&'static str>,
     offer_filter: Option<String>,
     offer_filter_label: String,
     offer_filter_hint: String,
@@ -500,6 +564,7 @@ impl Page {
             message: String::new(),
             message_role: "status",
             focus_message: false,
+            gift_codes: None,
             offer_filter: None,
             offer_filter_label: l.text("offer-filter"),
             offer_filter_hint: l.text("offer-filter-hint"),
@@ -543,6 +608,7 @@ async fn page(
 async fn offers(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
+    gift_codes: Option<Extension<GiftCodeLink>>,
     Path(lang): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -550,6 +616,7 @@ async fn offers(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    p.gift_codes = gift_codes.map(|_| l.gift_codes());
     p.focus_message = raw.is_some();
     let query = match OfferQuery::parse(raw.as_deref().unwrap_or_default()) {
         Ok(query) => query,
