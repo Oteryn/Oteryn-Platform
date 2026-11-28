@@ -25,6 +25,7 @@ pub(crate) fn configured_flags() -> Flags {
 /// Every effect is behind the existing opt-in switches.
 pub fn configured_router(pool: PgPool) -> Router {
     use crate::collection;
+    use oteryn_playerdata::{authority::CollectionEvidence, journal::PROGRESS_SOURCE};
     use oteryn_world::{WorldOptions, WorldStore};
 
     let flags = configured_flags();
@@ -35,19 +36,25 @@ pub fn configured_router(pool: PgPool) -> Router {
             enabled: world_enabled,
         },
     );
-    let progress = oteryn_playerdata::progress::ProgressStore::new(
-        pool.clone(),
-        Default::default(),
-        Vec::new(),
-    );
-    let catalogue = collection::Collection::new(
+    let collection_enabled = std::env::var("OTERYN_COLLECTION_ENABLED").as_deref() == Ok("true");
+    let journal_source = if flags.pvp
+        && collection_enabled
+        && CollectionEvidence::bestiary_mapping_accepted()
+        && std::env::var("OTERYN_COLLECTION_JOURNAL_READ_ENABLED").as_deref() == Ok("true")
+    {
+        std::env::var(PROGRESS_SOURCE)
+            .ok()
+            .filter(|source| !source.is_empty())
+    } else {
+        None
+    };
+    let catalogue = collection::Collection::with_journal(
         pool.clone(),
         world,
-        progress,
+        journal_source,
         collection::Flags {
-            collection: world_enabled,
+            collection: collection_enabled,
         },
-        None,
     );
     let collection = PlatformCollection::new(catalogue, world_enabled);
     let payment = platform::payment(pool.clone(), flags.sets);
