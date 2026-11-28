@@ -384,17 +384,11 @@ pub fn configured_router(pool: PgPool) -> Router {
 }
 
 pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
-    router(Reports {
-        source: Arc::new(source::SessionSource {
-            pool: pool.clone(),
-            authority: crate::sessions::Settings::from_lookup(&get).source,
-        }),
-        pool,
-        flags: Flags {
-            enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
-            weekly_email: false,
-        },
-    })
+    let flags = Flags {
+        enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
+        weekly_email: false,
+    };
+    router(Reports::with_session_source(pool, flags, get))
 }
 
 #[cfg(test)]

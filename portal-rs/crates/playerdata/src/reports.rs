@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub mod http;
 mod render;
 mod source;
+pub mod weekly;
 mod weekly_notes;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -279,6 +280,18 @@ pub struct Reports {
     pub flags: Flags,
 }
 impl Reports {
+    pub fn with_session_source(
+        pool: PgPool,
+        flags: Flags,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let source = Arc::new(source::SessionSource {
+            pool: pool.clone(),
+            authority: crate::sessions::Settings::from_lookup(get).source,
+        });
+        Self { pool, source, flags }
+    }
+
     fn enabled(&self) -> Result<()> {
         if self.flags.enabled {
             Ok(())

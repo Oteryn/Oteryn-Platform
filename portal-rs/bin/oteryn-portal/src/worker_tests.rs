@@ -2238,3 +2238,211 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     assert_eq!(journal().await?, before);
     db.close().await
 }
+
+#[derive(Debug)]
+struct WeeklyTestSource {
+    unavailable: Vec<Uuid>,
+}
+
+impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
+    fn snapshot(
+        &self,
+        account: Uuid,
+        week: oteryn_playerdata::reports::Week,
+    ) -> oteryn_playerdata::reports::SourceFuture<'_, oteryn_playerdata::reports::Snapshot> {
+        use oteryn_playerdata::reports::{Error, Session, Snapshot};
+        Box::pin(async move {
+            if self.unavailable.contains(&account) {
+                return Err(Error::Unavailable);
+            }
+            Ok(Snapshot {
+                account_id: account,
+                covered_start: week.start,
+                covered_end: week.end,
+                complete: true,
+                sessions: vec![Session {
+                    id: oteryn_core::new_id(),
+                    character_id: oteryn_core::new_id(),
+                    character_revision: 1,
+                    started_at: week.start,
+                    ended_at: week.start + 600,
+                    duration_seconds: 600,
+                    experience_gained: "123456789".into(),
+                    experience_lost: "0".into(),
+                }],
+                drops: Vec::new(),
+            })
+        })
+    }
+
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        _: Uuid,
+        _: oteryn_playerdata::reports::Target,
+    ) -> oteryn_playerdata::reports::SourceFuture<'a, OffsetDateTime> {
+        Box::pin(async { Err(oteryn_playerdata::reports::Error::Denied) })
+    }
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> TestResult {
+    use oteryn_playerdata::reports::{Flags, Reports};
+
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let mut accounts = BTreeMap::new();
+    for name in [
+        "report-off",
+        "news-off",
+        "closed",
+        "unavailable",
+        "report-revoked",
+        "news-revoked",
+        "closed-after-queue",
+        "send",
+    ] {
+        let email = format!("{name}@example.test");
+        let account: Uuid = query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,'x',$2,'en',now()) RETURNING id",
+        )
+        .bind(email)
+        .bind(if name == "closed" { "closed" } else { "active" })
+        .fetch_one(&db.pool)
+        .await?;
+        query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2)")
+            .bind(account)
+            .bind(name != "report-off")
+            .execute(&db.pool)
+            .await?;
+        query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',$2)")
+            .bind(account)
+            .bind(name != "news-off")
+            .execute(&db.pool)
+            .await?;
+        accounts.insert(name, account);
+    }
+
+    let origin = "https://portal.example.test";
+    let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let reports = Reports {
+        pool: db.pool.clone(),
+        source: Arc::new(WeeklyTestSource {
+            unavailable: vec![accounts["unavailable"]],
+        }),
+        flags: Flags {
+            enabled: true,
+            weekly_email: false,
+        },
+    };
+    let unsubscribe =
+        oteryn_notify::Unsubscribe::new(vec![42; 32], format!("{origin}/unsubscribe"))
+            .map_err(|e| e.to_string())?;
+    let mut disabled = Registry::default();
+    register_weekly_reports(
+        &mut disabled,
+        reports.clone(),
+        capture.clone(),
+        unsubscribe.clone(),
+        origin.into(),
+    )?;
+    assert!(
+        !disabled
+            .schedules
+            .contains_key("journal.weekly-email.schedule")
+    );
+    assert!(
+        !disabled
+            .handlers
+            .contains_key("journal.weekly-email.deliver")
+    );
+
+    let now = OffsetDateTime::now_utc();
+    let monday = now.date()
+        - Duration::from_secs(u64::from(now.weekday().number_days_from_monday()) * 86_400);
+    let week = monday.midnight().assume_utc().unix_timestamp() - 7 * 86_400;
+    let mut registry = Registry::default();
+    let mut reports = reports;
+    reports.flags.weekly_email = true;
+    register_weekly_reports(
+        &mut registry,
+        reports,
+        capture.clone(),
+        unsubscribe,
+        origin.into(),
+    )?;
+    assert!(
+        registry
+            .schedules
+            .contains_key("journal.weekly-email.schedule")
+    );
+    // Hold delivery while running the schedule twice through the real worker.
+    registry
+        .disabled
+        .push("journal.weekly-email.deliver".into());
+    for pass in ["weekly-first-pass", "weekly-second-pass"] {
+        db.enqueue("journal.weekly-email.schedule", pass, 2).await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+    }
+
+    let mut owners: Vec<Uuid> = query_scalar(
+        "SELECT account_id FROM pd_report_deliveries WHERE week_start=$1 ORDER BY account_id",
+    )
+    .bind(week)
+    .fetch_all(&db.pool)
+    .await?;
+    let mut expected = [
+        "closed-after-queue",
+        "news-revoked",
+        "report-revoked",
+        "send",
+    ]
+    .map(|name| accounts[name]);
+    owners.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(owners, expected);
+
+    let queued: Vec<serde_json::Value> = query_scalar(
+        "SELECT payload FROM outbox WHERE kind='journal.weekly-email.deliver' ORDER BY payload->>'account_id'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let expected_queue = expected.map(|owner| {
+        serde_json::json!({
+            "account_id": owner,
+            "week_start": week
+        })
+    });
+    assert_eq!(queued, expected_queue);
+
+    query("UPDATE pd_report_preferences SET email_enabled=false WHERE account_id=$1")
+        .bind(accounts["report-revoked"])
+        .execute(&db.pool)
+        .await?;
+    query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1 AND category='news'")
+        .bind(accounts["news-revoked"])
+        .execute(&db.pool)
+        .await?;
+    query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(accounts["closed-after-queue"])
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(disabled.batch(&db.pool).await?, 0);
+    registry.disabled.clear();
+    assert_eq!(registry.batch(&db.pool).await?, 4);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 6);
+    {
+        let emails = capture.emails.lock().map_err(|e| e.to_string())?;
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].recipient, "send@example.test");
+        assert_eq!(
+            emails[0].text.trim(),
+            format!(
+                "Weekly report\n\nYour private weekly report is available after signing in: {origin}/en/account/journal/reports?week={week}"
+            )
+        );
+    }
+    db.close().await
+}
