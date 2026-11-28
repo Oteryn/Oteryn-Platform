@@ -40,9 +40,10 @@ impl Readiness {
 struct Browser {
     pool: PgPool,
     config: Readiness,
+    qualified_deaths: bool,
 }
 
-pub(super) fn router(pool: PgPool, config: Readiness) -> Router {
+pub(super) fn router(pool: PgPool, config: Readiness, qualified_deaths: bool) -> Router {
     let mut sessions = SessionLayer::new(pool.clone());
     if let Ok(origin) = std::env::var("OTERYN_PUBLIC_ORIGIN") {
         sessions.csrf.trusted_origins.push(origin);
@@ -56,7 +57,11 @@ pub(super) fn router(pool: PgPool, config: Readiness) -> Router {
         .layer(DefaultBodyLimit::max(1024))
         .route("/{lang}/stats", get(readiness))
         .layer(middleware::from_fn(http::private))
-        .with_state(Browser { pool, config })
+        .with_state(Browser {
+            pool,
+            config,
+            qualified_deaths,
+        })
 }
 
 struct Text(FluentBundle<FluentResource>);
@@ -73,6 +78,25 @@ impl Text {
             .add_resource(FluentResource::try_new(source.into()).map_err(http::unavailable)?)
             .map_err(http::unavailable)?;
         Ok(Self(bundle))
+    }
+
+    fn watch_settings(lang: &str, qualified_deaths: bool) -> Result<Self, StatusCode> {
+        let mut text = Self::new(lang)?;
+        if qualified_deaths {
+            // These labels are specific to the credential page. The public
+            // readiness page also describes the other watch sources.
+            let labels = match lang {
+                "pl" => {
+                    "unavailable = Obserwacje zgonów\nwatch-source = API obsługuje zgony postaci z aktualnym zezwoleniem na ujawnienie.\napi-scope = Token jest wyświetlany raz i działa do godziny w tej sesji."
+                }
+                _ => {
+                    "unavailable = Death watches\nwatch-source = The API supports character deaths with current disclosure permission.\napi-scope = The token is shown once and lasts up to one hour in this session."
+                }
+            };
+            let resource = FluentResource::try_new(labels.into()).map_err(http::unavailable)?;
+            text.0.add_resource_overriding(resource);
+        }
+        Ok(text)
     }
 
     fn label(&self, key: &str) -> String {
@@ -177,7 +201,15 @@ async fn settings(
     check(&state, &lang)?;
     let (account, hash) = actor(&session).await?;
     let (active, has_watches) = access::status(&state.pool, account, &hash).await?;
-    settings_page(lang, &session, active, has_watches, None).await
+    settings_page(
+        lang,
+        &session,
+        active,
+        has_watches,
+        None,
+        state.qualified_deaths,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -199,7 +231,15 @@ async fn update(
     if let Some((token, has_watches)) =
         access::update(&state.pool, account, &hash, change.action).await?
     {
-        settings_page(lang, &session, true, has_watches, Some(token)).await
+        settings_page(
+            lang,
+            &session,
+            true,
+            has_watches,
+            Some(token),
+            state.qualified_deaths,
+        )
+        .await
     } else {
         Ok(Redirect::to(&format!("/{lang}/account/stats-watches")).into_response())
     }
@@ -219,9 +259,10 @@ async fn settings_page(
     active: bool,
     has_watches: bool,
     token: Option<String>,
+    qualified_deaths: bool,
 ) -> Result<Response, StatusCode> {
     render(Settings {
-        text: Text::new(&lang)?,
+        text: Text::watch_settings(&lang, qualified_deaths)?,
         lang,
         csrf: session.csrf_token().await.map_err(http::unavailable)?,
         active,

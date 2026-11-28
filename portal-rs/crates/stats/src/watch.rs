@@ -5,6 +5,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
 mod access;
+mod deaths;
+pub use deaths::register;
 pub mod http;
 #[cfg(test)]
 mod tests;
@@ -106,20 +108,7 @@ impl Watches {
         if !self.policy.allowed(&mut tx, owner, s, None).await? {
             return Err(invalid());
         }
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM stats_watches WHERE account_id=$1")
-                .bind(owner)
-                .fetch_one(&mut *tx)
-                .await?;
-        if count >= 100 {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stats_watches WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND event_kind=$4)")
-                .bind(owner).bind(s.target_kind.key()).bind(s.target_id).bind(s.event_kind.key()).fetch_one(&mut *tx).await?;
-            if !exists {
-                return Err(invalid());
-            }
-        }
-        sqlx::query("INSERT INTO stats_watches(account_id,target_kind,target_id,event_kind) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-            .bind(owner).bind(s.target_kind.key()).bind(s.target_id).bind(s.event_kind.key()).execute(&mut *tx).await?;
+        save_subscription(&mut tx, owner, s).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -135,13 +124,8 @@ impl Watches {
         }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let rows: Vec<(String,Uuid,String)> = sqlx::query_as("SELECT target_kind,target_id,event_kind FROM stats_watches WHERE account_id=$1 ORDER BY created_at,target_id,event_kind LIMIT 100")
-            .bind(owner).fetch_all(&mut *tx).await?;
         let mut result = Vec::new();
-        for (target, id, kind) in rows {
-            let s: Subscription = serde_json::from_value(
-                serde_json::json!({"target_kind":target,"target_id":id,"event_kind":kind}),
-            )?;
+        for s in read_subscriptions(&mut tx, owner).await? {
             if self.policy.allowed(&mut tx, owner, s, None).await? {
                 result.push(s);
             }
@@ -160,44 +144,144 @@ impl Watches {
             return Err(invalid());
         }
         let mut tx = self.pool.begin().await?;
-        let mut sent = 0;
-        let mut cursor: Option<(Uuid, String, Uuid)> = None;
-        loop {
-            let rows: Vec<(Uuid,String,Uuid)> = sqlx::query_as("SELECT account_id,target_kind,target_id FROM stats_watches WHERE event_kind=$1 AND ((target_kind='character' AND target_id=$2) OR (target_kind='guild' AND target_id=$3)) AND ($4::uuid IS NULL OR (account_id,target_kind,target_id)>($4,$5,$6)) ORDER BY account_id,target_kind,target_id LIMIT 100 FOR UPDATE")
-            .bind(event.kind.key()).bind(event.character).bind(event.guild).bind(cursor.as_ref().map(|v|v.0)).bind(cursor.as_ref().map(|v|v.1.as_str())).bind(cursor.as_ref().map(|v|v.2)).fetch_all(&mut *tx).await?;
-            if rows.is_empty() {
-                break;
-            }
-            for (owner, target, id) in rows {
-                cursor = Some((owner, target.clone(), id));
-                let s = Subscription {
-                    target_kind: if target == "character" {
-                        TargetKind::Character
-                    } else {
-                        TargetKind::Guild
-                    },
-                    target_id: id,
-                    event_kind: event.kind,
-                };
-                if !self.policy.allowed(&mut tx, owner, s, Some(event)).await? {
-                    continue;
-                }
-                let inserted = sqlx::query("INSERT INTO stats_watch_deliveries(account_id,event_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                .bind(owner).bind(event.id).execute(&mut *tx).await?;
-                if inserted.rows_affected() == 0 {
-                    continue;
-                }
-                let (title, body) = message(self.policy.locale(&mut tx, owner).await?)?;
-                notify
-                    .enqueue(&mut tx, owner, &EmailTemplate::News { title, body })
-                    .await?;
-                sent += 1;
-            }
-        }
+        let sent = dispatch_in(
+            &mut tx,
+            notify,
+            event,
+            Delivery::Policy(self.policy.as_ref()),
+        )
+        .await?;
         tx.commit().await?;
         Ok(sent)
     }
 }
+async fn save_subscription(
+    db: &mut sqlx::PgConnection,
+    owner: Uuid,
+    s: Subscription,
+) -> Result<()> {
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM stats_watches WHERE account_id=$1")
+        .bind(owner)
+        .fetch_one(&mut *db)
+        .await?;
+    if count >= 100 {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stats_watches WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND event_kind=$4)")
+                .bind(owner).bind(s.target_kind.key()).bind(s.target_id).bind(s.event_kind.key()).fetch_one(&mut *db).await?;
+        if !exists {
+            return Err(invalid());
+        }
+    }
+    sqlx::query("INSERT INTO stats_watches(account_id,target_kind,target_id,event_kind,created_at,updated_at) VALUES($1,$2,$3,$4,statement_timestamp(),statement_timestamp()) ON CONFLICT DO NOTHING")
+            .bind(owner).bind(s.target_kind.key()).bind(s.target_id).bind(s.event_kind.key()).execute(&mut *db).await?;
+    Ok(())
+}
+
+async fn read_subscriptions(db: &mut sqlx::PgConnection, owner: Uuid) -> Result<Vec<Subscription>> {
+    let rows: Vec<(String,Uuid,String)> = sqlx::query_as("SELECT target_kind,target_id,event_kind FROM stats_watches WHERE account_id=$1 ORDER BY created_at,target_id,event_kind LIMIT 100")
+            .bind(owner).fetch_all(db).await?;
+    rows.into_iter()
+        .map(|(target, id, kind)| {
+            Ok(serde_json::from_value(
+                serde_json::json!({"target_kind":target,"target_id":id,"event_kind":kind}),
+            )?)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum Delivery<'a> {
+    Policy(&'a dyn Policy),
+    /// The source has already checked subject and event evidence in this same
+    /// transaction. The final privacy fence must still be validated.
+    Death {
+        occurred_at: i64,
+    },
+}
+
+enum Recipient<'a> {
+    Policy(&'a dyn Policy),
+    Known(Locale),
+}
+
+impl<'a> Delivery<'a> {
+    fn occurred_at(self) -> Option<i64> {
+        match self {
+            Self::Policy(_) => None,
+            Self::Death { occurred_at } => Some(occurred_at),
+        }
+    }
+
+    async fn recipient(
+        self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        notify: &Notifications,
+        owner: Uuid,
+        subscription: Subscription,
+        event: Event,
+    ) -> Result<Option<Recipient<'a>>> {
+        match self {
+            Self::Policy(policy)
+                if policy.allowed(tx, owner, subscription, Some(event)).await? =>
+            {
+                Ok(Some(Recipient::Policy(policy)))
+            }
+            Self::Policy(_) => Ok(None),
+            Self::Death { .. } => Ok(notify
+                .accounts
+                .active_verified_in(tx, owner)
+                .await?
+                .map(|a| Recipient::Known(a.locale))),
+        }
+    }
+}
+
+async fn dispatch_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    notify: &Notifications,
+    event: Event,
+    delivery: Delivery<'_>,
+) -> Result<u64> {
+    let mut sent = 0;
+    let mut cursor: Option<(Uuid, String, Uuid)> = None;
+    loop {
+        let rows: Vec<(Uuid,String,Uuid)> = sqlx::query_as("SELECT account_id,target_kind,target_id FROM stats_watches WHERE event_kind=$1 AND ((target_kind='character' AND target_id=$2) OR (target_kind='guild' AND target_id=$3)) AND ($4::uuid IS NULL OR (account_id,target_kind,target_id)>($4,$5,$6)) AND ($7::bigint IS NULL OR created_at < to_timestamp($7 - 1)) ORDER BY account_id,target_kind,target_id LIMIT 100 FOR UPDATE")
+            .bind(event.kind.key()).bind(event.character).bind(event.guild).bind(cursor.as_ref().map(|v|v.0)).bind(cursor.as_ref().map(|v|v.1.as_str())).bind(cursor.as_ref().map(|v|v.2)).bind(delivery.occurred_at()).fetch_all(&mut **tx).await?;
+        if rows.is_empty() {
+            break;
+        }
+        for (owner, target, id) in rows {
+            cursor = Some((owner, target.clone(), id));
+            let s = Subscription {
+                target_kind: if target == "character" {
+                    TargetKind::Character
+                } else {
+                    TargetKind::Guild
+                },
+                target_id: id,
+                event_kind: event.kind,
+            };
+            let Some(recipient) = delivery.recipient(tx, notify, owner, s, event).await? else {
+                continue;
+            };
+            let inserted = sqlx::query("INSERT INTO stats_watch_deliveries(account_id,event_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(owner).bind(event.id).execute(&mut **tx).await?;
+            if inserted.rows_affected() == 0 {
+                continue;
+            }
+            let locale = match recipient {
+                Recipient::Policy(policy) => policy.locale(tx, owner).await?,
+                Recipient::Known(locale) => locale,
+            };
+            let (title, body) = message(locale)?;
+            notify
+                .enqueue(tx, owner, &EmailTemplate::News { title, body })
+                .await?;
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
 async fn lock_subscriptions(
     db: &mut sqlx::PgConnection,
     owner: Uuid,
