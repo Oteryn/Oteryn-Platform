@@ -5,6 +5,7 @@ use crate::{
     rbac::{
         AccountState, AccountStateReader, AccountStateUnavailable, Authorizer, Change,
         CheckContext, Error, Permission,
+        privileged_grants::{self, PendingGrant},
     },
 };
 use askama::Template;
@@ -178,7 +179,13 @@ pub(crate) fn config_from(
 #[derive(Clone, Copy)]
 struct PortalNavigation {
     reports_enabled: bool,
+    console_enabled: bool,
+    tickets_enabled: bool,
+    commerce_enabled: bool,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct PrivilegedGrantsEnabled;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let reports_enabled = std::env::var("OTERYN_REPORTS_ENABLED").as_deref() == Ok("true")
@@ -197,7 +204,17 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     let router = router.merge(invitations::acceptance_router(pool.clone()));
     let router = router.merge(crate::errors::configured_router(pool.clone())?);
     let router = router.merge(crate::newsletter::configured_router(pool)?);
-    Ok(router.layer(Extension(PortalNavigation { reports_enabled })))
+    let router = if std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() == Ok("true") {
+        router.layer(Extension(PrivilegedGrantsEnabled))
+    } else {
+        router
+    };
+    Ok(router.layer(Extension(PortalNavigation {
+        reports_enabled,
+        console_enabled: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
+        tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
+        commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
+    })))
 }
 
 /// [`guarded`] with the panel's environment configuration and the server-side
@@ -721,6 +738,10 @@ struct Page {
     newsletter_label: Option<String>,
     forum_label: Option<String>,
     editorial_links: Vec<(&'static str, String)>,
+    section_links: Vec<(&'static str, String)>,
+    privileged_grants: Option<Vec<PendingGrant>>,
+    grant_viewer: Uuid,
+    next_grant: Option<Uuid>,
     enforcement_link: Option<String>,
     audit_link: Option<String>,
     downloads_link: Option<String>,
@@ -742,6 +763,10 @@ impl Page {
         message(&self.translations, key)
     }
 
+    fn can_approve(&self, grant: &PendingGrant) -> bool {
+        self.grant_viewer != grant.requester && self.grant_viewer != grant.target
+    }
+
     fn permission_catalog(&self) -> &'static [Permission] {
         Permission::ALL
     }
@@ -758,6 +783,7 @@ const ROLE_PAGE_SIZE: i64 = 50;
 #[derive(Deserialize, Default)]
 struct RolePageQuery {
     after: Option<Uuid>,
+    grant_after: Option<Uuid>,
     lang: Option<String>,
 }
 pub(crate) async fn role_page(
@@ -786,7 +812,10 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     navigation: Option<Extension<PortalNavigation>>,
-    account_reads: Option<Extension<AccountReadStatus>>,
+    (account_reads, grant_flag): (
+        Option<Extension<AccountReadStatus>>,
+        Option<Extension<PrivilegedGrantsEnabled>>,
+    ),
     (OriginalUri(uri), headers): (OriginalUri, axum::http::HeaderMap),
     Query(query): Query<RolePageQuery>,
 ) -> Response {
@@ -825,6 +854,19 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     } else {
         vec![]
     };
+    let privileged_grants = if manage && grant_flag.is_some() && uri.path() == "/admin/roles" {
+        match privileged_grants::pending(&s.pool, query.grant_after, ROLE_PAGE_SIZE).await {
+            Ok(rows) => Some(rows),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
+    let next_grant = privileged_grants
+        .as_ref()
+        .filter(|rows| rows.len() == ROLE_PAGE_SIZE as usize)
+        .and_then(|rows| rows.last())
+        .map(|grant| grant.id);
     let csrf = if manage {
         match session.csrf_token().await {
             Ok(v) => v,
@@ -1015,11 +1057,22 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         .await
         .ok()
         .map(|()| text(lang, "forum"));
+    let section_links = match navigation {
+        Some(Extension(nav)) => match section_links(&s.auth, context, nav, support, lang).await {
+            Ok(links) => links,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        None => Vec::new(),
+    };
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let tr = |key| message(&translations, key);
     oteryn_web::render(&Page {
+        section_links,
+        privileged_grants,
+        grant_viewer: context.account,
+        next_grant,
         pages_link,
         lang,
         editorial_links,
@@ -1071,6 +1124,55 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         translations,
     })
 }
+async fn section_links<A: AccountStateReader>(
+    auth: &Authorizer<A>,
+    context: CheckContext,
+    nav: PortalNavigation,
+    support: bool,
+    lang: &'static str,
+) -> Result<Vec<(&'static str, String)>, Error> {
+    use crate::console::{self, Operation};
+    let mut links = Vec::new();
+    if nav.console_enabled {
+        for (operation, href, label) in [
+            (Operation::Overview, "/console/dashboard", "dashboard"),
+            (Operation::Worlds, "/console/worlds", "worlds"),
+            (Operation::Nodes, "/console/nodes", "nodes"),
+            (Operation::Database, "/console/database", "database"),
+        ] {
+            match auth.check_console_section(context, operation).await {
+                Ok(()) => links.push((href, console::text(lang, label))),
+                Err(Error::Denied) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if nav.tickets_enabled && support {
+        links.push((
+            "/admin/support/tickets",
+            crate::support::web::text(lang, "tickets"),
+        ));
+    }
+    if nav.commerce_enabled {
+        for permission in [
+            Permission::ManagePremiumTime,
+            Permission::ManageMarketplace,
+            Permission::ReconcilePayments,
+        ] {
+            match auth.check(context, permission).await {
+                Ok(()) => {
+                    let label = if lang == "pl" { "Handel" } else { "Commerce" };
+                    links.push(("/admin/commerce", label.into()));
+                    break;
+                }
+                Err(Error::Denied) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(links)
+}
+
 #[derive(Deserialize)]
 struct RoleForm {
     #[serde(default)]
@@ -1082,13 +1184,31 @@ struct RoleForm {
     key: String,
     #[serde(default)]
     permissions: String,
+    #[serde(default)]
+    grant_request: Uuid,
+    #[serde(default)]
+    version: i32,
 }
 async fn change<I: StaffSession, A: AccountStateReader>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
+    grant_flag: Option<Extension<PrivilegedGrantsEnabled>>,
     Form(form): Form<RoleForm>,
 ) -> Response {
     let result = match form.action.as_str() {
+        "request-grant" | "approve-grant" if grant_flag.is_none() => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        "request-grant" => {
+            s.auth
+                .request_privileged_grant(context, form.account, form.role)
+                .await
+        }
+        "approve-grant" => {
+            s.auth
+                .approve_privileged_grant(context, form.grant_request, form.version)
+                .await
+        }
         "create" | "set-permissions" => {
             let permissions: Result<Vec<Permission>, _> = form
                 .permissions

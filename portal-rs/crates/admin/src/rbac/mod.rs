@@ -6,6 +6,7 @@
 
 mod catalog;
 pub mod guard;
+pub(crate) mod privileged_grants;
 pub mod staff;
 mod storage;
 

@@ -3,8 +3,8 @@ use crate::audit::{self, AuditContext, Entry};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Changes require `admin.roles.manage`. Business workflows must additionally enforce
-/// four-eyes approval for administrator grants before invoking this storage API.
+/// Changes require `admin.roles.manage`. Protected panel grants use the
+/// independent approval workflow.
 #[derive(Debug)]
 pub enum Change<'a> {
     CreateRole {
@@ -111,13 +111,10 @@ impl<A: AccountStateReader> Authorizer<A> {
                 Change::SetPermissions { role, .. } | Change::Grant { role, .. } => Some(*role),
                 _ => None,
             };
-            if let Some(role) = protected_role {
-                let protected: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM roles r WHERE r.id=$1 AND (r.key IN ('owner','platform_admin') OR EXISTS(SELECT 1 FROM role_permissions rp WHERE rp.role_id=r.id AND rp.permission='admin.roles.manage')))",
-                ).bind(role).fetch_one(&mut *tx).await?;
-                if protected {
-                    return Err(Error::Denied);
-                }
+            if let Some(role) = protected_role
+                && is_protected_role(&mut tx, role).await?
+            {
+                return Err(Error::Denied);
             }
         }
         let (action, target, before, after, result) = match change {
@@ -269,6 +266,40 @@ impl<A: AccountStateReader> Authorizer<A> {
         change.revoke_browser_credentials(&mut tx, context).await?;
         tx.commit().await?;
         Ok(Some(result))
+    }
+}
+
+pub(super) async fn is_protected_role(
+    connection: &mut sqlx::PgConnection,
+    role: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM roles r WHERE r.id=$1 AND
+         (r.key IN ('owner','platform_admin') OR EXISTS(
+            SELECT 1 FROM role_permissions rp WHERE rp.role_id=r.id AND rp.permission='admin.roles.manage'
+         )))",
+    )
+    .bind(role)
+    .fetch_one(connection)
+    .await
+}
+
+impl<A: AccountStateReader> Authorizer<A> {
+    /// Navigation uses the destination operation's permission after the console flag check.
+    pub(crate) async fn check_console_section(
+        &self,
+        context: CheckContext,
+        operation: crate::console::Operation,
+    ) -> Result<(), Error> {
+        self.check_with_game_flags(
+            context,
+            operation.permission().parse().map_err(|_| Error::Denied)?,
+            super::GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            },
+        )
+        .await
     }
 }
 
