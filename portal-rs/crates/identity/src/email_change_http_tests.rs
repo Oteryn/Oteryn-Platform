@@ -33,13 +33,16 @@ async fn disabled_routes_are_absent() -> TestResult {
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(DenySecurity),
     };
-    assert_eq!(
-        router(service, SessionLayer::new(pool))
-            .oneshot(req("GET", "/en/account/security/email", "", "")?)
-            .await?
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let app = router(service, SessionLayer::new(pool));
+    for path in ["/en/account/security/email", "/en/email-change/recover"] {
+        assert_eq!(
+            app.clone()
+                .oneshot(req("GET", path, "", "")?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
     Ok(())
 }
 #[tokio::test]
@@ -203,4 +206,121 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
     assert_eq!(response.headers()[header::LOCATION], path);
     db.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait() -> TestResult {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'old@example.invalid',$2,'active','en',now())").bind(account).bind(oteryn_identity::password::hash("test-password")?).execute(&db.pool).await?;
+    let mut keys = oteryn_identity::recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled = oteryn_identity::recovery_key::Enabled(true);
+    let key = keys.generate(account, "test-password").await?;
+    keys.confirm(account, "test-password", &key).await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+            db.pool.clone(),
+            [9; 32],
+        ))),
+    };
+    let app = router(service, SessionLayer::new(db.pool.clone()));
+    let path = "/en/email-change/recover";
+    let response = app.clone().oneshot(req("GET", path, "", "")?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .ok_or("missing cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("empty cookie")?
+        .to_owned();
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("name=\"current_email\""));
+    assert!(!html.contains("name=\"current_password\""));
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("missing CSRF")?;
+    let form = |proof: &str| {
+        format!(
+            "current_email=OLD%40example.invalid&email=new%40example.invalid&email_confirmation=new%40example.invalid&proof={proof}"
+        )
+    };
+    let response = app
+        .clone()
+        .oneshot(req("POST", path, &cookie, &form(&key))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let submit = |proof| {
+        req(
+            "POST",
+            path,
+            &cookie,
+            &format!("_csrf={csrf}&{}", form(proof)),
+        )
+    };
+    let response = app.clone().oneshot(submit("incorrect")?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_changes)")
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(!pending);
+
+    let response = app.clone().oneshot(submit(&key)?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], path);
+    let response = app.clone().oneshot(submit(&key)?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let mut limited = false;
+    for _ in 0..6 {
+        let response = app.clone().oneshot(submit("incorrect")?).await?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::FOUND);
+    }
+    assert!(limited);
+    let (used, address_changes): (bool, i64) = sqlx::query_as(
+        "SELECT used_at IS NOT NULL, (SELECT count(*) FROM account_email_changes)
+         FROM account_recovery_keys WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(used);
+    assert_eq!(address_changes, 1);
+    let mail: String = sqlx::query_scalar(
+        "SELECT body FROM account_email_change_mail WHERE recipient='new@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let token = mail
+        .rsplit('/')
+        .next()
+        .ok_or("missing confirmation token")?;
+    let response = app
+        .oneshot(req(
+            "POST",
+            &format!("/en/email-change/confirm/{token}"),
+            &cookie,
+            &format!("_csrf={csrf}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/login");
+    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(email, "new@example.invalid");
+    db.close().await
 }
