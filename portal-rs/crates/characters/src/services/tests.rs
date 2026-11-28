@@ -240,6 +240,234 @@ async fn balance(s: &Services, account: Uuid) -> (i64, i64) {
     let b = s.wallet().balance(account).await.unwrap();
     (b.available, b.reserved)
 }
+async fn bazaar_character_listing(
+    tx: &mut PgConnection,
+    account: Uuid,
+    character: Uuid,
+    world: Uuid,
+) -> Uuid {
+    let listing = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at)
+                 VALUES($1,$2,'character','auction','coins',100,false,now()+interval '1 day')",
+    )
+    .bind(listing)
+    .bind(account)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,quantity,publication_consent,input_binding)
+                 VALUES($1,$2,$3,$4,$4,8,$5,1,true,jsonb_build_object('asset_id',$4::uuid)::text)")
+        .bind(listing)
+        .bind(Uuid::now_v7())
+        .bind(world)
+        .bind(character)
+        .bind(Sha256::digest(listing.as_bytes()).to_vec())
+        .execute(tx)
+        .await
+        .unwrap();
+    listing
+}
+
+async fn bazaar_intent(tx: &mut PgConnection, account: Uuid, listing: Uuid, intent: &str) {
+    sqlx::query("INSERT INTO bazaar_game_outbox(operation_id,issuance_key,listing_id,actor_id,command,source_revision,intent,binding_digest,projection_epoch,recovery_generation)
+                 SELECT (j->>'operation_id')::uuid,j->>'operation_id',$2,$3,j->>'command',(j->>'source_revision')::numeric,$1,$4,1,1 FROM (SELECT $1::jsonb AS j) i")
+        .bind(intent)
+        .bind(listing)
+        .bind(account)
+        .bind(format!("{:x}", Sha256::digest(intent.as_bytes())))
+        .execute(tx)
+        .await
+        .unwrap();
+}
+
+async fn assert_no_service_issuance(service: &Services, account: Uuid) {
+    assert_eq!(balance(service, account).await, (100, 0));
+    let wrote: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE account_id=$1 AND kind='reserve')
+          OR EXISTS(SELECT 1 FROM character_service_orders WHERE account_id=$1)
+          OR EXISTS(SELECT 1 FROM character_commands WHERE account_id=$1)",
+    )
+    .bind(account)
+    .fetch_one(&service.pool)
+    .await
+    .unwrap();
+    assert!(!wrote);
+}
+
+#[tokio::test]
+async fn postgres_bazaar_lock_committed_while_service_waits_blocks_rename() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+
+    let mut bazaar = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=1, projection_epoch=1, recovery_generation=1 WHERE singleton")
+        .execute(&mut *bazaar).await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *bazaar)
+        .await
+        .unwrap();
+    let world = Uuid::now_v7();
+    let listing = bazaar_character_listing(&mut bazaar, account, character, world).await;
+    let operation = Uuid::now_v7();
+    let decision = Uuid::now_v7();
+    let issued = current(&db.pool).await;
+    let expires = issued + 300;
+    let intent = format!(
+        r#"{{"contract_version":2,"command":"LockBazaarCharacter","variant":"PLATFORM_BAZAAR","issuer_authority":"OTERYN_PLATFORM_BAZAAR_AUTHORITY","issuer_decision_id":"{decision}","source_revision":"1","operation_id":"{operation}","listing_id":"{listing}","seller_account_id":"{account}","world_id":"{world}","character_id":"{character}","expected_character_revision":"8","eligibility_revision":"1","snapshot_schema_version":1,"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_BAZAAR_AUTHORITY"}}"#
+    );
+    bazaar_intent(&mut bazaar, account, listing, &intent).await;
+
+    let writer = service.clone();
+    let request = rename(character);
+    let retry = request.clone();
+    let mut issuance = tokio::spawn(async move { writer.request(account, request).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                result = &mut issuance => panic!("service finished before Bazaar committed: {result:?}"),
+                waiting = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                       WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock')"
+                ).bind(blocker).fetch_one(&db.pool) => {
+                    if waiting.unwrap() {
+                        break;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("service did not wait for the Bazaar issuer");
+    bazaar.commit().await.unwrap();
+    assert!(matches!(issuance.await.unwrap(), Err(Error::Conflict)));
+    assert_no_service_issuance(&service, account).await;
+
+    let mut bazaar = db.pool.begin().await.unwrap();
+    let receipt = format!(
+        r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV1","source_authority":"{COMMAND_AUTHORITY}","command":"LockBazaarCharacter","operation_id":"{operation}","outcome":"REJECTED","result_code":"CHAR_CMD_INTENT_EXPIRED","result_data":null,"recovery_generation":"1","decided_at":"{}"}}"#,
+        current(&db.pool).await
+    );
+    let intent_hash = Sha256::digest(intent.as_bytes());
+    let receipt_hash = Sha256::digest(receipt.as_bytes());
+    sqlx::query("INSERT INTO bazaar_authority_receipts(operation_id,recovery_generation,source_authority,intent_digest,receipt_digest,receipt,outcome)
+                 VALUES($1,1,$2,$3,$4,$5,'REJECTED')")
+        .bind(operation)
+        .bind(COMMAND_AUTHORITY)
+        .bind(format!("{intent_hash:x}"))
+        .bind(format!("{receipt_hash:x}"))
+        .bind(&receipt)
+        .execute(&mut *bazaar)
+        .await
+        .unwrap();
+    bazaar.commit().await.unwrap();
+    assert!(matches!(
+        service.request(account, retry.clone()).await,
+        Err(Error::Conflict)
+    ));
+    assert_no_service_issuance(&service, account).await;
+
+    // BazaarAuthorityDecisionV1 uses two 32-byte digest fields and generation 1.
+    let mut decision = vec![0x0a, 32];
+    decision.extend_from_slice(&intent_hash);
+    decision.extend_from_slice(&[0x12, 32]);
+    decision.extend_from_slice(&receipt_hash);
+    decision.extend_from_slice(&[0x18, 1]);
+    sqlx::query("INSERT INTO bazaar_authority_decisions(event_id,envelope_semantics,transaction_id,ordinal,event_count,operation_id,recovery_generation,source_authority,payload,payload_digest)
+                 VALUES($1,$2,$3,1,1,$4,1,$5,$2,$6)")
+        .bind(Uuid::now_v7())
+        .bind(&decision)
+        .bind(Uuid::now_v7())
+        .bind(operation)
+        .bind(PROJECTION_AUTHORITY)
+        .bind(Sha256::digest(&decision).to_vec())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let result = service.request(account, retry.clone()).await.unwrap();
+    assert_eq!(balance(&service, account).await, (30, 70));
+    let replay = service.request(account, retry).await.unwrap();
+    assert_eq!(replay.operation_id, result.operation_id);
+    assert_eq!(balance(&service, account).await, (30, 70));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_expired_unpublished_bazaar_bind_blocks_rename() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+
+    let mut bazaar = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=1, projection_epoch=1, recovery_generation=1 WHERE singleton")
+        .execute(&mut *bazaar).await.unwrap();
+    let world = Uuid::now_v7();
+    let listing = bazaar_character_listing(&mut bazaar, account, character, world).await;
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *bazaar)
+        .await
+        .unwrap();
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT nextval(pg_get_serial_sequence('character_commands','source_revision'))",
+    )
+    .fetch_one(&mut *bazaar)
+    .await
+    .unwrap();
+    let operation = Uuid::now_v7();
+    let decision = Uuid::now_v7();
+    let escrow = Uuid::now_v7();
+    let expires = current(&db.pool).await - 1;
+    let issued = expires - 300;
+    let binding = format!(
+        r#"{{"character_id":"{character}","expected_from_account_id":"{account}","to_account_id":"{escrow}","purpose":"BAZAAR_LISTING_ESCROW"}}"#
+    );
+    let intent = format!(
+        r#"{{"contract_version":1,"command":"TransferCharacterOwnership","variant":"PLATFORM_BAZAAR_TRANSFER","issuer_authority":"OTERYN_PLATFORM_CHARACTER_AUTHORITY","issuer_decision_id":"{decision}","source_revision":"{revision}","operation_id":"{operation}",{},"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_CHARACTER_AUTHORITY"}}"#,
+        &binding[1..binding.len() - 1]
+    );
+    let digest = format!("{:x}", Sha256::digest(intent.as_bytes()));
+    sqlx::query("INSERT INTO bazaar_authority_transfers(operation_id,listing_id,purpose,decision_id,source_revision,intent,intent_digest,binding,projection_epoch,recovery_generation)
+                 VALUES($1,$2,'BAZAAR_LISTING_ESCROW',$3,$4,$5,$6,$7,1,1)")
+        .bind(operation)
+        .bind(listing)
+        .bind(decision)
+        .bind(revision)
+        .bind(&intent)
+        .bind(&digest)
+        .bind(&binding)
+        .execute(&mut *bazaar)
+        .await
+        .unwrap();
+    let bind = Uuid::now_v7();
+    let lock = Uuid::now_v7();
+    let bind_decision = Uuid::now_v7();
+    let bind_intent = format!(
+        r#"{{"contract_version":2,"command":"BindBazaarCharacterTransfer","variant":"PLATFORM_BAZAAR","issuer_authority":"OTERYN_PLATFORM_BAZAAR_AUTHORITY","issuer_decision_id":"{bind_decision}","source_revision":"1","operation_id":"{bind}","listing_id":"{listing}","seller_account_id":"{account}","world_id":"{world}","character_id":"{character}","lock_id":"{lock}","expected_lock_revision":"1","transfer_operation_id":"{operation}","transfer_binding_digest":"{digest}","purpose":"BAZAAR_LISTING_ESCROW","sale_id":null,"funding":null,"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_BAZAAR_AUTHORITY"}}"#
+    );
+    bazaar_intent(&mut bazaar, account, listing, &bind_intent).await;
+    bazaar.commit().await.unwrap();
+
+    assert!(matches!(
+        service.request(account, rename(character)).await,
+        Err(Error::Conflict)
+    ));
+    assert_no_service_issuance(&service, account).await;
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_reservation_insufficient_funds_and_transaction_rollback() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

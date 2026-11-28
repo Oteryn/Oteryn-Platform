@@ -182,6 +182,13 @@ impl Services {
             if let Some(proof) = proof { proof.revalidate(&mut tx).await?; }
             return Ok(commands::CommandStatus{operation_id:row.try_get("id")?,command:row.try_get("command")?,intent_json:row.try_get("intent_json")?,receipt_json:row.try_get("receipt_json")?});
         }
+        // Bazaar custody writers take the issuer row before Character publication.
+        // Read custody in a separate statement after waiting for those writers.
+        let bazaar_generation: String = sqlx::query_scalar(
+            "SELECT recovery_generation::text FROM bazaar_game_issuer WHERE singleton FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         // Publication precedes existing recovery credits and wallet effects on
         // both issuance and receipt paths. Never wait on it with a credit held.
         sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
@@ -198,7 +205,9 @@ impl Services {
         if awaiting_projection(&mut tx, request.character_id, state.character_revision).await? {
             return Err(Error::Unavailable);
         }
-        if has_conflicting_operation(&mut tx, request.character_id).await? {
+        if has_conflicting_operation(&mut tx, request.character_id).await?
+            || has_bazaar_custody(&mut tx, request.character_id, &bazaar_generation).await?
+        {
             return Err(Error::Conflict);
         }
         let mut credit = None;
@@ -415,6 +424,54 @@ async fn has_conflicting_operation(
                   AND q.resolved_at IS NULL)))",
     )
     .bind(character.to_string())
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn has_bazaar_custody(
+    tx: &mut Transaction<'_, Postgres>,
+    character: Uuid,
+    generation: &str,
+) -> Result<bool, Error> {
+    // A staged transfer can still be unresolved after its publication deadline.
+    // A commercial listing's terminal state alone does not release its Game lock.
+    Ok(sqlx::query_scalar(
+        "WITH character_listings AS (
+             SELECT a.listing_id FROM bazaar_authority_assets a
+             JOIN bazaar_listings l ON l.id=a.listing_id
+             WHERE a.asset_id=$1 AND l.kind='character'
+         ), custody_commands AS (
+             SELECT o.listing_id,o.command,o.source_revision,r.outcome,
+                    r.receipt::jsonb->'result_data'->>'lock_id' AS lock_id,
+                    r.receipt::jsonb->>'result_code' AS result_code
+             FROM character_listings l JOIN bazaar_game_outbox o USING(listing_id)
+             LEFT JOIN bazaar_authority_receipts r
+               ON r.operation_id=o.operation_id AND r.intent_digest=o.binding_digest
+              AND r.recovery_generation=$2::text::numeric
+              AND r.recovery_generation >= (SELECT coalesce(max(new_recovery_generation)::numeric,0)
+                                            FROM character_restore_notices)
+              AND EXISTS(SELECT 1 FROM bazaar_authority_decisions d
+                         WHERE d.operation_id=r.operation_id AND d.recovery_generation=r.recovery_generation)
+              AND NOT EXISTS(SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+             WHERE o.command IN ('LockBazaarCharacter','UnlockBazaarCharacter')
+         )
+         SELECT EXISTS(
+             SELECT 1 FROM character_listings l JOIN bazaar_current_transfers t USING(listing_id)
+             WHERE NOT EXISTS(SELECT 1 FROM character_commands c WHERE c.id=t.operation_id AND c.state='TERMINAL')
+         ) OR EXISTS(
+             SELECT 1 FROM custody_commands locked
+             WHERE locked.command='LockBazaarCharacter'
+               AND NOT coalesce(locked.outcome='REJECTED' AND locked.result_code<>'CHAR_CMD_OPERATION_CONFLICT',false)
+               AND NOT EXISTS(
+                   SELECT 1 FROM custody_commands released
+                   WHERE released.listing_id=locked.listing_id AND released.command='UnlockBazaarCharacter'
+                     AND released.source_revision>locked.source_revision AND released.outcome='COMMITTED'
+                     AND released.lock_id=locked.lock_id
+               )
+         )",
+    )
+    .bind(character)
+    .bind(generation)
     .fetch_one(&mut **tx)
     .await?)
 }
