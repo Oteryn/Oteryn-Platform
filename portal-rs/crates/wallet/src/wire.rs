@@ -271,15 +271,13 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             if req.uri().query().is_some() {
                 return Err(Refusal::InvalidPage.into());
             }
+            let key = uuid(parts[1], true)?;
+            if reconciliation_kind(&ledger.pool, key).await?.is_none() {
+                return Err(Refusal::UnknownAccount.into());
+            }
             return ledger
-                .operation(uuid(parts[1], true)?)
+                .operation(key)
                 .await?
-                .filter(|r| {
-                    matches!(
-                        r.kind.as_str(),
-                        "transfer" | "reserve" | "settlement" | "release"
-                    )
-                })
                 .map(receipt)
                 .ok_or(Refusal::UnknownAccount.into());
         }
@@ -406,18 +404,14 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         return Err(Refusal::InvalidIdentifier.into());
     }
     let key = id(&value, "operation_id", true)?;
-    let used = binding(ledger, &path, key, &value).await?;
+    binding(ledger, &path, key, &value).await?;
     if matches!(path.as_str(), "market/settlements" | "market/cancellations") {
         let reservation = id(&value, "reservation_id", true)?;
-        // Operation bindings are immutable. A used key must reach the ledger's
-        // replay/conflict check; a new key can consume only a SELL-offer hold.
-        let admissible: bool = if used {
-            true
-        } else {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='reserve' AND reason LIKE 'gold-price:%')")
-                .bind(reservation).fetch_one(&ledger.pool).await?
-        };
-        if !admissible {
+        if reconciliation_kind(&ledger.pool, reservation)
+            .await?
+            .as_deref()
+            != Some("reserve")
+        {
             return Err(Refusal::ReservationMissing.into());
         }
     }
@@ -466,6 +460,27 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     Ok(receipt(r))
 }
 
+// The original reserve records SELL provenance even after the hold closes.
+async fn reconciliation_kind(
+    pool: &sqlx::PgPool,
+    key: uuid::Uuid,
+) -> Result<Option<String>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT operation.kind
+         FROM wallet_operations AS operation
+         LEFT JOIN wallet_operations AS offer
+           ON offer.id = CASE WHEN operation.kind = 'reserve' THEN operation.id
+                              ELSE operation.reference_id END
+         WHERE operation.id = $1
+           AND (operation.kind = 'transfer'
+                OR (operation.kind IN ('reserve', 'settlement', 'release')
+                    AND offer.kind = 'reserve' AND offer.reason LIKE 'gold-price:%'))",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?)
+}
+
 // Validate used keys before account/reservation lookup so changing a valid
 // identifier to an absent one still produces the required payload conflict.
 async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
@@ -473,7 +488,7 @@ async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     path: &str,
     key: uuid::Uuid,
     value: &Value,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let kind = match path {
         "transfers" => "transfer",
         "market/offers" => "reserve",
@@ -510,11 +525,10 @@ async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     };
     let same:Option<bool> = sqlx::query_scalar("SELECT kind=$2 AND ($3::uuid IS NULL OR account_id=$3) AND counterparty_id IS NOT DISTINCT FROM $4 AND ($5::bigint IS NULL OR amount=$5) AND reference_id IS NOT DISTINCT FROM $6 AND reason IS NOT DISTINCT FROM $7 FROM wallet_operations WHERE id=$1")
         .bind(key).bind(kind).bind(account).bind(counterparty).bind(quantity).bind(reference).bind(reason).fetch_optional(&ledger.pool).await?;
-    match same {
-        Some(false) => Err(Refusal::IdempotencyConflict.into()),
-        Some(true) => Ok(true),
-        None => Ok(false),
+    if same == Some(false) {
+        return Err(Refusal::IdempotencyConflict.into());
     }
+    Ok(())
 }
 
 /// Production adapters deny on missing or failed authoritative state. Grants are
