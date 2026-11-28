@@ -60,10 +60,11 @@ pub struct Restore {
     pool: PgPool,
     settings: Arc<Settings>,
     store: Option<Arc<dyn StoreReconciliation>>,
-    enforcement: Option<Arc<dyn EnforcementReconciliation>>,
+    enforcement: Option<EnforcementExchange>,
 }
 pub type ReconciliationCountFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, Error>> + Send + 'a>>;
+pub type CountFuture<'a> = ReconciliationCountFuture<'a>;
 pub type ReopenFuture<'a> = ReconciliationCountFuture<'a>;
 
 /// Store supplies this adapter only when its receipt exchange is available.
@@ -77,8 +78,12 @@ pub trait StoreReconciliation: std::fmt::Debug + Send + Sync {
     ) -> ReopenFuture<'a>;
 }
 
-/// Enforcement reconciles through the supplied notice transaction, which already
-/// holds the exclusive restore fence. Result admission takes the same fence shared.
+/// Enforcement owns the result history, the generation fence and per-notice
+/// reopen state. It reconciles through the supplied notice transaction, which
+/// already holds the exclusive restore fence; A3 must take the shared restore
+/// lock before locking a command. The participant must also keep the notice
+/// unacknowledged in storage while enforcement work is open, including when a
+/// character receipt settles.
 pub trait EnforcementReconciliation: std::fmt::Debug + Send + Sync {
     /// Reopen affected results and carry unresolved work from prior restores.
     /// Called only for a new notice. Returns the number of operations linked to it.
@@ -98,6 +103,12 @@ pub trait EnforcementReconciliation: std::fmt::Debug + Send + Sync {
     ) -> ReconciliationCountFuture<'a>;
 }
 
+#[derive(Debug, Clone)]
+pub struct EnforcementExchange {
+    pub participant: Arc<dyn EnforcementReconciliation>,
+    pub available: bool,
+}
+
 impl Restore {
     pub fn new(pool: PgPool, settings: Settings) -> Self {
         Self {
@@ -114,10 +125,17 @@ impl Restore {
         self.store = store;
         self
     }
+    /// Installs a participant whose exchange is available.
     pub fn with_enforcement_reconciliation(
-        mut self,
+        self,
         enforcement: Option<Arc<dyn EnforcementReconciliation>>,
     ) -> Self {
+        self.with_enforcement_exchange(enforcement.map(|participant| EnforcementExchange {
+            participant,
+            available: true,
+        }))
+    }
+    pub fn with_enforcement_exchange(mut self, enforcement: Option<EnforcementExchange>) -> Self {
         self.enforcement = enforcement;
         self
     }

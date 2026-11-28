@@ -804,9 +804,7 @@ pub async fn internal_character_services_router(
     store_reconciliation: Option<
         std::sync::Arc<dyn oteryn_characters::restore::StoreReconciliation>,
     >,
-    enforcement_reconciliation: Option<
-        std::sync::Arc<dyn oteryn_characters::restore::EnforcementReconciliation>,
-    >,
+    enforcement_exchange: Option<oteryn_characters::restore::EnforcementExchange>,
     command_settings: oteryn_characters::commands::Settings,
     identities: std::sync::Arc<oteryn_internal_api::guard::IdentityMap>,
 ) -> Router {
@@ -814,7 +812,7 @@ pub async fn internal_character_services_router(
         services,
         restore_settings,
         store_reconciliation,
-        enforcement_reconciliation,
+        enforcement_exchange,
         command_settings,
         identities,
     )

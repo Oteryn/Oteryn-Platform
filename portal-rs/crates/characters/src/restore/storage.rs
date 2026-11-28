@@ -75,7 +75,9 @@ impl Restore {
                 .await?;
                 return Err(Error::Conflict);
             }
-            if row.try_get::<bool, _>("acknowledged")? {
+            // The character receipt trigger alone cannot establish that the
+            // enforcement participant has closed all work for this event.
+            if self.enforcement.is_none() && row.try_get::<bool, _>("acknowledged")? {
                 let response = wire::status(notice.id, row.try_get("reopened_count")?, 0);
                 tx.commit().await?;
                 return Ok(response);
@@ -134,8 +136,9 @@ impl Restore {
             } else {
                 0
             };
-            let enforcement_count = if let Some(enforcement) = &self.enforcement {
-                enforcement
+            let enforcement_count = if let Some(exchange) = &self.enforcement {
+                exchange
+                    .participant
                     .reopen(&mut tx, notice.id, restored, generation)
                     .await?
             } else {
@@ -149,23 +152,19 @@ impl Restore {
             .bind(notice.id)
             .fetch_one(&mut *tx)
             .await?;
-            if count > 0 && !self.settings.exchange_available {
-                tx.rollback().await?;
-                alarm(
-                    &self.pool,
-                    Some(notice.id),
-                    None,
-                    "character_authority.restore_notice_exchange_unavailable",
-                )
-                .await?;
-                return Err(Error::Unavailable);
+            if (count > 0 && !self.settings.exchange_available)
+                || (enforcement_count > 0
+                    && self.enforcement.as_ref().is_some_and(|exchange| !exchange.available))
+            {
+                return self.reject_unavailable_exchange(tx, notice.id).await;
             }
             sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING',updated_at=clock_timestamp() WHERE state='TERMINAL' AND id IN (SELECT operation_id FROM character_restore_reopens WHERE restore_event_id=$1)").bind(notice.id).execute(&mut *tx).await?;
+            let reopened = add_count(add_count(count, store_count)?, enforcement_count)?;
             sqlx::query(
                 "UPDATE character_restore_notices SET reopened_count=$2 WHERE restore_event_id=$1",
             )
             .bind(notice.id)
-            .bind(add_count(add_count(count, store_count)?, enforcement_count)?)
+            .bind(reopened)
             .execute(&mut *tx)
             .await?;
         }
@@ -178,40 +177,52 @@ impl Restore {
                 .checked_add(store_outstanding)
                 .ok_or(Error::Unavailable)?;
         }
-        outstanding = add_count(
-            outstanding,
-            self.enforcement_outstanding(&mut tx, notice.id).await?,
-        )?;
+        if let Some(exchange) = &self.enforcement {
+            let pending = exchange.participant.outstanding(&mut tx, notice.id).await?;
+            if pending > 0 && !exchange.available {
+                return self.reject_unavailable_exchange(tx, notice.id).await;
+            }
+            outstanding = add_count(outstanding, pending)?;
+        } else if enforcement_results_exist(&mut tx).await? {
+            // Historical results cannot be qualified without the participant.
+            return self.reject_unavailable_exchange(tx, notice.id).await;
+        }
         if outstanding == 0 {
-            sqlx::query("UPDATE character_restore_notices SET acknowledged_at=coalesce(acknowledged_at,clock_timestamp()) WHERE restore_event_id=$1").bind(notice.id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1 AND acknowledged_at IS NULL").bind(notice.id).execute(&mut *tx).await?;
         }
         let response = wire::status(notice.id, row.try_get("reopened_count")?, outstanding);
         tx.commit().await?;
         Ok(response)
     }
 
-    async fn enforcement_outstanding(
+    async fn reject_unavailable_exchange(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: Transaction<'_, Postgres>,
         event: Uuid,
-    ) -> Result<u64, Error> {
-        if let Some(enforcement) = &self.enforcement {
-            return enforcement.outstanding(tx, event).await;
-        }
-        // Existing results need an adapter to establish which work is still valid.
-        let installed: bool =
-            sqlx::query_scalar("SELECT to_regclass('support_enforcement_results') IS NOT NULL")
-                .fetch_one(&mut **tx)
-                .await?;
-        if installed
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM support_enforcement_results)",
-            )
-            .fetch_one(&mut **tx)
-            .await?
-        {
-            return Err(Error::Unavailable);
-        }
-        Ok(0)
+    ) -> Result<String, Error> {
+        tx.rollback().await?;
+        alarm(
+            &self.pool,
+            Some(event),
+            None,
+            "character_authority.restore_notice_exchange_unavailable",
+        )
+        .await?;
+        Err(Error::Unavailable)
     }
+}
+
+async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('support_enforcement_results') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !installed {
+        return Ok(false);
+    }
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM support_enforcement_results)")
+            .fetch_one(&mut **tx)
+            .await?,
+    )
 }

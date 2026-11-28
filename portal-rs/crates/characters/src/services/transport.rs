@@ -238,7 +238,7 @@ pub async fn router_with_restore(
     services: Services,
     mut restore_settings: crate::restore::Settings,
     store_reconciliation: Option<Arc<dyn crate::restore::StoreReconciliation>>,
-    enforcement_reconciliation: Option<Arc<dyn crate::restore::EnforcementReconciliation>>,
+    enforcement_exchange: Option<crate::restore::EnforcementExchange>,
     command_settings: commands::Settings,
     identities: Arc<IdentityMap>,
 ) -> Router {
@@ -260,7 +260,7 @@ pub async fn router_with_restore(
     crate::restore::router(
         crate::restore::Restore::new(services.pool.clone(), restore_settings)
             .with_store_reconciliation(store_reconciliation)
-            .with_enforcement_reconciliation(enforcement_reconciliation),
+            .with_enforcement_exchange(enforcement_exchange),
         command_settings,
         identities,
     )
