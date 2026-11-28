@@ -599,6 +599,13 @@ struct Database {
 }
 impl Database {
     async fn new() -> TestResult<Option<Self>> {
+        let Some(db) = Self::before_recovery().await? else {
+            return Ok(None);
+        };
+        db.migrate_recovery().await?;
+        Ok(Some(db))
+    }
+    async fn before_recovery() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -626,6 +633,12 @@ impl Database {
             })
             .connect(&url)
             .await?;
+        sqlx::raw_sql(concat!(
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ))
+        .execute(&pool)
+        .await?;
         sqlx::raw_sql(include_str!(
             "../../../../migrations/20261115100001_support_enforcement_commands.sql"
         ))
@@ -636,6 +649,14 @@ impl Database {
             admin,
             schema,
         }))
+    }
+    async fn migrate_recovery(&self) -> TestResult {
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261128130700_gap_ctl_18_enforcement_recovery.sql"
+        ))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
     async fn record(&self, command: &Command) -> Result<Option<Recorded>, Error> {
         let mut tx = self.pool.begin().await?;
@@ -1012,4 +1033,232 @@ async fn audit_w3_03_terminal_below_pending_refused_on_postgres() -> TestResult 
         started.elapsed()
     );
     Ok(())
+}
+
+async fn insert_restore_notice(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Uuid,
+    restored: u64,
+    generation: u64,
+) -> TestResult {
+    let raw = format!(
+        r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"game","restore_event_id":"{event}","restored_generation":"{restored}","new_recovery_generation":"{generation}","restore_point":"1700000000","backup_label":"test"}}"#
+    );
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut **tx)
+        .await?;
+    sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation) VALUES ($1,$2,$3)")
+        .bind(event)
+        .bind(raw)
+        .bind(format!("{generation:020}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn results_refuse_receipts_below_the_committed_restore_generation() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    db.record(&apply()).await?;
+
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, id(0x701), 1, 2).await?;
+    let restore_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let release_notice = async {
+        let blocked = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                    WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(restore_pid)
+                .fetch_one(&db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        tx.commit().await?;
+        blocked??;
+        Ok(())
+    };
+    let (actual, ()) = tokio::try_join!(
+        status(&app, request(RESULTS_PATH, RESULT_APPLIED, Some(RESULTS))),
+        release_notice
+    )?;
+    db.cleanup().await?;
+    assert_eq!(actual, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_reopens_affected_evidence_and_carries_unanswered_operations() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::before_recovery().await? else {
+        return Ok(());
+    };
+    db.record(&apply()).await?;
+    db.record(&revoke()).await?;
+    let pending = result_with(
+        r#""state":"APPLIED","result_code":"OK""#,
+        r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,
+    );
+    let previous = result_with(r#""receipt_revision":1"#, r#""receipt_revision":2"#).replacen(
+        r#""recovery_generation":1"#,
+        r#""recovery_generation":6"#,
+        1,
+    );
+    // Populate the previous schema to prove migration of real receipt bytes.
+    for (operation, revision, state, body) in [
+        (
+            apply().operation_id,
+            1,
+            "ACCEPTED_PENDING",
+            pending.as_bytes(),
+        ),
+        (apply().operation_id, 2, "APPLIED", previous.as_bytes()),
+        (revoke().operation_id, 1, "REVOKED", RESULT_REVOKED),
+    ] {
+        sqlx::query("INSERT INTO support_enforcement_results(operation_id,receipt_revision,state,terminal,result,result_digest) VALUES ($1,$2,$3,$4,$5,$6)")
+            .bind(operation).bind(revision).bind(state).bind(state != "ACCEPTED_PENDING")
+            .bind(body).bind(digest(body)).execute(&db.pool).await?;
+    }
+    db.migrate_recovery().await?;
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    let first = id(0x701);
+    let second = id(0x702);
+    let third = id(0x703);
+    let reconcile = || async {
+        let (code, bytes, _) = send(
+            &app,
+            request(RECONCILE_PATH, RECONCILE_REQUEST, Some(READER)),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK);
+        Ok::<_, Box<dyn std::error::Error>>(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+    };
+
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, first, 2, 3).await?;
+    assert_eq!(reopen_in(&mut tx, first, 2).await?, 1);
+    assert_eq!(outstanding_in(&mut tx, first).await?, 1);
+    tx.rollback().await?;
+    assert_eq!(
+        reconcile().await?["items"][0]["result_digest"],
+        digest(previous.as_bytes())
+    );
+
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, first, 2, 3).await?;
+    assert_eq!(reopen_in(&mut tx, first, 2).await?, 1);
+    tx.commit().await?;
+    let page = reconcile().await?;
+    assert_eq!(
+        page["items"][0],
+        serde_json::json!({
+            "operation_id": apply().operation_id,
+            "sanction_stream_id": apply().sanction_stream_id,
+            "state": "PENDING",
+            "receipt_revision": null,
+            "result_digest": null,
+        })
+    );
+    assert_eq!(page["items"][1]["result_digest"], digest(RESULT_REVOKED));
+
+    let post = |body: String| request(RESULTS_PATH, body, Some(RESULTS));
+    // A superseded receipt cannot be acknowledged again even if its generation
+    // is not below the notice floor.
+    assert_eq!(
+        status(&app, post(previous.clone())).await?,
+        StatusCode::CONFLICT
+    );
+    let reused_revision = previous.replacen(
+        r#""recovery_generation":6"#,
+        r#""recovery_generation":3"#,
+        1,
+    );
+    assert_eq!(
+        status(&app, post(reused_revision)).await?,
+        StatusCode::CONFLICT
+    );
+    let new_pending = pending
+        .replacen(r#""receipt_revision":1"#, r#""receipt_revision":3"#, 1)
+        .replacen(
+            r#""recovery_generation":1"#,
+            r#""recovery_generation":3"#,
+            1,
+        );
+    assert_eq!(
+        status(&app, post(new_pending.clone())).await?,
+        StatusCode::OK
+    );
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(outstanding_in(&mut tx, first).await?, 1);
+    insert_restore_notice(&mut tx, second, 3, 4).await?;
+    assert_eq!(reopen_in(&mut tx, second, 3).await?, 1);
+    tx.commit().await?;
+    assert_eq!(reconcile().await?["items"][0]["state"], "PENDING");
+
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, third, 4, 5).await?;
+    assert_eq!(reopen_in(&mut tx, third, 4).await?, 1);
+    tx.commit().await?;
+    let replacement = result_with(r#""receipt_revision":1"#, r#""receipt_revision":4"#).replacen(
+        r#""recovery_generation":1"#,
+        r#""recovery_generation":5"#,
+        1,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            status(&app, post(replacement.clone())).await?,
+            StatusCode::OK
+        );
+    }
+
+    let mut tx = db.pool.begin().await?;
+    for event in [first, second, third] {
+        assert_eq!(outstanding_in(&mut tx, event).await?, 0);
+    }
+    tx.commit().await?;
+    let page = reconcile().await?;
+    assert_eq!(page["items"][0]["state"], "APPLIED");
+    assert_eq!(page["items"][0]["receipt_revision"], 4);
+    assert_eq!(
+        page["items"][0]["result_digest"],
+        digest(replacement.as_bytes())
+    );
+
+    type EvidenceRow = (i32, i64, Vec<u8>, String, Option<Uuid>);
+    let history: Vec<EvidenceRow> = sqlx::query_as(
+        "SELECT receipt_revision,recovery_generation,result,result_digest,superseded_by_restore_event_id
+         FROM support_enforcement_results WHERE operation_id=$1 ORDER BY receipt_revision",
+    )
+    .bind(apply().operation_id)
+    .fetch_all(&db.pool)
+    .await?;
+    let expected = [
+        (1, 1, pending, Some(first)),
+        (2, 6, previous, Some(first)),
+        (3, 3, new_pending, Some(second)),
+        (4, 5, replacement, None),
+    ]
+    .map(|(revision, generation, body, event)| {
+        let digest = digest(body.as_bytes());
+        (revision, generation, body.into_bytes(), digest, event)
+    });
+    assert_eq!(history, expected);
+    assert!(sqlx::query("UPDATE support_enforcement_results SET superseded_by_restore_event_id=NULL WHERE receipt_revision=2")
+        .execute(&db.pool).await.is_err());
+    assert!(sqlx::query("UPDATE support_enforcement_results SET result_digest=repeat('a',64), superseded_by_restore_event_id=$1 WHERE receipt_revision=4")
+        .bind(third).execute(&db.pool).await.is_err());
+    db.cleanup().await
 }

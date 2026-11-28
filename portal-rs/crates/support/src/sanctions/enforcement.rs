@@ -26,6 +26,10 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "enforcement_restore.rs"]
+mod restore;
+pub use restore::{outstanding_in, reopen_in};
+
 pub const STREAM_PATH: &str = "/internal/v1/support/enforcement-commands/stream/read";
 pub const COMMAND_PATH: &str = "/internal/v1/support/enforcement-commands/commands/read";
 pub const RESULTS_PATH: &str = "/internal/v1/support/enforcement-commands/results";
@@ -558,7 +562,16 @@ pub async fn read_command(pool: &PgPool, operation_id: Uuid) -> Result<Option<Ve
 pub async fn read_reconcile(pool: &PgPool, page: Page) -> Result<Vec<u8>, Error> {
     let mut tx = pool.begin().await?;
     beyond_history(&mut tx, page).await?;
-    let rows = sqlx::query("SELECT c.position,c.operation_id,c.sanction_stream_id,r.state,r.receipt_revision,r.result_digest FROM support_enforcement_commands c LEFT JOIN LATERAL (SELECT state,receipt_revision,result_digest FROM support_enforcement_results WHERE operation_id=c.operation_id ORDER BY receipt_revision DESC LIMIT 1) r ON true WHERE c.position>$1 ORDER BY c.position LIMIT $2")
+    let rows = sqlx::query(
+        "SELECT c.position,c.operation_id,c.sanction_stream_id,r.state,r.receipt_revision,r.result_digest
+         FROM support_enforcement_commands c
+         LEFT JOIN LATERAL (
+             SELECT state,receipt_revision,result_digest FROM support_enforcement_results
+             WHERE operation_id=c.operation_id AND superseded_by_restore_event_id IS NULL
+             ORDER BY receipt_revision DESC LIMIT 1
+         ) r ON true
+         WHERE c.position>$1 ORDER BY c.position LIMIT $2",
+    )
         .bind(page.after.unwrap_or(0))
         .bind(page.limit)
         .fetch_all(&mut *tx)
@@ -601,6 +614,7 @@ pub struct Receipt {
     pub sanction_stream_id: Uuid,
     pub command_digest: String,
     pub receipt_revision: i32,
+    pub recovery_generation: i64,
     pub state: String,
     pub result_code: String,
 }
@@ -675,13 +689,14 @@ impl Receipt {
         {
             return Err(Error::Invalid);
         }
-        integer(value.get("recovery_generation"), 1, i64::MAX)?;
+        let recovery_generation = integer(value.get("recovery_generation"), 1, i64::MAX)?;
         integer(value.get("decided_at_ms"), 1, i64::MAX)?;
         Ok(Self {
             operation_id,
             sanction_stream_id,
             command_digest: command_digest.into(),
             receipt_revision: i32::try_from(receipt_revision).map_err(|_| Error::Invalid)?,
+            recovery_generation,
             state: state.into(),
             result_code: result_code.into(),
         })
@@ -698,12 +713,14 @@ impl Receipt {
     }
 }
 
-/// A3 (§4.3), in one transaction that locks the operation's command row.
-/// `bytes` are the exact canonical body. An identical republication writes
-/// nothing; changed bytes under a stored key, a foreign `command_digest`, a
-/// result above a stored terminal, or a second terminal are `Conflict`.
+/// A3 (§4.3, §6.4), in one transaction that takes the shared restore fence
+/// before locking the operation's command row.
+/// `bytes` are the exact canonical body. An identical republication of current
+/// evidence writes nothing. Stale and superseded receipts, changed bytes under
+/// a stored key, a foreign digest, or a result beyond an active terminal conflict.
 pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
+    let stale = restore::receipt_below_fence(&mut tx, receipt.recovery_generation).await?;
     let command = sqlx::query("SELECT sanction_stream_id,intent,command_digest FROM support_enforcement_commands WHERE operation_id=$1 FOR UPDATE")
         .bind(receipt.operation_id)
         .fetch_optional(&mut *tx)
@@ -715,25 +732,26 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     {
         return Err(Error::Invalid);
     }
-    if command.try_get::<String, _>("command_digest")? != receipt.command_digest {
+    if stale || command.try_get::<String, _>("command_digest")? != receipt.command_digest {
         return Err(Error::Conflict);
     }
-    let stored: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT result FROM support_enforcement_results WHERE operation_id=$1 AND receipt_revision=$2",
+    let stored: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT result,superseded_by_restore_event_id IS NULL FROM support_enforcement_results
+         WHERE operation_id=$1 AND receipt_revision=$2",
     )
     .bind(receipt.operation_id)
     .bind(receipt.receipt_revision)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(stored) = stored {
-        return if stored == bytes {
+    if let Some((stored, current)) = stored {
+        return if current && stored == bytes {
             Ok(())
         } else {
             Err(Error::Conflict)
         };
     }
     let terminal: Option<i32> = sqlx::query_scalar(
-        "SELECT receipt_revision FROM support_enforcement_results WHERE operation_id=$1 AND terminal",
+        "SELECT receipt_revision FROM support_enforcement_results WHERE operation_id=$1 AND terminal AND superseded_by_restore_event_id IS NULL",
     )
     .bind(receipt.operation_id)
     .fetch_optional(&mut *tx)
@@ -747,7 +765,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     // serializes this check with every other receipt for the operation.
     if receipt.terminal()
         && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM support_enforcement_results WHERE operation_id=$1 AND receipt_revision>$2)",
+            "SELECT EXISTS (SELECT 1 FROM support_enforcement_results WHERE operation_id=$1 AND receipt_revision>$2 AND superseded_by_restore_event_id IS NULL)",
         )
         .bind(receipt.operation_id)
         .bind(receipt.receipt_revision)
@@ -765,6 +783,9 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
         .bind(digest(bytes))
         .execute(&mut *tx)
         .await?;
+    if receipt.terminal() {
+        restore::resolve_in(&mut tx, receipt).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
