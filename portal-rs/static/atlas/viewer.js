@@ -3,6 +3,8 @@
   const view = document.getElementById('atlas');
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
+  const atlasPath = `/${document.documentElement.lang}/atlas`;
+  const pathCoordinates = location.pathname.split('/').length === 6;
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
   if (!ctx) return;
   const floor = document.getElementById('floor'), status = document.getElementById('status');
@@ -35,7 +37,7 @@
     if (tiles.checked) {
       for (let tx=Math.max(0,Math.floor(left/256));tx<Math.min(level.columns,Math.ceil((left+canvas.width)/256));tx++) {
         for (let ty=Math.max(0,Math.floor(top/256));ty<Math.min(level.rows,Math.ceil((top+canvas.height)/256));ty++) {
-          const url = `/atlas/tiles/${encodeURIComponent(m.world_version)}/${z}/${zoom}/${tx}/${ty}.webp`;
+          const url = `/atlas/tiles/${encodeURIComponent(m.world_version)}/${z}/${zoom}/${tx}/${ty}.webp?publication=${data.publication}`;
           if (!cache.has(url)) {
             const image = new Image(); cache.set(url,image);
             image.onload = draw; image.onerror = () => { cache.set(url,null); draw(); }; image.src = url;
@@ -67,7 +69,9 @@
       (_, key) => ({x, y, floor: z, zoom})[key]));
     announce(tileStatus, missing ? tileStatus.dataset.missing : '');
     const url = new URL(location.href);
-    for (const [key,value] of Object.entries({x,y,z,zoom})) url.searchParams.set(key,value);
+    if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
+    else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
+    url.searchParams.set('zoom',zoom);
     if (url.href !== location.href) history.replaceState(null, '', url);
     overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx});
     zoomIn.setAttribute('aria-disabled', zoom === m.levels.at(-1).z);
@@ -95,7 +99,7 @@
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
-  atlasSpawns(draw, fn => { overlay=fn; draw(); });
+  atlasSpawns(data.publication, draw, fn => { overlay=fn; draw(); });
 })();
 
 function announce(node, value) {
@@ -103,7 +107,7 @@ function announce(node, value) {
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
-async function atlasSpawns(redraw, install) {
+async function atlasSpawns(publication, redraw, install) {
   const lang = document.documentElement.lang;
   let text;
   try {
@@ -159,9 +163,10 @@ async function atlasSpawns(redraw, install) {
     redraw();
   };
   function link(cell, label) {
-    const a=element('a',label), url=new URL(location.href);
-    for(const [key,value] of Object.entries({x:cell.x,y:cell.y,z:cell.floor,zoom:state.zoom})) url.searchParams.set(key,value);
-    a.href=url.pathname+url.search; return a;
+    const a=element('a',label);
+    const zoom = cell.floor === state.z ? `&zoom=${state.zoom}` : '';
+    a.href=`/${lang}/atlas/${cell.floor}/${cell.x}/${cell.y}?version=${publication}${zoom}`;
+    return a;
   }
   function visible(cell) {
     if(cell.floor!==state.z) return false;
@@ -177,7 +182,7 @@ async function atlasSpawns(redraw, install) {
   }
   function requestSpawns() {
     const b=state.m.bounds, clamp=n=>Math.max(0,Math.min(65535,Math.floor(n)));
-    const params=new URLSearchParams({version:state.m.world_version,floor:state.z,
+    const params=new URLSearchParams({version:state.m.world_version,publication,floor:state.z,
       min_x:clamp(Math.max(b.min_x,b.min_x+state.left*state.scale)),
       min_y:clamp(Math.max(b.min_y,b.min_y+state.top*state.scale)),
       max_x:clamp(Math.min(b.max_x-1,b.min_x+(state.left+state.canvas.width)*state.scale)),
@@ -241,7 +246,7 @@ async function atlasSpawns(redraw, install) {
       }
       item.append(details); list.append(item);
     }
-    for(const marker of privateMarkers.filter(visible)) dot(marker,'◆','#a7dcff');
+    for(const marker of privateMarkers) if (marker.version === publication && visible(marker)) dot(marker,'◆','#a7dcff');
   });
   const privateTitle=element('h2',text.private), privateList=element('ul');
   privateTitle.id='private-markers-title';
@@ -249,7 +254,8 @@ async function atlasSpawns(redraw, install) {
   privateList.setAttribute('aria-labelledby', privateTitle.id);
 
   function appendPrivate(marker) {
-    const item=element('li'), waypoint=link(marker,marker.label);
+    const item=element('li');
+    const waypoint=marker.version === publication ? link(marker,marker.label) : element('span',marker.label);
     waypoint.id=`private-marker-${marker.id}`;
     const remove=button('remove',async()=>{
       if (remove.getAttribute('aria-disabled') === 'true') return;
@@ -304,7 +310,7 @@ async function atlasSpawns(redraw, install) {
       send.setAttribute('aria-disabled','true');
       announce(outcome, '');
       try {
-        const response = await mutate(url,'POST',{x:state.x,y:state.y,floor:state.z,text:input.value});
+        const response = await mutate(url,'POST',{version:publication,x:state.x,y:state.y,floor:state.z,text:input.value});
         if (onSaved) await onSaved(response);
         input.value='';
         announce(outcome, text.saved);

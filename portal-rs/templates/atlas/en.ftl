@@ -14,3 +14,6 @@ east = East
 controls = Map controls
 position = X: %x, Y: %y, floor: %floor, zoom: %zoom
 unavailable = World data is currently unavailable.
+search-label = Find an NPC on the map
+search-button = Search
+search-empty = No matching NPC markers.

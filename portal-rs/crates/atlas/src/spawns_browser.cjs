@@ -10,6 +10,22 @@ const assert = require('node:assert/strict');
     await context.addCookies([{name:'__Host-oteryn_session',value:token,domain:new URL(origin).hostname,path:'/',secure:true,httpOnly:true,sameSite:'Lax'}]);
     const page=await context.newPage(), errors=[];
     page.on('pageerror',error=>errors.push(error.message));
+    let placesFetches = 0;
+    await page.route('**/en/atlas/places', async route => {
+      placesFetches++;
+      await route.fulfill({contentType:'text/html', body:'<main><h1>Hunting places</h1></main>'});
+    });
+    await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
+    await page.locator('.hunting-places-layer').waitFor();
+    assert.equal(placesFetches, 1);
+    assert.equal(await page.locator('.hunting-places-layer').count(), 1);
+    await page.unroute('**/en/atlas/places');
+    const coordinates = await page.goto(`${origin}/en/atlas/7/100/200?zoom=0`);
+    assert.equal(coordinates.status(), 200);
+    assert.match(coordinates.headers()['content-security-policy'], /connect-src 'self'/);
+    await page.locator('#atlas').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(url => url.pathname === '/en/atlas/7/228/200');
     async function focused(locator) {
       assert.equal(await locator.evaluate(node => node === document.activeElement), true);
     }
