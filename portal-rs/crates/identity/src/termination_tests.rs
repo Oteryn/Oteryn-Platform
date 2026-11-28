@@ -63,6 +63,7 @@ impl Database {
 /// Dependency adapter fixture that proves actor binding and transactional rollback.
 #[derive(Debug, Default)]
 struct BoundaryFixture {
+    authorized: AtomicBool,
     blocked: AtomicBool,
     fail_revoke: AtomicBool,
 }
@@ -74,6 +75,7 @@ impl Boundary for BoundaryFixture {
         proof: &'a ActorProof,
     ) -> BoundaryFuture<'a> {
         Box::pin(async move {
+            self.authorized.store(true, Ordering::SeqCst);
             if proof.0 == account.to_string() {
                 Ok(())
             } else {
@@ -165,6 +167,33 @@ fn configuration_defaults_and_bounds() {
     }
     assert!(!format!("{:?}", ActorProof("sensitive".into())).contains("sensitive"));
 }
+#[tokio::test]
+async fn postgres_bad_password_never_reaches_sudo_authorization() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account().await?;
+    let boundary = Arc::new(BoundaryFixture::default());
+    let service = service(&db, boundary.clone())?;
+    let proof = ActorProof(account.to_string());
+    let request = service.request(account, &proof, "wrong", "TERMINATE").await;
+    let authorized_request = boundary.authorized.swap(false, Ordering::SeqCst);
+    let cancellation = service.cancel(account, &proof, "wrong").await;
+    db.close().await?;
+
+    assert!(matches!(request, Err(Error::Unauthorized)));
+    assert!(matches!(cancellation, Err(Error::Unauthorized)));
+    assert!(
+        !authorized_request,
+        "request authorized sudo before password"
+    );
+    assert!(
+        !boundary.authorized.load(Ordering::SeqCst),
+        "cancellation authorized sudo before password"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_request_cancel_reschedule_and_finalize() -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -367,6 +396,17 @@ async fn postgres_blocker_rechecked_at_finalization() -> TestResult {
     let boundary = Arc::new(BoundaryFixture::default());
     let service = service(&db, boundary.clone())?;
     boundary.blocked.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        service
+            .request(
+                account,
+                &ActorProof(Uuid::now_v7().to_string()),
+                "termination test password",
+                "TERMINATE",
+            )
+            .await,
+        Err(Error::Unauthorized)
+    ));
     assert!(matches!(
         request(&service, account).await,
         Err(Error::UnknownState)
