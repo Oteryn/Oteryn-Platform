@@ -165,6 +165,10 @@ pub struct EffectiveState {
 
 pub mod enforcement;
 pub mod export;
+pub mod issuance;
 
 #[cfg(test)]
 mod last_wait_tests;
+
+#[cfg(test)]
+mod issuance_tests;
