@@ -1,5 +1,7 @@
 use super::{Error, Kind};
 use image::{ExtendedColorType, ImageEncoder, ImageReader, codecs::webp::WebPEncoder};
+use oteryn_atlas::tiles;
+use oteryn_world::sprites;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Cursor, Read},
@@ -11,7 +13,7 @@ use std::{
 /// Filenames and manifest metadata are never sent to the player.
 pub struct Media {
     pub(super) kind: Kind,
-    pub(super) version: String,
+    pub(super) source_commit: String,
     pub(super) bytes: Vec<u8>,
 }
 impl std::fmt::Debug for Media {
@@ -52,19 +54,23 @@ impl Media {
         }
         Ok(Self {
             kind: Kind::Monster,
-            version: manifest.game_commit.clone(),
+            source_commit: manifest.game_commit.clone(),
             bytes: encode(&image)?,
         })
     }
 
-    /// Narrow seam for T40: only a tile present in a successful T40 manifest is
-    /// accepted. No map locations or private markers are inferred here.
+    /// Verify a tile listed in a builder manifest keyed by its source commit.
     pub fn atlas(
         directory: &Path,
-        manifest: &oteryn_atlas::tiles::Manifest,
+        manifest: &tiles::Manifest,
         tile_path: &str,
     ) -> Result<Self, Error> {
-        if manifest.format_version != 1 || manifest.tile_size != 256 {
+        if manifest.format_version != 1
+            || manifest.tile_size != 256
+            || manifest.bounds.max_x <= manifest.bounds.min_x
+            || manifest.bounds.max_y <= manifest.bounds.min_y
+            || manifest.levels.is_empty()
+        {
             return Err(Error::Invalid);
         }
         let matches: Vec<_> = manifest
@@ -81,12 +87,64 @@ impl Media {
         }
         Ok(Self {
             kind: Kind::Atlas,
-            version: manifest.world_version.clone(),
+            source_commit: manifest.world_version.clone(),
             bytes: encode(&image)?,
         })
     }
+
+    pub(super) fn atlas_tile(
+        root: &Path,
+        commit: &str,
+        floor: u8,
+        path: &str,
+    ) -> Result<Self, Error> {
+        let directory = root.join(commit).join(floor.to_string());
+        // Same commit/floor layout and manifest qualification as the Atlas viewer.
+        let relative = format!("{commit}/{floor}/manifest.json");
+        let bytes = read_bounded(root, &relative, 8 * 1024 * 1024)?;
+        let manifest: tiles::Manifest =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        if manifest.world_version != commit || manifest.floor != floor {
+            return Err(Error::Unavailable);
+        }
+        Self::atlas(&directory, &manifest, path).map_err(|_| Error::Unavailable)
+    }
+
+    pub(super) fn monster_thumbnail(
+        root: &Path,
+        commit: &str,
+        manifest_sha256: &str,
+        request: sprites::Request,
+    ) -> Result<Self, Error> {
+        if manifest_sha256.len() != 64
+            || !manifest_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::Invalid);
+        }
+        let relative = format!("{commit}/{manifest_sha256}/manifest.json");
+        let bytes = read_bounded(root, &relative, 64 * 1024 * 1024)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+            return Err(Error::Unavailable);
+        }
+        let manifest: sprites::Manifest =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        if manifest.game_commit != commit {
+            return Err(Error::Unavailable);
+        }
+        Self::monster(&root.join(commit).join(manifest_sha256), &manifest, request)
+            .map_err(|_| Error::Unavailable)
+    }
 }
 fn read(root: &Path, file: &str, hash: &str) -> Result<Vec<u8>, Error> {
+    let bytes = read_bounded(root, file, 1_048_576)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != hash {
+        return Err(Error::Unavailable);
+    }
+    Ok(bytes)
+}
+fn read_bounded(root: &Path, file: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
     let path = Path::new(file);
     if path.as_os_str().is_empty()
         || path
@@ -103,15 +161,15 @@ fn read(root: &Path, file: &str, hash: &str) -> Result<Vec<u8>, Error> {
     if !path.starts_with(root) {
         return Err(Error::Invalid);
     }
-    let file = std::fs::File::open(path).map_err(|_| Error::Unavailable)?;
-    if !file.metadata().map_err(|_| Error::Unavailable)?.is_file() {
+    if !path.metadata().map_err(|_| Error::Unavailable)?.is_file() {
         return Err(Error::Unavailable);
     }
+    let file = std::fs::File::open(path).map_err(|_| Error::Unavailable)?;
     let mut bytes = Vec::new();
-    file.take(1_048_577)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Unavailable)?;
-    if bytes.len() > 1_048_576 || format!("{:x}", Sha256::digest(&bytes)) != hash {
+    if bytes.len() as u64 > max_bytes {
         return Err(Error::Unavailable);
     }
     Ok(bytes)

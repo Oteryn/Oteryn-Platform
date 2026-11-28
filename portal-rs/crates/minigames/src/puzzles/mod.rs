@@ -3,10 +3,15 @@
 //! all three puzzles are answered correctly. Each puzzle permits one attempt.
 mod assets;
 mod http;
+mod publication;
 mod store;
 
 pub use assets::Media;
 pub use http::{configured_router, router};
+pub use publication::{
+    Publication, PublicationAuthority, PublicationDirectories, configured_publication_router,
+    publication_router,
+};
 pub use store::Puzzles;
 
 use serde::{Deserialize, Serialize};
