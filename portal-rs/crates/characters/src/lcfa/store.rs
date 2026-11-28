@@ -185,13 +185,25 @@ impl Projection {
         let Some(feed) = locked_feed(&mut tx).await? else {
             return Ok(AccountView::empty(ReadState::Unavailable));
         };
-        let Some(highest) = self.live_epoch(&feed, now)? else {
-            return Ok(AccountView::empty(ReadState::Stale));
+        let cut = self.verified_cut(&feed, now)?;
+        let Some((highest, _)) = cut
+            .as_ref()
+            .filter(|(_, complete)| self.is_fresh(*complete, now))
+        else {
+            let mut view = AccountView::empty(ReadState::Stale);
+            if require_unique && cut.is_some() {
+                view.verified_through_utc = feed.try_get("verified_through_utc")?;
+                tx.commit().await?;
+                if self.accounts.state(account).await != AccountState::Active {
+                    return Ok(AccountView::empty(ReadState::Denied));
+                }
+            }
+            return Ok(view);
         };
         let Some(snapshot) = sqlx::query("SELECT projection_epoch, invalid, source_authority FROM account_character_snapshots WHERE account_id = $1")
             .bind(account.0).fetch_optional(&mut *tx).await? else { return Ok(AccountView::empty(ReadState::Missing)); };
         if snapshot.try_get::<bool, _>("invalid")?
-            || snapshot.try_get::<String, _>("projection_epoch")? != highest
+            || snapshot.try_get::<String, _>("projection_epoch")? != *highest
             || snapshot.try_get::<String, _>("source_authority")? != self.settings.source_authority
         {
             return Ok(AccountView::empty(ReadState::Invalid));
@@ -297,20 +309,29 @@ impl Projection {
     }
 
     fn live_epoch(&self, feed: &PgRow, now: i64) -> Result<Option<String>, Error> {
+        Ok(self
+            .verified_cut(feed, now)?
+            .filter(|(_, complete)| self.is_fresh(*complete, now))
+            .map(|(epoch, _)| epoch))
+    }
+
+    fn verified_cut(&self, feed: &PgRow, now: i64) -> Result<Option<(String, i64)>, Error> {
         let highest: Option<String> = feed.try_get("highest_epoch")?;
         let watermark: Option<String> = feed.try_get("watermark_epoch")?;
         let authority: Option<String> = feed.try_get("source_authority")?;
         let complete: Option<i64> = feed.try_get("complete_through")?;
-        let live = highest == watermark
-            && authority.as_deref() == Some(&self.settings.source_authority)
-            && complete.is_some_and(|complete| {
-                complete <= now.saturating_add(i64::from(self.settings.clock_uncertainty_seconds))
-                    && now
-                        .saturating_sub(complete)
-                        .saturating_add(i64::from(self.settings.clock_uncertainty_seconds))
-                        <= i64::from(self.settings.freshness_seconds)
-            });
-        Ok(highest.filter(|_| live))
+        let clock_uncertainty = i64::from(self.settings.clock_uncertainty_seconds);
+        Ok(highest.zip(complete).filter(|(epoch, complete)| {
+            watermark.as_ref() == Some(epoch)
+                && authority.as_deref() == Some(&self.settings.source_authority)
+                && *complete <= now.saturating_add(clock_uncertainty)
+        }))
+    }
+
+    fn is_fresh(&self, complete: i64, now: i64) -> bool {
+        now.saturating_sub(complete)
+            .saturating_add(i64::from(self.settings.clock_uncertainty_seconds))
+            <= i64::from(self.settings.freshness_seconds)
     }
 }
 async fn locked_feed(tx: &mut Transaction<'_, Postgres>) -> Result<Option<PgRow>, sqlx::Error> {

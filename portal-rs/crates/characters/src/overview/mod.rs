@@ -19,6 +19,22 @@ use std::{
 };
 use uuid::Uuid;
 
+type FactReader<T> =
+    Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = Option<T>> + Send>> + Send + Sync>;
+
+/// Host-owned, read-only evidence for the authenticated overview account.
+#[derive(Clone, Default)]
+pub struct Readers {
+    pub game_login: Option<FactReader<String>>,
+    pub premium_days: Option<FactReader<i32>>,
+}
+
+impl std::fmt::Debug for Readers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Readers").finish_non_exhaustive()
+    }
+}
+
 /// Identity account state for LCFA reads: only `active` reads. Callers that
 /// also need sanctions apply them before and after the read (player API).
 #[derive(Debug, Clone)]
@@ -59,7 +75,6 @@ struct Page {
     observed_label: String,
     empty: Option<String>,
     game_history: Option<String>,
-    game_login: String,
     unavailable: String,
     world: String,
     availability: String,
@@ -131,6 +146,17 @@ pub async fn show(
     enabled: bool,
     settings: Settings,
 ) -> Response {
+    show_with_readers(pool, account, lang, enabled, settings, None).await
+}
+
+pub async fn show_with_readers(
+    pool: &PgPool,
+    account: Option<Uuid>,
+    lang: &str,
+    enabled: bool,
+    settings: Settings,
+    readers: Option<&Readers>,
+) -> Response {
     let profile_authority = game::configured_profiles();
     private(
         load(
@@ -140,6 +166,7 @@ pub async fn show(
             enabled,
             settings,
             profile_authority.as_deref(),
+            readers,
         )
         .await,
     )
@@ -163,6 +190,7 @@ async fn load(
     enabled: bool,
     settings: Settings,
     profile_authority: Option<&str>,
+    readers: Option<&Readers>,
 ) -> Response {
     if !enabled {
         return StatusCode::NOT_FOUND.into_response();
@@ -235,9 +263,24 @@ async fn load(
             .await
             .unwrap_or_else(|| t("unavailable")),
     ));
-    for key in ["loyalty", "title"] {
-        facts.push((t(key), t("unavailable")));
-    }
+    let game_login_reader = readers.and_then(|readers| readers.game_login.as_ref());
+    let game_login = match game_login_reader {
+        Some(read) => read(account).await,
+        None => None,
+    };
+    facts.push((
+        t("game-login"),
+        game_login.unwrap_or_else(|| t("unavailable")),
+    ));
+    let premium_days = match readers.and_then(|readers| readers.premium_days.as_ref()) {
+        Some(read) => read(account).await,
+        None => None,
+    };
+    facts.push((
+        t("loyalty"),
+        premium_days.map_or_else(|| t("unavailable"), |days| days.to_string()),
+    ));
+    facts.push((t("title"), t("unavailable")));
     let pending = oteryn_identity::termination::pending_closure(pool, account).await;
     let closure_state = match pending {
         Ok(true) => "termination-pending",
@@ -269,10 +312,10 @@ async fn load(
             .unwrap_or(false),
         Err(_) => false,
     };
-    let ready = view.filter(|v| v.state == ReadState::Ready);
-    let verified_through = ready
+    let verified_through = view
         .as_ref()
         .and_then(|view| view.verified_through_utc.clone());
+    let ready = view.filter(|v| v.state == ReadState::Ready);
     let mut game_profiles = match (&ready, profile_authority) {
         (Some(view), Some(authority)) if !view.characters.is_empty() => {
             game::profiles(pool, account, &settings, authority)
@@ -290,10 +333,18 @@ async fn load(
     let items = items_source && enabled("PLAYERDATA_G10_ITEMS_ENABLED");
     let history = items_source && enabled("PLAYERDATA_G10_HISTORY_ENABLED");
     if let Some(view) = ready {
+        let world_ids: Vec<_> = view
+            .characters
+            .iter()
+            .map(|c| c.world_id.as_uuid())
+            .collect();
+        let world_names = game::world_names(pool, &world_ids)
+            .await
+            .unwrap_or_default();
         for c in view.characters {
             let name = segment(&c.name);
             let character = c.character_id.as_uuid();
-            let world = c.world_id.to_string();
+            let world = c.world_id.as_uuid();
             let available = c.availability == crate::lcfa::Availability::Available;
             let mut links = Vec::new();
             if profiles_enabled && available {
@@ -336,7 +387,10 @@ async fn load(
                 .and_then(game::vocation_key);
             characters.push(Character {
                 name: c.name,
-                world,
+                world: world_names
+                    .get(&world)
+                    .cloned()
+                    .unwrap_or_else(|| t("unavailable")),
                 availability: t(if available {
                     "available"
                 } else {
@@ -380,12 +434,7 @@ async fn load(
     };
     let empty =
         (read_state == Some(ReadState::Ready) && characters.is_empty()).then(|| t("roster-empty"));
-    let game_history = (std::env::var("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED").as_deref()
-        == Ok("true")
-        && std::env::var("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED").as_deref() == Ok("true")
-        && std::env::var("PORTAL_PLAYERDATA_PROGRESS_SOURCE_AUTHORITY")
-            .is_ok_and(|value| !value.is_empty()))
-    .then(|| t("game-history"));
+    let game_history = game_login_reader.map(|_| t("game-history"));
     let page = Page {
         lang,
         title: t("overview"),
@@ -410,7 +459,6 @@ async fn load(
         observed_label: t("profile-observed"),
         empty,
         game_history,
-        game_login: t("game-login"),
         unavailable: t("unavailable"),
         world: t("world"),
         availability: t("availability"),
