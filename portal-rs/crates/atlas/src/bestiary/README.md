@@ -31,5 +31,7 @@ Charm awards remain Game's committed value. Boss stages sum each reached stage's
 catalog points. Missing records, unknown revisions and cooldowns never become
 zero progress or ready bosses. Recommendations use one finite positive rate
 qualified for the character's level and ownership cut; no public individual
-statistics or fabricated default rate is used. Locations are grouped by creature
-with individually linked coordinates and text plus colored state indicators.
+statistics or fabricated default rate is used. The shared Atlas viewer shows
+colored markers with localized state labels when the snapshot's publication UUID
+and source commit match the active map. The grouped location list remains
+available when map tiles cannot qualify.

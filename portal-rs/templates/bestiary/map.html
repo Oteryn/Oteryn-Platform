@@ -1,0 +1,32 @@
+<section id="atlas-viewer" class="op-stack" aria-labelledby="atlas-title">
+  <h2 id="atlas-title">{{ text.get("map-title")? }}</h2>
+  <p id="help">{{ text.get("map-help")? }}</p>
+  <nav aria-label="{{ text.get("map-controls")? }}">
+    <button id="out" type="button">{{ text.get("map-zoom-out")? }}</button>
+    <button id="in" type="button">{{ text.get("map-zoom-in")? }}</button>
+    <button id="north" type="button">{{ text.get("map-north")? }}</button>
+    <button id="south" type="button">{{ text.get("map-south")? }}</button>
+    <button id="west" type="button">{{ text.get("map-west")? }}</button>
+    <button id="east" type="button">{{ text.get("map-east")? }}</button>
+    <label>{{ text.get("map-floor")? }} <select id="floor"></select></label>
+    <label><input id="tiles" type="checkbox" checked>{{ text.get("map-tiles")? }}</label>
+    <label><input id="markers" type="checkbox" checked>{{ text.get("map-markers")? }}</label>
+  </nav>
+  <div id="atlas" tabindex="0" role="region" aria-labelledby="atlas-title" aria-describedby="help status" data-map="{{ view.data()? }}"><canvas aria-hidden="true"></canvas></div>
+  <p id="status" role="status" aria-atomic="true" data-position="{{ text.get("map-position")? }}"></p>
+  <p id="tile-status" role="status" data-missing="{{ text.get("map-missing")? }}"></p>
+  <ul id="entities" hidden></ul>
+  <ul id="bestiary-overlay" aria-label="{{ text.get("map-markers")? }}">
+    {% for row in rows %}
+      {% let index = loop.index0 %}
+      {% for point in row.points_on_map %}
+      {% if view.contains(point.cell) %}
+      <li data-x="{{ point.cell.x }}" data-y="{{ point.cell.y }}" data-floor="{{ point.cell.floor }}" data-colour="{{ row.colour }}">
+        <svg width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="{{ row.colour }}" stroke="black"/></svg>
+        <a href="#creature-{{ index }}">{{ row.key }} · {{ row.state }} · {{ point.label }}</a>
+      </li>
+      {% endif %}
+      {% endfor %}
+    {% endfor %}
+  </ul>
+</section>
