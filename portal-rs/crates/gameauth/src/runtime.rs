@@ -304,7 +304,7 @@ async fn assignment_matches(
     } else {
         "SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR SHARE"
     };
-    let assignment: Option<(String, String, String)> = sqlx::query_as(query)
+    let assignment: Option<(String, String, Option<String>)> = sqlx::query_as(query)
         .bind(report.world_id)
         .bind(report.channel_id)
         .fetch_optional(&mut *tx)
@@ -314,7 +314,7 @@ async fn assignment_matches(
         highest.as_deref() == Some(epoch.as_str())
             && epoch == report.assignment_epoch.to_string()
             && generation == report.ownership_generation.to_string()
-            && identity == peer
+            && identity.as_deref() == Some(peer)
     }))
 }
 

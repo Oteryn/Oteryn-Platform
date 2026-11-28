@@ -9,12 +9,22 @@ use axum::{
     routing::post,
 };
 use oteryn_internal_api::{
-    canonical::Value,
+    canonical::{Shape, Value},
     guard::{self, Binding, IdentityMap, JsonRule, RoutePolicy, VerifiedClient},
 };
 use sqlx::{PgConnection, PgPool, Row};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
+
+static REVOCATION_SHAPE: Shape = Shape::Object(&[
+    ("contract_version", Shape::Scalar),
+    ("operation", Shape::Scalar),
+    ("assignment_epoch", Shape::Scalar),
+    ("world_id", Shape::Scalar),
+    ("channel_id", Shape::Scalar),
+    ("ownership_generation", Shape::Scalar),
+    ("revoked_at", Shape::Scalar),
+]);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publication {
@@ -303,27 +313,34 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         probes,
         throttle: Arc::default(),
     };
-    guard::protect(
-        Router::new()
-            .route(
-                "/internal/v1/game-auth/native-scope-assignments",
-                post(assign),
-            )
-            .route(
-                "/internal/v1/game-auth/native-scope-revocations",
-                post(revoke),
-            )
-            .route_layer(middleware::from_fn_with_state(state, gate))
-            .route_layer(middleware::from_fn(runtime::http_bounds)),
-        identities,
-        RoutePolicy {
-            enabled,
-            group: "native-scope-assignments".into(),
-            max_body_bytes: 2048,
-            max_json_depth: 2,
-            json: JsonRule::Object,
-        },
+    let protect = |app: Router<S>, json| {
+        guard::protect(
+            app.route_layer(middleware::from_fn_with_state(state.clone(), gate))
+                .route_layer(middleware::from_fn(runtime::http_bounds)),
+            Arc::clone(&identities),
+            RoutePolicy {
+                enabled,
+                group: "native-scope-assignments".into(),
+                max_body_bytes: 2048,
+                max_json_depth: 2,
+                json,
+            },
+        )
+    };
+    protect(
+        Router::new().route(
+            "/internal/v1/game-auth/native-scope-assignments",
+            post(assign),
+        ),
+        JsonRule::Object,
     )
+    .merge(protect(
+        Router::new().route(
+            "/internal/v1/game-auth/native-scope-revocations",
+            post(revoke),
+        ),
+        JsonRule::Canonical(&REVOCATION_SHAPE),
+    ))
     .route_layer(middleware::from_fn(runtime::normalize))
     .route_layer(middleware::from_fn(runtime::no_cache))
 }
