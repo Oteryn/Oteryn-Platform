@@ -137,8 +137,12 @@ impl AccountStateReader for Active {
     }
 }
 #[derive(Clone)]
-struct TestBackend;
+struct TestBackend(bool);
 impl Backend for TestBackend {
+    fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
+        self.0.then_some(self)
+    }
+
     async fn list(&self, _: Area, _: u32) -> Result<Vec<Record>, Error> {
         Ok(vec![])
     }
@@ -167,6 +171,120 @@ impl Backend for TestBackend {
         ))
     }
 }
+
+impl GameSanctionIssuer for TestBackend {
+    fn profiles(&self) -> &[GameSanctionProfile] {
+        &[GameSanctionProfile::Mute]
+    }
+
+    fn issue<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request_key: Uuid,
+        sanction: &'a GameSanction,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let inserted =
+                sqlx::query("INSERT INTO support_game_probe VALUES ($1,$2) ON CONFLICT DO NOTHING")
+                    .bind(request_key)
+                    .bind(sanction.profile.as_str())
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+            if inserted.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+            audit::append(
+                tx,
+                Entry {
+                    context: AuditContext {
+                        actor: Some(context.account),
+                        request_id: request_key,
+                    },
+                    action: "support.game_issuance_probe",
+                    target: &sanction.character.to_string(),
+                    before: serde_json::Value::Null,
+                    after: serde_json::json!({"profile":sanction.profile.as_str()}),
+                },
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            Ok(())
+        })
+    }
+}
+
+async fn assert_game_issuance_dispatch(
+    pool: &PgPool,
+    auth: &Authorizer<Active>,
+    context: CheckContext,
+) {
+    sqlx::query("CREATE TABLE support_game_probe (request_key uuid PRIMARY KEY, profile text)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let key = Uuid::now_v7();
+    let sanction = GameSanction {
+        profile: GameSanctionProfile::Mute,
+        target: Uuid::now_v7(),
+        character: Uuid::now_v7(),
+        reason_code: NonZeroU16::MIN,
+        public_reason: "Chat moderation".into(),
+        moderator_notes: String::new(),
+        effective_at: 2_000_000_000,
+        expires_at: 2_000_000_300,
+    };
+    let unsupported = Command::IssueGameSanction(GameSanction {
+        profile: GameSanctionProfile::Jail,
+        ..sanction.clone()
+    });
+    let command = Command::IssueGameSanction(sanction);
+    assert_eq!(
+        execute(pool, auth, &TestBackend(false), context, key, 1, &command).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        execute(
+            pool,
+            auth,
+            &TestBackend(true),
+            context,
+            key,
+            1,
+            &unsupported
+        )
+        .await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        execute(pool, auth, &TestBackend(true), context, key, 2, &command).await,
+        Err(Error::Invalid)
+    );
+    let unverified = CheckContext {
+        mfa_verified: false,
+        ..context
+    };
+    assert_eq!(
+        execute(pool, auth, &TestBackend(true), unverified, key, 1, &command).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        execute(pool, auth, &TestBackend(true), context, key, 1, &command).await,
+        Ok(())
+    );
+    assert_eq!(
+        execute(pool, auth, &TestBackend(true), context, key, 1, &command).await,
+        Err(Error::Conflict)
+    );
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT request_key,profile FROM support_game_probe")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [(key, "MUTE".into())]);
+}
+
 #[tokio::test]
 async fn postgres_support_atomic_audit_and_refusal() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -207,16 +325,17 @@ async fn postgres_support_atomic_audit_and_refusal() {
         mfa_verified: true,
         session_proof: None,
     };
+    assert_game_issuance_dispatch(&pool, &auth, context).await;
     let command = Command::Reply {
         body: "private".into(),
         internal: true,
     };
     let id = Uuid::now_v7();
-    execute(&pool, &auth, &TestBackend, context, id, 1, &command)
+    execute(&pool, &auth, &TestBackend(false), context, id, 1, &command)
         .await
         .unwrap();
     assert_eq!(
-        execute(&pool, &auth, &TestBackend, context, id, 2, &command).await,
+        execute(&pool, &auth, &TestBackend(false), context, id, 2, &command).await,
         Err(Error::Conflict)
     );
     let denied = CheckContext {
@@ -224,11 +343,11 @@ async fn postgres_support_atomic_audit_and_refusal() {
         ..context
     };
     assert_eq!(
-        execute(&pool, &auth, &TestBackend, denied, id, 1, &command).await,
+        execute(&pool, &auth, &TestBackend(false), denied, id, 1, &command).await,
         Err(Error::Denied)
     );
     assert_eq!(
-        execute(&pool, &auth, &TestBackend, context, id, 0, &command).await,
+        execute(&pool, &auth, &TestBackend(false), context, id, 0, &command).await,
         Err(Error::Invalid)
     );
     let count: i64 = sqlx::query_scalar(
@@ -240,7 +359,7 @@ async fn postgres_support_atomic_audit_and_refusal() {
     assert_eq!(count, 1);
     sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT reject_support CHECK (action NOT LIKE 'support.%') NOT VALID").execute(&pool).await.unwrap();
     assert_eq!(
-        execute(&pool, &auth, &TestBackend, context, id, 1, &command).await,
+        execute(&pool, &auth, &TestBackend(false), context, id, 1, &command).await,
         Err(Error::Unavailable)
     );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM support_probe")
