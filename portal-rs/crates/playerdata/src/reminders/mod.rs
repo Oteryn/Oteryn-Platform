@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 mod jobs;
 mod preferences;
+pub mod push;
 pub use jobs::{BAZAAR_REMINDER_DELIVERY_JOB, BAZAAR_REMINDER_SCHEDULE_JOB};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

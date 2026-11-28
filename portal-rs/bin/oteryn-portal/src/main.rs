@@ -424,6 +424,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                     oteryn_admin::rbac::Permission::Access,
                 )?);
             let app = app.merge(oteryn_playerdata::items::configured_router(db.clone()));
+            let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone()));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
             let app = mfa_http::configured(app, db.clone())?;
