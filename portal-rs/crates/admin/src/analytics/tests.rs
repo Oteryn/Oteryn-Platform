@@ -4,6 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -422,7 +423,7 @@ async fn postgres_audit_before_read_outage_and_rbac_denials() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(after, before + 3 * i64::from(actor.is_some()));
+        assert_eq!(after, before + 3);
     }
     for path in [
         "/admin/analytics",
@@ -537,14 +538,7 @@ async fn postgres_audit_before_read_outage_and_rbac_denials() {
         .execute(&pool).await.unwrap();
     for actor in [Some(admin), None] {
         let response = get(panel(pool.clone(), actor, true), "/admin/analytics/data").await;
-        assert_eq!(
-            response.status(),
-            if actor.is_some() {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::FORBIDDEN
-            }
-        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             to_bytes(response.into_body(), 100000)
                 .await
@@ -595,6 +589,39 @@ async fn postgres_retention_privacy_watermark_and_baseline_gates() {
     let response = get(panel(pool.clone(), Some(admin), true), &path).await;
     let body = to_bytes(response.into_body(), 100000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("\"visible\""));
+    let game_viewer = staff(&pool, "game_viewer").await;
+    for path in [&path, &path.replacen("/data?", "?", 1)] {
+        let response = get(panel(pool.clone(), Some(game_viewer), true), path).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            to_bytes(response.into_body(), 100000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_analytics_audit_commit() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'test audit commit failure'; END $$;
+         CREATE CONSTRAINT TRIGGER analytics_audit_commit_failure AFTER INSERT ON audit_log
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.action = 'admin.analytics.read')
+         EXECUTE FUNCTION reject_analytics_audit_commit()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = get(panel(pool.clone(), Some(admin), true), &path).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        to_bytes(response.into_body(), 100000)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("DROP TRIGGER analytics_audit_commit_failure ON audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE admin_analytics.watermarks SET observed=$1::text::numeric,cut=$1::text::numeric",
     )
@@ -775,6 +802,38 @@ async fn postgres_host_gate_refuses_before_session_and_audit() {
             "admin.analytics.denied".into(),
             request_id
         )
+    );
+    let anonymous_id = Uuid::now_v7();
+    let app = panel(pool.clone(), None, true).layer(axum::Extension(
+        oteryn_web::observability::RequestId(anonymous_id),
+    ));
+    let unknown_path = format!("/admin/analytics/{}", "x".repeat(256));
+    assert_eq!(
+        get(app.clone(), &unknown_path).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = get(app, "/admin/analytics/economy/data?filter=discard-me").await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.headers()["x-request-id"].to_str().unwrap(),
+        anonymous_id.to_string()
+    );
+    let denied: Vec<(Option<Uuid>, String, String, Value, Value)> = sqlx::query_as(
+        "SELECT actor,action,target,before,after FROM audit_log WHERE request_id=$1",
+    )
+    .bind(anonymous_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        denied,
+        vec![(
+            None,
+            "admin.analytics.denied".into(),
+            "/admin/analytics/economy/data".into(),
+            Value::Null,
+            serde_json::json!({"result":"denied"})
+        )]
     );
     clean(pool, root, name).await;
 }
@@ -1255,6 +1314,17 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     }
     assert!(!body.contains("/characters/"));
     assert!(!body.contains("/journal"));
+    let game_viewer = staff(&pool, "game_viewer").await;
+    for path in [&path, &path.replacen("economy?", "economy/data?", 1)] {
+        let response = get(panel(pool.clone(), Some(game_viewer), true), path).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            to_bytes(response.into_body(), 200000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let audit:i64=sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='admin.analytics.read' AND target='/admin/analytics/economy'").fetch_one(&pool).await.unwrap();
     assert_eq!(audit, 1);
     for query in [
