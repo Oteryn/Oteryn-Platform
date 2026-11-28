@@ -1,17 +1,18 @@
 # Drops, personal records and character chronicle
 
-T75 derives private projections from the `Journal` adapter implemented by T72/T73.
-No T73 branch existed when this task started. The base also had no playerdata crate.
-The adapter is deliberately the only input: this module does not decode a second,
-competing version of the proposed G-9 wire protocol or accept request-owned facts.
+T75 derives private drop history, records and a chronicle from qualified T73
+sessions. The browser page at `/{lang}/account/hunts/journal/{character}` reads
+through the hunts journal composition with `OTERYN_PLAYERDATA_HUNTS_READ=true`
+(default off) and the configured G-9 source authority. It uses the server-side
+browser session and serves private, non-cacheable responses. Its records and
+drop history cover the complete sessions displayed on the page. It returns 503
+when it cannot verify a complete session. A verified session with no rare drops
+can show an empty drop list. Price records require a complete valuation on a
+comparable basis. The configured browser currently uses the unpriced adapter.
 
-`Repository::ingest` loads the source session within the same transaction as its
-immutable projection write. `Repository::read` checks the authenticated actor,
-current cut and source session again before returning any history. `page` uses
-that same read path and renders escaped HTML with Fluent Polish/English messages.
-The host must supply its session-derived actor and private no-store headers.
-No route is mounted without the upstream receiver and session adapter. Both
-capabilities default to false. Enabling reads does not enable ingest.
+The browser uses the reconciled G-9 reader directly. The separate `Repository`
+API defaults to disabled and rechecks the source before returning materialized
+rows from `pd_drop_sessions`.
 
 The upstream adapter must hold appropriate authority locks through transaction
 completion; prove durable logout, contiguous applied revisions, every segment and
@@ -42,7 +43,7 @@ cached projections. Session IDs never refer to runtime sessions or character lea
   The adapter must deny erased data and the coordinator must connect projection
   purge/export hooks before activation. No user or game mutation is introduced.
 
-Tests run against isolated schemas using the exact task migration. They read
-PORTAL_TEST_DATABASE_URL and print a skip notice if it is absent. Two tests exercise
-PostgreSQL: replay/conflict/owner/cut fencing and incomplete/invalid input rollback.
-No SQL query macros or offline query metadata are needed.
+The repository tests use the T75 migration. The browser route test uses the
+portal migrations and publishes the G-9 contract examples through the ingest
+router before testing owner access. Both suites use isolated schemas and read
+`PORTAL_TEST_DATABASE_URL` for PostgreSQL checks.

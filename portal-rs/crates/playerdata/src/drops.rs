@@ -329,7 +329,8 @@ pub struct Presentation {
 impl Presentation {
     fn from_sessions(mut sessions: Vec<Session>) -> Result<Self, Error> {
         sessions.sort_by_key(|s| (s.ended_at, s.session_id));
-        let mut result = Self::default();
+        let mut drops = Vec::new();
+        let mut records = Records::default();
         let mut event_ids = std::collections::BTreeSet::new();
         for s in &sessions {
             s.validate()?;
@@ -337,76 +338,170 @@ impl Presentation {
                 if !event_ids.insert(drop.event_id) {
                     return Err(Error::Conflict);
                 }
-                result.drops.push(drop.clone());
+                drops.push(drop.clone());
             }
-            if result
-                .longest_session
+            records.observe(
+                s.session_id,
+                s.active_seconds,
+                s.experience_gained,
+                s.valuation.as_ref(),
+            );
+        }
+        drops.sort_by_key(|d| (std::cmp::Reverse(d.occurred_at), d.event_id));
+        sessions.reverse();
+        Ok(Self {
+            drops,
+            chronicle: sessions,
+            best_experience_per_hour: records.experience,
+            best_profit_per_hour_by_basis: records.profit,
+            largest_loot_by_basis: records.loot,
+            longest_session: records.duration,
+            first_boss_kill: None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Records {
+    experience: Option<Record<Rate>>,
+    profit: std::collections::BTreeMap<String, Record<Rate>>,
+    loot: std::collections::BTreeMap<String, Record<i64>>,
+    duration: Option<Record<i64>>,
+}
+
+impl Records {
+    fn observe(
+        &mut self,
+        session_id: Uuid,
+        seconds: i64,
+        experience: i64,
+        valuation: Option<&Valuation>,
+    ) {
+        if self.duration.as_ref().is_none_or(|r| seconds > r.value) {
+            self.duration = Some(Record {
+                session_id,
+                value: seconds,
+            });
+        }
+        if seconds > 0 {
+            let rate = Rate {
+                numerator: i128::from(experience) * 3600,
+                seconds,
+            };
+            if self
+                .experience
                 .as_ref()
-                .is_none_or(|r| s.active_seconds > r.value)
+                .is_none_or(|r| rate.better_than(&r.value))
             {
-                result.longest_session = Some(Record {
-                    session_id: s.session_id,
-                    value: s.active_seconds,
+                self.experience = Some(Record {
+                    session_id,
+                    value: rate,
                 });
             }
-            if s.active_seconds > 0 {
+        }
+        if let Some(v) = valuation {
+            if self.loot.get(&v.basis).is_none_or(|r| v.loot > r.value) {
+                self.loot.insert(
+                    v.basis.clone(),
+                    Record {
+                        session_id,
+                        value: v.loot,
+                    },
+                );
+            }
+            if seconds > 0 {
                 let rate = Rate {
-                    numerator: i128::from(s.experience_gained) * 3600,
-                    seconds: s.active_seconds,
+                    numerator: (i128::from(v.loot) - i128::from(v.supplies)) * 3600,
+                    seconds,
                 };
-                if result
-                    .best_experience_per_hour
-                    .as_ref()
+                if self
+                    .profit
+                    .get(&v.basis)
                     .is_none_or(|r| rate.better_than(&r.value))
                 {
-                    result.best_experience_per_hour = Some(Record {
-                        session_id: s.session_id,
-                        value: rate,
-                    });
-                }
-            }
-            if let Some(v) = &s.valuation {
-                if result
-                    .largest_loot_by_basis
-                    .get(&v.basis)
-                    .is_none_or(|r| v.loot > r.value)
-                {
-                    result.largest_loot_by_basis.insert(
+                    self.profit.insert(
                         v.basis.clone(),
                         Record {
-                            session_id: s.session_id,
-                            value: v.loot,
+                            session_id,
+                            value: rate,
                         },
                     );
                 }
-                if s.active_seconds > 0 {
-                    let rate = Rate {
-                        numerator: (i128::from(v.loot) - i128::from(v.supplies)) * 3600,
-                        seconds: s.active_seconds,
-                    };
-                    if result
-                        .best_profit_per_hour_by_basis
-                        .get(&v.basis)
-                        .is_none_or(|r| rate.better_than(&r.value))
-                    {
-                        result.best_profit_per_hour_by_basis.insert(
-                            v.basis.clone(),
-                            Record {
-                                session_id: s.session_id,
-                                value: rate,
-                            },
-                        );
-                    }
-                }
             }
         }
-        result
-            .drops
-            .sort_by_key(|d| (std::cmp::Reverse(d.occurred_at), d.event_id));
-        sessions.reverse();
-        result.chronicle = sessions;
-        Ok(result)
     }
+}
+
+impl std::fmt::Display for Rate {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = i128::from(self.seconds);
+        if seconds > 0 && self.numerator % seconds == 0 {
+            write!(out, "{}", self.numerator / seconds)
+        } else {
+            write!(out, "{} / {}", self.numerator, self.seconds)
+        }
+    }
+}
+
+pub(crate) fn journal_page(
+    mut hunts: Vec<crate::hunts::journal::Hunt>,
+    prices: &dyn crate::hunts::Pricing,
+    language: Language,
+) -> Result<String, Error> {
+    // The G-9 reader filters the complete, currently serveable prefix. Without a
+    // complete session, an empty reader result cannot establish an empty history.
+    if hunts.is_empty() {
+        return Err(Error::Unavailable);
+    }
+    hunts.sort_by_key(|hunt| (hunt.session.ended_at, hunt.session.session_id));
+    let mut records = Records::default();
+    let mut drops = Vec::new();
+    let mut chronicle = Vec::with_capacity(hunts.len());
+    for hunt in &hunts {
+        let session = &hunt.session;
+        chronicle.push(view::Visit {
+            session_id: session.session_id,
+            started_at: session.started_at,
+            ended_at: session.ended_at,
+            active_seconds: session.duration_seconds,
+        });
+        for drop in hunt.drops.as_deref().ok_or(Error::Unavailable)? {
+            drops.push(view::DropRow {
+                item: &drop.item_key,
+                quantity: drop.quantity.parse().map_err(|_| Error::Unavailable)?,
+                occurred_at: drop.occurred_at.parse().map_err(|_| Error::Unavailable)?,
+            });
+        }
+        records.observe(
+            session.session_id,
+            session.duration_seconds,
+            session.experience_gained,
+            journal_valuation(hunt, prices).as_ref(),
+        );
+    }
+    chronicle.reverse();
+    drops.sort_by_key(|drop| std::cmp::Reverse(drop.occurred_at));
+    view::render(&records, &chronicle, &drops, language, true)
+}
+
+fn journal_valuation(
+    hunt: &crate::hunts::journal::Hunt,
+    prices: &dyn crate::hunts::Pricing,
+) -> Option<Valuation> {
+    let (_, catalogue) = hunt.catalogue.as_ref()?;
+    // Rare-drop events are a subset of measured loot. Price only the ledger.
+    let value = crate::hunts::valuation(&hunt.session, prices)?;
+    let mut bases = value.provenance.into_iter();
+    let basis = bases.next()?;
+    // Without a single pinned basis there is no comparable price record.
+    if bases.next().is_some() {
+        return None;
+    }
+    Some(Valuation {
+        basis: format!("{catalogue} · {basis}"),
+        loot: i64::try_from(value.loot).ok()?,
+        supplies: i64::try_from(value.supplies).ok()?,
+    })
 }
 
 #[cfg(test)]
@@ -429,6 +524,31 @@ impl Repository {
         language: Language,
     ) -> Result<String, Error> {
         let data = self.read(source, actor, account, character).await?;
-        view::render(&data, language)
+        let records = Records {
+            experience: data.best_experience_per_hour,
+            profit: data.best_profit_per_hour_by_basis,
+            loot: data.largest_loot_by_basis,
+            duration: data.longest_session,
+        };
+        let chronicle = data
+            .chronicle
+            .iter()
+            .map(|s| view::Visit {
+                session_id: s.session_id,
+                started_at: s.started_at,
+                ended_at: s.ended_at,
+                active_seconds: s.active_seconds,
+            })
+            .collect::<Vec<_>>();
+        let drops = data
+            .drops
+            .iter()
+            .map(|d| view::DropRow {
+                item: &d.item_key,
+                quantity: d.quantity,
+                occurred_at: d.occurred_at,
+            })
+            .collect::<Vec<_>>();
+        view::render(&records, &chronicle, &drops, language, false)
     }
 }

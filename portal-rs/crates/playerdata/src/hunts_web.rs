@@ -54,6 +54,10 @@ fn mount(
     let mut app = Router::new()
         .route("/{lang}/account/hunts", get(index))
         .route("/{lang}/account/hunts/compare", get(comparison))
+        .route(
+            "/{lang}/account/hunts/journal/{character}",
+            get(drop_journal),
+        )
         .route("/{lang}/account/hunts/{id}", get(detail))
         .route(
             "/{lang}/account/hunts/{id}/share",
@@ -482,6 +486,42 @@ async fn index(
     }
 }
 
+async fn drop_journal(
+    State(state): State<Web>,
+    Path((lang, character)): Path<(String, Uuid)>,
+    Extension(session): Extension<BrowserSession>,
+) -> Response {
+    let account = match owner(&state, &lang, &session).await {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    let now = match now() {
+        Ok(now) => now,
+        Err(error) => return error.into_response(),
+    };
+    let filter = Filter {
+        character: Some(character),
+        ..Filter::default()
+    };
+    let unavailable =
+        || (StatusCode::SERVICE_UNAVAILABLE, text(&lang, "unavailable")).into_response();
+    // The embedded projected-hunt repository carries no qualified drop evidence.
+    let hunts = match state.journal.read(account, now, &filter, &[]).await {
+        Ok(hunts) => hunts,
+        Err(Error::Unavailable | Error::Storage) => return unavailable(),
+        Err(error) => return status(error).into_response(),
+    };
+    let language = if lang == "pl" {
+        crate::drops::Language::Polish
+    } else {
+        crate::drops::Language::English
+    };
+    match crate::drops::journal_page(hunts, state.prices.as_ref(), language) {
+        Ok(html) => Html(html).into_response(),
+        Err(_) => unavailable(),
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DetailQuery {
@@ -736,3 +776,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "drops/web_tests.rs"]
+mod drops_web_tests;

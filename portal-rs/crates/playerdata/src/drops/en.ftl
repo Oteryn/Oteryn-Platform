@@ -15,3 +15,7 @@ started = Session start (UTC, Unix seconds)
 ended = Session end (UTC, Unix seconds)
 seconds = Active seconds
 basis = Valuation basis
+back = Back to hunts
+scope = Records and drops cover the complete sessions shown below. Price records use only sessions with a comparable valuation.
+details = View hunt
+drops-empty = No confirmed drops in the sessions shown.
