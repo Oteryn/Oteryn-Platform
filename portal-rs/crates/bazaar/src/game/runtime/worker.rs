@@ -352,6 +352,11 @@ impl Runtime {
                 }
             }
         }
+        if l.kind == Kind::Item && l.state == State::Cancelled {
+            self.stage_return(&mut tx, &l).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         if l.currency == Currency::Gold && l.state != State::Draft {
             self.advance_gold(&mut tx, &l).await?;
             tx.commit().await?;
@@ -424,6 +429,14 @@ impl Runtime {
                 if cancelling || l.leader.is_none() {
                     self.return_unsold(&mut tx, &l).await?;
                     tx.commit().await?;
+                    return Ok(());
+                }
+                if !self
+                    .authority()
+                    .escrow_ready(&mut tx, &l)
+                    .await
+                    .map_err(core_error)?
+                {
                     return Ok(());
                 }
                 let mut settlement = tx.begin().await?;
@@ -759,17 +772,19 @@ impl Runtime {
             operation
         };
         let transfer = staged(self.authority(), tx, operation).await?;
-        let lock = lock_record(self.authority(), tx, l.id)
+        let raw = canonical::encode(&transfer).map_err(|_| Error::Invalid)?;
+        if transfer_published(tx, operation, &raw).await? {
+            return Ok(());
+        }
+        let (_, lock, signed) = lock_record(self.authority(), tx, l.id)
             .await?
-            .ok_or(Error::Unavailable)?
-            .1;
+            .ok_or(Error::Unavailable)?;
         let facts = lock.value.get("result_data").ok_or(Error::Invalid)?;
         let status = self
             .authority()
             .projection(tx, "STATUS", l.id)
             .await?
             .ok_or(Error::Unavailable)?;
-        let raw = canonical::encode(&transfer).map_err(|_| Error::Invalid)?;
         let funding_value = if let Some(s) = sale {
             if s.currency == Currency::Gold {
                 let revision: String = sqlx::query_scalar(
@@ -825,12 +840,16 @@ impl Runtime {
         let Some(bind) = bind else {
             return Err(Error::Unavailable);
         };
-        let Some((_, receipt)) = self.authority().retained(tx, bind).await? else {
+        let Some((intent, receipt)) = self.authority().retained(tx, bind).await? else {
             return Ok(());
         };
         if !receipt.committed {
             return Err(Error::Denied);
         }
+        if !self.authority().fresh(tx).await? {
+            return Err(Error::Unavailable);
+        }
+        super::characters::verify_bound_custody(&status, &intent, &receipt, &signed)?;
         publish_transfer(tx, l.id, purpose, operation, &transfer, &raw).await
     }
     pub(super) async fn unlock(
@@ -1109,6 +1128,21 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
                     SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                      AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
                 )))
+            OR (l.kind='item' AND l.state='cancelled' AND EXISTS(
+                SELECT 1 FROM bazaar_game_outbox o
+                JOIN bazaar_authority_receipts r USING(operation_id)
+                JOIN bazaar_authority_decisions d
+                  ON d.operation_id=o.operation_id AND d.recovery_generation=r.recovery_generation
+                JOIN bazaar_game_projections p
+                  ON p.source_authority=d.source_authority AND p.kind='STATUS' AND p.subject=l.id
+                 WHERE o.listing_id=l.id AND o.command='EscrowBazaarItem'
+                   AND r.recovery_generation=$1::text::numeric AND r.outcome='COMMITTED'
+                   AND NOT EXISTS(SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+                   AND p.projection_epoch=(SELECT projection_epoch FROM bazaar_game_issuer WHERE singleton)
+                   AND p.canonical_body::jsonb->>'state'='ESCROWED'
+                   AND NOT EXISTS(SELECT 1 FROM bazaar_game_quarantine q
+                       WHERE q.source_authority=p.source_authority AND q.kind=p.kind AND q.subject=p.subject)
+            ))
             OR (l.kind='character' AND l.state IN ('completed','cancelled') AND (
                 ((l.state='completed' OR a.refusal_code IS NULL)
                  AND (a.refusal_code IS NULL OR EXISTS(
@@ -1157,6 +1191,23 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
     Ok(ids)
 }
 
+async fn transfer_published(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operation: Uuid,
+    raw: &[u8],
+) -> Result<bool, Error> {
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT intent_json FROM character_commands WHERE id=$1")
+            .bind(operation)
+            .fetch_optional(&mut **tx)
+            .await?;
+    match existing {
+        Some(existing) if existing.as_bytes() != raw => Err(Error::Conflict),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
 pub(crate) async fn publish_transfer(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     listing: Uuid,
@@ -1165,15 +1216,7 @@ pub(crate) async fn publish_transfer(
     transfer: &Value,
     raw: &[u8],
 ) -> Result<(), Error> {
-    let already: Option<String> =
-        sqlx::query_scalar("SELECT intent_json FROM character_commands WHERE id=$1")
-            .bind(operation)
-            .fetch_optional(&mut **tx)
-            .await?;
-    if let Some(existing) = already {
-        if existing.as_bytes() != raw {
-            return Err(Error::Conflict);
-        }
+    if transfer_published(tx, operation, raw).await? {
         return Ok(());
     }
     sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
