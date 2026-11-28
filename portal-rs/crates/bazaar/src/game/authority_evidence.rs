@@ -1,6 +1,6 @@
 use super::authority::WRITER_VERSION;
 use super::authority_wire::{decode, number, same};
-use super::delivery_work::{DELIVERY, LISTING};
+use super::delivery_work::{DELIVERY, LISTING, OPERATION};
 use super::game_wire::{id, text};
 use super::{Authority, Command, Error, PreparedIntent, Receipt};
 use crate::lifecycle::{Context, Current, Event, transition};
@@ -117,7 +117,12 @@ impl Authority {
             }
             restarts = 0;
         }
-        if certified && !DELIVERY.pending(db, false).await? && !LISTING.pending(db, false).await? {
+        let recheck_operations = OPERATION.pending(db, false).await?;
+        if certified
+            && !recheck_operations
+            && !DELIVERY.pending(db, false).await?
+            && !LISTING.pending(db, false).await?
+        {
             return Ok(());
         }
         for world in worlds {
@@ -156,6 +161,7 @@ impl Authority {
         }
         let mut pending_evidence = None;
         for (listing, state) in DELIVERY.batch(db).await? {
+            let state = state.ok_or(Error::Unavailable)?;
             match self.resync_delivery(db, listing, state, worlds).await {
                 Ok(()) => DELIVERY.remove(db, listing).await?,
                 Err(Error::CustodyDrift) => {
@@ -175,6 +181,9 @@ impl Authority {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if recheck_operations && self.recheck_operations(db).await? {
+            pending_evidence.get_or_insert(Error::Unavailable);
         }
         let evidence = self
             .delivery_recheck_result(db, pending_evidence, missing_world)
@@ -206,25 +215,13 @@ impl Authority {
         }
         let operations=sqlx::query("SELECT o.operation_id,o.source_revision::text AS revision, EXISTS(SELECT 1 FROM bazaar_authority_dispatch d WHERE d.operation_id=o.operation_id) AS dispatched, EXISTS(SELECT 1 FROM bazaar_authority_receipts r WHERE r.operation_id=o.operation_id) AS admitted FROM bazaar_game_outbox o WHERE o.source_revision>$1::text::numeric ORDER BY o.source_revision LIMIT 24").bind(operation_cursor).fetch_all(&mut **db).await?;
         for operation in &operations {
-            let dispatched = operation.try_get("dispatched")?;
-            let admitted = operation.try_get("admitted")?;
-            let retained = admitted
-                && self
-                    .retained(db, operation.try_get("operation_id")?)
-                    .await?
-                    .is_some();
-            transition(
-                Current::Intent {
-                    dispatched,
-                    admitted,
-                },
-                Event::ResyncIntent,
-                Context {
-                    retained,
-                    ..Context::default()
-                },
+            self.resync_operation(
+                db,
+                operation.try_get("operation_id")?,
+                operation.try_get("dispatched")?,
+                operation.try_get("admitted")?,
             )
-            .map_err(|_| Error::Unavailable)?;
+            .await?;
         }
         if let Some(last) = operations.last() {
             sqlx::query("UPDATE bazaar_resync_progress SET operation_cursor=$3::text::numeric WHERE projection_epoch=$1::text::numeric AND recovery_generation=$2::text::numeric").bind(self.fence.projection_epoch.to_string()).bind(self.fence.recovery_generation.to_string()).bind(last.try_get::<String,_>("revision")?).execute(&mut **db).await?;
@@ -260,6 +257,55 @@ impl Authority {
         }
         Ok(())
     }
+
+    async fn recheck_operations(&self, db: &mut PgConnection) -> Result<bool, Error> {
+        for (operation, _) in OPERATION.batch(db).await? {
+            let Some((dispatched, admitted)) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM bazaar_authority_dispatch d WHERE d.operation_id=o.operation_id),
+                        EXISTS(SELECT 1 FROM bazaar_authority_receipts r WHERE r.operation_id=o.operation_id)
+                 FROM bazaar_game_outbox o WHERE o.operation_id=$1
+                   AND NOT EXISTS(SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)",
+            )
+            .bind(operation)
+            .fetch_optional(&mut *db)
+            .await? else {
+                continue;
+            };
+            match self
+                .resync_operation(db, operation, dispatched, admitted)
+                .await
+            {
+                Ok(()) => OPERATION.remove(db, operation).await?,
+                Err(Error::Unavailable) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(OPERATION.pending(db, false).await?)
+    }
+
+    async fn resync_operation(
+        &self,
+        db: &mut PgConnection,
+        operation: Uuid,
+        dispatched: bool,
+        admitted: bool,
+    ) -> Result<(), Error> {
+        let retained = admitted && self.retained(db, operation).await?.is_some();
+        transition(
+            Current::Intent {
+                dispatched,
+                admitted,
+            },
+            Event::ResyncIntent,
+            Context {
+                retained,
+                ..Context::default()
+            },
+        )
+        .map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
     // The operation scan verifies the audit independently. A refused or
     // never-issued deposit has no custody ID for STATUS.
     async fn resync_listing_batch(
@@ -457,7 +503,10 @@ impl Authority {
         .bind(resync_binding(&self.config.worlds))
         .fetch_one(&mut *db)
         .await?;
-        Ok(current && !LISTING.pending(db, false).await? && !DELIVERY.pending(db, true).await?)
+        Ok(current
+            && !OPERATION.pending(db, false).await?
+            && !LISTING.pending(db, false).await?
+            && !DELIVERY.pending(db, true).await?)
     }
     async fn resync_marker(&self, db: &mut PgConnection) -> Result<bool, Error> {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_authority_resync WHERE projection_epoch=$1::text::numeric AND recovery_generation=$2::text::numeric)").bind(self.fence.projection_epoch.to_string()).bind(self.fence.recovery_generation.to_string()).fetch_one(&mut *db).await?)
