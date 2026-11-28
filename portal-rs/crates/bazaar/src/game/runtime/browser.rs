@@ -1,5 +1,11 @@
 use super::*;
-use crate::{Evidence, State};
+use crate::{
+    Evidence, State,
+    search::{
+        BazaarSearch, MAX_SEARCH_CANDIDATES, PAGE_SIZE, SearchCandidate, SearchField, SearchFlags,
+        SearchListing, SearchProjection, SearchQuery, SearchSort, SearchTab,
+    },
+};
 use askama::Template;
 use axum::{
     Extension, Form as BrowserForm, Router,
@@ -29,7 +35,7 @@ struct Card {
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ kind_label }}<select name=\"kind\"><option value=\"character\">{{ character_label }}</option><option value=\"item\">{{ item_label }}</option></select></label><label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label><label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">Coins</option><option value=\"GOLD\">Gold</option></select></label><label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ card.currency }}</p><p role=\"status\">{% if card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if detail && card.owner && !card.completed && !card.refused %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><button name=\"action\" value=\"resume\">{{ resume_label }}</button><button name=\"action\" value=\"cancel\">{{ cancel_label }}</button></form>{% endif %}{% if detail && card.state == \"active\" && !card.owner %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/bids\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\">{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ kind_label }}<select name=\"kind\"><option value=\"character\">{{ character_label }}</option><option value=\"item\">{{ item_label }}</option></select></label><label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label><label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">Coins</option><option value=\"GOLD\">Gold</option></select></label><label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ card.currency }}</p><p role=\"status\">{% if card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if detail && card.owner && !card.completed && !card.refused %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><button name=\"action\" value=\"resume\">{{ resume_label }}</button><button name=\"action\" value=\"cancel\">{{ cancel_label }}</button></form>{% endif %}{% if detail && card.state == \"active\" && !card.owner %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/bids\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\">{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
     ext = "html"
 )]
 struct Page<'a> {
@@ -194,6 +200,10 @@ impl Runtime {
         Router::new()
             .route("/{locale}/bazaar", get(index))
             .route("/{locale}/bazaar/items", get(index))
+            .route(
+                "/{locale}/bazaar/discovery",
+                get(discover).post(set_preference),
+            )
             .route("/{locale}/account/bazaar", get(own))
             .route("/{locale}/account/bazaar/sell", get(new).post(create))
             .route("/{locale}/bazaar/items/new", get(new))
@@ -240,8 +250,8 @@ impl Runtime {
                 .await?;
             let row = candidate.row;
             let owner = actor == Some(row.owner);
-            let refused: bool = sqlx::query_scalar(
-                "SELECT refusal_code IS NOT NULL FROM bazaar_authority_assets WHERE listing_id=$1",
+            let (refused, consent): (bool, bool) = sqlx::query_as(
+                "SELECT refusal_code IS NOT NULL,publication_consent FROM bazaar_authority_assets WHERE listing_id=$1",
             )
             .bind(row.id)
             .fetch_one(&mut *tx)
@@ -253,6 +263,8 @@ impl Runtime {
                 false
             };
             let eligible = row.state == State::Active
+                && consent
+                && !refused
                 && self
                     .authority()
                     .escrow_ready(&mut tx, &row)
@@ -392,6 +404,434 @@ async fn index(
     };
     answer(page, StatusCode::OK)
 }
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct DiscoveryQuery {
+    text: String,
+    kind: String,
+    currency: String,
+    price_min: String,
+    price_max: String,
+    level_min: String,
+    level_max: String,
+    world: String,
+    with_bids: bool,
+    tab: SearchTab,
+    sort: SearchSort,
+    page: u32,
+}
+
+impl DiscoveryQuery {
+    fn criteria(&self) -> Result<SearchQuery, Error> {
+        fn optional(value: &str) -> Option<String> {
+            (!value.is_empty()).then(|| value.to_owned())
+        }
+        fn bound(value: &str) -> Result<Option<i64>, Error> {
+            optional(value)
+                .map(|value| value.parse().map_err(|_| Error::Invalid))
+                .transpose()
+        }
+        if !matches!(self.tab, SearchTab::Current | SearchTab::Watched)
+            || matches!(self.sort, SearchSort::SkillAsc | SearchSort::SkillDesc)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut facets = std::collections::BTreeMap::new();
+        if !self.world.is_empty() {
+            let world: Uuid = self.world.parse().map_err(|_| Error::Invalid)?;
+            if world.is_nil() {
+                return Err(Error::Invalid);
+            }
+            facets.insert(SearchField::World, world.to_string());
+        }
+        let query = SearchQuery {
+            text: self.text.clone(),
+            kind: optional(&self.kind),
+            form: Some("auction".into()),
+            currency: optional(&self.currency),
+            price_min: bound(&self.price_min)?,
+            price_max: bound(&self.price_max)?,
+            level_min: bound(&self.level_min)?,
+            level_max: bound(&self.level_max)?,
+            facets,
+            with_bids: self.with_bids,
+            tab: self.tab,
+            sort: self.sort,
+            page: self.page,
+            ..SearchQuery::default()
+        };
+        query.validate().map_err(core_error)?;
+        Ok(query)
+    }
+
+    fn url(&self, lang: &str) -> Result<String, Error> {
+        let query = serde_urlencoded::to_string(self).map_err(|_| Error::Invalid)?;
+        Ok(format!("/{lang}/bazaar/discovery?{query}"))
+    }
+
+    fn saved(query: &SearchQuery) -> Option<Self> {
+        let input = Self {
+            text: query.text.clone(),
+            kind: query.kind.clone().unwrap_or_default(),
+            currency: query.currency.clone().unwrap_or_default(),
+            price_min: query.price_min.map(|v| v.to_string()).unwrap_or_default(),
+            price_max: query.price_max.map(|v| v.to_string()).unwrap_or_default(),
+            level_min: query.level_min.map(|v| v.to_string()).unwrap_or_default(),
+            level_max: query.level_max.map(|v| v.to_string()).unwrap_or_default(),
+            world: query
+                .facets
+                .get(&SearchField::World)
+                .cloned()
+                .unwrap_or_default(),
+            with_bids: query.with_bids,
+            tab: query.tab,
+            sort: query.sort,
+            page: 0,
+        };
+        let mut normalized = query.clone();
+        normalized.page = 0;
+        if normalized.form.is_none() {
+            normalized.form = Some("auction".into());
+        }
+        (input.criteria().ok()? == normalized).then_some(input)
+    }
+}
+
+#[derive(Template)]
+#[template(path = "bazaar/discovery.html", config = "src/characters/askama.toml")]
+struct DiscoveryPage<'a> {
+    lang: &'a str,
+    criteria: DiscoveryQuery,
+    current_url: String,
+    toggle_tab_url: String,
+    previous: Option<String>,
+    next: Option<String>,
+    csrf: Option<String>,
+    listings: Vec<SearchListing>,
+    saved: Vec<(String, Option<String>)>,
+}
+
+impl DiscoveryPage<'_> {
+    fn text(&self, key: &str) -> String {
+        translated(self.lang, key)
+    }
+}
+
+impl Runtime {
+    fn discovery(&self) -> Result<BazaarSearch<PlatformAccounts, DiscoveryProjection<'_>>, Error> {
+        self.config.current()?;
+        self.authority().enabled()?;
+        // This router is mounted only for the explicitly enabled PLAT3 runtime.
+        Ok(BazaarSearch::new(
+            self.pool.clone(),
+            PlatformAccounts {
+                enabled: true,
+                session_hash: None,
+            },
+            DiscoveryProjection(self.authority()),
+            SearchFlags {
+                public_listings_enabled: true,
+                account_features_enabled: true,
+                gold_enabled: true,
+            },
+        ))
+    }
+}
+
+struct DiscoveryProjection<'a>(&'a Authority);
+
+impl DiscoveryProjection<'_> {
+    async fn current(
+        &self,
+        db: &mut PgConnection,
+        listing: Option<Uuid>,
+    ) -> Result<Vec<SearchCandidate>, Error> {
+        use crate::{characters::CharacterEvidence, items::ItemAuthority};
+
+        let authority = self.0;
+        if !authority.fresh(db).await? {
+            return Ok(Vec::new());
+        }
+        let Some(watermark) = authority.projection(db, "WATERMARK", Uuid::nil()).await? else {
+            return Ok(Vec::new());
+        };
+        let timestamp = |key| {
+            let seconds = i64::try_from(number(&watermark, key)?).map_err(|_| Error::Invalid)?;
+            OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| Error::Invalid)
+        };
+        let complete_through = timestamp("complete_through")?;
+        let observed_at = timestamp("observed_at")?;
+        let rows: Vec<Candidate> = sqlx::query_as(
+            "SELECT l.* FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
+             WHERE l.state='active' AND l.form='auction' AND l.ends_at>statement_timestamp()
+               AND a.publication_consent AND a.refusal_code IS NULL
+               AND ($1::uuid IS NULL OR l.id=$1)
+             ORDER BY l.ends_at,l.id LIMIT $2",
+        )
+        .bind(listing)
+        .bind(MAX_SEARCH_CANDIDATES as i64 + 1)
+        .fetch_all(&mut *db)
+        .await?;
+        if rows.len() > MAX_SEARCH_CANDIDATES {
+            return Err(Error::Backlog);
+        }
+        let mut candidates = Vec::new();
+        for candidate in rows {
+            let row = candidate.row;
+            let mut facets = std::collections::BTreeMap::new();
+            let (kind, name, level) = match row.kind {
+                Kind::Character => {
+                    let Some(snapshot) = authority.approved(db, &row).await.map_err(core_error)?
+                    else {
+                        continue;
+                    };
+                    facets.insert(SearchField::World, vec![snapshot.world]);
+                    (
+                        "character",
+                        snapshot.name,
+                        i64::try_from(snapshot.level).ok(),
+                    )
+                }
+                Kind::Item => {
+                    let Some(publication) =
+                        authority.publication(db, &row).await.map_err(core_error)?
+                    else {
+                        continue;
+                    };
+                    ("item", publication.name, None)
+                }
+            };
+            candidates.push(SearchCandidate {
+                listing: SearchListing {
+                    id: row.id,
+                    name,
+                    kind: kind.into(),
+                    form: "auction".into(),
+                    currency: match row.currency {
+                        Currency::Coins => "coins",
+                        Currency::Gold => "gold",
+                    }
+                    .into(),
+                    price: Some(row.price),
+                    level,
+                    achievement_points: None,
+                    skills: Default::default(),
+                    facets,
+                    has_bids: row.leader.is_some(),
+                    rare_name: None,
+                    created_at: candidate.created_at,
+                    ends_at: row.ends_at,
+                    ended: false,
+                    sale_price: None,
+                },
+                // Consent and refusal are checked above. The authority checks
+                // current custody, policy, and the resynced epoch and watermark.
+                publication_authorized: true,
+                privacy_current: true,
+                clock_safe: true,
+                projection_epoch: authority.fence.projection_epoch,
+                highest_epoch: authority.fence.projection_epoch,
+                complete_through,
+                observed_at,
+                mine: false,
+                my_bid: false,
+            });
+        }
+        Ok(candidates)
+    }
+}
+
+impl SearchProjection for DiscoveryProjection<'_> {
+    async fn candidates(
+        &self,
+        db: &mut PgConnection,
+        _actor: Option<Uuid>,
+    ) -> Result<Vec<SearchCandidate>, crate::Error> {
+        self.current(db, None).await.map_err(discovery_error)
+    }
+
+    async fn watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        _actor: Uuid,
+        listing: Uuid,
+    ) -> Result<Option<SearchCandidate>, crate::Error> {
+        Ok(self
+            .current(db, Some(listing))
+            .await
+            .map_err(discovery_error)?
+            .pop())
+    }
+}
+
+fn discovery_error(e: Error) -> crate::Error {
+    match e {
+        Error::Database(e) => crate::Error::Database(e),
+        _ => crate::Error::Disabled,
+    }
+}
+
+async fn discover(
+    HttpState(runtime): HttpState<Runtime>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+    Query(input): Query<DiscoveryQuery>,
+) -> Response {
+    if let Err(e) = locale(&lang) {
+        return failure("en", e);
+    }
+    match render_discovery(&runtime, &session, &lang, input).await {
+        Ok(body) => ([(header::CACHE_CONTROL, "no-store, private")], Html(body)).into_response(),
+        Err(e) => failure(&lang, e),
+    }
+}
+
+async fn render_discovery(
+    runtime: &Runtime,
+    session: &BrowserSession,
+    lang: &str,
+    input: DiscoveryQuery,
+) -> Result<String, Error> {
+    let query = input.criteria()?;
+    let actor = session.account_id().await;
+    let search = runtime.discovery()?;
+    let mut saved = Vec::new();
+    let csrf = if let Some(actor) = actor {
+        for (name, query) in search.saved(actor).await.map_err(core_error)? {
+            let url = DiscoveryQuery::saved(&query)
+                .map(|q| q.url(lang))
+                .transpose()?;
+            saved.push((name, url));
+        }
+        Some(session.csrf_token().await?)
+    } else {
+        None
+    };
+    // Bound total scan time while the authority issuer lock is held.
+    let results = tokio::time::timeout(
+        Duration::seconds(2).unsigned_abs(),
+        search.search(actor, &query),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?
+    .map_err(core_error)?;
+    let current_url = input.url(lang)?;
+    let toggle_tab_url = DiscoveryQuery {
+        tab: if input.tab == SearchTab::Watched {
+            SearchTab::Current
+        } else {
+            SearchTab::Watched
+        },
+        page: 0,
+        ..input.clone()
+    }
+    .url(lang)?;
+    let page_url = |page| {
+        DiscoveryQuery {
+            page,
+            ..input.clone()
+        }
+        .url(lang)
+    };
+    let previous = input.page.checked_sub(1).map(page_url).transpose()?;
+    let next = ((input.page as usize + 1) * PAGE_SIZE < results.total)
+        .then(|| page_url(input.page + 1))
+        .transpose()?;
+    DiscoveryPage {
+        lang,
+        criteria: input,
+        current_url,
+        toggle_tab_url,
+        previous,
+        next,
+        csrf,
+        listings: results.listings,
+        saved,
+    }
+    .render()
+    .map_err(|_| Error::Unavailable)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PreferenceAction {
+    Watch,
+    Unwatch,
+    Save,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preference {
+    action: PreferenceAction,
+    listing: Option<Uuid>,
+    name: Option<String>,
+    #[serde(rename = "_csrf")]
+    _csrf: Option<String>,
+}
+
+async fn set_preference(
+    HttpState(runtime): HttpState<Runtime>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+    Query(input): Query<DiscoveryQuery>,
+    BrowserForm(preference): BrowserForm<Preference>,
+) -> Response {
+    if let Err(e) = locale(&lang) {
+        return failure("en", e);
+    }
+    let Some(actor) = session.account_id().await else {
+        return failure(&lang, Error::Denied);
+    };
+    match apply_preference(&runtime, actor, &lang, input, preference).await {
+        Ok(url) => (
+            [(header::CACHE_CONTROL, "no-store, private")],
+            Redirect::to(&url),
+        )
+            .into_response(),
+        Err(e) => failure(&lang, e),
+    }
+}
+
+async fn apply_preference(
+    runtime: &Runtime,
+    actor: Uuid,
+    lang: &str,
+    input: DiscoveryQuery,
+    preference: Preference,
+) -> Result<String, Error> {
+    let mut query = input.criteria()?;
+    let url = input.url(lang)?;
+    let search = runtime.discovery()?;
+    match (preference.action, preference.listing, preference.name) {
+        (action @ (PreferenceAction::Watch | PreferenceAction::Unwatch), Some(id), None) => {
+            tokio::time::timeout(
+                Duration::seconds(2).unsigned_abs(),
+                search.watch(actor, id, matches!(action, PreferenceAction::Watch)),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(core_error)?;
+        }
+        (PreferenceAction::Save, None, Some(name)) => {
+            query.page = 0;
+            search
+                .save(actor, &name, &query)
+                .await
+                .map_err(core_error)?;
+        }
+        (PreferenceAction::Delete, None, Some(name)) => {
+            search
+                .delete_saved(actor, &name)
+                .await
+                .map_err(core_error)?;
+        }
+        _ => return Err(Error::Invalid),
+    }
+    Ok(url)
+}
+
 async fn own(
     Query(query): Query<CatalogueQuery>,
     HttpState(runtime): HttpState<Runtime>,
@@ -557,6 +997,8 @@ async fn rate(
     keys.account = Some(actor.to_string());
     let policy = if request.uri().path().ends_with("/sell") {
         oteryn_web::ratelimit::NamedPolicy::MarketplaceListing
+    } else if request.uri().path().ends_with("/discovery") {
+        oteryn_web::ratelimit::NamedPolicy::MarketplaceWatch
     } else {
         oteryn_web::ratelimit::NamedPolicy::MarketplaceBid
     };
@@ -629,6 +1071,198 @@ async fn candidate_page(
 #[cfg(test)]
 mod catalogue_tests {
     use super::*;
+    use crate::game::authority_tests::{BrowserFixture, uid};
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+
+    async fn discovery_request(
+        db: &BrowserFixture,
+        query: &str,
+        cookie: Option<&str>,
+        form: Option<&str>,
+    ) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
+        let mut request = Request::builder().uri(format!("/en/bazaar/discovery{query}"));
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        if form.is_some() {
+            request = request
+                .method("POST")
+                .header(header::ORIGIN, "https://portal.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        let mut request = request.body(Body::from(form.unwrap_or_default().to_owned()))?;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        let response = db.runtime.browser_router().oneshot(request).await?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, private"
+            );
+        }
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        Ok((status, String::from_utf8(body.to_vec())?))
+    }
+
+    async fn discovery_cookie(
+        db: &BrowserFixture,
+        actor: Uuid,
+        token: &str,
+        csrf: &str,
+    ) -> Result<String, sqlx::Error> {
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(actor).bind(csrf).execute(&db.pool).await?;
+        Ok(format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_filters_current_public_auctions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let mut db = BrowserFixture::new().await;
+        let (status, body) = discovery_request(
+            &db,
+            "?text=FIXTURE&kind=item&currency=coins&price_max=10000&sort=price_desc",
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("fixture-sword"));
+        assert!(!body.contains(r#"name="_csrf""#));
+        assert!(body.contains(r#"value="price_desc" selected"#));
+        for query in [
+            "?text=missing",
+            "?price_max=9999",
+            "?kind=character",
+            "?with_bids=true",
+            "?world=018f0000-0000-7000-8000-000000000012",
+        ] {
+            let (status, body) = discovery_request(&db, query, None, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!body.contains("fixture-sword"));
+        }
+        let (status, _) = discovery_request(&db, "?price_min=10&price_max=1", None, None).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        sqlx::query("UPDATE bazaar_listings SET created_at=now()-interval '1 day',ends_at=now()-interval '1 second'")
+            .execute(&db.pool)
+            .await?;
+        let (_, body) = discovery_request(&db, "", None, None).await?;
+        assert!(!body.contains("fixture-sword"));
+        Arc::make_mut(&mut db.runtime.config)
+            .authority
+            .config
+            .enabled = false;
+        let (status, _) = discovery_request(&db, "", None, None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_preferences_are_session_bound_and_recheck_visibility()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let csrf = "c".repeat(64);
+        let seller = discovery_cookie(&db, uid("11"), &"a".repeat(64), &csrf).await?;
+        let buyer_csrf = "d".repeat(64);
+        let buyer = discovery_cookie(&db, uid("13"), &"b".repeat(64), &buyer_csrf).await?;
+        let listing = uid("20");
+        let watch = format!("_csrf={csrf}&action=watch&listing={listing}");
+        let (status, _) = discovery_request(&db, "?tab=watched", None, None).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = discovery_request(&db, "", None, Some(&watch)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some("action=watch")).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some(&watch)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let save = format!("_csrf={csrf}&action=save&name=Private+swords");
+        let (status, _) = discovery_request(
+            &db,
+            "?text=fixture&sort=price_desc",
+            Some(&seller),
+            Some(&save),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&seller), None).await?;
+        assert!(body.contains("fixture-sword"));
+        assert!(body.contains("Private swords"));
+        assert!(body.contains("sort=price_desc"));
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&buyer), None).await?;
+        assert!(!body.contains("fixture-sword"));
+        assert!(!body.contains("Private swords"));
+        let (status, _) = discovery_request(&db, "", Some(&buyer), Some(&watch)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let buyer_delete = format!("_csrf={buyer_csrf}&action=delete&name=Private+swords");
+        let (status, _) = discovery_request(&db, "", Some(&buyer), Some(&buyer_delete)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, body) = discovery_request(&db, "", Some(&seller), None).await?;
+        assert!(body.contains("Private swords"));
+
+        let watermark: String = sqlx::query_scalar(
+            "SELECT canonical_body FROM bazaar_game_projections WHERE kind='WATERMARK'",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query("DELETE FROM bazaar_game_projections WHERE kind='WATERMARK'")
+            .execute(&db.pool)
+            .await?;
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&seller), None).await?;
+        assert!(!body.contains("fixture-sword"));
+        let buyer_watch = format!("_csrf={buyer_csrf}&action=watch&listing={listing}");
+        let (status, _) = discovery_request(&db, "", Some(&buyer), Some(&buyer_watch)).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let mut tx = db.pool.begin().await?;
+        let now = super::super::now(&mut tx).await?;
+        Outbox {
+            settings: Settings {
+                preparation_enabled: true,
+                game_enabled: false,
+            },
+        }
+        .ingest(
+            &mut tx,
+            &db.runtime.authority().config.projection_authority,
+            watermark.as_bytes(),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&seller), None).await?;
+        assert!(body.contains("fixture-sword"));
+        let mut tx = db.pool.begin().await?;
+        for state in [State::AwaitingDelivery, State::Completed] {
+            crate::lifecycle::write_listing(
+                &mut tx,
+                listing,
+                crate::lifecycle::Event::Listing(state),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let (_, body) = discovery_request(&db, "", Some(&seller), None).await?;
+        assert!(!body.contains(&listing.to_string()));
+        let unwatch = format!("_csrf={csrf}&action=unwatch&listing={listing}");
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some(&unwatch)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let delete = format!("_csrf={csrf}&action=delete&name=Private+swords");
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some(&delete)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, body) = discovery_request(&db, "", Some(&seller), None).await?;
+        assert!(!body.contains("Private swords"));
+        db.end().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn postgres_terminal_history_cannot_hide_active_catalogue_candidate()
     -> Result<(), Box<dyn std::error::Error>> {
