@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod http;
 mod render;
+pub mod weekly;
 mod weekly_notes;
 
 pub type Result<T> = std::result::Result<T, Error>;

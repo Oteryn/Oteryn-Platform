@@ -1,5 +1,6 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
 use oteryn_db::outbox::{self, Job, PgPool};
+use oteryn_playerdata::reports::{self, weekly};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 #[path = "observability_alerts.rs"]
@@ -343,6 +344,68 @@ fn register_journal_cleanup(registry: &mut Registry, pool: &PgPool) -> Result<()
         Arc::new(oteryn_playerdata::retention::Retention(pool.clone())),
     )
 }
+
+fn register_weekly_reports(
+    registry: &mut Registry,
+    reports: reports::Reports,
+    sender: Arc<dyn oteryn_notify::EmailSender>,
+    unsubscribe: oteryn_notify::Unsubscribe,
+    origin: String,
+) -> Result<(), String> {
+    if !reports.flags.enabled || !reports.flags.weekly_email {
+        registry
+            .disabled
+            .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
+        return Ok(());
+    }
+    let worker = Arc::new(
+        weekly::WeeklyEmail::new(reports, sender, unsubscribe, origin)
+            .map_err(|_| "weekly report email origin must be an HTTPS origin")?,
+    );
+    registry.cleanup(weekly::SCHEDULE_JOB, 60, worker.clone())?;
+    registry.register(weekly::DELIVERY_JOB, worker)
+}
+
+fn register_playerdata_jobs(
+    registry: &mut Registry,
+    pool: &PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    register_journal_cleanup(registry, pool)?;
+    let flags = reports::Flags {
+        enabled: std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true"),
+        weekly_email: std::env::var(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp"),
+    };
+    if !flags.enabled || !flags.weekly_email {
+        registry
+            .disabled
+            .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
+        return Ok(());
+    }
+    // B17 supplies the qualified JournalSource at this composition boundary.
+    let reports = reports::Reports {
+        pool: pool.clone(),
+        source: Arc::new(reports::DenySource),
+        flags,
+    };
+    let sender = oteryn_notify::SmtpSender::configured()
+        .map_err(|_| "weekly report email SMTP configuration invalid")?;
+    let unsubscribe = oteryn_notify::Unsubscribe::configured()
+        .map_err(|_| "weekly report email unsubscribe configuration invalid")?;
+    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
+    register_weekly_reports(registry, reports, Arc::new(sender), unsubscribe, origin)?;
+    Ok(())
+}
+
+impl Handler for weekly::WeeklyEmail {
+    fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
+        Box::pin(async move {
+            weekly::WeeklyEmail::deliver(self, job)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
 fn register_security_notifications(
     registry: &mut Registry,
     pool: PgPool,
@@ -398,7 +461,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         60,
         Arc::new(oteryn_playerdata::logins::Retention(pool.clone())),
     )?;
-    register_journal_cleanup(&mut registry, &pool)?;
+    register_playerdata_jobs(&mut registry, &pool)?;
     crate::reset_delivery::register(&mut registry, pool.clone())?;
     crate::registration_delivery::register(&mut registry, pool.clone())?;
     if std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true") {
