@@ -1,4 +1,5 @@
 //! Purpose-isolated T10b aggregate consumer. Export has no route.
+mod audit_retention;
 pub mod purchased;
 pub mod store;
 pub mod web;
@@ -211,8 +212,13 @@ pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::erro
         config.clone(),
         Arc::new(IdentityMap::new(bindings)?),
     );
-    Ok(internal.merge(web::configured_router(pool, config)?))
+    let presentation = web::configured_router(pool.clone(), config)?;
+    audit_retention::start(pool);
+    Ok(internal.merge(presentation))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod audit_retention_tests;
