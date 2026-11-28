@@ -10,18 +10,11 @@ use axum::{
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
 use serde::Deserialize;
 
-struct Unavailable;
-impl PublicCatalog for Unavailable {
-    fn characters(&self, _: Kind) -> CatalogFuture<'_> {
-        Box::pin(async { Err(Error::Unavailable) })
-    }
-}
-/// A current privacy/catalog adapter is required before enabling public statistics.
 pub fn configured_router(db: PgPool) -> Router {
     let catalog: Arc<dyn PublicCatalog> = if crate::staging::enabled() {
         Arc::new(crate::staging::Samples::new(db.clone()))
     } else {
-        Arc::new(Unavailable)
+        Arc::new(ProjectionCatalog::configured(db.clone()))
     };
     router(Rankings {
         db,
@@ -125,7 +118,7 @@ struct Page {
     message: String,
     hint: String,
     labels: Vec<String>,
-    kinds: Vec<(String, String)>,
+    kinds: Vec<(String, String, bool)>,
     kind: String,
     enabled: bool,
     show_filters: bool,
@@ -163,7 +156,13 @@ async fn handle(
         .to_vec(),
         kinds: Kind::ALL
             .iter()
-            .map(|(_, k)| (k.to_string(), text.get(k)))
+            .map(|(kind, slug)| {
+                (
+                    slug.to_string(),
+                    text.get(slug),
+                    state.catalog.availability(*kind).is_ok(),
+                )
+            })
             .collect(),
         kind: kind.clone(),
         enabled: state.enabled,
@@ -193,6 +192,9 @@ async fn handle(
         let ranking = state
             .load(k, time::OffsetDateTime::now_utc().date(), &filters)
             .await?;
+        if matches!(k, Kind::NameChanges | Kind::Transfers) {
+            page.hint = text.get("observed");
+        }
         page.worlds = ranking.worlds;
         page.world = filters.world.map(|v| v.to_string()).unwrap_or_default();
         page.vocation = filters.vocation.map(|v| v.to_string()).unwrap_or_default();
@@ -230,16 +232,17 @@ async fn handle(
     let status = match result {
         Ok(()) => StatusCode::OK,
         Err(e) => {
-            page.show_filters &= !matches!(e, Error::Unavailable);
+            page.show_filters &= !matches!(e, Error::Unavailable | Error::Unsupported);
             page.message = text.get(match e {
                 Error::Disabled | Error::NotFound => "not-found",
                 Error::Invalid => "invalid",
                 Error::Unavailable => "unavailable",
+                Error::Unsupported => "unsupported",
             });
             match e {
                 Error::Disabled | Error::NotFound => StatusCode::NOT_FOUND,
                 Error::Invalid => StatusCode::BAD_REQUEST,
-                Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                Error::Unavailable | Error::Unsupported => StatusCode::SERVICE_UNAVAILABLE,
             }
         }
     };
@@ -291,7 +294,9 @@ mod tests {
             for (_, key) in Kind::ALL {
                 assert!(!text.get(key).is_empty());
             }
-            assert!(!text.get("unavailable").is_empty());
+            for key in ["unavailable", "unsupported", "observed"] {
+                assert!(!text.get(key).is_empty());
+            }
         }
     }
 }

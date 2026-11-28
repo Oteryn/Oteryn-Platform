@@ -4,9 +4,9 @@
 {% if !message.is_empty() %}<p role="status">{{ message }}</p>{% endif %}
 <nav aria-label="{{ title }}">
   <ul class="op-tabs">
-    {% for (slug, label) in kinds %}
+    {% for (slug, label, available) in kinds %}
     <li>
-      {% if !enabled || (!show_filters && slug.as_str() == kind.as_str()) %}
+      {% if !enabled || !available || (!show_filters && slug.as_str() == kind.as_str()) %}
       <span aria-disabled="true"{% if slug.as_str() == kind.as_str() %} aria-current="page"{% endif %}>{{ label }}</span>
       {% else %}
       <a href="/{{ lang }}/stats/rankings/{{ slug }}"{% if slug.as_str() == kind.as_str() %} aria-current="page"{% endif %}>{{ label }}</a>
