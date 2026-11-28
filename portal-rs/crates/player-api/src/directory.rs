@@ -1,0 +1,209 @@
+//! Client directory v1. Only explicit public labels and the current owner's roster reach the wire.
+use super::{Api, bearer, failure, no_store, owner_principal, projected_characters, recheck_owner};
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use oteryn_gameauth::tickets::{Error, Principal};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, types::Json};
+
+const MAX_WORLDS: u16 = 256;
+const MAX_CHANNELS: u16 = 128;
+const MAX_BODY: usize = 1_048_576;
+
+#[derive(Clone)]
+struct Directory {
+    api: Api,
+    pool: PgPool,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    epoch: u64,
+    worlds: Vec<World>,
+}
+#[derive(Serialize)]
+struct World {
+    id: String,
+    name: String,
+    channels: Vec<Channel>,
+    characters: Vec<Character>,
+}
+#[derive(Deserialize, Serialize)]
+struct Channel {
+    id: String,
+    name: String,
+    pvp_type: String,
+    region: String,
+}
+#[derive(Serialize)]
+struct Character {
+    id: String,
+    name: String,
+}
+
+pub(super) fn router(api: Api, pool: PgPool) -> Router {
+    Router::new()
+        .route("/v1/client/directory", get(get_directory))
+        .layer(DefaultBodyLimit::max(2048))
+        .layer(axum::middleware::from_fn(private_headers))
+        .with_state(Directory { api, pool })
+}
+
+async fn private_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = no_store(request, next).await;
+    response.headers_mut().append(
+        header::VARY,
+        header::HeaderValue::from_static("Authorization"),
+    );
+    response
+}
+
+async fn get_directory(
+    State(directory): State<Directory>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !directory.api.tickets.available() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if uri.query().is_some() || !body.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match directory.response(&headers).await {
+        Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(error) => failure(error, false),
+    }
+}
+
+impl Directory {
+    async fn response(&self, headers: &HeaderMap) -> Result<Vec<u8>, Error> {
+        let owner = if headers.contains_key(header::AUTHORIZATION) {
+            let token = bearer(headers)?;
+            Some((token, owner_principal(&self.api, token).await?))
+        } else {
+            None
+        };
+        let principal = owner.map(|(_, principal)| principal);
+        let (public_revision, owner_revision, rows) = self
+            .read_public(principal)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if rows.len() > usize::from(MAX_WORLDS) {
+            return Err(Error::Unavailable);
+        }
+        let mut worlds = Vec::with_capacity(rows.len());
+        for (id, name, Json(channels)) in rows {
+            if !display_text(&name, 96)
+                || channels.len() > usize::from(MAX_CHANNELS)
+                || channels.iter().any(|channel| {
+                    !display_text(&channel.name, 96) || !display_text(&channel.region, 32)
+                })
+            {
+                return Err(Error::Unavailable);
+            }
+            worlds.push(World {
+                id,
+                name,
+                channels,
+                characters: Vec::new(),
+            });
+        }
+
+        if let Some((_, principal)) = owner {
+            for character in projected_characters(&self.api, principal).await? {
+                let world_id = character.world_id.to_string();
+                if let Some(world) = worlds.iter_mut().find(|world| world.id == world_id) {
+                    if !display_text(&character.name, 96) {
+                        return Err(Error::Unavailable);
+                    }
+                    world.characters.push(Character {
+                        id: character.character_id.to_string(),
+                        name: character.name,
+                    });
+                }
+            }
+        }
+
+        // Both revisions are nonnegative signed bigints, so their sum fits u64.
+        let epoch = u64::try_from(public_revision).map_err(|_| Error::Unavailable)?
+            + u64::try_from(owner_revision).map_err(|_| Error::Unavailable)?;
+        let body =
+            serde_json::to_vec(&Snapshot { epoch, worlds }).map_err(|_| Error::Unavailable)?;
+        if body.len() > MAX_BODY {
+            return Err(Error::Unavailable);
+        }
+
+        if let Some((token, principal)) = owner {
+            // A roster replacement between the public snapshot and the LCFA read
+            // must not return newer characters under an earlier epoch.
+            let revision = sqlx::query_scalar::<_, i64>(
+                "SELECT directory_revision FROM account_character_snapshots WHERE account_id=$1",
+            )
+            .bind(principal.account_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .unwrap_or_default();
+            if revision != owner_revision {
+                return Err(Error::Unavailable);
+            }
+            recheck_owner(&self.api, token, principal).await?;
+        }
+        Ok(body)
+    }
+
+    async fn read_public(
+        &self,
+        owner: Option<Principal>,
+    ) -> Result<(i64, i64, Vec<WorldRow>), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let (public, roster) = sqlx::query_as(
+            "SELECT e.revision, coalesce(s.directory_revision,0)
+             FROM client_directory_epoch e
+             LEFT JOIN account_character_snapshots s ON s.account_id=$1
+             WHERE e.id=1",
+        )
+        .bind(owner.map(|principal| principal.account_id))
+        .fetch_one(&mut *tx)
+        .await?;
+        let worlds = sqlx::query_as(
+            "SELECT w.id::text, w.name,
+                 (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                     'id', c.channel_id, 'name', c.directory_name,
+                     'pvp_type', c.directory_pvp_type, 'region', c.directory_region
+                 ) ORDER BY c.channel_id), '[]'::jsonb)
+                  FROM (
+                      SELECT channel_id, directory_name, directory_pvp_type, directory_region
+                      FROM game_channels WHERE world_id=w.id AND directory_name IS NOT NULL
+                      ORDER BY channel_id LIMIT $1
+                  ) c)
+             FROM (SELECT id, name FROM world_status ORDER BY id LIMIT $2) w
+             ORDER BY w.id",
+        )
+        .bind(i64::from(MAX_CHANNELS) + 1)
+        .bind(i64::from(MAX_WORLDS) + 1)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((public, roster, worlds))
+    }
+}
+
+type WorldRow = (String, String, Json<Vec<Channel>>);
+
+fn display_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
