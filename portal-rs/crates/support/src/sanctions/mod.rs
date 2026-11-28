@@ -1,15 +1,17 @@
-//! Platform-owned moderation decisions (plan D9). No game commands are emitted.
+//! Platform-owned moderation decisions (plan D9).
 //!
 //! Staff HTTP belongs to T51 and player history/appeals to T34b. Callers pass only
 //! trusted authenticated staff context, never actor/MFA values from request bodies.
-//! All times at this boundary are Unix milliseconds, stored as UTC timestamptz.
+//! Times at this boundary are Unix milliseconds.
 mod access;
 pub(crate) mod store;
 
 pub use access::{
     AdmissionAccounts, GuardedAdmission, GuardedTickets, require_game_access, ticket_transaction,
 };
-pub use store::Service;
+pub use store::{
+    EnforcementAction, EnforcementTarget, EnforcementTerms, EnforcementVersion, Service,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Default, Clone, Copy)]

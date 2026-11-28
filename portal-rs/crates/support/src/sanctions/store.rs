@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+#[path = "enforcement_decisions.rs"]
+mod enforcement_decisions;
+pub use enforcement_decisions::{
+    EnforcementAction, EnforcementTarget, EnforcementTerms, EnforcementVersion,
+};
+
 #[derive(Debug, Clone)]
 struct Accounts(PgPool);
 impl rbac::AccountStateReader for Accounts {
@@ -45,10 +51,15 @@ impl rbac::AccountStateReader for Accounts {
 pub struct Service {
     pool: PgPool,
     features: Features,
+    enforcement_profiles: super::enforcement::Profiles,
 }
 impl Service {
     pub fn new(pool: PgPool, features: Features) -> Self {
-        Self { pool, features }
+        Self {
+            pool,
+            features,
+            enforcement_profiles: super::enforcement::Profiles::default(),
+        }
     }
 
     fn staff_input(&self, context: CheckContext, request: Uuid) -> Result<(), Error> {
@@ -645,7 +656,12 @@ impl Service {
                 };
                 decision.validate().map_err(|_| StaffError::Invalid)?;
                 if *create {
-                    if current.is_some() {
+                    if current.is_some()
+                        || enforcement_decisions::enforcement_owner(tx, id)
+                            .await
+                            .map_err(|_| StaffError::Unavailable)?
+                            .is_some()
+                    {
                         return Err(StaffError::Conflict);
                     }
                     if version != 1 || status != "active" {
