@@ -359,6 +359,14 @@ impl Routes {
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
         enforcement_settings.results_enabled &= valid;
+        // As before the exchange existed, attach the participant only where
+        // enforcement results can be ingested on this listener.
+        let enforcement_participant = enforcement_participant.filter(|_| {
+            enforcement_settings.results_enabled
+                && bindings
+                    .iter()
+                    .any(|binding| binding.group == enforcement::RESULTS_GROUP)
+        });
         let enforcement_exchange = enforcement_participant.map(|participant| {
             let available = restore_settings.available()
                 && qualified
