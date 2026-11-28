@@ -23,6 +23,13 @@ inline style attributes. Nonces are fresh for every response; HTML is not cached
 `router_with_options(state, static_dir, WebOptions { hsts: false })`. This option
 does not weaken CSP or the other response headers.
 
+Browser sessions expire after 45 minutes of inactivity by default.
+`OTERYN_SESSION_IDLE_SECONDS` accepts a whole number of seconds from 1 through
+86,400. The session layer reads it at construction, logs a warning for invalid
+values and falls back to the default. Routes that refresh a session cap its idle
+deadline at the 24-hour absolute expiry. An explicit `Extension<SessionConfig>`
+takes precedence over the session layer's deployment setting.
+
 Static filenames containing a dot- or hyphen-delimited hexadecimal digest of at
 least eight characters receive one-year immutable caching. Other successful
 static responses cache for five minutes with revalidation. Use a new digest
