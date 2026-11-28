@@ -1,8 +1,8 @@
 use super::names;
 use crate::commands::{self, AccountState, AccountStateReader, Commands, Intent, Sex, Vocation};
 use crate::{lcfa, overview};
-use oteryn_identity::accounts::Accounts;
-use sqlx::{Acquire, PgConnection, PgPool, Row};
+use oteryn_identity::accounts::{Account, Accounts};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -123,9 +123,9 @@ impl Creation {
             return Err(Error::Denied);
         }
         let mut conn = self.pool.acquire().await?;
-        self.eligible_in(&mut conn, account).await
+        self.eligible_in(&mut conn, account).await.map(|_| ())
     }
-    async fn eligible_in(&self, conn: &mut PgConnection, account: Uuid) -> Result<(), Error> {
+    async fn eligible_in(&self, conn: &mut PgConnection, account: Uuid) -> Result<Account, Error> {
         if account.get_version_num() != 7 {
             return Err(Error::Denied);
         }
@@ -134,7 +134,7 @@ impl Creation {
             Some(current)
                 if current.status == "active" || current.status == "pending_verification" =>
             {
-                Ok(())
+                Ok(current)
             }
             _ => Err(Error::Denied),
         }
@@ -205,7 +205,38 @@ impl Creation {
             .bind(name).fetch_one(conn).await?)
     }
     pub async fn submit(&self, account: Uuid, input: Submission) -> Result<Uuid, Error> {
-        let name = names::canonicalize(&input.name).map_err(|e| match e {
+        let input = self.prepare(input)?;
+        self.eligible(account).await?;
+        let roster = self.current_roster(account).await;
+        let mut tx = self.pool.begin().await?;
+        let result = self
+            .submit_prepared_in(
+                &mut tx,
+                account,
+                input,
+                Some(roster.as_deref().unwrap_or_default()),
+            )
+            .await?;
+        tx.commit().await?;
+        result
+    }
+
+    /// Queue a signup character using the caller's transaction. New commands
+    /// require a pending-verification account. An eligible account can replay
+    /// the same submission after verification. The caller owns the commit or
+    /// rollback of both the command and its admission charge.
+    pub async fn submit_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        input: Submission,
+    ) -> Result<Uuid, Error> {
+        let input = self.prepare(input)?;
+        self.submit_prepared_in(tx, account, input, None).await?
+    }
+
+    fn prepare(&self, mut input: Submission) -> Result<Submission, Error> {
+        input.name = names::canonicalize(&input.name).map_err(|e| match e {
             names::NameError::Invalid => Error::Invalid,
             names::NameError::Reserved => Error::Reserved,
         })?;
@@ -215,20 +246,29 @@ impl Creation {
         if !self.available() {
             return Err(Error::Unavailable);
         }
-        self.eligible(account).await?;
-        let roster = self.current_roster(account).await;
+        Ok(input)
+    }
+
+    // The inner result lets the browser commit an admitted attempt even when
+    // the issuance savepoint was rolled back.
+    async fn submit_prepared_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        input: Submission,
+        roster: Option<&[lcfa::CharacterSummary]>,
+    ) -> Result<Result<Uuid, Error>, Error> {
         // Serialize with identity changes. Keep this lock until the command is durable.
-        // All checks and command issuance share this transaction.
-        let mut tx = self.pool.begin().await?;
         let found: Option<Uuid> =
             sqlx::query_scalar("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
                 .bind(account)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await?;
         if found.is_none() {
             return Err(Error::Denied);
         }
-        self.eligible_in(&mut tx, account).await?;
+        let current = self.eligible_in(tx, account).await?;
+        let name = input.name;
         let intent = Intent::Create {
             account_id: account,
             world_id: input.world,
@@ -237,14 +277,14 @@ impl Creation {
             vocation: input.vocation,
         };
         let key = format!("web-create:{account}:{}", input.id);
-        if let Some(status) = self
-            .commands
-            .replay_in(&mut tx, input.id, &key, &intent)
-            .await?
-        {
-            return Ok(status.operation_id);
+        if let Some(status) = self.commands.replay_in(tx, input.id, &key, &intent).await? {
+            return Ok(Ok(status.operation_id));
         }
-        self.limit_in(&mut tx, account, "create").await?;
+        // The signup path has no active-account roster to check.
+        if roster.is_none() && current.status != "pending_verification" {
+            return Err(Error::Denied);
+        }
+        self.limit_in(tx, account, "create").await?;
         // Issuance may fail, but an admitted attempt must remain charged. A
         // savepoint keeps admission durable without acquiring a nested connection.
         let mut issuance = tx.begin().await?;
@@ -275,7 +315,7 @@ impl Creation {
             .fetch_one(&mut **tx)
             .await?;
             if duplicate_request
-                || roster.iter().flatten().any(|character| {
+                || roster.unwrap_or_default().iter().any(|character| {
                     character.world_id.as_uuid() == input.world
                         && character.name.eq_ignore_ascii_case(&name)
                 })
@@ -294,8 +334,7 @@ impl Creation {
         } else {
             issuance.rollback().await?;
         }
-        tx.commit().await?;
-        result
+        Ok(result)
     }
     pub(super) async fn current_roster(
         &self,

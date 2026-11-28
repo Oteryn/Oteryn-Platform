@@ -301,9 +301,8 @@ impl Database {
         }))
     }
     async fn account(&self, status: &str) -> Result<Uuid, sqlx::Error> {
-        let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only',$3,'en')").bind(id).bind(format!("{id}@example.invalid")).bind(status).execute(&self.pool).await?;
-        Ok(id)
+        let mut conn = self.pool.acquire().await?;
+        insert_account(&mut conn, Uuid::now_v7(), status).await
     }
     async fn world(&self) -> Result<Uuid, sqlx::Error> {
         let id = Uuid::now_v7();
@@ -325,6 +324,14 @@ impl Database {
         Ok(())
     }
 }
+async fn insert_account(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    status: &str,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only',$3,'en')").bind(id).bind(format!("{id}@example.invalid")).bind(status).execute(conn).await?;
+    Ok(id)
+}
 fn input(world: Uuid) -> Submission {
     Submission {
         id: Uuid::now_v7(),
@@ -333,6 +340,93 @@ fn input(world: Uuid) -> Submission {
         sex: crate::commands::Sex::Female,
         vocation: crate::commands::Vocation::Druid,
     }
+}
+#[tokio::test]
+async fn db_caller_transaction_controls_pending_account_creation_and_replay() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let service = Creation::new(db.pool.clone(), settings());
+    let disabled = Creation::new(db.pool.clone(), Settings::default());
+    let input = input(db.world().await?);
+    let account = Uuid::now_v7();
+
+    let mut tx = db.pool.begin().await?;
+    insert_account(&mut tx, account, "pending_verification").await?;
+    assert!(matches!(
+        disabled.submit_in(&mut tx, account, input.clone()).await,
+        Err(Error::Unavailable)
+    ));
+    let rolled_back = service.submit_in(&mut tx, account, input.clone()).await?;
+    let inside: Uuid = sqlx::query_scalar("SELECT id FROM character_commands WHERE account_id=$1")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(inside, rolled_back);
+    tx.rollback().await?;
+    let persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1)
+             OR EXISTS(SELECT 1 FROM character_commands WHERE account_id=$1)",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!persisted);
+
+    let mut tx = db.pool.begin().await?;
+    insert_account(&mut tx, account, "pending_verification").await?;
+    let operation = service.submit_in(&mut tx, account, input.clone()).await?;
+    assert_eq!(
+        service.submit_in(&mut tx, account, input.clone()).await?,
+        operation
+    );
+    assert!(matches!(
+        service
+            .submit_in(
+                &mut tx,
+                account,
+                Submission {
+                    vocation: crate::commands::Vocation::Monk,
+                    ..input.clone()
+                }
+            )
+            .await,
+        Err(Error::Invalid)
+    ));
+    tx.commit().await?;
+
+    let mut tx = db.pool.begin().await?;
+    assert!(oteryn_identity::accounts::Accounts::mark_verified(&mut tx, account).await?);
+    assert_eq!(
+        service.submit_in(&mut tx, account, input.clone()).await?,
+        operation
+    );
+    assert!(matches!(
+        service
+            .submit_in(
+                &mut tx,
+                account,
+                Submission {
+                    id: Uuid::now_v7(),
+                    ..input.clone()
+                }
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    tx.commit().await?;
+    assert_eq!(service.submit(account, input).await?, operation);
+    assert_eq!(service.status(account, operation).await?, Outcome::Pending);
+    let counts: (i64, i32) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_commands WHERE account_id=$1), requests
+         FROM character_create_web_limits WHERE account_id=$1 AND surface='create'",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (1, 1));
+    db.close().await
 }
 #[tokio::test]
 async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResult {
