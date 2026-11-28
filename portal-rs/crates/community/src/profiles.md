@@ -25,15 +25,27 @@ The public comment is limited to 500 Unicode characters and escaped by Askama.
 Account association and account status have no representation in this reader;
 there are no account identifiers, other-character links or account groupings.
 
-`profiles::details::PublicDetails` is the read boundary for accepted G-4 guild,
-house, skills and deaths. The existing T24 ingest accepts only its v1 families;
-it does not yet supply the accepted G-4 extension. Production wiring deliberately
-uses `MissingDetails`. An adapter must prove same-epoch, same-World, fresh,
-current-subject evidence and the name-handoff barrier, and uphold the per-family
-bounds before returning fields. T45 permissions independently narrow every
-section. The injectable interface is exercised through the PostgreSQL/SSR test.
-No separate ingestion protocol, shared schema changes or guessed ownership
-mapping is introduced by this task.
+`PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED` defaults to off. Enable it only after
+G-4 activation qualification and only in testing or preproduction, with
+`PORTAL_PUBLIC_PROJECTIONS_ENABLED=true` and a configured
+`PORTAL_PUBLIC_PROJECTIONS_AUTHORITY`. The existing family switches
+`PORTAL_GUILDS_ENABLED`, `PORTAL_G4_SKILLS_SERVING_ENABLED` and
+`PORTAL_DEATHS_ENABLED` independently permit their profile details. T45
+preferences and the profile's Game guild visibility further restrict display.
+
+The configured reader uses the existing V2 stores under the same projection
+and privacy fences as the public profile lookup. A detail requires the current
+epoch, configured authority, and a conflict-free family watermark covering the
+snapshot observation. Guild and skills evidence must agree with the profile's
+World. The guild ID, roster character ID and rank must agree with the profile.
+Deaths are scoped to the stable character ID and the World of its current
+profile. The death wire supplies no per-event World. A retained same-epoch
+World change suppresses death snapshots observed before the new profile.
+House ownership remains absent because the owner name is display-only.
+
+`profiles::configured_search` uses the same fenced profile eligibility read
+without loading optional details. The database tests exercise the profile
+handler with eligible, stale, conflicting, withdrawn and wrong-World evidence.
 
 Equipment, outfit and achievements are owner-only and have no public fields.
 Historical killer names do not establish current identity and are omitted.

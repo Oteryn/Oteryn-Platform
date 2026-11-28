@@ -53,7 +53,12 @@ impl Privacy for FailClosed {
 pub struct Directory {
     db: PgPool,
     privacy: Arc<dyn Privacy>,
-    details: Arc<dyn details::PublicDetails>,
+    details: DetailSource,
+}
+#[derive(Clone)]
+enum DetailSource {
+    Stored(details::Config),
+    External(Arc<dyn details::PublicDetails>),
 }
 impl std::fmt::Debug for Directory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,7 +75,7 @@ impl Directory {
         Self {
             privacy: Arc::new(crate::privacy::Authority::configured(db.clone())),
             db,
-            details: Arc::new(details::MissingDetails),
+            details: DetailSource::Stored(details::Config::from_env(|key| std::env::var(key).ok())),
         }
     }
 
@@ -145,7 +150,12 @@ pub fn configured_router(db: PgPool) -> Router {
     )
 }
 pub fn router(db: PgPool, enabled: bool, privacy: Arc<dyn Privacy>) -> Router {
-    router_with_details(db, enabled, privacy, Arc::new(details::MissingDetails))
+    Directory {
+        db,
+        privacy,
+        details: DetailSource::Stored(details::Config::from_env(|key| std::env::var(key).ok())),
+    }
+    .router(enabled)
 }
 /// Wiring seam for the accepted public-family reader; enabling routes cannot
 /// enable a missing privacy or source authority.
@@ -155,16 +165,12 @@ pub fn router_with_details(
     privacy: Arc<dyn Privacy>,
     details: Arc<dyn details::PublicDetails>,
 ) -> Router {
-    routes(
-        Directory {
-            db,
-            privacy,
-            details,
-        },
-        enabled,
-        false,
-        None,
-    )
+    Directory {
+        db,
+        privacy,
+        details: DetailSource::External(details),
+    }
+    .router(enabled)
 }
 
 /// Mount public selections with the same revalidation service as the owner route.
@@ -182,7 +188,7 @@ pub fn router_with_badges<E: Evidence + 'static>(
         Directory {
             db,
             privacy,
-            details: Arc::new(details::MissingDetails),
+            details: DetailSource::Stored(details::Config::from_env(|key| std::env::var(key).ok())),
         },
         profiles_enabled,
         rankings_enabled,
@@ -212,6 +218,12 @@ fn routes(
         router = router.layer(Extension(selections));
     }
     router.with_state(state)
+}
+
+impl Directory {
+    fn router(self, enabled: bool) -> Router {
+        routes(self, enabled, false, None)
+    }
 }
 fn language(locale: &str) -> Option<bool> {
     match locale {
@@ -481,15 +493,17 @@ async fn load(
     }
     let mut fields = state.privacy.fields(id).await.unwrap_or_default();
     fields.guild &= value["guild_visible"] == true;
-    if include_details {
-        let subject = details::Subject {
-            character_id: id.clone(),
-            world_id: world.to_owned(),
-            epoch: epoch.clone(),
+    let subject = include_details.then(|| details::Subject {
+        character_id: id.clone(),
+        world_id: world.to_owned(),
+        epoch: epoch.clone(),
+    });
+    let external =
+        if let (Some(subject), DetailSource::External(reader)) = (&subject, &state.details) {
+            Some(reader.current(subject).await.unwrap_or_default())
+        } else {
+            None
         };
-        let extra = state.details.current(&subject).await.unwrap_or_default();
-        add_details(&mut character, value, extra, &fields);
-    }
     let badges = if let Some(selections) = selections {
         details::profile_badges(&state.db, selections, id, world, &character.name).await
     } else {
@@ -507,11 +521,34 @@ async fn load(
         .execute(&mut *final_cut)
         .await
         .map_err(|_| Unavailable)?;
-    let through: Option<i64> = sqlx::query_scalar("SELECT watermark FROM public_snapshots WHERE family='character_profile' AND subject='' AND is_watermark AND epoch=$1::numeric").bind(epoch).fetch_optional(&mut *final_cut).await.map_err(|_| Unavailable)?;
-    let eligible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public_snapshots WHERE family='character_profile' AND NOT public_projection_conflicted('character_profile') AND subject='' AND is_watermark AND epoch=(SELECT highest_epoch FROM public_projection_state WHERE id=1) AND epoch::text=$1 AND watermark BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29 AND floor(extract(epoch FROM statement_timestamp()))::bigint+1 AND EXISTS(SELECT 1 FROM public_snapshots current_profile WHERE current_profile.family='character_profile' AND NOT public_projection_conflicted('character_profile') AND current_profile.subject=$2 AND NOT current_profile.is_watermark AND current_profile.epoch=public_snapshots.epoch AND current_profile.payload=$3 AND current_profile.watermark<=public_snapshots.watermark))")
-        .bind(epoch).bind(id).bind(payload).fetch_one(&mut *final_cut).await.map_err(|_|Unavailable)?;
-    if !eligible {
-        return Err(Unavailable);
+    let (through, unique_name): (i64, bool) = sqlx::query_as(
+        "SELECT w.watermark, ($4::text IS NULL OR NOT EXISTS (
+             SELECT 1 FROM public_snapshots other
+             WHERE other.family=w.family AND NOT other.is_watermark AND other.epoch=w.epoch
+                 AND other.watermark<=w.watermark AND other.subject<>s.subject
+                 AND jsonb_array_length(other.payload->'profile')=1
+                 AND lower(other.payload->'profile'->0->>'name')=lower($4)
+         ))
+         FROM public_snapshots w
+         JOIN public_projection_state f ON f.id=1 AND f.highest_epoch=w.epoch
+         JOIN public_snapshots s ON s.family=w.family AND NOT s.is_watermark
+             AND s.epoch=w.epoch AND s.watermark<=w.watermark
+         WHERE w.family='character_profile' AND w.subject='' AND w.is_watermark
+             AND NOT public_projection_conflicted(w.family)
+             AND w.epoch=$1::numeric AND s.subject=$2 AND s.payload=$3
+             AND w.watermark BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
+                                 AND floor(extract(epoch FROM statement_timestamp()))::bigint+1",
+    )
+    .bind(epoch)
+    .bind(id)
+    .bind(payload)
+    .bind(name)
+    .fetch_optional(&mut *final_cut)
+    .await
+    .map_err(|_| Unavailable)?
+    .ok_or(Unavailable)?;
+    if !unique_name {
+        return Ok(None);
     }
     if !privacy_cut
         .validate(&mut final_cut)
@@ -520,6 +557,15 @@ async fn load(
     {
         return Err(Unavailable);
     }
+    let records = if let (Some(subject), DetailSource::Stored(config)) = (&subject, &state.details)
+    {
+        config
+            .read(&mut final_cut, subject, value, &fields)
+            .await
+            .map_err(|_| Unavailable)?
+    } else {
+        Vec::new()
+    };
     if let Some((profile, candidate, values)) = badges
         && details::badge_candidate(&mut final_cut, profile, world, &character.name)
             .await
@@ -532,10 +578,12 @@ async fn load(
     }
     final_cut.commit().await.map_err(|_| Unavailable)?;
     let current = time::OffsetDateTime::now_utc().unix_timestamp();
-    let through = through.ok_or(Unavailable)?;
-    if through > current.saturating_add(1) || current.saturating_sub(through).saturating_add(1) > 30
-    {
+    if !details::fresh(through, current) {
         return Err(Unavailable);
+    }
+    if let Some(subject) = &subject {
+        let extra = external.unwrap_or_else(|| details::assemble(records, subject, value, current));
+        add_details(&mut character, value, extra, &fields);
     }
     Ok(Some((id.clone(), character, fields)))
 }
@@ -550,8 +598,10 @@ fn add_details(
         let guild = extra.guild.map(|(guild, rank)| format!("{guild} · {rank}"));
         character.sections.push(("guild", guild));
     }
-    if fields.house {
-        character.sections.push(("house", extra.house));
+    if fields.house
+        && let Some(house) = extra.house
+    {
+        character.sections.push(("house", Some(house)));
     }
     if fields.skills {
         if let Some(skills) = extra.skills.filter(|skills| {

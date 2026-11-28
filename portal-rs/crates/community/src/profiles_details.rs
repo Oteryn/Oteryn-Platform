@@ -1,6 +1,8 @@
 //! Narrow read interface for accepted G-4 families. No identity is a public URL.
 use super::Unavailable;
+use crate::world_directories::world_id as valid_id;
 use oteryn_characters::badges::{Evidence, Service};
+use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use std::{future::Future, pin::Pin, time::Duration};
 use uuid::Uuid;
@@ -46,11 +48,108 @@ pub type DetailsFuture<'a> =
 pub trait PublicDetails: Send + Sync {
     fn current<'a>(&'a self, subject: &'a Subject) -> DetailsFuture<'a>;
 }
-#[derive(Debug)]
-pub struct MissingDetails;
-impl PublicDetails for MissingDetails {
-    fn current<'a>(&'a self, _: &'a Subject) -> DetailsFuture<'a> {
-        Box::pin(async { Err(Unavailable) })
+/// Default-off, independently gated reads of the accepted G-4 stores.
+#[derive(Clone, Default)]
+pub(super) struct Config {
+    authority: String,
+    guild: bool,
+    skills: bool,
+    deaths: bool,
+}
+
+impl Config {
+    pub(super) fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let on = |key| get(key).as_deref() == Some("true");
+        let authority = get("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY").unwrap_or_default();
+        if !oteryn_core::restricted_environment(&get)
+            || !on("PORTAL_PUBLIC_PROJECTIONS_ENABLED")
+            || !on("PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED")
+            || !(1..=128).contains(&authority.len())
+            || !authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+        {
+            return Self::default();
+        }
+        Self {
+            authority,
+            guild: crate::world_directories::guilds_enabled(&get),
+            skills: on("PORTAL_G4_SKILLS_SERVING_ENABLED"),
+            deaths: on("PORTAL_DEATHS_ENABLED"),
+        }
+    }
+
+    /// The caller holds the shared projection and privacy fences. All publishers
+    /// serialize on the projection row before writing evidence or withdrawals.
+    pub(super) async fn read(
+        &self,
+        db: &mut sqlx::PgConnection,
+        subject: &Subject,
+        profile: &Value,
+        visibility: &Visibility,
+    ) -> Result<Records, sqlx::Error> {
+        let guild_id = (self.guild && visibility.guild)
+            .then(|| single(&profile["guild"])?.get("guild_id")?.as_str())
+            .flatten()
+            .filter(|id| valid_id(id));
+        let skills = self.skills && visibility.skills;
+        let deaths = self.deaths && visibility.deaths;
+        if !(skills || deaths || guild_id.is_some())
+            || !valid_id(&subject.character_id)
+            || !valid_id(&subject.world_id)
+        {
+            return Ok(Vec::new());
+        }
+
+        // Deaths are character-scoped on the wire. The current profile supplies
+        // the World. A retained World change invalidates pre-transition evidence.
+        sqlx::query_as(
+            "SELECT kind, body, through FROM (
+                SELECT 'guild' AS kind, s.payload->'guild' AS body, w.watermark AS through
+                FROM public_snapshots s
+                JOIN public_snapshots w ON w.family=s.family AND w.subject='v2'
+                    AND w.is_watermark AND w.epoch=s.epoch AND s.watermark<=w.watermark
+                WHERE s.family='guild' AND s.subject=$4 AND NOT s.is_watermark
+                    AND s.epoch=$2::numeric AND NOT public_projection_conflicted('guild')
+                    AND s.payload @> jsonb_build_object('contract_version',2,
+                        'source_authority',$3::text,'guild_id',$4::text)
+                    AND w.payload @> jsonb_build_object('contract_version',2,'source_authority',$3::text)
+                UNION ALL
+                SELECT 'skills', s.body, w.complete_through
+                FROM public_character_families_v2 s
+                JOIN public_character_families_v2_watermarks w ON w.family=s.family
+                    AND w.source_authority=s.source_authority AND w.epoch=s.epoch
+                    AND s.observed<=w.complete_through
+                WHERE $5 AND s.family='character_skills' AND s.character_id=$1::text::uuid
+                    AND s.epoch=$2::numeric AND s.source_authority=$3
+                    AND NOT public_projection_conflicted('character_skills')
+                UNION ALL
+                SELECT 'deaths', s.deaths, w.complete_through
+                FROM public_deaths_v2 s
+                JOIN public_deaths_v2_watermark w ON w.id=1 AND w.authority=s.authority
+                    AND w.epoch=s.epoch AND s.observed<=w.complete_through
+                WHERE $6 AND s.subject=$1 AND s.epoch=$2::numeric AND s.authority=$3
+                    AND NOT public_projection_conflicted('character_deaths')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public_snapshots p
+                        WHERE p.family='character_profile' AND p.subject=s.subject AND NOT p.is_watermark
+                            AND p.epoch=s.epoch AND p.previous_snapshot->>'epoch'=p.epoch::text
+                            AND p.previous_snapshot #>> '{payload,profile,0,world_id}' IS DISTINCT FROM $7
+                            AND s.observed<p.watermark
+                    )
+            ) evidence
+            WHERE through BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
+                              AND floor(extract(epoch FROM statement_timestamp()))::bigint+1",
+        )
+        .bind(&subject.character_id)
+        .bind(&subject.epoch)
+        .bind(&self.authority)
+        .bind(guild_id)
+        .bind(skills)
+        .bind(deaths)
+        .bind(&subject.world_id)
+        .fetch_all(db)
+        .await
     }
 }
 
@@ -134,4 +233,112 @@ pub(super) async fn profile_badges(
     .await
     .ok()
     .flatten()
+}
+
+pub(super) type Records = Vec<(String, Value, i64)>;
+
+pub(super) fn assemble(records: Records, subject: &Subject, profile: &Value, now: i64) -> Details {
+    let mut details = Details::default();
+    for (kind, body, through) in records {
+        if !fresh(through, now) {
+            continue;
+        }
+        match kind.as_str() {
+            "guild" => details.guild = guild(&body, subject, single(&profile["guild"])),
+            "skills" => details.skills = skills(&body, &subject.world_id),
+            "deaths" => details.deaths = deaths(&body, now),
+            _ => {}
+        }
+    }
+    details
+}
+
+pub(super) fn fresh(through: i64, now: i64) -> bool {
+    (now.saturating_sub(29)..=now.saturating_add(1)).contains(&through)
+}
+
+fn single(value: &Value) -> Option<&Value> {
+    let [record] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    Some(record)
+}
+
+fn guild(body: &Value, subject: &Subject, membership: Option<&Value>) -> Option<(String, String)> {
+    let rank_level = membership?["rank_level"].as_u64()?;
+    if !(1..=20).contains(&rank_level) {
+        return None;
+    }
+    let record = single(body)?;
+    if record["world_id"].as_str()? != subject.world_id {
+        return None;
+    }
+    let members = record["members"].as_array()?;
+    let ranks = record["ranks"].as_array()?;
+    if members.len() > 2000 || !(3..=20).contains(&ranks.len()) {
+        return None;
+    }
+    let mut matching_members = members
+        .iter()
+        .filter(|m| m["character_id"].as_str() == Some(subject.character_id.as_str()));
+    if matching_members.next()?["rank_level"].as_u64()? != rank_level
+        || matching_members.next().is_some()
+    {
+        return None;
+    }
+    let mut matching_ranks = ranks
+        .iter()
+        .filter(|r| r["level"].as_u64() == Some(rank_level));
+    let rank = matching_ranks.next()?["name"].as_str()?;
+    let guild = record["name"].as_str()?;
+    if matching_ranks.next().is_some() || !super::valid_name(guild) || !super::valid_name(rank) {
+        return None;
+    }
+    Some((guild.to_owned(), rank.to_owned()))
+}
+
+fn skills(body: &Value, world: &str) -> Option<[u16; 8]> {
+    let record = single(body)?;
+    if record["world_id"].as_str()? != world {
+        return None;
+    }
+    let skill = |key: &str| u16::try_from(record[key].as_u64()?).ok();
+    Some([
+        skill("magic_level")?,
+        skill("fist_level")?,
+        skill("club_level")?,
+        skill("sword_level")?,
+        skill("axe_level")?,
+        skill("distance_level")?,
+        skill("shielding_level")?,
+        skill("fishing_level")?,
+    ])
+}
+
+fn deaths(body: &Value, now: i64) -> Option<Vec<Death>> {
+    let records = body.as_array()?;
+    if records.len() > 20 {
+        return None;
+    }
+    let mut deaths = Vec::with_capacity(records.len());
+    let mut ids = std::collections::HashSet::with_capacity(records.len());
+    let mut previous = None;
+    for record in records {
+        let id = record["death_occurrence_id"].as_str()?;
+        let occurred_at = record["occurred_at"].as_str()?.parse::<i64>().ok()?;
+        let level = record["level"].as_str()?.parse::<u32>().ok()?;
+        let key = (occurred_at, id);
+        if !valid_id(id)
+            || !ids.insert(id)
+            || previous.is_some_and(|previous| key >= previous)
+            || level == 0
+            || occurred_at <= 0
+            || occurred_at > now.saturating_add(1)
+        {
+            return None;
+        }
+        previous = Some(key);
+        deaths.push(Death { occurred_at, level });
+    }
+    Some(deaths)
 }
