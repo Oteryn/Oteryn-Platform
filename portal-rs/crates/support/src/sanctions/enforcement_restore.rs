@@ -96,6 +96,21 @@ pub async fn reopen_in_tx(
     .bind(restored)
     .execute(&mut **tx)
     .await?;
+    // Original evidence retains the exact restore event which superseded it,
+    // including a lost historical receipt whose operation did not reopen.
+    sqlx::query(
+        "UPDATE support_enforcement_results r SET superseded_by_restore_event_id=$1
+         WHERE r.superseded_by_restore_event_id IS NULL
+           AND (r.recovery_generation >= $2 OR EXISTS (
+               SELECT 1 FROM support_enforcement_reopens o
+               WHERE o.operation_id=r.operation_id AND o.new_generation=$3
+           ))",
+    )
+    .bind(event)
+    .bind(restored)
+    .bind(generation)
+    .execute(&mut **tx)
+    .await?;
     i64::try_from(reopened.rows_affected()).map_err(|_| Error::Encoding)
 }
 
@@ -118,4 +133,27 @@ pub async fn outstanding_count_in_tx(
     .bind(event)
     .fetch_one(&mut **tx)
     .await?)
+}
+
+/// Reopen enforcement using the generation stored on the verified notice.
+pub async fn reopen_in(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Uuid,
+    restored: u64,
+) -> Result<u64, Error> {
+    lock_restore(tx, true).await?;
+    let generation: String = sqlx::query_scalar(
+        "SELECT new_recovery_generation FROM character_restore_notices WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    let generation = generation.parse().map_err(|_| Error::Invalid)?;
+    u64::try_from(reopen_in_tx(tx, event, restored, generation).await?).map_err(|_| Error::Encoding)
+}
+
+/// Count the operations still awaiting terminal evidence for the notice.
+pub async fn outstanding_in(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> Result<i64, Error> {
+    outstanding_count_in_tx(tx, event).await
 }

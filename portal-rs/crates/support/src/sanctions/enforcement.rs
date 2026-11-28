@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 #[path = "enforcement_restore.rs"]
 mod restore;
-pub use restore::{outstanding_count_in_tx, reopen_in_tx};
+pub use restore::{outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx};
 
 pub const STREAM_PATH: &str = "/internal/v1/support/enforcement-commands/stream/read";
 pub const COMMAND_PATH: &str = "/internal/v1/support/enforcement-commands/commands/read";
@@ -773,6 +773,22 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
         .bind(receipt.receipt_revision)
         .fetch_one(&mut *tx)
         .await?
+    {
+        return Err(Error::Conflict);
+    }
+    // A fresh epoch can reuse a revision from an older generation. Evidence
+    // from the same or a later generation still owns its revision.
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM support_enforcement_result_history
+                        WHERE operation_id=$1 AND receipt_revision=$2
+                          AND superseded_by_restore_event_id IS NOT NULL
+                          AND recovery_generation >= $3)",
+    )
+    .bind(receipt.operation_id)
+    .bind(receipt.receipt_revision)
+    .bind(receipt.recovery_generation)
+    .fetch_one(&mut *tx)
+    .await?
     {
         return Err(Error::Conflict);
     }
