@@ -26,6 +26,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod replay;
+
 pub const GROUP: &str = "playerdata-journal-sessions";
 pub const IDENTITY: &str = "PORTAL_PLAYERDATA_JOURNAL_SESSIONS_SAN";
 pub const RECORDS: &str = "/internal/v1/playerdata/journal/records";
@@ -207,7 +209,7 @@ async fn handle(
         }
         if uri.path() == RECORDS {
             let r = codec::record_with_party(&bytes, s.party_accepted).map_err(invalid)?;
-            ingest(&s.db, &r).await?;
+            ingest(&s.db, &r, s.config.commands).await?;
             Ok(accepted())
         } else {
             let kind = match uri.path() {
@@ -264,7 +266,7 @@ pub(crate) async fn erased(
     .await
 }
 
-async fn ingest(db: &PgPool, r: &SessionRecord) -> Result<(), StatusCode> {
+async fn ingest(db: &PgPool, r: &SessionRecord, replay_enabled: bool) -> Result<(), StatusCode> {
     let mut tx = db.begin().await.map_err(unavailable)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,73))")
         .bind(&r.account)
@@ -460,13 +462,16 @@ async fn ingest(db: &PgPool, r: &SessionRecord) -> Result<(), StatusCode> {
     )"#).bind(&r.authority).bind(account).bind(generation).bind(id(&r.session)?).execute(&mut *tx).await.map_err(unavailable)?;
     sqlx::query("UPDATE pd_g9_streams s SET applied_through=least(stored_through,COALESCE((SELECT min(source_revision)-1 FROM pd_g9_records r WHERE r.source_authority=$1 AND r.account_id=$2 AND r.stream_generation=$3 AND NOT resolved),stored_through)) WHERE s.source_authority=$1 AND s.account_id=$2 AND s.stream_generation=$3")
         .bind(&r.authority).bind(account).bind(generation).execute(&mut *tx).await.map_err(unavailable)?;
+    // Acknowledged restores fence command creation to the accepted recovery cut.
+    if replay_enabled && (recovery == 0 || admitted_recovery == recovery) {
+        replay::enqueue_gap(&mut tx, &r.authority, account, generation).await?;
+    }
     tx.commit().await.map_err(unavailable)
 }
 /// Durable Platform outbox admission. Callers supply the already-authorized
 /// exact intent and the producer partition; no public endpoint issues commands.
 pub async fn enqueue(db: &PgPool, source: &str, raw: &[u8]) -> Result<(), StatusCode> {
     let v = codec::intent(raw).map_err(invalid)?;
-    let digest = hex(&Sha256::digest(raw));
     let mut tx = db.begin().await.map_err(unavailable)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,729))")
         .bind(source)
@@ -493,8 +498,7 @@ pub async fn enqueue(db: &PgPool, source: &str, raw: &[u8]) -> Result<(), Status
         tx.commit().await.map_err(unavailable)?;
         return Err(StatusCode::CONFLICT);
     }
-    sqlx::query("INSERT INTO pd_g9_commands(operation_id,source_authority,source_revision,account_id,stream_generation,intent,binding_digest) VALUES($1,$2,$3::numeric,$4,$5,$6,$7)")
- .bind(id(text(&v,"operation_id")?)?).bind(source).bind(text(&v,"source_revision")?).bind(id(text(&v,"account_id")?)?).bind(id(text(&v,"stream_generation")?)?).bind(raw).bind(digest).execute(&mut *tx).await.map_err(unavailable)?;
+    replay::insert_intent(&mut tx, source, raw, &v, None).await?;
     tx.commit().await.map_err(unavailable)
 }
 async fn exchange(

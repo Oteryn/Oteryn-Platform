@@ -2177,6 +2177,14 @@ async fn postgres_g9_returned_owner_honors_transfer_tombstone_cutoff() {
 }
 
 async fn session_fixture(db: &Db, revision: u64) -> (axum::Router, String) {
+    session_fixture_with_replay(db, revision, false).await
+}
+
+async fn session_fixture_with_replay(
+    db: &Db,
+    revision: u64,
+    commands: bool,
+) -> (axum::Router, String) {
     let generation = "019a5000-0000-7000-8000-000000000001";
     db.exec("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,recovery_generation) VALUES('game.test',$1::uuid,$2::uuid,true,3)", &[SELLER, generation]).await;
     for key in ["vocation:knight", "place:cave", "item:ruby"] {
@@ -2197,7 +2205,7 @@ async fn session_fixture(db: &Db, revision: u64) -> (axum::Router, String) {
         db.pool.clone(),
         crate::sessions::Settings {
             ingest: true,
-            commands: false,
+            commands,
             source: "game.test".into(),
         },
         identities,
@@ -2251,6 +2259,222 @@ fn next_segment(body: &str) -> String {
             &Uuid::now_v7().to_string(),
         )
         .replace(r#""rare_drop_count":1"#, r#""rare_drop_count":0"#)
+}
+
+#[tokio::test]
+async fn postgres_g9_gap_replay_intent_is_immutable_and_bounded() {
+    use crate::sessions::COMMANDS;
+    use sha2::{Digest, Sha256};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let (app, first) = session_fixture_with_replay(&db, 9, true).await;
+    let san = "sessions.oteryn.internal";
+    let pending = r#"{"contract_version":1,"operation":"ListPendingGameJournalCommandsV1","source_authority":"game.test","after_source_revision":"0","after_operation_id":"00000000-0000-0000-0000-000000000000","max_entries":32}"#;
+    let empty = r#"{"contract_version":1,"entries":[]}"#;
+    let second = next_segment(&first);
+    let third =
+        next_segment(&first).replace(r#""source_revision":"2""#, r#""source_revision":"3""#);
+
+    assert_eq!(publish_segment(&app, &first).await, StatusCode::OK);
+    assert_eq!(
+        post(&app, san, COMMANDS[0], pending).await,
+        (StatusCode::OK, empty.into())
+    );
+    let (staged, retried) =
+        tokio::join!(publish_segment(&app, &third), publish_segment(&app, &third),);
+    assert_eq!((staged, retried), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(
+        db.count("SELECT stored_through::bigint FROM pd_g9_streams")
+            .await,
+        1
+    );
+    let (status, page) = post(&app, san, COMMANDS[0], pending).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let op = entries[0]["operation_id"].as_str().unwrap();
+    assert_eq!(entries[0]["source_revision"], "1");
+
+    let read = format!(
+        r#"{{"contract_version":1,"operation":"ReadGameJournalCommandIntentV1","source_authority":"game.test","issuer_authority":"OTERYN_PLATFORM_GAME_JOURNAL","operation_id":"{op}"}}"#
+    );
+    let (status, raw) = post(&app, san, COMMANDS[1], &read).await;
+    assert_eq!(status, StatusCode::OK);
+    oteryn_internal_api::playerdata::sessions::intent(raw.as_bytes()).unwrap();
+    let intent: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let generation = "019a5000-0000-7000-8000-000000000001";
+    let issued = intent["issued_at"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let golden = fixture("..", "OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md");
+    let expected = golden
+        .lines()
+        .find(|line| {
+            line.starts_with('{') && line.contains(r#""command":"ReplayGameJournalRecords""#)
+        })
+        .unwrap()
+        .replace("019a5000-0000-7000-8000-000000000009", op)
+        .replace("019a5000-0000-7000-8000-000000000002", SELLER)
+        .replace(r#""from_revision":"1""#, r#""from_revision":"2""#)
+        .replace("1793836900", &issued.to_string())
+        .replace("1793837200", &(issued + 300).to_string());
+    assert_eq!(intent["stream_generation"], generation);
+    assert_eq!(raw, expected);
+
+    let (retry_a, retry_b) =
+        tokio::join!(publish_segment(&app, &third), publish_segment(&app, &third),);
+    assert_eq!((retry_a, retry_b), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 1);
+    assert_eq!(
+        post(&app, san, COMMANDS[1], &read).await,
+        (StatusCode::OK, raw.clone())
+    );
+
+    let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let receipt = format!(
+        r#"{{"contract_version":1,"operation":"PublishGameJournalCommandReceiptV1","source_authority":"game.test","issuer_authority":"OTERYN_PLATFORM_GAME_JOURNAL","operation_id":"{op}","binding_digest":"{digest}","outcome":"COMMITTED","result_code":"JOURNAL_REPLAY_QUEUED","decided_at":"{issued}"}}"#
+    );
+    assert_eq!(
+        post(&app, san, COMMANDS[2], &receipt).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        db.count("SELECT stored_through::bigint FROM pd_g9_streams")
+            .await,
+        1
+    );
+
+    let far = next_segment(&first).replace(
+        r#""source_revision":"2""#,
+        r#""source_revision":"18446744073709551615""#,
+    );
+    assert_eq!(publish_segment(&app, &far).await, StatusCode::OK);
+    assert_eq!(
+        post(&app, san, COMMANDS[0], pending).await,
+        (StatusCode::OK, empty.into())
+    );
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 1);
+
+    assert_eq!(publish_segment(&app, &second).await, StatusCode::OK);
+    let next: (String, Vec<u8>) = sqlx::query_as(
+        "SELECT source_revision::text,intent FROM pd_g9_commands ORDER BY source_revision DESC LIMIT 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(next.0, "2");
+    let next: serde_json::Value = serde_json::from_slice(&next.1).unwrap();
+    assert_eq!(next["from_revision"], "4");
+    assert_eq!(next["through_revision"], "10003");
+    assert_ne!(next["operation_id"], op);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_g9_gap_replay_uses_proven_retention_floor() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let (app, first) = session_fixture_with_replay(&db, 9, true).await;
+    let first = first.replace(r#""rare_drop_count":1"#, r#""rare_drop_count":0"#);
+    assert_eq!(publish_segment(&app, &first).await, StatusCode::OK);
+    db.exec(
+        "UPDATE pd_g9_records SET canonical_bytes=NULL,record=NULL,expires_at=0,purged_at=1",
+        &[],
+    )
+    .await;
+    crate::retention::Retention(db.pool.clone())
+        .expire_batch()
+        .await
+        .unwrap();
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_records").await, 0);
+    assert_eq!(
+        db.count("SELECT retention_floor::bigint FROM pd_g9_streams")
+            .await,
+        1
+    );
+
+    let third =
+        next_segment(&first).replace(r#""source_revision":"2""#, r#""source_revision":"3""#);
+    assert_eq!(publish_segment(&app, &third).await, StatusCode::OK);
+    let raw: Option<Vec<u8>> = sqlx::query_scalar("SELECT intent FROM pd_g9_commands")
+        .fetch_optional(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        raw.is_some(),
+        "a proven retention floor still anchors replay"
+    );
+    let intent: serde_json::Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+    assert_eq!(intent["from_revision"], "2");
+    assert_eq!(intent["through_revision"], "2");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_g9_gap_replay_respects_ingest_fences() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let (app, first) = session_fixture_with_replay(&db, 9, true).await;
+    let second = next_segment(&first);
+    let fourth =
+        next_segment(&first).replace(r#""source_revision":"2""#, r#""source_revision":"4""#);
+    assert_eq!(publish_segment(&app, &first).await, StatusCode::OK);
+    assert_eq!(publish_segment(&app, &second).await, StatusCode::OK);
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 0);
+
+    db.exec("UPDATE pd_g9_streams SET admitted=false", &[])
+        .await;
+    assert_eq!(publish_segment(&app, &fourth).await, StatusCode::CONFLICT);
+    db.exec("UPDATE pd_g9_streams SET admitted=true", &[]).await;
+    db.exec("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,acknowledged_at) VALUES(uuidv7(),'{}','00000000000000000004',now())", &[]).await;
+    assert_eq!(publish_segment(&app, &fourth).await, StatusCode::CONFLICT);
+    db.exec("DELETE FROM character_restore_notices", &[]).await;
+
+    db.exec(
+        "INSERT INTO pd_erasure_jobs(account_id,character_id) VALUES($1,$2)",
+        &[SELLER, CHARACTER],
+    )
+    .await;
+    assert_eq!(publish_segment(&app, &fourth).await, StatusCode::CONFLICT);
+    crate::retention::Retention(db.pool.clone())
+        .expire_batch()
+        .await
+        .unwrap();
+    assert_eq!(db.count("SELECT count(*) FROM pd_erasure_jobs").await, 0);
+    assert_eq!(publish_segment(&app, &fourth).await, StatusCode::CONFLICT);
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 0);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_g9_gap_replay_flag_off_stages_records_only() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let (app, first) = session_fixture(&db, 9).await;
+    let third =
+        next_segment(&first).replace(r#""source_revision":"2""#, r#""source_revision":"3""#);
+    assert_eq!(publish_segment(&app, &first).await, StatusCode::OK);
+    assert_eq!(publish_segment(&app, &third).await, StatusCode::OK);
+    assert_eq!(
+        db.count("SELECT stored_through::bigint FROM pd_g9_streams")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT highest_seen::bigint FROM pd_g9_streams")
+            .await,
+        3
+    );
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 0);
+    db.close().await;
 }
 
 #[tokio::test]
