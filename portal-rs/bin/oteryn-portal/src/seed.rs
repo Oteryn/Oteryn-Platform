@@ -3,8 +3,8 @@
 //!
 //! Each command is an idempotent ensure: running it again with the same input
 //! changes nothing and prints the same single JSON object on stdout. Different
-//! input for an existing key is a conflict, never a silent rewrite. The role
-//! refuses unless `OTERYN_ENV=testing`, and it never seeds through the browser.
+//! input for an existing key is a conflict. Commands run in testing, and the
+//! admission custody commands also run in preprod.
 //!
 //! | entity | table | output |
 //! |---|---|---|
@@ -17,6 +17,7 @@
 //! | `channel` | `game_channels` (no route, login disabled) | the channel's current record |
 //! | `route` | `game_channels` route record (gateway contract §7.3, mode 34a) | `worldId`, `channelId`, `host`, `port`, `tlsServerName`, `version`, `routeRevision`, `nativeLoginEnabled` |
 //! | `signing-custody` | encrypted key custody files + `native_game_signing_trust_*` + retained witness | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, the file paths and the issuer's `env` |
+//! | `signing-key` | existing admission custody and its witnessed trust registry | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, `state` |
 //! | `store-catalog`, `coin-credit`, `loyalty` | store catalogue, wallet ledger, Premium ledger (see `seed_commerce.rs`) | the stored record |
 //!
 //! `account-mfa` needs the portal's `OTERYN_MFA_KEY`. The secret exists only at
@@ -31,6 +32,18 @@
 //! Ed25519 key and its §9.2 trust publication. It also runs with
 //! `OTERYN_ENV=preprod`, where issuance is permitted; a rerun reuses the key and
 //! never rotates it. Private and wrapping key bytes are never printed.
+//!
+//! `seed signing-key '{"action":"stage","directory":"/issuer/custody","keyId":"new-kid"}'`
+//! uses the same directory, purpose and witness as `signing-custody`. Set
+//! `PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true` for the command in testing or preprod.
+//! Run each operation as the custody owner while the issuer is stopped so it
+//! can acquire the custody lock. Restart the issuer between steps to continue
+//! serving. Stage publishes Next. Activate refuses until the publication overlap
+//! elapses. Retire takes the old key id once the last grant expiry plus ten
+//! seconds has passed. Revoke immediately removes the target key from public
+//! trust. Retry an interrupted command with the same action and id. A retained
+//! witness ahead of the registry requires owner reconciliation.
+//!
 //! `native-evidence` answers `not_applicable`: portal-rs observes evidence live
 //! and its first observation bootstraps the retained witness, so no reconcile
 //! step exists.
@@ -129,20 +142,36 @@ async fn run(args: &[String]) -> Result<Value, SeedError> {
     run_in(std::env::var("OTERYN_ENV").ok().as_deref(), args).await
 }
 
-/// Every seed action, `account-mfa` included, refuses unless `OTERYN_ENV=testing`;
-/// `signing-custody` also runs in `preprod`, the other environment that issues grants.
-async fn run_in(environment: Option<&str>, args: &[String]) -> Result<Value, SeedError> {
-    if args.first().map(String::as_str) == Some("signing-custody") {
-        if !matches!(environment, Some("testing" | "preprod")) {
-            return Err(SeedError::Unavailable(
-                "signing-custody runs only with OTERYN_ENV=testing or preprod",
-            ));
-        }
-    } else if environment != Some("testing") {
-        return Err(SeedError::Unavailable(
+fn check_seed_environment(
+    environment: Option<&str>,
+    entity: Option<&str>,
+    lifecycle_flag: Option<&str>,
+) -> Result<(), SeedError> {
+    let issues_grants = matches!(environment, Some("testing" | "preprod"));
+    match entity {
+        Some("signing-custody") if !issues_grants => Err(SeedError::Unavailable(
+            "signing-custody runs only with OTERYN_ENV=testing or preprod",
+        )),
+        Some("signing-key") if !issues_grants => Err(SeedError::Unavailable(
+            "signing-key runs only with OTERYN_ENV=testing or preprod",
+        )),
+        Some("signing-key") if lifecycle_flag != Some("true") => Err(SeedError::Unavailable(
+            "signing-key requires PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true",
+        )),
+        Some("signing-custody" | "signing-key") => Ok(()),
+        _ if environment != Some("testing") => Err(SeedError::Unavailable(
             "seed runs only with OTERYN_ENV=testing",
-        ));
+        )),
+        _ => Ok(()),
     }
+}
+
+async fn run_in(environment: Option<&str>, args: &[String]) -> Result<Value, SeedError> {
+    check_seed_environment(
+        environment,
+        args.first().map(String::as_str),
+        std::env::var(admission::GRANTS_ENABLED).ok().as_deref(),
+    )?;
     let entity = args
         .first()
         .ok_or_else(|| bad("usage: oteryn-portal seed <entity> '<json object>'"))?;
@@ -194,6 +223,7 @@ pub async fn execute(
         "oauth-native-client" => oauth_native_client(pool, &args).await,
         "signing-trust" => signing_trust(pool, settings, &args).await,
         "signing-custody" => signing_custody(pool, settings, &args).await,
+        "signing-key" => signing_key(pool, settings, &args).await,
         "bootstrap-intent" => bootstrap_intent(pool, &args).await,
         "account-mfa" => account_mfa(settings, &args).await,
         "channel" => channel(pool, &args).await,
@@ -722,6 +752,118 @@ fn check_key_id(key_id: &str) -> Result<(), SeedError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn custody_location(
+    settings: &Settings,
+    args: &Args<'_>,
+) -> Result<(PathBuf, PathBuf, keys::Settings), SeedError> {
+    let directory = PathBuf::from(args.required("directory")?);
+    if !directory.is_absolute() {
+        return Err(bad("directory must be an absolute path"));
+    }
+    let purpose = match (args.text("purpose")?, settings.key_purpose.as_deref()) {
+        (Some(given), Some(configured)) if given != configured => {
+            return Err(bad(
+                "purpose differs from GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE",
+            ));
+        }
+        (Some(purpose), _) | (None, Some(purpose)) => purpose.to_owned(),
+        (None, None) => return Err(bad("purpose is required")),
+    };
+    let witness = match &settings.witness_directory {
+        Some(dir) if dir.is_absolute() => dir.clone(),
+        Some(_) => {
+            return Err(SeedError::Unavailable(
+                "GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY must be an absolute directory",
+            ));
+        }
+        None => directory.join("witness"),
+    };
+    let settings = keys::Settings {
+        enabled: true,
+        key_purpose: purpose,
+        clock_uncertainty_seconds: CUSTODY_CLOCK_UNCERTAINTY,
+    };
+    Ok((directory, witness, settings))
+}
+
+#[cfg(unix)]
+async fn signing_key(
+    pool: &PgPool,
+    settings: &Settings,
+    args: &Args<'_>,
+) -> Result<Value, SeedError> {
+    use keys::{AdmissionKeyAction, EncryptedFileStorage, Keyring};
+    args.only(&["action", "directory", "purpose", "keyId"])?;
+    let action = match args.required("action")? {
+        "stage" => AdmissionKeyAction::Stage,
+        "activate" => AdmissionKeyAction::Activate,
+        "retire" => AdmissionKeyAction::Retire,
+        "revoke" => AdmissionKeyAction::Revoke,
+        _ => return Err(bad("action must be stage, activate, retire or revoke")),
+    };
+    let kid = args.required("keyId")?;
+    check_key_id(kid)?;
+    let kid = kid.to_owned();
+    let (directory, witness, key_settings) = custody_location(settings, args)?;
+    let deadline = tokio::time::Instant::now() + ACTIVATION_DEADLINE;
+    let registry = PublicTrustRegistry::new(pool.clone(), key_settings.clone(), witness)
+        .map_err(trust_error)?
+        .with_deadline(deadline);
+    // Own the custody lock on a blocking worker for the whole operation,
+    // including durable file writes. SQL/witness waits share one deadline.
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let storage = EncryptedFileStorage::from_key_file(
+            directory.join(CUSTODY_FILE),
+            &directory.join(WRAPPING_KEY_FILE),
+        )
+        .map_err(custody_error)?;
+        let purpose = key_settings.key_purpose.clone();
+        let mut ring = Keyring::open(key_settings, storage).map_err(custody_error)?;
+        let (state, key) = runtime.block_on(activation_stage(
+            deadline,
+            "signing-key operation timeout",
+            async {
+                registry
+                    .update_admission_key(&mut ring, action, &kid)
+                    .await
+                    .map_err(|error| match error {
+                        keys::KeyError::TooEarly => SeedError::Conflict(
+                            "safe key overlap has not elapsed; retry this action later".into(),
+                        ),
+                        keys::KeyError::Untrusted => SeedError::Conflict(
+                            "custody trust is missing, mismatched, or too recent".into(),
+                        ),
+                        keys::KeyError::InvalidState => SeedError::Conflict(
+                            "signing-key custody or trust registry refused this state".into(),
+                        ),
+                        keys::KeyError::Unavailable(_) => {
+                            SeedError::Unavailable("signing-key custody or trust registry")
+                        }
+                        _ => custody_error(error),
+                    })
+            },
+        ))?;
+        Ok(json!({
+            "entity": "signing-key",
+            "issuer": keys::ISSUER,
+            "profile": keys::PROFILE,
+            "purpose": purpose,
+            "keyId": key.key_id,
+            "publicKey": key.public_key,
+            "state": state,
+        }))
+    })
+    .await
+    .map_err(|_| SeedError::Unavailable("signing-key worker"))?
+}
+
+#[cfg(not(unix))]
+async fn signing_key(_: &PgPool, _: &Settings, _: &Args<'_>) -> Result<Value, SeedError> {
+    Err(SeedError::Unavailable("signing custody needs a Unix host"))
+}
+
 /// Ensures T19c issuer custody in `directory` through the `keys` APIs: the
 /// wrapping key, the encrypted snapshot with one Active key, and that key's
 /// publication in the fresh-admission trust scope. An Active key is reused,
@@ -744,37 +886,16 @@ async fn signing_custody_with_budget(
     use keys::{EncryptedFileStorage, KeyState, Keyring, SigningTrust};
     use std::path::Path;
     args.only(&["directory", "purpose", "keyId"])?;
-    let directory = PathBuf::from(args.required("directory")?);
-    if !directory.is_absolute() {
-        return Err(bad("directory must be an absolute path"));
-    }
-    let purpose = match (args.text("purpose")?, settings.key_purpose.as_deref()) {
-        (Some(given), Some(configured)) if given != configured => {
-            return Err(bad(
-                "purpose differs from GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE",
-            ));
-        }
-        (Some(purpose), _) | (None, Some(purpose)) => purpose.to_owned(),
-        (None, None) => return Err(bad("purpose is required")),
-    };
+    let (directory, witness, key_settings) = custody_location(settings, args)?;
+    let purpose = key_settings.key_purpose.clone();
     let requested = args.text("keyId")?;
     if let Some(key_id) = requested {
         check_key_id(key_id)?;
     }
     private_directory(&directory)?;
-    let witness = match &settings.witness_directory {
-        Some(dir) if dir.is_absolute() => dir.clone(),
-        Some(_) => {
-            return Err(SeedError::Unavailable(
-                "GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY must be an absolute directory",
-            ));
-        }
-        None => {
-            let dir = directory.join("witness");
-            private_directory(&dir)?;
-            dir
-        }
-    };
+    if settings.witness_directory.is_none() {
+        private_directory(&witness)?;
+    }
     let custody = directory.join(CUSTODY_FILE);
     let wrapping = directory.join(WRAPPING_KEY_FILE);
     let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
@@ -786,11 +907,6 @@ async fn signing_custody_with_budget(
         }
         EncryptedFileStorage::create_key_file(&wrapping).map_err(custody_error)?;
     }
-    let key_settings = keys::Settings {
-        enabled: true,
-        key_purpose: purpose.clone(),
-        clock_uncertainty_seconds: CUSTODY_CLOCK_UNCERTAINTY,
-    };
     let deadline = tokio::time::Instant::now() + budget;
     let registry = PublicTrustRegistry::new(pool.clone(), key_settings.clone(), witness.clone())
         .map_err(trust_error)?

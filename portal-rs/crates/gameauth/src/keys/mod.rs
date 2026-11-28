@@ -10,7 +10,7 @@
 mod storage;
 mod trust;
 pub use storage::{EncryptedFileStorage, KeyStorage};
-pub use trust::{PublicTrustRegistry, TrustSnapshot};
+pub use trust::{AdmissionKeyAction, PublicTrustRegistry, TrustSnapshot};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
