@@ -52,6 +52,21 @@ async fn database() -> Result<Option<PgPool>> {
     ))
     .execute(&pool)
     .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261105155256_t03_accounts.sql"
+    ))
+    .execute(&pool)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261105231104_t45_profile_preferences.sql"
+    ))
+    .execute(&pool)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261128131200_gap_ctl_23_g4_samples.sql"
+    ))
+    .execute(&pool)
+    .await?;
     Ok(Some(pool))
 }
 async fn dispose(pool: PgPool) -> Result {
@@ -1305,4 +1320,241 @@ async fn postgres_worker_leaves_unqualified_experience_missing() -> Result {
         .await?;
     }
     dispose(db).await
+}
+
+#[tokio::test]
+async fn postgres_g4_daily_samples_and_watch_handoff() -> Result {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("Skipping G-4 statistics PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let schema = format!("stats_g4_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&db)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+        .execute(&db)
+        .await?;
+    oteryn_db::MIGRATOR.run(&db).await?;
+
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts (email,password_hash,status,locale,email_verified_at)
+         VALUES ('stats@example.test','test-only','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&db)
+    .await?;
+    let mut observed = OffsetDateTime::now_utc().unix_timestamp() - 5;
+    // Keep this fixture's two eligible observations on the same UTC day.
+    if observed.rem_euclid(86400) == 86399 {
+        observed -= 1;
+    }
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                 source_authority='fixture:ownership',complete_through=$1,observed_at=$1",
+    )
+    .bind(observed + 5)
+    .execute(&db)
+    .await?;
+    sqlx::query("INSERT INTO account_character_snapshots
+                 (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+                 VALUES ($1,'fixture:ownership','1','1',$2,decode(repeat('10',32),'hex'))")
+        .bind(account).bind(observed).execute(&db).await?;
+    sqlx::query(
+        "INSERT INTO account_characters (account_id,character_id,world_id,name,availability)
+                 VALUES ($1,$2,$3,'Aldric','AVAILABLE')",
+    )
+    .bind(account)
+    .bind(character)
+    .bind(world)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO character_profiles (account_id,character_id,hidden,show_skills,updated_at)
+                 VALUES ($1,$2,false,true,to_timestamp($3::bigint-60))",
+    )
+    .bind(account)
+    .bind(character)
+    .bind(observed)
+    .execute(&db)
+    .await?;
+    sqlx::query("UPDATE accounts SET updated_at=to_timestamp($1::bigint-60) WHERE id=$2")
+        .bind(observed)
+        .bind(account)
+        .execute(&db)
+        .await?;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=1")
+        .execute(&db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public_snapshots
+                 (family,subject,is_watermark,epoch,version,watermark,payload)
+                 VALUES ('character_profile',$1,false,1,1,$2,$3),
+                        ('character_profile','',true,1,1,$4,'{}')",
+    )
+    .bind(character.to_string())
+    .bind(observed)
+    .bind(json!({"profile":[{"name":"Aldric","level":"412","world_id":world,"guild":[]}]}))
+    .bind(observed + 5)
+    .execute(&db)
+    .await?;
+
+    let job = StatisticsJob {
+        pool: db.clone(),
+        enabled: true,
+    };
+    let g4 = crate::worker::g4_samples::Settings {
+        authority: "fixture:public".into(),
+        ownership_authority: "fixture:ownership".into(),
+    };
+    assert_eq!(job.run_with_g4(Some(&g4)).await?, 1);
+    sqlx::query(
+        "INSERT INTO public_character_families_v2_watermarks
+                 VALUES ('character_skills','fixture:public',1,$1)",
+    )
+    .bind(observed + 5)
+    .execute(&db)
+    .await?;
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../docs/contracts/fixtures/public-game-families-v2/valid-character-skills.json"
+    ))?;
+    let mut skills = fixture["skills"].clone();
+    skills[0]["world_id"] = json!(world);
+    sqlx::query(
+        "INSERT INTO public_character_families_v2
+                 VALUES ('character_skills',$1,'fixture:public',1,6,$2,$3)",
+    )
+    .bind(character)
+    .bind(observed)
+    .bind(&skills)
+    .execute(&db)
+    .await?;
+
+    assert_eq!(
+        job.run_with_g4(Some(&g4)).await?,
+        0,
+        "public skills alone do not opt into history"
+    );
+    sqlx::query("UPDATE public_character_families_v2 SET observed=$1")
+        .bind(observed - 30)
+        .execute(&db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO stats_g4_opt_ins (character_id,account_id,opted_in_at)
+                 VALUES ($1,$2,to_timestamp($3::bigint-60))",
+    )
+    .bind(character)
+    .bind(account)
+    .bind(observed)
+    .execute(&db)
+    .await?;
+    assert_eq!(job.run_with_g4(None).await?, 0, "G-4 serving disabled");
+    assert_eq!(
+        job.run_with_g4(Some(&g4)).await?,
+        0,
+        "fresh completeness cannot make a stale observation sampleable"
+    );
+    sqlx::query("UPDATE public_character_families_v2 SET revision=7, observed=$1")
+        .bind(observed)
+        .execute(&db)
+        .await?;
+    assert_eq!(
+        job.run_with_g4(Some(&g4)).await?,
+        1,
+        "the fresh opted-in cut is sampled"
+    );
+    let saved: (Date, i64, String, serde_json::Value) = sqlx::query_as(
+        "SELECT day,observed,experience::text,skills FROM stats_g4_daily WHERE character_id=$1",
+    )
+    .bind(character)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(
+        saved.0,
+        OffsetDateTime::from_unix_timestamp(observed)?.date()
+    );
+    assert_eq!(saved.1, observed);
+    assert_eq!(saved.2, skills[0]["total_experience"].as_str().unwrap());
+    let skill_levels = [
+        "magic_level",
+        "fist_level",
+        "club_level",
+        "sword_level",
+        "axe_level",
+        "distance_level",
+        "shielding_level",
+        "fishing_level",
+    ];
+    assert_eq!(saved.3.as_object().unwrap().len(), skill_levels.len());
+    for skill in skill_levels {
+        assert_eq!(saved.3[skill], skills[0][skill]);
+    }
+    assert_eq!(g4_handoff_count(&db).await?, 0, "baseline");
+    assert_eq!(job.run_with_g4(Some(&g4)).await?, 0, "retry");
+
+    sqlx::query("UPDATE public_character_families_v2 SET revision=8, observed=$1,
+                 body=jsonb_set(jsonb_set(body,'{0,level}','\"413\"'),'{0,character_revision}','\"20\"')")
+        .bind(observed + 1).execute(&db).await?;
+    assert_eq!(
+        job.run_with_g4(Some(&g4)).await?,
+        1,
+        "eligible level increase"
+    );
+    assert_eq!(g4_handoff_count(&db).await?, 1);
+    assert_eq!(job.run_with_g4(Some(&g4)).await?, 0);
+    let samples: i64 = sqlx::query_scalar("SELECT count(*) FROM stats_g4_daily")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(samples, 1, "first sample wins within the source UTC day");
+
+    sqlx::query("UPDATE character_profiles SET hidden=true WHERE character_id=$1")
+        .bind(character)
+        .execute(&db)
+        .await?;
+    sqlx::query("UPDATE public_character_families_v2 SET revision=9, observed=$1,
+                 body=jsonb_set(jsonb_set(body,'{0,level}','\"414\"'),'{0,character_revision}','\"21\"')")
+        .bind(observed + 2).execute(&db).await?;
+    assert_eq!(job.run_with_g4(Some(&g4)).await?, 0, "hidden scope");
+    assert_eq!(g4_handoff_count(&db).await?, 1);
+
+    sqlx::query(
+        "UPDATE character_profiles SET hidden=false,updated_at=now() WHERE character_id=$1",
+    )
+    .bind(character)
+    .execute(&db)
+    .await?;
+    assert_eq!(
+        job.run_with_g4(Some(&g4)).await?,
+        0,
+        "replay from before the privacy decision"
+    );
+    assert_eq!(g4_handoff_count(&db).await?, 1);
+
+    sqlx::query("DELETE FROM stats_g4_opt_ins WHERE character_id=$1")
+        .bind(character)
+        .execute(&db)
+        .await?;
+    assert_eq!(
+        g4_handoff_count(&db).await?,
+        0,
+        "withdrawal drops pending events"
+    );
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM stats_g4_daily")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(retained, 0, "withdrawal drops retained samples");
+    dispose(db).await
+}
+
+async fn g4_handoff_count(db: &PgPool) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM stats_g4_watch_events")
+            .fetch_one(db)
+            .await?,
+    )
 }
