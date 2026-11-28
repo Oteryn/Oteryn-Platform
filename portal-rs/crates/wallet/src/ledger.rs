@@ -425,13 +425,60 @@ async fn receipt(
     key: Uuid,
     replayed: bool,
 ) -> Result<Receipt, Error> {
-    let row = sqlx::query("SELECT o.kind,o.account_id,o.counterparty_id,o.amount,o.created_at,MAX((to_jsonb(e)->>'entry_sequence')::bigint) AS sequence FROM wallet_operations o JOIN wallet_entries e ON e.account_id=o.account_id AND (e.operation_id=o.id OR e.operation_id IN (SELECT d.id FROM wallet_operations d WHERE d.kind='debt_settlement' AND d.reference_id=o.id)) WHERE o.id=$1 GROUP BY o.id")
-        .bind(key).fetch_optional(&mut **tx).await?.ok_or(Refusal::ReservationMissing)?;
+    let row = sqlx::query(
+        "SELECT o.kind, o.account_id, o.counterparty_id, o.amount, o.created_at,
+                MAX((to_jsonb(e)->>'entry_sequence')::bigint) AS sequence,
+                to_regclass('wallet_receipt_cutover') IS NOT NULL AS has_cutover_table
+         FROM wallet_operations o
+         JOIN wallet_entries e ON e.account_id = o.account_id
+            AND (e.operation_id = o.id OR e.operation_id IN (
+                SELECT d.id FROM wallet_operations d
+                WHERE d.kind = 'debt_settlement' AND d.reference_id = o.id
+            ))
+         WHERE o.id = $1 GROUP BY o.id",
+    )
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Refusal::ReservationMissing)?;
     let account: Uuid = row.try_get("account_id")?;
     let sequence: Option<i64> = row.try_get("sequence")?;
     // Entries of either historical coin_class count toward the one balance.
-    let (available, reserved): (i64, i64) = sqlx::query_as("SELECT COALESCE(SUM(available_delta),0)::bigint,COALESCE(SUM(reserved_delta),0)::bigint FROM wallet_entries WHERE account_id=$1 AND (($2::bigint IS NOT NULL AND (to_jsonb(wallet_entries)->>'entry_sequence')::bigint<=$2) OR ($2::bigint IS NULL AND id <= (SELECT id FROM wallet_entries WHERE operation_id=$3 AND account_id=$1 ORDER BY id DESC LIMIT 1)))")
-        .bind(account).bind(sequence).bind(key).fetch_one(&mut **tx).await?;
+    let sums = if row.try_get::<bool, _>("has_cutover_table")? {
+        // For a proven legacy operation, take a UUID prefix within the original
+        // cohort. For later operations, the entire cohort is a sequence prefix.
+        "WITH legacy AS (
+             SELECT last_legacy_sequence FROM wallet_receipt_cutover
+             WHERE $2::bigint BETWEEN 1 AND last_legacy_sequence
+         )
+         SELECT COALESCE(SUM(available_delta),0)::bigint, COALESCE(SUM(reserved_delta),0)::bigint
+         FROM wallet_entries
+         WHERE account_id = $1
+           AND entry_sequence <= COALESCE((SELECT last_legacy_sequence FROM legacy), $2)
+           AND (
+               NOT EXISTS (SELECT 1 FROM legacy)
+               OR (entry_sequence >= 1 AND id <= (
+                   SELECT id FROM wallet_entries WHERE operation_id = $3 AND account_id = $1
+                   ORDER BY id DESC LIMIT 1
+               ))
+           )"
+    } else {
+        // Upgrade harnesses also exercise the schemas before the cutover table
+        // and before entry_sequence existed.
+        "SELECT COALESCE(SUM(available_delta),0)::bigint, COALESCE(SUM(reserved_delta),0)::bigint
+         FROM wallet_entries WHERE account_id = $1
+           AND (($2::bigint IS NOT NULL AND (to_jsonb(wallet_entries)->>'entry_sequence')::bigint <= $2)
+             OR ($2::bigint IS NULL AND id <= (
+                 SELECT id FROM wallet_entries WHERE operation_id = $3 AND account_id = $1
+                 ORDER BY id DESC LIMIT 1
+             )))"
+    };
+    let (available, reserved): (i64, i64) = sqlx::query_as(sums)
+        .bind(account)
+        .bind(sequence)
+        .bind(key)
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(Receipt {
         operation_id: key,
         replayed,
