@@ -1396,3 +1396,92 @@ async fn audit05_06_cleanup_preserves_locked_renewed_window()
     sessions.pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn database_adapter_uses_configured_device_ttls_and_source_budget()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some((mut sessions, _)) = setup().await? else {
+        return Ok(());
+    };
+    sessions.settings = http::configured_settings(|key| {
+        match key {
+            "OTERYN_ENV" | "APP_ENV" => Some("testing"),
+            "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED" => Some("true"),
+            "OTERYN_NATIVE_REMEMBERED_DEVICES_ABSOLUTE_SECONDS" => Some("120"),
+            "OTERYN_NATIVE_REMEMBERED_DEVICES_IDLE_SECONDS" => Some("60"),
+            "OTERYN_NATIVE_REMEMBERED_DEVICES_REQUESTS_PER_MINUTE" => Some("1"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    });
+    let server = tls::tests::Harness::new(router(sessions.clone())).await;
+    let before: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&sessions.pool)
+            .await?;
+    let (status, enrolled) = server
+        .post_body("", "Bearer valid", GAME_UNBOUND_ENROLLMENT)
+        .await;
+    assert_eq!(status, 200);
+    let after: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&sessions.pool)
+            .await?;
+    assert!(
+        (before + 120..=after + 120).contains(&enrolled["absolute_expires_at"].as_i64().unwrap())
+    );
+    assert_eq!(
+        enrolled["absolute_expires_at"].as_i64().unwrap()
+            - enrolled["idle_expires_at"].as_i64().unwrap(),
+        60
+    );
+    let (status, value) = server
+        .post_body("", "Bearer valid", GAME_UNBOUND_ENROLLMENT)
+        .await;
+    assert_eq!((status, value), (429, fixture_value("throttled.json")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_ended_suspension_invalidates_preexisting_device()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some((mut sessions, auth)) = setup().await? else {
+        return Ok(());
+    };
+    let credential = sessions.enroll_test("valid", true).await.unwrap();
+    // End the suspension without using the device while it is blocked.
+    let sanction: Uuid = sqlx::query_scalar("INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by) VALUES($1,'suspension','active','test',clock_timestamp(),clock_timestamp()+interval '1 day',$1) RETURNING id")
+        .bind(auth.account_id).fetch_one(&sessions.pool).await?;
+    sqlx::query("UPDATE sanctions SET status='revoked',updated_at=clock_timestamp() WHERE id=$1")
+        .bind(sanction)
+        .execute(&sessions.pool)
+        .await?;
+
+    assert!(matches!(
+        sessions
+            .rotate(credential.secret(), auth.client_id, Purpose::Ticket)
+            .await,
+        Err(Failure::Denied)
+    ));
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM device_sessions WHERE id=$1")
+            .bind(credential.family_id)
+            .fetch_one(&sessions.pool)
+            .await?;
+    assert!(revoked);
+
+    sessions.authority = Arc::new(Authority {
+        auth: auth.clone(),
+        token: Uuid::now_v7().to_string(),
+        fail: false,
+        ticket: TicketMode::Normal,
+    });
+    let fresh = sessions.enroll("valid", true).await.unwrap();
+    assert!(
+        sessions
+            .rotate(fresh.secret(), auth.client_id, Purpose::Ticket)
+            .await
+            .is_ok()
+    );
+    Ok(())
+}

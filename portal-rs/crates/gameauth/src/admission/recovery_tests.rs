@@ -587,3 +587,39 @@ async fn wave2_03_handle_expiry_rechecked_after_handle_lock() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn postgres_family_bound_recovery_refuses_after_suspension_ends() {
+    let Some((admin, pool, schema)) = database().await else {
+        return;
+    };
+    let request =
+        RecoveryRequest::decode(&fixture("recover-request-device-proof.json"), true).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let thumbprint = &request.proof.as_ref().unwrap().kid;
+    let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES(uuidv7(),$1,'hash','active','en',now()) RETURNING id")
+        .bind(format!("{}@example.test", Uuid::now_v7()))
+        .fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO native_play_generations(account_id,generation) VALUES($1,1)")
+        .bind(account)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let family: Uuid = sqlx::query_scalar("INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at,device_public_key,device_key_thumbprint) VALUES(uuidv7(),$1,uuidv7(),'recovery-test',1,1,9999999999,9999999999,$2,$3) RETURNING id")
+        .bind(account).bind(&key.as_bytes()[..]).bind(thumbprint).fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO native_recovery_handles(handle_hash,account_id,character_id,world_id,channel_id,security_generation,play_generation,attempt_ref,device_family_id,device_key_thumbprint,issued_at,expires_at) VALUES($1,$2,$3,uuidv7(),uuidv7(),1,1,$4,$5,$6,1,9999999999)")
+        .bind(&request.handle_hash[..]).bind(account).bind(request.character_id).bind(request.attempt_ref).bind(family).bind(thumbprint)
+        .execute(&pool).await.unwrap();
+    check(&pool, &request).await.unwrap();
+
+    let sanction: Uuid = sqlx::query_scalar("INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by) VALUES($1,'suspension','active','test',clock_timestamp(),clock_timestamp()+interval '1 day',$1) RETURNING id")
+        .bind(account).fetch_one(&pool).await.unwrap();
+    sqlx::query("UPDATE sanctions SET status='revoked',updated_at=clock_timestamp() WHERE id=$1")
+        .bind(sanction)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ended = check(&pool, &request).await;
+    close(admin, pool, schema).await;
+    assert_eq!(ended, Err(RecoveryError::HandleRejected));
+}
