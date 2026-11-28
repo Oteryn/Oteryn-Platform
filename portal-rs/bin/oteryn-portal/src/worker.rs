@@ -605,6 +605,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         Arc::new(oteryn_playerdata::logins::Retention(pool.clone())),
     )?;
     register_playerdata_jobs(&mut registry, &pool)?;
+    oteryn_stats::watch::register(&pool, |job| registry.cleanup("stats.watches", 1, job))?;
     crate::reset_delivery::register(&mut registry, pool.clone())?;
     crate::registration_delivery::register(&mut registry, pool.clone())?;
     if std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true") {

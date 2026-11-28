@@ -159,30 +159,37 @@ pub async fn remove(
     oteryn_db::mutation_budget(&mut tx)
         .await
         .map_err(unavailable)?;
-    let token_hash = hash(token);
-    let session_hash: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT session_hash FROM stats_watch_access WHERE token_hash=$1")
-            .bind(&token_hash)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-    let session_hash = session_hash.ok_or(StatusCode::UNAUTHORIZED)?;
-    let session = session_id(&mut tx, actor, &session_hash)
-        .await
-        .map_err(|code| {
-            if code == StatusCode::FORBIDDEN {
-                StatusCode::UNAUTHORIZED
-            } else {
-                code
-            }
-        })?;
-    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stats_watch_access WHERE session_id=$1 AND token_hash=$2 AND expires_at>clock_timestamp())")
-        .bind(session).bind(token_hash).fetch_one(&mut *tx).await.map_err(unavailable)?;
-    if !active {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    authorize(&mut tx, actor, token).await?;
     super::delete(&mut *tx, actor, subscription)
         .await
         .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)
+}
+
+pub(super) async fn authorize(
+    db: &mut PgConnection,
+    actor: Uuid,
+    token: &str,
+) -> Result<(), StatusCode> {
+    let token_hash = hash(token);
+    let session_hash: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT session_hash FROM stats_watch_access WHERE token_hash=$1")
+            .bind(&token_hash)
+            .fetch_optional(&mut *db)
+            .await
+            .map_err(unavailable)?;
+    let session_hash = session_hash.ok_or(StatusCode::UNAUTHORIZED)?;
+    let session = session_id(db, actor, &session_hash).await.map_err(|code| {
+        if code == StatusCode::FORBIDDEN {
+            StatusCode::UNAUTHORIZED
+        } else {
+            code
+        }
+    })?;
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stats_watch_access WHERE session_id=$1 AND token_hash=$2 AND expires_at>clock_timestamp())")
+        .bind(session).bind(token_hash).fetch_one(&mut *db).await.map_err(unavailable)?;
+    if !active {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
 }
