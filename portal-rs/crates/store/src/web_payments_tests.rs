@@ -274,10 +274,29 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
     assert_eq!(count, 1);
     let interrupted = Uuid::now_v7();
     sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency) VALUES($1,$2,'fixture',100,250,'PLN')").bind(interrupted).bind(account).execute(&pool).await?;
+    // A legacy writer could have committed this intent before losing the link.
+    let orphan = topups
+        .payments
+        .create_intent(
+            account,
+            Amount {
+                minor_units: 250,
+                currency: "PLN".into(),
+            },
+        )
+        .await?;
     assert_eq!(
         topups.create(account, interrupted, "fixture".into()).await,
         Err(Error::Unavailable)
     );
+    let keys: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT payment_intent_id,intended_payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+    )
+    .bind(interrupted)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(keys, (None, None));
+    assert_eq!(topups.payments.intent(orphan.id).await?.state, orphan.state);
     sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
         .bind(account)
         .execute(&pool)
@@ -291,7 +310,7 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_intents")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
@@ -583,6 +602,93 @@ fn recovery_package() -> Package {
         minor_units: 250,
         currency: "PLN".into(),
     }
+}
+
+#[tokio::test]
+async fn postgres_concurrent_legacy_checkout_retries_keep_original_binding() -> TestResult {
+    let Some((pool, admin, schema)) = database().await? else {
+        return Ok(());
+    };
+    let account = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'legacy@example.invalid',now(),'test','active','en'),($2,'other@example.invalid',now(),'test','active','en')")
+        .bind(account).bind(other).execute(&pool).await?;
+    let package = recovery_package();
+    let topups = recovery_topups(&pool, vec![package.clone()])?;
+    // The claim cannot have created an otherwise matching intent from before it.
+    topups
+        .payments
+        .create_intent(
+            account,
+            Amount {
+                minor_units: package.minor_units,
+                currency: package.currency.clone(),
+            },
+        )
+        .await?;
+    let operation = Uuid::now_v7();
+    sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(operation).bind(account).bind(&package.key).bind(package.coins)
+        .bind(package.minor_units).bind(&package.currency).execute(&pool).await?;
+
+    // A later payment with the same terms already belongs to another operation.
+    let bound = topups
+        .create(account, Uuid::now_v7(), package.key.clone())
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let topups = recovery_topups(&pool, vec![])?;
+    assert_eq!(
+        topups.create(other, operation, package.key.clone()).await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        topups.create(account, operation, "other".into()).await,
+        Err(Error::Conflict)
+    );
+    let reserved: Option<Uuid> = sqlx::query_scalar(
+        "SELECT intended_payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(reserved, None);
+
+    let (left, right) = tokio::join!(
+        topups.create(account, operation, package.key.clone()),
+        topups.create(account, operation, package.key.clone())
+    );
+    let recovered = left.map_err(|e| format!("legacy claim recovery: {e:?}"))?;
+    assert_eq!(right, Ok(recovered));
+    assert_ne!(bound, recovered);
+    let keys: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT payment_intent_id,intended_payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(keys, (Some(recovered), Some(recovered)));
+    let intent = topups.payments.intent(recovered).await?;
+    assert_eq!(intent.account_id, account);
+    assert_eq!(intent.amount.minor_units, package.minor_units);
+    assert_eq!(intent.amount.currency, package.currency);
+    let checkout = topups
+        .checkout(account, recovered, None)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("missing checkout")?;
+    assert!(checkout.pending);
+    assert_eq!(checkout.package.key, package.key);
+    assert_eq!(checkout.package.coins, package.coins);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM payment_intents")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 3);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
 }
 
 #[tokio::test]

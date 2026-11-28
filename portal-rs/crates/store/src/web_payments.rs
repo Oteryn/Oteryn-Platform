@@ -59,6 +59,68 @@ struct PaymentTopUps {
     packages: Vec<Package>,
     signer: TestProvider,
 }
+
+impl PaymentTopUps {
+    async fn reserve_legacy_intent(
+        &self,
+        account: Uuid,
+        operation: Uuid,
+        package_key: &str,
+    ) -> Result<Option<Uuid>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        // The old flow committed the claim before creating the intent. The
+        // local TestProvider holds no remote state, so an unattributed intent
+        // with matching terms is the evidence that can make recovery ambiguous.
+        let reserved = sqlx::query_scalar(
+            "UPDATE store_web_topups AS claim
+             SET intended_payment_intent_id = $4, updated_at = now()
+             WHERE claim.operation_id = $1 AND claim.account_id = $2 AND claim.package_key = $3
+               AND claim.payment_intent_id IS NULL AND claim.intended_payment_intent_id IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM payment_intents AS intent
+                   WHERE intent.account_id = claim.account_id AND intent.provider = 'test'
+                     AND intent.amount = claim.minor_units AND intent.currency = claim.currency
+                     AND intent.created_at >= claim.created_at
+                     AND NOT EXISTS (
+                         SELECT 1 FROM store_web_topups AS bound
+                         WHERE bound.payment_intent_id = intent.id
+                            OR bound.intended_payment_intent_id = intent.id
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM coin_purchase_orders AS bound
+                         WHERE bound.payment_intent_id = intent.id
+                     )
+               )
+             RETURNING intended_payment_intent_id",
+        )
+        .bind(operation)
+        .bind(account)
+        .bind(package_key)
+        .bind(Uuid::now_v7())
+        .fetch_optional(&mut *tx)
+        .await?;
+        // An exact retry may have won the reservation while this UPDATE waited.
+        let reserved = match reserved {
+            Some(id) => Some(id),
+            None => {
+                sqlx::query_scalar(
+                    "SELECT intended_payment_intent_id FROM store_web_topups
+                     WHERE operation_id = $1 AND account_id = $2 AND package_key = $3
+                       AND intended_payment_intent_id IS NOT NULL",
+                )
+                .bind(operation)
+                .bind(account)
+                .bind(package_key)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+        };
+        tx.commit().await?;
+        Ok(reserved)
+    }
+}
+
 impl TopUps for PaymentTopUps {
     fn test_checkout(&self) -> bool {
         true
@@ -225,11 +287,17 @@ impl TopUps for PaymentTopUps {
             {
                 return Ok(id);
             }
-            // Legacy unlinked claims have no known provider key. Preserve them.
-            let id = row
+            let reserved = row
                 .try_get::<Option<Uuid>, _>("intended_payment_intent_id")
-                .map_err(|_| Error::Unavailable)?
-                .ok_or(Error::Unavailable)?;
+                .map_err(|_| Error::Unavailable)?;
+            let id = match reserved {
+                Some(id) => id,
+                None => self
+                    .reserve_legacy_intent(account, operation, &key)
+                    .await
+                    .map_err(|_| Error::Unavailable)?
+                    .ok_or(Error::Unavailable)?,
+            };
             let intent = self
                 .payments
                 .ensure_intent(
