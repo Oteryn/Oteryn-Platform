@@ -424,6 +424,9 @@ impl Store {
                 || existing.actor != input.actor
                 || existing.dry_run != input.dry_run
                 || existing.risk_class != input.risk_class
+                || normalized_reason(&existing.reason) != normalized_reason(&input.reason)
+                || existing.approvals
+                    != serde_json::to_value(&input.approvals).map_err(|_| Error::InvalidInput)?
             {
                 return Err(Error::Conflict);
             }
@@ -841,6 +844,17 @@ fn valid_error(s: &str) -> bool {
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
     })
 }
+fn normalized_reason(reason: &Value) -> Value {
+    let mut normalized = reason.clone();
+    // Older requests can omit the optional ticket reference.
+    if let Some(fields) = normalized.as_object_mut()
+        && fields.get("ticket_ref").is_some_and(Value::is_null)
+    {
+        fields.remove("ticket_ref");
+    }
+    normalized
+}
+
 fn validate_request(input: &NewRequest) -> Result<(), Error> {
     let global_read = input.kind == Kind::Query
         && super::catalog::GLOBAL_READS.contains(&input.operation.as_str());
