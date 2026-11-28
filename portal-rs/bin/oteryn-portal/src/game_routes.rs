@@ -23,7 +23,8 @@
 //! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
 //!
 //! With restore enabled, enforcement results also require the reconciliation
-//! participant and dedicated notice, reader and results identities (§6.4, E6).
+//! participant, a qualified environment, a mounted restore route and dedicated
+//! notice, reader and results identities (§6.4, E6).
 //! Character commands and both character-service exchanges also require
 //! `OTERYN_ENV` `testing` or `preprod`, as the enablement runbook states.
 //! So do both journal ingest purposes (T72, G-11 §9 rollout), which also need
@@ -79,6 +80,18 @@ const WORLD_DAILY_KILLS_PATH: &str = "/internal/v2/game-public/world-daily-kills
 const WATERMARK_BUFFER: usize = 4096;
 
 type Values = BTreeMap<String, String>;
+
+/// The guard challenges a peerless request only when the route is configured.
+async fn guarded_route_configured(router: &Router, path: &str) -> bool {
+    let Ok(probe) = Request::post(path).body(Body::empty()) else {
+        return false;
+    };
+    router
+        .clone()
+        .oneshot(probe)
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::UNAUTHORIZED)
+}
 
 fn qualified_environment(environment: Environment) -> bool {
     matches!(environment, Environment::Testing | Environment::Preprod)
@@ -348,6 +361,7 @@ impl Routes {
         enforcement_settings.results_enabled &= valid;
         let enforcement_exchange = enforcement_participant.map(|participant| {
             let available = restore_settings.available()
+                && qualified
                 && enforcement_settings.reader_enabled
                 && enforcement_settings.results_enabled
                 && [
@@ -391,6 +405,10 @@ impl Routes {
             identities.clone(),
         )
         .await;
+        // Results on a restore stack need the notice route that reconciles them.
+        if restore_enabled && !guarded_route_configured(&characters, restore::PATH).await {
+            enforcement_settings.results_enabled = false;
+        }
 
         let bootstrap = bootstrap::router(
             bootstrap::Reader::new(
@@ -750,6 +768,70 @@ async fn watermark(State(diverted): State<Diverted>, request: Request, next: Nex
         Ok(response) => response,
         Err(never) => match never {},
     }
+}
+
+#[tokio::test]
+async fn enforcement_results_require_a_qualified_restore_adapter()
+-> Result<(), Box<dyn std::error::Error>> {
+    let notice_peer = "restore.oteryn.internal";
+    let results_peer = "enforcement-results.oteryn.internal";
+    let values: Values = [
+        ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
+        ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
+        (RESTORE_IDENTITY, notice_peer),
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED", "true"),
+        (
+            enforcement::READER_IDENTITY,
+            "enforcement-reader.oteryn.internal",
+        ),
+        (enforcement::RESULTS_IDENTITY, results_peer),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect();
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let status = |app: Router, path, san| async move {
+        let client = oteryn_internal_api::guard::VerifiedClient::from_verified_tls13_http11(
+            Identity::san(san)?,
+        );
+        let mut request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from("["))?;
+        request.extensions_mut().insert(client);
+        Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?.status())
+    };
+    use oteryn_core::Environment::{Production, Testing};
+    let adapter: Arc<dyn restore::EnforcementReconciliation> = Arc::new(EnforcementRestore);
+    for (environment, adapter, expected) in [
+        (Testing, Some(adapter.clone()), StatusCode::BAD_REQUEST),
+        (
+            Production,
+            Some(adapter.clone()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (Testing, None, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        // The test hook exercises composition through both real guards.
+        // Malformed bodies stop before either service reaches storage.
+        let app = Routes::with_registry(
+            pool.clone(),
+            &values,
+            environment,
+            bindings(&values),
+            adapter,
+        )
+        .await
+        .mount(Router::new());
+        assert_eq!(
+            status(app.clone(), restore::PATH, notice_peer).await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(app, enforcement::RESULTS_PATH, results_peer).await?,
+            expected
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
