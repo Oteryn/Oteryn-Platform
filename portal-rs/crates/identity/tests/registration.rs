@@ -12,7 +12,7 @@ use oteryn_identity::{
     verify,
 };
 use sha1::{Digest, Sha1};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use tower::ServiceExt;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Database {
@@ -116,6 +116,98 @@ async fn create(db: &Database) -> Result<uuid::Uuid> {
     .await?
     .ok_or("account missing")?)
 }
+
+const HANDOFF_KIND: &str = "registration.test_handoff";
+
+async fn enqueue_handoff(
+    tx: &mut Transaction<'_, Postgres>,
+    account: uuid::Uuid,
+) -> std::result::Result<(), sqlx::Error> {
+    oteryn_db::outbox::enqueue(
+        tx,
+        HANDOFF_KIND,
+        &serde_json::json!({ "account_id": account }).to_string(),
+        &account.to_string(),
+        sqlx::types::time::OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registration_handoff_commits_once_for_a_new_account() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let config = ConsentConfig::default();
+    let mut calls = 0;
+    let account = register::register_with(&db.pool, input(), &config, "en", None, |tx, account| {
+        calls += 1;
+        Box::pin(async move {
+            enqueue_handoff(tx, account).await?;
+            Ok::<_, register::Error>(())
+        })
+    })
+    .await?
+    .ok_or("account missing")?;
+    assert_eq!(calls, 1);
+
+    let mut duplicate = input();
+    duplicate.email.make_ascii_lowercase();
+    let mut duplicate_called = false;
+    let duplicate = register::register_with(&db.pool, duplicate, &config, "en", None, |_, _| {
+        duplicate_called = true;
+        Box::pin(async { Ok::<_, register::Error>(()) })
+    })
+    .await?;
+    assert_eq!(duplicate, None);
+    assert!(!duplicate_called);
+
+    let handoffs: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM outbox o JOIN accounts a ON a.id=(o.payload->>'account_id')::uuid
+         WHERE o.kind=$1 AND a.status='pending_verification'",
+    )
+    .bind(HANDOFF_KIND)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(handoffs, [account]);
+    db.close().await
+}
+
+#[derive(Debug, thiserror::Error)]
+enum HandoffError {
+    #[error(transparent)]
+    Registration(#[from] register::Error),
+    #[error("handoff refused")]
+    Refused,
+}
+
+#[tokio::test]
+async fn registration_handoff_failure_rolls_back_signup_and_handoff() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let config = ConsentConfig::default();
+    let result = register::register_with(&db.pool, input(), &config, "en", None, |tx, account| {
+        Box::pin(async move {
+            enqueue_handoff(tx, account)
+                .await
+                .map_err(register::Error::from)?;
+            Err(HandoffError::Refused)
+        })
+    })
+    .await;
+    assert!(matches!(result, Err(HandoffError::Refused)));
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM account_consents),
+                (SELECT count(*) FROM account_email_tokens),
+                (SELECT count(*) FROM outbox WHERE kind IN ('email.verify', $1))",
+    )
+    .bind(HANDOFF_KIND)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (0, 0, 0, 0));
+    create(&db).await?;
+    db.close().await
+}
+
 async fn token(db: &Database) -> Result<String> {
     Ok(sqlx::query_scalar("SELECT payload->>'token' FROM outbox WHERE kind='email.verify' ORDER BY created_at DESC,id DESC LIMIT 1").fetch_one(&db.pool).await?)
 }
