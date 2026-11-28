@@ -94,9 +94,12 @@ async fn get(app: Router, uri: &str) -> Response {
     .unwrap()
 }
 async fn post(app: Router, cookie: &str, csrf: &str, body: String) -> Response {
+    post_to(app, "/admin/world", cookie, csrf, body).await
+}
+async fn post_to(app: Router, path: &str, cookie: &str, csrf: &str, body: String) -> Response {
     use tower::ServiceExt;
     app.oneshot(
-        Request::post("/admin/world")
+        Request::post(path)
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", cookie)
@@ -369,17 +372,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     }
     // The real audited admin action works on the dedicated native catalogue pointer.
     let fixture = catalog_fixture::supported();
-    let mut source = crate::catalog::Source::local(
-        "unused".into(),
-        crate::catalog::Fence {
-            source_revision: fixture.text("source_revision"),
-            authority_epoch: fixture.text("authority_epoch"),
-            ruleset_id: fixture.text("ruleset_id"),
-            content_profile_id: fixture.text("content_profile_id"),
-            snapshot_id: fixture.text("snapshot_id"),
-        },
-        fixture.sha256(),
-    );
+    let mut source = fixture_source(&fixture);
     let candidate =
         crate::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence).unwrap();
     assert!(native_status(&pool, &source, true).await.unwrap().is_none());
@@ -404,6 +397,17 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     assert!(html.contains(candidate.snapshot_id()));
     assert!(html.contains("Verified import"));
     assert!(html.contains(">Inactive</dd>"));
+    let review = get(
+        app(pool.clone(), identity.clone()),
+        &format!("/admin/world?candidate={}", candidate.snapshot_id()),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::OK);
+    let html = to_bytes(review.into_body(), 200000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("Compare with active snapshot"));
+    assert!(html.contains("oteryn:item.training_sword"));
+
     candidate.publish(&pool).await.unwrap();
     let status = native_status(&pool, &source, true).await.unwrap().unwrap();
     assert_eq!(status.capabilities.unwrap(), ["item"]);
@@ -533,6 +537,282 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     root.close().await;
 }
 
+// Native review runs in its own schema: the exact-rollback flow above leaves an
+// operator selection that pauses automatic publication by design.
+#[tokio::test]
+async fn postgres_native_review_authorizes_only_current_pin() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    use oteryn_admin::rbac::AccountState;
+    use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED PostgreSQL native review test: PORTAL_TEST_DATABASE_URL is unset");
+        return;
+    };
+    let root = PgPool::connect(&url).await.unwrap();
+    let schema = format!("world_review_{}", Uuid::now_v7().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await
+        .unwrap();
+    let path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .after_connect(move |c, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(path)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+    let identity = Identity {
+        account: Uuid::now_v7(),
+        mfa: true,
+        state: AccountState::Active,
+    };
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(identity.account).execute(&pool).await.unwrap();
+    sqlx::query("CREATE FUNCTION fail_world_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test audit failure'; END; $$").execute(&pool).await.unwrap();
+    let fixture = catalog_fixture::supported();
+    publish_fixture(&pool, &fixture).await.unwrap();
+    native_review_authorizes_only_current_pin(&pool, &identity, &fixture).await;
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await
+        .unwrap();
+    root.close().await;
+}
+
+fn fixture_source(fixture: &catalog_fixture::Fixture) -> Source {
+    Source::local(
+        "unavailable-producer".into(),
+        crate::catalog::Fence {
+            source_revision: fixture.text("source_revision"),
+            authority_epoch: fixture.text("authority_epoch"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+            snapshot_id: fixture.text("snapshot_id"),
+        },
+        fixture.sha256(),
+    )
+}
+
+fn native_app(pool: &PgPool, identity: &Identity, source: Source, enabled: bool) -> Router {
+    guarded_router(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity.clone(),
+        Some(source),
+        enabled,
+    )
+}
+
+fn authorization_body(source: &Source, active: &str, configured: &str) -> String {
+    let fence = &source.fence;
+    format!(
+        "snapshot_id={}&artifact_sha256={}&source_revision={}&authority_epoch={}&ruleset_id={}&content_profile_id={}&active={active}&configured={configured}",
+        fence.snapshot_id,
+        source.expected_sha256,
+        fence.source_revision,
+        fence.authority_epoch,
+        fence.ruleset_id,
+        fence.content_profile_id,
+    )
+}
+
+async fn native_review_authorizes_only_current_pin(
+    pool: &PgPool,
+    identity: &Identity,
+    active: &catalog_fixture::Fixture,
+) {
+    use crate::catalog::{CatalogStore, RetryPolicy, refresh_source_in_background, verify};
+    use std::sync::atomic::AtomicBool;
+    let previous = active.text("snapshot_id");
+    let mut input = catalog_fixture::supported_source();
+    input["authority_epoch"] = "native-epoch-2".into();
+    input["entities"][0]["data"]["attack"] = 8.into();
+    for index in 0..51 {
+        input["entities"].as_array_mut().unwrap().push(json!({
+            "type": "item",
+            "content_key": format!("oteryn:item.zz_{index:03}"),
+            "capability_id": "item",
+            "data": { "name": format!("Training item {index}") }
+        }));
+    }
+    let next = catalog_fixture::emit(input);
+    let source = fixture_source(&next);
+    let candidate = verify(&next.bytes, &next.sidecar, &source.fence).unwrap();
+    candidate.persist_inactive(pool).await.unwrap();
+    let id = candidate.snapshot_id();
+    let review = get(
+        native_app(pool, identity, source.clone(), true),
+        &format!("/admin/world?candidate={id}"),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::OK);
+    let cookie = review.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = axum::body::to_bytes(review.into_body(), 200000)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains(&previous));
+    assert!(html.contains("supported / complete"));
+    assert!(html.contains("oteryn:item.training_sword"));
+    assert!(html.contains("Showing the first 50 record changes."));
+    assert!(!html.contains("oteryn:item.zz_050"));
+    assert!(html.contains("Authorize publication"));
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let route = "/admin/world/catalog/authorize";
+    let correct = authorization_body(&source, &previous, "");
+    let mut changed = source.clone();
+    changed.expected_sha256 = "0".repeat(64);
+    let inactive = CatalogStore::new(pool.clone(), Some(source.clone()));
+    for (enabled, mfa, token, form, expected) in [
+        (false, true, csrf, correct.clone(), StatusCode::NOT_FOUND),
+        (true, false, csrf, correct.clone(), StatusCode::FORBIDDEN),
+        (true, true, "wrong", correct.clone(), StatusCode::FORBIDDEN),
+        (
+            true,
+            true,
+            csrf,
+            authorization_body(&changed, &previous, ""),
+            StatusCode::CONFLICT,
+        ),
+        (
+            true,
+            true,
+            csrf,
+            authorization_body(&source, "", ""),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let actor = Identity {
+            mfa,
+            ..identity.clone()
+        };
+        assert_eq!(
+            post_to(
+                native_app(pool, &actor, source.clone(), enabled),
+                route,
+                &cookie,
+                token,
+                form
+            )
+            .await
+            .status(),
+            expected
+        );
+    }
+    let receipt_count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE action=$1 AND target=$2")
+            .bind(review::AUTHORIZE)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(receipt_count().await, 0);
+    sqlx::query("CREATE TRIGGER fail_world_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_world_audit()")
+        .execute(pool).await.unwrap();
+    assert_eq!(
+        post_to(
+            native_app(pool, identity, source.clone(), true),
+            route,
+            &cookie,
+            csrf,
+            correct.clone()
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("DROP TRIGGER fail_world_audit ON audit_log")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(receipt_count().await, 0);
+    for _ in 0..2 {
+        assert_eq!(
+            post_to(
+                native_app(pool, identity, source.clone(), true),
+                route,
+                &cookie,
+                csrf,
+                correct.clone()
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(receipt_count().await, 1);
+    assert!(inactive.active_version_id().await.unwrap().is_none());
+    refresh_source_in_background(
+        pool.clone(),
+        source,
+        true,
+        RetryPolicy::new(1, 1, 1).unwrap(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(inactive.active_version_id().await.unwrap().is_some());
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log a JOIN audit_log r ON a.after->>'authorization_id'=r.id::text
+         WHERE a.action='world.catalog.activated' AND r.action=$1 AND a.target=$2 AND a.actor=$3 AND r.actor=$3)",
+    )
+    .bind(review::AUTHORIZE).bind(id).bind(identity.account).fetch_one(pool).await.unwrap();
+    assert!(audited);
+
+    let mut input = catalog_fixture::supported_source();
+    input["source_revision"] = "c".repeat(40).into();
+    let retired = catalog_fixture::emit(input);
+    let retired_source = fixture_source(&retired);
+    verify(&retired.bytes, &retired.sidecar, &retired_source.fence)
+        .unwrap()
+        .persist_inactive(pool)
+        .await
+        .unwrap();
+    let form = authorization_body(&retired_source, id, id);
+    assert_eq!(
+        post_to(
+            native_app(pool, identity, retired_source, true),
+            route,
+            &cookie,
+            csrf,
+            form
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(inactive.active_version_id().await.unwrap().is_some());
+}
+
 use crate::catalog_fixture;
 
 async fn publish_fixture(
@@ -551,18 +831,24 @@ async fn publish_fixture(
     Ok((source, version))
 }
 
-fn fixture_source(fixture: &catalog_fixture::Fixture) -> Source {
-    Source::local(
-        "unused".into(),
-        catalog::Fence {
-            source_revision: fixture.text("source_revision"),
-            authority_epoch: fixture.text("authority_epoch"),
-            ruleset_id: fixture.text("ruleset_id"),
-            content_profile_id: fixture.text("content_profile_id"),
-            snapshot_id: fixture.text("snapshot_id"),
-        },
-        fixture.sha256(),
+async fn authorize_current_cut(
+    pool: &PgPool,
+    identity: &Identity,
+    source: &Source,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cut = catalog::review::cut(pool, false).await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES ($1,$2,$3,$4,$5,uuidv7())",
     )
+    .bind(identity.account)
+    .bind(catalog::review::AUTHORIZE)
+    .bind(&source.fence.snapshot_id)
+    .bind(json!(cut))
+    .bind(json!(catalog::review::Pin::from(source)))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn exact_snapshot_rollback(
@@ -595,6 +881,11 @@ async fn exact_snapshot_rollback(
     std::fs::write(artifact.path(), &fixture.bytes)?;
     b.file = artifact.path().into();
     let policy = RetryPolicy::new(1, 1, 1)?;
+    // Configured refresh publishes only a staff-authorized, reviewed pin.
+    catalog::verify(&fixture.bytes, &fixture.sidecar, &b.fence)?
+        .persist_inactive(pool)
+        .await?;
+    authorize_current_cut(pool, identity, &b).await?;
     refresh_source_in_background(
         pool.clone(),
         b.clone(),
@@ -705,6 +996,13 @@ async fn exact_snapshot_rollback(
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
     let mut buffer = [0; 4096];
     assert!(socket.read(&mut buffer).await? > 0);
+    // Even a staff authorization for the cut the worker observed cannot override
+    // the operator's rollback selection.
+    let c_source = fixture_source(&c);
+    catalog::verify(&c.bytes, &c.sidecar, &c_source.fence)?
+        .persist_inactive(pool)
+        .await?;
+    authorize_current_cut(pool, identity, &c_source).await?;
 
     assert_eq!(
         request(identity.clone(), av, csrf, true).await.status(),

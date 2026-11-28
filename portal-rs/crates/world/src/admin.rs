@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     WorldOptions, WorldStore,
-    catalog::{self, CatalogStore, Source},
+    catalog::{self, CatalogStore, Source, review},
 };
 use askama::Template;
 use axum::{
@@ -11,7 +11,7 @@ use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
@@ -21,13 +21,17 @@ use oteryn_admin::{
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 struct Panel<A> {
     pool: PgPool,
     enabled: bool,
     auth: Arc<Authorizer<A>>,
+}
+struct NativeConfig {
+    source: Option<Source>,
+    publication: bool,
 }
 /// Uses the same trusted session adapter and account-state reader as the staff panel.
 /// The default adapter intentionally denies until identity integration is installed.
@@ -41,6 +45,8 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
             pool.clone(),
             enabled,
             PortalIdentity::configured(pool.clone()),
+            Source::configured().ok().flatten(),
+            crate::catalog::publication_enabled(),
         ),
         pool,
         Permission::GameCatalogAccess,
@@ -57,8 +63,31 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
     if !options.enabled {
         return Router::new();
     }
+    guarded_router(
+        pool,
+        config,
+        identity,
+        accounts,
+        Source::configured().ok().flatten(),
+        crate::catalog::publication_enabled(),
+    )
+}
+fn guarded_router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
+    pool: PgPool,
+    config: PanelConfig,
+    identity: I,
+    accounts: A,
+    native_source: Option<Source>,
+    native_publication: bool,
+) -> Router {
     oteryn_admin::web::guarded(
-        routes(pool.clone(), options.enabled, accounts.clone()),
+        routes(
+            pool.clone(),
+            true,
+            accounts.clone(),
+            native_source,
+            native_publication,
+        ),
         pool,
         config,
         identity,
@@ -66,7 +95,13 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
         Permission::GameCatalogAccess,
     )
 }
-fn routes<A: AccountStateReader + 'static>(pool: PgPool, enabled: bool, accounts: A) -> Router {
+fn routes<A: AccountStateReader + 'static>(
+    pool: PgPool,
+    enabled: bool,
+    accounts: A,
+    native_source: Option<Source>,
+    native_publication: bool,
+) -> Router {
     // Do not register game routes while their feature is disabled.
     if !enabled {
         return Router::new();
@@ -76,16 +111,25 @@ fn routes<A: AccountStateReader + 'static>(pool: PgPool, enabled: bool, accounts
         pool,
         enabled,
     });
-    let routes = Router::new()
-        .route("/admin/world", get(page::<A>).post(change::<A>))
-        .with_state(state);
-    if catalog::publication_enabled()
-        && let Ok(Some(source)) = Source::configured()
-    {
-        routes.layer(Extension(source))
+    let native = Arc::new(NativeConfig {
+        source: native_source,
+        publication: native_publication,
+    });
+    let router = Router::new().route("/admin/world", get(page::<A>).post(change::<A>));
+    let router = if native.publication && native.source.is_some() {
+        router.route(
+            "/admin/world/catalog/authorize",
+            post(authorize_candidate::<A>),
+        )
     } else {
-        routes
-    }
+        router
+    };
+    // Rollback targets exist only for the configured, publication-enabled source.
+    let router = match native.source.clone() {
+        Some(source) if native.publication => router.layer(Extension(source)),
+        _ => router,
+    };
+    router.layer(Extension(native)).with_state(state)
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +138,7 @@ struct Selection {
     #[serde(default, deserialize_with = "optional_uuid")]
     compare: Option<Uuid>,
     page: Option<u32>,
+    candidate: Option<String>,
 }
 fn optional_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
     let value = String::deserialize(d)?;
@@ -191,6 +236,7 @@ struct Labels {
     native_pending_contract: String,
     imports: String,
     candidates: String,
+    review: String,
     snapshot: String,
     source: String,
     received: String,
@@ -280,6 +326,7 @@ fn text(lang: &str, key: &str) -> String {
 }
 async fn page<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
+    Extension(native): Extension<Arc<NativeConfig>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     rollback_source: Option<Extension<Source>>,
@@ -289,13 +336,88 @@ async fn page<A: AccountStateReader + 'static>(
     if let Err(status) = authorize(&s, context, Permission::ViewGameCatalogSnapshots).await {
         return status.into_response();
     }
-    match load_page(&s, context, session, headers, q, rollback_source).await {
+    if let Some(id) = &q.candidate {
+        if q.version.is_some()
+            || q.compare.is_some()
+            || q.page.is_some()
+            || !review::valid_snapshot_id(id)
+        {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+        return match load_review(&s, &native, context, session, locale(&headers), id).await {
+            Ok(page) => oteryn_web::render(&page),
+            Err(status) => status.into_response(),
+        };
+    }
+    match load_page(&s, &native, context, session, headers, q, rollback_source).await {
         Ok(page) => oteryn_web::render(&page),
         Err(status) => status.into_response(),
     }
 }
+fn locale(headers: &HeaderMap) -> &'static str {
+    if headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("en"))
+    {
+        "en"
+    } else {
+        "pl"
+    }
+}
+
+#[derive(Template)]
+#[template(path = "admin/world/review.html", config = "src/admin_askama.toml")]
+struct ReviewPage {
+    lang: &'static str,
+    review: review::Review,
+    csrf: String,
+}
+impl ReviewPage {
+    fn label(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+}
+async fn load_review<A: AccountStateReader>(
+    s: &Panel<A>,
+    native: &NativeConfig,
+    context: CheckContext,
+    session: BrowserSession,
+    lang: &'static str,
+    id: &str,
+) -> Result<ReviewPage, StatusCode> {
+    let review = review::load(&s.pool, id)
+        .await
+        .map_err(unavailable)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let eligible = native.publication
+        && !review.authorized
+        && !review.candidate.retired
+        && review.cut.active.as_deref() != Some(id)
+        && native
+            .source
+            .as_ref()
+            .is_some_and(|source| review::Pin::from(source) == review.candidate.pin);
+    let csrf = if eligible {
+        match s
+            .auth
+            .check(context, Permission::ActivateGameCatalogSnapshots)
+            .await
+        {
+            Ok(()) => session.csrf_token().await.map_err(unavailable)?,
+            Err(oteryn_admin::rbac::Error::Storage(_)) => {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            Err(_) => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    Ok(ReviewPage { lang, review, csrf })
+}
 async fn load_page<A: AccountStateReader>(
     s: &Panel<A>,
+    native: &NativeConfig,
     context: CheckContext,
     session: BrowserSession,
     headers: HeaderMap,
@@ -340,8 +462,15 @@ async fn load_page<A: AccountStateReader>(
          FROM world_catalog_candidates c
          LEFT JOIN world_catalog_versions v USING(snapshot_id)
          CROSS JOIN world_catalog_publication p
-         ORDER BY (p.snapshot_id = c.snapshot_id) DESC NULLS LAST, c.received_at DESC, c.snapshot_id
+         ORDER BY (p.snapshot_id = c.snapshot_id) DESC NULLS LAST,
+                  COALESCE(c.snapshot_id=$1,false) DESC, c.received_at DESC, c.snapshot_id
          LIMIT 20",
+    )
+    .bind(
+        native
+            .source
+            .as_ref()
+            .map(|source| source.fence.snapshot_id.as_str()),
     )
     .fetch_all(&s.pool)
     .await
@@ -382,15 +511,7 @@ async fn load_page<A: AccountStateReader>(
             differences = sqlx::query_as("SELECT COALESCE(a.kind,b.kind) AS kind,COALESCE(a.key,b.key) AS key,jsonb_build_object('data',a.data,'publishable',a.publishable)::text AS before,jsonb_build_object('data',b.data,'publishable',b.publishable)::text AS after FROM (SELECT * FROM world_entities WHERE version_id=$1 AND kind=world_canonical_kind(kind)) a FULL JOIN (SELECT * FROM world_entities WHERE version_id=$2 AND kind=world_canonical_kind(kind)) b USING(kind,key) WHERE a.data IS DISTINCT FROM b.data OR a.publishable IS DISTINCT FROM b.publishable ORDER BY kind,key LIMIT 200 OFFSET $3").bind(other).bind(id).bind(offset).fetch_all(&s.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
         }
     }
-    let lang = if headers
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("en"))
-    {
-        "en"
-    } else {
-        "pl"
-    };
+    let lang = locale(&headers);
     let has_permission = |permission| async move {
         match s.auth.check(context, permission).await {
             Ok(()) => Ok(true),
@@ -425,8 +546,8 @@ async fn load_page<A: AccountStateReader>(
         && has_permission(Permission::ManageGameCatalogTranslations).await?;
     macro_rules! labels { ($($key:ident),*) => { Labels { $($key: text(lang,stringify!($key))),* } }; }
     Ok(Page {
-        native: match crate::catalog::Source::configured().ok().flatten() {
-            Some(source) => native_status(&s.pool, &source, crate::catalog::publication_enabled())
+        native: match &native.source {
+            Some(source) => native_status(&s.pool, source, native.publication)
                 .await
                 .map_err(unavailable)?,
             None => None,
@@ -458,6 +579,7 @@ async fn load_page<A: AccountStateReader>(
             page,
             imports,
             candidates,
+            review,
             snapshot,
             source,
             received,
@@ -538,47 +660,88 @@ async fn change<A: AccountStateReader + 'static>(
         Err(status) => status.into_response(),
     }
 }
-async fn mutate<A: AccountStateReader>(
+#[derive(Deserialize)]
+struct AuthorizationForm {
+    #[serde(flatten)]
+    pin: review::Pin,
+    active: String,
+    configured: String,
+}
+async fn authorize_candidate<A: AccountStateReader + 'static>(
+    State(s): State<Arc<Panel<A>>>,
+    Extension(native): Extension<Arc<NativeConfig>>,
+    Extension(context): Extension<CheckContext>,
+    Form(form): Form<AuthorizationForm>,
+) -> Response {
+    match record_authorization(&s, &native, context, &form).await {
+        Ok(()) => Redirect::to(&format!("/admin/world?candidate={}", form.pin.snapshot_id))
+            .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+async fn record_authorization<A: AccountStateReader>(
     s: &Panel<A>,
+    native: &NativeConfig,
     context: CheckContext,
-    form: ChangeForm,
+    form: &AuthorizationForm,
 ) -> Result<(), StatusCode> {
-    mutate_with_rollback(s, context, form, None).await
+    let source = native
+        .source
+        .as_ref()
+        .filter(|_| native.publication)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let permission = Permission::ActivateGameCatalogSnapshots;
+    let mut tx = begin_mutation(s, context, permission).await?;
+    let cut = review::cut(&mut *tx, false).await.map_err(unavailable)?;
+    let pin = review::Pin::from(source);
+    if form.pin != pin
+        || cut.active.as_deref().unwrap_or_default() != form.active
+        || cut.configured.as_deref().unwrap_or_default() != form.configured
+        || cut.active.as_deref() == Some(pin.snapshot_id.as_str())
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let candidate = review::candidate(&mut *tx, &pin.snapshot_id)
+        .await
+        .map_err(unavailable)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if candidate.retired || candidate.pin != pin {
+        return Err(StatusCode::CONFLICT);
+    }
+    if !review::is_authorized(&mut *tx, &pin, &cut)
+        .await
+        .map_err(unavailable)?
+    {
+        audit::append(
+            &mut tx,
+            Entry {
+                context: AuditContext {
+                    actor: Some(context.account),
+                    request_id: Uuid::now_v7(),
+                },
+                action: review::AUTHORIZE,
+                target: &pin.snapshot_id,
+                before: json!(cut),
+                after: json!(pin),
+            },
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    recheck_mutation(s, &mut tx, context, permission).await?;
+    tx.commit().await.map_err(unavailable)
 }
 
-async fn mutate_with_rollback<A: AccountStateReader>(
+async fn begin_mutation<A: AccountStateReader>(
     s: &Panel<A>,
     context: CheckContext,
-    form: ChangeForm,
-    rollback_source: Option<&Source>,
-) -> Result<(), StatusCode> {
-    let permission = match form.action.as_str() {
-        "publish" | "rollback" => Permission::ActivateGameCatalogSnapshots,
-        "visibility" => Permission::ManageGameCatalogProfiles,
-        "names" => Permission::ManageGameCatalogTranslations,
-        _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
-    };
+    permission: Permission,
+) -> Result<Transaction<'static, Postgres>, StatusCode> {
     authorize(s, context, Permission::ViewGameCatalogSnapshots).await?;
     authorize(s, context, permission).await?;
     if !s.enabled {
         return Err(StatusCode::NOT_FOUND);
     }
-    let rollback = if form.action == "rollback" {
-        let source = rollback_source.ok_or(StatusCode::NOT_FOUND)?;
-        if !context.mfa_verified {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let target = CatalogStore::rollback_target(&s.pool, source, form.version)
-            .await
-            .map_err(catalog_error)?
-            .ok_or(StatusCode::CONFLICT)?;
-        CatalogStore::validate_retained(&s.pool, &target)
-            .await
-            .map_err(catalog_error)?;
-        Some((source, target))
-    } else {
-        None
-    };
     let mut tx = s.pool.begin().await.map_err(unavailable)?;
     oteryn_db::mutation_budget(&mut tx)
         .await
@@ -618,6 +781,51 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         oteryn_admin::rbac::Error::Denied => StatusCode::FORBIDDEN,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     })?;
+    Ok(tx)
+}
+async fn mutate<A: AccountStateReader>(
+    s: &Panel<A>,
+    context: CheckContext,
+    form: ChangeForm,
+) -> Result<(), StatusCode> {
+    mutate_with_rollback(s, context, form, None).await
+}
+
+async fn mutate_with_rollback<A: AccountStateReader>(
+    s: &Panel<A>,
+    context: CheckContext,
+    form: ChangeForm,
+    rollback_source: Option<&Source>,
+) -> Result<(), StatusCode> {
+    let permission = match form.action.as_str() {
+        "publish" | "rollback" => Permission::ActivateGameCatalogSnapshots,
+        "visibility" => Permission::ManageGameCatalogProfiles,
+        "names" => Permission::ManageGameCatalogTranslations,
+        _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+    };
+    let rollback = if form.action == "rollback" {
+        // Authorize before the retained-snapshot precheck reads candidates.
+        authorize(s, context, Permission::ViewGameCatalogSnapshots).await?;
+        authorize(s, context, permission).await?;
+        if !s.enabled {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let source = rollback_source.ok_or(StatusCode::NOT_FOUND)?;
+        if !context.mfa_verified {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let target = CatalogStore::rollback_target(&s.pool, source, form.version)
+            .await
+            .map_err(catalog_error)?
+            .ok_or(StatusCode::CONFLICT)?;
+        CatalogStore::validate_retained(&s.pool, &target)
+            .await
+            .map_err(catalog_error)?;
+        Some((source, target))
+    } else {
+        None
+    };
+    let mut tx = begin_mutation(s, context, permission).await?;
     let (active,): (Option<Uuid>,) =
         sqlx::query_as("SELECT version_id FROM world_active_version WHERE singleton FOR UPDATE")
             .fetch_one(&mut *tx)
@@ -659,7 +867,8 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
-    // Native records have a dedicated pointer and immutable Game names.
+    // Native snapshots use their own review and publication path; rollback selects
+    // a retained snapshot. Staff may approve their records here once active.
     if catalog_snapshot.is_some() && !matches!(form.action.as_str(), "visibility" | "rollback") {
         return Err(StatusCode::CONFLICT);
     }
@@ -782,6 +991,16 @@ async fn mutate_with_rollback<A: AccountStateReader>(
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     // Recheck live authority after the final awaited write.
+    recheck_mutation(s, &mut tx, context, permission).await?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(())
+}
+async fn recheck_mutation<A: AccountStateReader>(
+    s: &Panel<A>,
+    tx: &mut Transaction<'_, Postgres>,
+    context: CheckContext,
+    permission: Permission,
+) -> Result<(), StatusCode> {
     for required in [
         Permission::Access,
         Permission::GameCatalogAccess,
@@ -789,11 +1008,10 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         permission,
     ] {
         s.auth
-            .check_in(&mut tx, context, required)
+            .check_in(tx, context, required)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
-    tx.commit().await.map_err(unavailable)?;
     Ok(())
 }
 async fn authorize<A: AccountStateReader>(

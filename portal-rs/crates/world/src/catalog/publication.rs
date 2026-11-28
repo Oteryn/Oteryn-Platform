@@ -1,7 +1,9 @@
 //! Public wiki projection of verified complete capabilities. This does not activate
 //! maps or grant the independent Platform world_visibility approval.
-use super::{Candidate, Error, Fence, Result, Source, verify};
+use super::{Candidate, Error, Fence, Result, Source, review, verify};
 use crate::Entity;
+use oteryn_admin::audit::{self, AuditContext, Entry};
+use serde_json::json;
 use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder};
 use std::sync::{
     Arc,
@@ -76,8 +78,8 @@ struct WikiProjection {
 }
 
 impl Candidate {
-    /// Admin-selected source provenance and the publication switch are checked by
-    /// the caller. This projects only complete cache categories, never approvals.
+    /// Trusted projection API for injected callers responsible for authorization.
+    /// Configured refresh uses the staff-approved publication path below.
     pub async fn publish(&self, db: &PgPool) -> Result<()> {
         self.publish_if_current(db, None).await
     }
@@ -120,7 +122,7 @@ impl Candidate {
     pub(super) async fn publish_if_current(
         &self,
         db: &PgPool,
-        observed: Option<&Option<String>>,
+        observed: Option<&review::Cut>,
     ) -> Result<()> {
         let WikiProjection {
             categories,
@@ -128,26 +130,40 @@ impl Candidate {
         } = self.wiki_projection(db).await?;
         let mut tx = db.begin().await.map_err(|_| Error::Unavailable)?;
         // One publication lock orders switches, including unsupported replacements.
-        let (configured, active, operator_selected): (Option<String>, Option<String>, bool) =
-            sqlx::query_as(
-                "SELECT configured_snapshot_id, COALESCE(configured_snapshot_id,snapshot_id),
-                        rollback_selected AND snapshot_id IS NOT NULL
-                 FROM world_catalog_publication WHERE singleton FOR UPDATE",
-            )
-            .fetch_one(&mut *tx)
+        let current_cut = review::cut(&mut *tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
+        // The row is locked above. An operator rollback selection pauses automatic
+        // publication: only the retained configured pin is accepted, unpublished.
+        let operator_selected: bool = sqlx::query_scalar(
+            "SELECT rollback_selected AND snapshot_id IS NOT NULL
+             FROM world_catalog_publication WHERE singleton",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
         if operator_selected {
-            return if configured.as_deref() == Some(self.snapshot_id()) {
+            return if current_cut.configured.as_deref() == Some(self.snapshot_id()) {
                 Ok(())
             } else {
                 Err(Error::ProvenanceConflict)
             };
         }
-        if let Some(observed) = observed {
-            if &active != observed && active.as_deref() != Some(self.snapshot_id()) {
+        let pin = review::Pin::from(self);
+        let approval = if let Some(observed) = observed {
+            if &current_cut != observed {
+                if current_cut.active.as_deref() == Some(self.snapshot_id())
+                    && current_cut.configured.as_deref() == Some(self.snapshot_id())
+                {
+                    // An equivalent authorized refresh already committed.
+                    return Ok(());
+                }
                 return Err(Error::ProvenanceConflict);
             }
+            let approval = review::approval(&mut *tx, &pin, observed)
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .ok_or(Error::ProvenanceConflict)?;
             sqlx::query("INSERT INTO world_catalog_retired_snapshots(snapshot_id) SELECT configured_snapshot_id FROM world_catalog_publication WHERE singleton AND configured_snapshot_id<>$1 ON CONFLICT DO NOTHING")
                 .bind(self.snapshot_id()).execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
             sqlx::query(
@@ -157,12 +173,17 @@ impl Candidate {
             .execute(&mut *tx)
             .await
             .map_err(|_| Error::Unavailable)?;
-        } else if configured
-            .as_deref()
-            .is_some_and(|id| id != self.snapshot_id())
-        {
-            return Err(Error::ProvenanceConflict);
-        }
+            Some(approval)
+        } else {
+            if current_cut
+                .configured
+                .as_deref()
+                .is_some_and(|id| id != self.snapshot_id())
+            {
+                return Err(Error::ProvenanceConflict);
+            }
+            None
+        };
         let epoch = &self.snapshot.authority_epoch;
         let retired: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_epochs WHERE authority_epoch=$1)",
@@ -201,6 +222,7 @@ impl Candidate {
             .execute(&mut *tx)
             .await
             .map_err(|_| Error::Unavailable)?;
+        let projected = !categories.is_empty();
         if categories.is_empty() {
             sqlx::query("UPDATE world_catalog_publication SET snapshot_id=NULL,rollback_selected=false WHERE singleton")
                 .execute(&mut *tx)
@@ -251,6 +273,24 @@ impl Candidate {
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| Error::Unavailable)?;
+        }
+        if let Some(approval) = approval {
+            audit::append(
+                &mut tx,
+                Entry {
+                    context: AuditContext {
+                        actor: Some(approval.actor),
+                        request_id: Uuid::now_v7(),
+                    },
+                    action: "world.catalog.activated",
+                    target: self.snapshot_id(),
+                    before: json!(current_cut),
+                    after: json!({"candidate": pin, "authorization_id": approval.id,
+                                  "published": projected}),
+                },
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
         }
         tx.commit().await.map_err(|_| Error::Unavailable)
     }

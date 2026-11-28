@@ -4,6 +4,7 @@ mod json;
 mod payload;
 mod publication;
 mod refresh;
+pub(crate) mod review;
 mod transport;
 pub use cache::CachedEntity;
 pub use publication::CatalogStore;
@@ -255,6 +256,27 @@ impl Source {
             return Err(Error::InvalidInput);
         }
         self.verify_bytes(&read_regular(&self.file, MAX_FILE_BYTES)?)
+    }
+    async fn read_persisted(&self, db: &PgPool) -> Result<Candidate> {
+        let raw: Vec<u8> = sqlx::query_scalar(
+            "SELECT artifact FROM world_catalog_candidates
+             WHERE snapshot_id=$1 AND artifact_sha256=$2 AND source_revision=$3
+               AND authority_epoch=$4 AND ruleset_id=$5 AND content_profile_id=$6",
+        )
+        .bind(&self.fence.snapshot_id)
+        .bind(&self.expected_sha256)
+        .bind(&self.fence.source_revision)
+        .bind(&self.fence.authority_epoch)
+        .bind(&self.fence.ruleset_id)
+        .bind(&self.fence.content_profile_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::ProvenanceConflict)?;
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || source.verify_bytes(&raw))
+            .await
+            .map_err(|_| Error::Unavailable)?
     }
     pub async fn fetch(&self) -> Result<Candidate> {
         if !sha(&self.expected_sha256, 64) {
@@ -619,13 +641,29 @@ impl Candidate {
         if stored != (self.artifact_sha256.clone(), self.artifact.clone()) {
             return Err(Error::IntegrityMismatch);
         }
+        let coverage: BTreeMap<_, _> = s
+            .capability_manifest
+            .iter()
+            .zip(&s.completeness_manifest)
+            .map(|(cap, completeness)| (&cap.capability_id, [&cap.support, &completeness.state]))
+            .collect();
+        sqlx::query(
+            "INSERT INTO world_catalog_review_coverage(snapshot_id,artifact_sha256,coverage)
+             VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(&s.snapshot_id)
+        .bind(&self.artifact_sha256)
+        .bind(sqlx::types::Json(coverage))
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
         self.rebuild_cache(&mut tx).await?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         Ok(())
     }
 }
 /// Refresh is invoked in a background task by serve. Only the explicit publication
-/// switch enables complete-category projection; intake alone never grants visibility.
+/// switch and durable staff authorization enable complete-category projection.
 pub async fn read_configured(db: &PgPool) -> Result<Option<String>> {
     let Some(source) = Source::configured()? else {
         return Ok(None);

@@ -16,6 +16,7 @@
 <dt>{{ labels.activation }}</dt>
 <dd>{% if candidate.selected %}{{ labels.selected_for_publication }}{% else if candidate.version_id.is_some() %}{{ labels.prepared }}{% else %}{{ labels.inactive }}{% endif %}</dd>
 </dl>
+<a href="/admin/world?candidate={{ candidate.snapshot_id }}">{{ labels.review }}</a>
 {% if let Some(version) = candidate.version_id %}<a href="/admin/world?version={{ version }}">{{ labels.inspect }}</a>{% endif %}
 </article>
 {% endfor %}
