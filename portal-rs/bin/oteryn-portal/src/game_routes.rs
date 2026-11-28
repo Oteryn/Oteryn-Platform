@@ -20,10 +20,10 @@
 //! | `playerdata/journal/{records,cursor}` (G-10) | `PORTAL_PLAYERDATA_G10_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_ITEMS_SAN` |
 //! | `playerdata/progress/{record,watermark}` (G-11) | `PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_PROGRESS_SAN` |
 //! | `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_READER_IDENTITY` |
-//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED`, and `PORTAL_GAME_RESTORE_NOTICE_ENABLED` not `true` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
+//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
 //!
-//! The enforcement results group stays off while the restore notice is on:
-//! the notice does not yet reopen enforcement results (wire contract §6.4, E6).
+//! With restore enabled, enforcement results also require the reconciliation
+//! participant and dedicated notice, reader and results identities (§6.4, E6).
 //! Character commands and both character-service exchanges also require
 //! `OTERYN_ENV` `testing` or `preprod`, as the enablement runbook states.
 //! So do both journal ingest purposes (T72, G-11 §9 rollout), which also need
@@ -141,7 +141,8 @@ pub async fn mount(
     configuration: Configuration,
 ) -> Router {
     let Configuration { values, registry } = configuration;
-    let routes = Routes::with_registry(pool, &values, environment, registry).await;
+    // Batch 7 supplies the participant once A3 persists and fences generations.
+    let routes = Routes::with_registry(pool, &values, environment, registry, None).await;
     if !routes.identities_valid {
         tracing::error!(
             "internal identity configuration is invalid or reuses an identity; game routes unavailable"
@@ -216,7 +217,7 @@ impl Routes {
         values: &Values,
         environment: oteryn_core::Environment,
     ) -> Self {
-        Self::with_registry(pool, values, environment, bindings(values)).await
+        Self::with_registry(pool, values, environment, bindings(values), None).await
     }
 
     async fn with_registry(
@@ -224,6 +225,7 @@ impl Routes {
         values: &Values,
         environment: oteryn_core::Environment,
         registry: Result<Vec<Binding>, ConfigError>,
+        enforcement_participant: Option<Arc<dyn restore::EnforcementReconciliation>>,
     ) -> Self {
         let get = |key: &str| values.get(key).cloned();
         let on = |key: &str| values.get(key).map(String::as_str) == Some("true");
@@ -244,14 +246,39 @@ impl Routes {
             ..commands::Settings::default()
         };
         let service_settings = receipt_settings(values, valid, qualified, authority);
+        let restore_enabled = on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
         let restore_settings = restore::Settings {
-            enabled: valid && on("PORTAL_GAME_RESTORE_NOTICE_ENABLED"),
+            enabled: valid && restore_enabled,
             source_authority: get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
                 .unwrap_or_default(),
             // Reopened intents are answerable only where the command routes may run.
             exchange_available: qualified,
             ..restore::Settings::default()
         };
+        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
+        enforcement_settings.reader_enabled &= valid;
+        enforcement_settings.results_enabled &= valid;
+        let enforcement_exchange = enforcement_participant.map(|participant| {
+            let available = restore_settings.available()
+                && enforcement_settings.reader_enabled
+                && enforcement_settings.results_enabled
+                && [
+                    restore::GROUP,
+                    enforcement::READER_GROUP,
+                    enforcement::RESULTS_GROUP,
+                ]
+                .iter()
+                .all(|group| bindings.iter().any(|binding| binding.group == *group));
+            restore::EnforcementExchange {
+                participant,
+                available,
+            }
+        });
+        if restore_enabled {
+            enforcement_settings.results_enabled &= enforcement_exchange
+                .as_ref()
+                .is_some_and(|exchange| exchange.available);
+        }
         let mut store_settings = purchase::Settings::from_lookup(get);
         // Store's domain settings use the contract's legacy environment labels.
         // Adapt the parsed process environment here, never the raw OTERYN_ENV.
@@ -271,6 +298,7 @@ impl Routes {
             services::Services::new(pool.clone(), service_settings),
             restore_settings,
             store_reconciliation,
+            enforcement_exchange,
             command_settings,
             identities.clone(),
         )
@@ -364,9 +392,6 @@ impl Routes {
         let journal =
             journal::configured_router(pool.clone(), &journal_settings, identities.clone());
 
-        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
-        enforcement_settings.reader_enabled &= valid;
-        enforcement_settings.results_enabled &= valid && !on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
         let enforcement =
             enforcement::router(pool.clone(), enforcement_settings, identities.clone());
         // G-4 character families: ingest only on this listener; the T24
