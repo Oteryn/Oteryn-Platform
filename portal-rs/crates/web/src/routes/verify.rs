@@ -1,6 +1,7 @@
-//! Verification and resend endpoints.
+//! Verification, resend and pending signup email correction endpoints.
 use crate::{
     AppState, Language,
+    ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter},
     session::{BrowserSession, SessionKey},
 };
 use askama::Template;
@@ -11,11 +12,17 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use oteryn_identity::verify;
+use oteryn_identity::{
+    AccountId,
+    accounts::{address_available, claim_lock, normalize_email},
+    consents::FeatureFlags,
+    password, reset, verify,
+};
 use serde::Deserialize;
 const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
+const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/verify-email", get(verification).post(verification))
@@ -30,6 +37,19 @@ pub fn routes() -> Router<AppState> {
             "/en/verify-email/resend",
             get(resend_form).merge(post(resend)),
         )
+        .merge(
+            Router::new()
+                .route("/verify-email/correct", get(correction_form).post(correct))
+                .route(
+                    "/pl/verify-email/correct",
+                    get(correction_form).post(correct),
+                )
+                .route(
+                    "/en/verify-email/correct",
+                    get(correction_form).post(correct),
+                )
+                .route_layer(axum::middleware::from_fn(gate_correction)),
+        )
 }
 #[derive(Clone, Deserialize)]
 struct Token {
@@ -43,10 +63,14 @@ struct VerifyPage {
     key: &'static str,
     csrf: String,
     authenticated: bool,
+    correction_enabled: bool,
 }
 impl VerifyPage {
     fn text(&self, key: &str) -> String {
         self.language.text(key)
+    }
+    fn correction_title(&self) -> &'static str {
+        correction_title(self.language)
     }
 }
 pub(crate) async fn message(
@@ -60,6 +84,7 @@ pub(crate) async fn message(
         language,
         key,
         authenticated: session.account_id().await.is_some(),
+        correction_enabled: correction_enabled(),
         csrf: session
             .csrf_token()
             .await
@@ -291,6 +316,208 @@ async fn resend(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
+}
+
+fn correction_enabled() -> bool {
+    std::env::var("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED").as_deref() == Ok("true")
+}
+
+async fn gate_correction(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if correction_enabled()
+        || request
+            .extensions()
+            .get::<FeatureFlags>()
+            .is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
+    {
+        next.run(request).await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+fn correction_title(language: Language) -> &'static str {
+    match language {
+        Language::En => "Correct your signup email",
+        Language::Pl => "Popraw adres e-mail podany przy rejestracji",
+    }
+}
+
+#[derive(Template)]
+#[template(path = "account/correct-email.html")]
+struct CorrectionPage {
+    lang: &'static str,
+    language: Language,
+    csrf: String,
+    failed: bool,
+    title: &'static str,
+    old_email_label: &'static str,
+    new_email_label: &'static str,
+    error: &'static str,
+}
+
+impl CorrectionPage {
+    fn text(&self, key: &str) -> String {
+        self.language.text(key)
+    }
+}
+
+#[derive(Deserialize)]
+struct CorrectionForm {
+    email: String,
+    new_email: String,
+    password: String,
+}
+
+async fn correction_page(
+    language: Language,
+    session: &BrowserSession,
+    failed: bool,
+) -> Result<Response, StatusCode> {
+    let (old_email_label, new_email_label, error) = match language {
+        Language::En => (
+            "Email entered at signup",
+            "Corrected email address",
+            "We couldn’t correct the address. Check both addresses and your signup password.",
+        ),
+        Language::Pl => (
+            "Adres e-mail podany przy rejestracji",
+            "Poprawny adres e-mail",
+            "Nie udało się zmienić adresu. Sprawdź oba adresy i hasło podane przy rejestracji.",
+        ),
+    };
+    let mut response = crate::render(&CorrectionPage {
+        lang: language.code(),
+        language,
+        csrf: session
+            .csrf_token()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        failed,
+        title: correction_title(language),
+        old_email_label,
+        new_email_label,
+        error,
+    });
+    if failed && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
+}
+
+async fn correction_form(
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+) -> Result<Response, StatusCode> {
+    correction_page(language, &session, false).await
+}
+
+async fn correct(
+    State(state): State<AppState>,
+    Extension(limiter): Extension<RateLimiter>,
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    source: Result<ClientSource, StatusCode>,
+    form: Result<axum::Form<CorrectionForm>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, StatusCode> {
+    let mut keys = Keys::source(source?.0);
+    if let Err(error) = limiter
+        .check(
+            NamedPolicy::IdentityAnonymousSource,
+            std::slice::from_ref(&keys),
+        )
+        .await
+    {
+        return Ok(error.response(language, false));
+    }
+    let axum::Form(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let email = normalize_email(&form.email);
+    let new_email = normalize_email(&form.new_email);
+    if !reset::valid_email(&email)
+        || !reset::valid_email(&new_email)
+        || email == new_email
+        || form.password.is_empty()
+        || form.password.len() > 256
+    {
+        return correction_page(language, &session, true).await;
+    }
+    // Login and correction both check the same password without an authenticated session.
+    keys.email = Some(email.clone());
+    if let Err(error) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
+        return Ok(error.response(language, false));
+    }
+    if !correct_pending_email(&state.db, &email, &new_email, form.password)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return correction_page(language, &session, true).await;
+    }
+    Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
+}
+
+async fn correct_pending_email(
+    pool: &sqlx::PgPool,
+    email: &str,
+    new_email: &str,
+    password: String,
+) -> Result<bool, sqlx::Error> {
+    // Staff-directed reverification and prior address changes leave a permanent hold marker.
+    let account: Option<(AccountId, String)> = sqlx::query_as(
+        "SELECT id,password_hash FROM accounts WHERE lower(email)=$1
+         AND status='pending_verification' AND email_verified_at IS NULL
+         AND email_change_blocked_until='-infinity' AND NOT login_mfa_required",
+    )
+    .bind(email)
+    .fetch_optional(pool)
+    .await?;
+    let account = tokio::task::spawn_blocking(move || match account {
+        Some((id, hash)) => Ok(password::verify(&password, &hash).then_some((id, hash))),
+        // Spend the same policy-cost work for absent and ineligible accounts.
+        None => password::hash(&password).map(|_| None),
+    })
+    .await
+    .map_err(|_| sqlx::Error::Protocol("password verifier unavailable".into()))?
+    .map_err(sqlx::Error::Protocol)?;
+    let Some((id, hash)) = account else {
+        return Ok(false);
+    };
+
+    let mut tx = pool.begin().await?;
+    claim_lock(&mut tx, new_email).await?;
+    if !address_available(&mut tx, None, new_email).await? {
+        return Ok(false);
+    }
+    // The update takes the same account lock as token consumption and resend.
+    // Recheck the address, password and eligibility after acquiring that lock.
+    let locale: Option<String> = sqlx::query_scalar(
+        "UPDATE accounts SET email=$4,updated_at=now()
+         WHERE id=$1 AND lower(email)=$2 AND password_hash=$3
+         AND status='pending_verification' AND email_verified_at IS NULL
+         AND email_change_blocked_until='-infinity' AND NOT login_mfa_required
+         RETURNING locale",
+    )
+    .bind(id)
+    .bind(email)
+    .bind(hash)
+    .bind(new_email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locale) = locale else {
+        return Ok(false);
+    };
+    // Revoke reset links sent before the correction, even if the address is later reused.
+    sqlx::query(
+        "UPDATE account_password_resets SET used_at=now(),updated_at=now()
+         WHERE account_id=$1 AND used_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    verify::issue(&mut tx, id, &locale).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Remove bearer query material before the HTTP trace layer creates its request span.
