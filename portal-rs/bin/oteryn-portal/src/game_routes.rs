@@ -345,12 +345,16 @@ impl Routes {
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
         let restore_configured = restore_settings.available()
-            && bindings.iter().any(|binding| binding.group == restore::GROUP);
+            && bindings
+                .iter()
+                .any(|binding| binding.group == restore::GROUP);
         enforcement_settings.results_enabled &=
             valid && (!on("PORTAL_GAME_RESTORE_NOTICE_ENABLED") || restore_configured);
         let enforcement_reconciliation = (restore_configured
             && enforcement_settings.results_enabled
-            && bindings.iter().any(|binding| binding.group == enforcement::RESULTS_GROUP))
+            && bindings
+                .iter()
+                .any(|binding| binding.group == enforcement::RESULTS_GROUP))
         .then(|| Arc::new(EnforcementRestore) as Arc<dyn restore::EnforcementReconciliation>);
         let characters = oteryn_web::internal_character_services_router(
             services::Services::new(pool.clone(), service_settings),

@@ -776,23 +776,24 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     {
         return Err(Error::Conflict);
     }
+    let epoch: Option<i64> = command.try_get("result_epoch")?;
     // A fresh epoch can reuse a revision from an older generation. Evidence
     // from the same or a later generation still owns its revision.
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM support_enforcement_result_history
                         WHERE operation_id=$1 AND receipt_revision=$2
                           AND superseded_by_restore_event_id IS NOT NULL
-                          AND recovery_generation >= $3)",
+                          AND ($4::bigint IS NULL OR recovery_generation >= $3))",
     )
     .bind(receipt.operation_id)
     .bind(receipt.receipt_revision)
     .bind(receipt.recovery_generation)
+    .bind(epoch)
     .fetch_one(&mut *tx)
     .await?
     {
         return Err(Error::Conflict);
     }
-    let epoch: Option<i64> = command.try_get("result_epoch")?;
     let sql = match epoch {
         Some(_) => "INSERT INTO support_enforcement_replacement_results
                       (operation_id,receipt_revision,state,terminal,result,result_digest,result_epoch)

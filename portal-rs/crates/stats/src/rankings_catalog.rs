@@ -24,6 +24,7 @@ struct Coverage {
     profile_through: i64,
     skills_through: i64,
     oldest_through: i64,
+    legacy_profile: bool,
 }
 
 #[derive(PartialEq, sqlx::FromRow)]
@@ -145,6 +146,7 @@ impl GrowthCatalog {
         let current = self.coverage(&mut tx).await?;
         if current.epoch != coverage.epoch
             || current.ownership_epoch != coverage.ownership_epoch
+            || current.legacy_profile != coverage.legacy_profile
             || self.candidates(&mut tx, &current).await? != candidates
         {
             return Err(Error::Unavailable);
@@ -170,7 +172,8 @@ impl GrowthCatalog {
         sqlx::query_as(
             "SELECT f.highest_epoch::text AS epoch, l.highest_epoch AS ownership_epoch,
                     p.watermark AS profile_through, s.complete_through AS skills_through,
-                    least(p.watermark, s.complete_through, l.complete_through) AS oldest_through
+                    least(p.watermark, s.complete_through, l.complete_through) AS oldest_through,
+                    p.payload='null'::jsonb AS legacy_profile
              FROM public_projection_state f
              JOIN public_snapshots p ON p.epoch=f.highest_epoch
              JOIN public_character_families_v2_watermarks s ON s.epoch=f.highest_epoch
@@ -183,8 +186,10 @@ impl GrowthCatalog {
                AND p.watermark BETWEEN clock.now-29 AND clock.now+1
                AND s.complete_through BETWEEN clock.now-29 AND clock.now+1
                AND l.complete_through BETWEEN clock.now-29 AND clock.now+1
-               AND NOT public_projection_conflicted(p.family,'')
-               AND NOT public_projection_conflicted(s.family,'')",
+               AND NOT public_projection_conflicted(p.family,
+                   CASE WHEN p.payload='null'::jsonb THEN NULL ELSE '' END)
+               AND NOT public_projection_conflicted(s.family,
+                   CASE WHEN p.payload='null'::jsonb THEN NULL ELSE '' END)",
         )
         .bind(&self.source)
         .bind(&self.ownership_source)
@@ -219,7 +224,8 @@ impl GrowthCatalog {
                   AND s.character_id=p.subject::uuid AND s.epoch=p.epoch AND s.source_authority=$4
              LEFT JOIN world_status w ON w.id=(p.payload->'profile'->0->>'world_id')::uuid
              WHERE p.family='character_profile' AND NOT p.is_watermark AND p.epoch=$1::text::numeric
-               AND coalesce(p.payload->>'source_authority',$4)=$4
+               AND (p.payload->>'source_authority'=$4
+                    OR ($8 AND NOT (p.payload ? 'source_authority')))
                AND NOT public_projection_conflicted(p.family,p.subject)
                AND NOT public_projection_conflicted('character_skills',p.subject)
              ORDER BY p.subject LIMIT $5",
@@ -231,6 +237,7 @@ impl GrowthCatalog {
         .bind(MAX_COHORT + 1)
         .bind(&coverage.ownership_epoch)
         .bind(&self.ownership_source)
+        .bind(coverage.legacy_profile)
         .fetch_all(db)
         .await?;
         if rows.len() > MAX_COHORT as usize || rows.iter().any(|row| !row.profile_covered) {

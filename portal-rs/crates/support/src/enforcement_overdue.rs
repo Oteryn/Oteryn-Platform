@@ -24,11 +24,11 @@ impl Scan {
     pub async fn overdue(&self) -> Result<Vec<Uuid>, sqlx::Error> {
         let after = self.after.load(Ordering::Relaxed);
         // Publication time is the journal's created_at. As in reconciliation,
-        // the highest stored receipt revision is the current result on this journal.
+        // only receipts in the active restore epoch can satisfy the deadline.
         let rows: Vec<(i64, Option<Uuid>)> = sqlx::query_as(
             "SELECT c.position,
                     CASE WHEN c.created_at <= statement_timestamp() - interval '5 minutes'
-                         AND (SELECT r.receipt_revision FROM support_enforcement_results r
+                         AND (SELECT r.receipt_revision FROM support_enforcement_current_results r
                               WHERE r.operation_id = c.operation_id
                               ORDER BY r.receipt_revision DESC LIMIT 1) IS NULL
                          THEN c.operation_id END

@@ -13,20 +13,21 @@ use serde::Deserialize;
 #[derive(Clone)]
 enum Source {
     Custom(Rankings),
-    Configured {
-        growth: super::catalog::GrowthCatalog,
-        events: super::events::EventCatalog,
-    },
+    Configured(Arc<ConfiguredSources>),
+}
+struct ConfiguredSources {
+    growth: super::catalog::GrowthCatalog,
+    events: super::events::EventCatalog,
 }
 impl Source {
     fn availability(&self, kind: Kind) -> Result<(), Error> {
         match self {
             Self::Custom(reader) => reader.catalog.availability(kind),
-            Self::Configured { growth, .. } if kind.is_growth() => growth.availability(),
-            Self::Configured { events, .. } if matches!(kind, Kind::NameChanges | Kind::Transfers) => {
-                events.availability()
+            Self::Configured(sources) if kind.is_growth() => sources.growth.availability(),
+            Self::Configured(sources) if matches!(kind, Kind::NameChanges | Kind::Transfers) => {
+                sources.events.availability()
             }
-            Self::Configured { .. } => Err(Error::Unsupported),
+            Self::Configured(_) => Err(Error::Unsupported),
         }
     }
 }
@@ -47,10 +48,10 @@ pub fn configured_router(db: PgPool) -> Router {
             enabled,
         })
     } else {
-        Source::Configured {
+        Source::Configured(Arc::new(ConfiguredSources {
             growth: super::catalog::GrowthCatalog::configured(db.clone()),
             events: super::events::EventCatalog::configured(db),
-        }
+        }))
     };
     mount(Surface { enabled, source })
 }
@@ -230,12 +231,12 @@ async fn handle(
         let today = time::OffsetDateTime::now_utc().date();
         let ranking = match &state.source {
             Source::Custom(reader) => reader.load(k, today, &filters).await?,
-            source @ Source::Configured { growth, events } => {
+            source @ Source::Configured(sources) => {
                 source.availability(k)?;
                 if k.is_growth() {
-                    growth.load(k, today, &filters).await?
+                    sources.growth.load(k, today, &filters).await?
                 } else {
-                    events.load(k, today, &filters).await?
+                    sources.events.load(k, today, &filters).await?
                 }
             }
         };

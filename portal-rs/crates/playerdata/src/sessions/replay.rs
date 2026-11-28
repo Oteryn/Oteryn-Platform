@@ -44,8 +44,9 @@ pub(super) async fn advance(
     }
 
     // The first staged revision proves the missing interval immediately after
-    // the stored prefix. A rejected or ambiguous attempt keeps its original
-    // identity for reconciliation and prevents automatic replacement.
+    // the stored prefix. A queued range can stop blocking a later, disjoint
+    // gap once it is durable. It still needs applied records to reconcile.
+    // A rejected or ambiguous attempt keeps blocking automatic replacement.
     let gap: Option<(String, String, String, i64)> = sqlx::query_as(
         "SELECT (s.stored_through+1)::text,
                 least(r.source_revision-1,s.stored_through+10000)::text,
@@ -65,7 +66,11 @@ pub(super) async fn advance(
            AND r.expires_at>extract(epoch FROM statement_timestamp())
            AND NOT EXISTS (SELECT 1 FROM pd_g9_commands c
                            WHERE c.source_authority=$1 AND c.account_id=$2 AND c.stream_generation=$3
-                             AND c.gap_from_revision IS NOT NULL AND c.reconciled_at IS NULL)",
+                             AND ((c.gap_from_revision IS NOT NULL AND c.reconciled_at IS NULL
+                                   AND (NOT c.replay_queued
+                                        OR c.gap_through_revision>s.stored_through))
+                                  OR (c.gap_from_revision IS NULL
+                                      AND c.replay_through>s.stored_through)))",
     )
     .bind(source)
     .bind(account)

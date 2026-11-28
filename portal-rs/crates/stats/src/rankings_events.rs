@@ -38,9 +38,7 @@ impl EventCatalog {
         }
     }
 
-    async fn read(
-        &self,
-    ) -> Result<(Transaction<'static, Postgres>, Vec<Character>, i64), Error> {
+    async fn read(&self) -> Result<(Transaction<'static, Postgres>, Vec<Character>, i64), Error> {
         self.availability()?;
         let mut tx = self.db.begin().await?;
         sqlx::query(
@@ -59,15 +57,20 @@ impl EventCatalog {
         ] {
             sqlx::query(statement).fetch_one(&mut *tx).await?;
         }
-        let (epoch, through, deadline) = sqlx::query_as::<_, (String, i64, i64)>(
+        let (epoch, through, deadline, legacy_profile) = sqlx::query_as::<
+            _,
+            (String, i64, i64, bool),
+        >(
             "WITH clock AS (SELECT floor(extract(epoch FROM statement_timestamp()))::bigint AS now)
-             SELECT w.epoch::text,w.watermark,least(w.watermark+29,f.complete_through+$3-$4)
+             SELECT w.epoch::text,w.watermark,least(w.watermark+29,f.complete_through+$3-$4),
+                    w.payload='null'::jsonb
              FROM public_projection_state p
              JOIN public_snapshots w ON w.epoch=p.highest_epoch
                  AND w.family='character_profile' AND w.subject='' AND w.is_watermark
              CROSS JOIN account_character_feed f CROSS JOIN clock
              WHERE p.id=1 AND f.id=1 AND f.highest_epoch=f.watermark_epoch
-               AND w.payload->>'source_authority'=$1 AND f.source_authority=$2
+               AND (w.payload='null'::jsonb OR w.payload->>'source_authority'=$1)
+               AND f.source_authority=$2
                AND w.watermark BETWEEN clock.now-29 AND clock.now+1
                AND f.complete_through BETWEEN clock.now-$3+$4 AND clock.now+$4
                AND f.observed_at <= clock.now+$4
@@ -88,7 +91,9 @@ impl EventCatalog {
                         count(*) OVER (PARTITION BY lower(s.payload->'profile'->0->>'name')) AS names
                  FROM public_snapshots s
                  WHERE s.family='character_profile' AND NOT s.is_watermark AND s.epoch=$1::numeric
-                   AND s.watermark <= $2 AND s.payload->>'source_authority'=$3
+                   AND s.watermark <= $2
+                   AND (s.payload->>'source_authority'=$3
+                        OR ($4 AND NOT (s.payload ? 'source_authority')))
                    AND s.payload->>'character_id'=s.subject
                    AND jsonb_array_length(s.payload->'profile')=1
              )
@@ -119,6 +124,7 @@ impl EventCatalog {
         .bind(epoch)
         .bind(through)
         .bind(&self.authority)
+        .bind(legacy_profile)
         .fetch_all(&mut *tx)
         .await?;
         if rows.len() > 100_000 {
@@ -179,7 +185,8 @@ impl EventCatalog {
     ) -> Result<Ranking, Error> {
         let (mut tx, characters, deadline) = self.read().await?;
         let ids: Vec<_> = characters.iter().map(|c| c.id).collect();
-        let ranking = Rankings::from_facts(&mut *tx, characters, kind, today, filters, false).await?;
+        let ranking =
+            Rankings::from_facts(&mut *tx, characters, kind, today, filters, false).await?;
         if ranking.total == 0 {
             let covered: bool = sqlx::query_scalar(
                 "SELECT EXISTS (

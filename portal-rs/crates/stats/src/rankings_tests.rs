@@ -716,10 +716,14 @@ async fn configured_cases(db: &PgPool) -> Result {
         )
         .await?;
         seed(db, &c, end, Some("100")).await?;
-        sqlx::query("UPDATE stats_character_daily
+        sqlx::query(
+            "UPDATE stats_character_daily
                      SET observed_at=extract(epoch FROM day::timestamp)::bigint
-                     WHERE character_ref=$1")
-            .bind(c.id).execute(db).await?;
+                     WHERE character_ref=$1",
+        )
+        .bind(c.id)
+        .execute(db)
+        .await?;
     }
 
     sqlx::raw_sql(
@@ -727,6 +731,8 @@ async fn configured_cases(db: &PgPool) -> Result {
          INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
          VALUES ('character_profile','',true,1,1,floor(extract(epoch FROM now()))::bigint,
                  '{\"source_authority\":\"ranking-game\"}');
+         INSERT INTO public_character_families_v2_watermarks
+         VALUES ('character_skills','ranking-game',1,floor(extract(epoch FROM now()))::bigint);
          UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
              source_authority='ranking-roster',complete_through=floor(extract(epoch FROM now()))::bigint,
              observed_at=floor(extract(epoch FROM now()))::bigint WHERE id=1;",
@@ -795,6 +801,24 @@ async fn configured_cases(db: &PgPool) -> Result {
         .execute(db)
         .await?;
     assert_eq!(ranking_response(&app, "yesterday", &query).await?.0, 503);
+
+    // The real v1 publisher omits source_authority from the saved profile
+    // body and retains a JSON-null watermark after authenticating the source.
+    sqlx::query(
+        "UPDATE public_snapshots SET
+                    watermark=CASE WHEN is_watermark THEN floor(extract(epoch FROM now()))::bigint
+                                   ELSE watermark END,
+                    payload=CASE WHEN is_watermark THEN 'null'::jsonb
+                    ELSE payload - 'source_authority' END WHERE family='character_profile'",
+    )
+    .execute(db)
+    .await?;
+    let (status, body) = ranking_response(&app, "name-changes", &query).await?;
+    assert_eq!(status, 200);
+    assert!(body.contains("Visible Knight"));
+    assert!(!body.contains("Conflicting Knight"));
+    assert_eq!(ranking_response(&app, "yesterday", &query).await?.0, 503);
+
     Ok(())
 }
 
@@ -816,15 +840,20 @@ async fn seed_ranked_profile(db: &PgPool, c: &Character, hidden: bool, mismatch:
             "profile": [{"world_id":c.world.to_string(),"name":c.name,"vocation":c.vocation,"level":"10","guild":[],"guild_visible":false}]
         }))
         .execute(db).await?;
-    sqlx::query("INSERT INTO public_character_families_v2
+    sqlx::query(
+        "INSERT INTO public_character_families_v2
                 VALUES ('character_skills',$1,'ranking-game',1,1,
-                        floor(extract(epoch FROM now()))::bigint,$2)")
-        .bind(c.id)
-        .bind(serde_json::json!([{"world_id": c.world, "character_revision": "1", "level": "10",
+                        floor(extract(epoch FROM now()))::bigint,$2)",
+    )
+    .bind(c.id)
+    .bind(
+        serde_json::json!([{"world_id": c.world, "character_revision": "1", "level": "10",
             "total_experience": "100", "magic_level": 0, "fist_level": 10, "club_level": 10,
             "sword_level": 10, "axe_level": 10, "distance_level": 10, "shielding_level": 10,
-            "fishing_level": 10}]))
-        .execute(db).await?;
+            "fishing_level": 10}]),
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 

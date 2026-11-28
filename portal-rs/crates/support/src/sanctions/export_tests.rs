@@ -989,7 +989,9 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
         include_str!("../../../../migrations/20261115100001_support_enforcement_commands.sql"),
         include_str!("../../../../migrations/20261105130000_t36_notifications.sql"),
+        include_str!("../../../../migrations/20261128130400_gap_ctl_15_staff_enforcement.sql"),
         include_str!("../../../../migrations/20261128134000_gap_contract_5_typed_enforcement.sql"),
+        include_str!("../../../../migrations/20261128134800_integration_staff_sanction_queue.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&db.pool).await?;
     }

@@ -289,7 +289,11 @@ impl Reports {
             pool: pool.clone(),
             authority: crate::sessions::Settings::from_lookup(get).source,
         });
-        Self { pool, source, flags }
+        Self {
+            pool,
+            source,
+            flags,
+        }
     }
 
     fn enabled(&self) -> Result<()> {

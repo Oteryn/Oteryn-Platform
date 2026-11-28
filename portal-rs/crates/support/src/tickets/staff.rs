@@ -156,12 +156,14 @@ impl Backend for StaffSupport {
                 target,
                 ..
             } => *target,
-            _ => sqlx::query_scalar("SELECT account_id FROM support_staff_sanction_queue WHERE id=$1")
-                .bind(id)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|_| StaffError::Unavailable)?
-                .ok_or(StaffError::NotFound)?,
+            _ => sqlx::query_scalar(
+                "SELECT account_id FROM support_staff_sanction_queue WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?
+            .ok_or(StaffError::NotFound)?,
         };
         let auth = oteryn_admin::rbac::Authorizer::new(
             self.pool.clone(),

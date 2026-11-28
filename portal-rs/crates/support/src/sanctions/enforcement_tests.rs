@@ -644,12 +644,6 @@ impl Database {
         ))
         .execute(&pool)
         .await?;
-        for migration in [
-            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(&pool).await?;
-        }
         Ok(Some(Self {
             pool,
             admin,
@@ -658,11 +652,21 @@ impl Database {
     }
     async fn install_generation_fence(&self) -> TestResult {
         for migration in [
-            include_str!("../../../../migrations/20261128130699_integration_stage_enforcement_generations.sql"),
-            include_str!("../../../../migrations/20261128130700_gap_ctl_18_enforcement_recovery.sql"),
-            include_str!("../../../../migrations/20261128130701_integration_reconcile_enforcement_generations.sql"),
-            include_str!("../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"),
-            include_str!("../../../../migrations/20261128134801_integration_enforcement_result_history.sql"),
+            include_str!(
+                "../../../../migrations/20261128130659_integration_stage_enforcement_generations.sql"
+            ),
+            include_str!(
+                "../../../../migrations/20261128130700_gap_ctl_18_enforcement_recovery.sql"
+            ),
+            include_str!(
+                "../../../../migrations/20261128130701_integration_reconcile_enforcement_generations.sql"
+            ),
+            include_str!(
+                "../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"
+            ),
+            include_str!(
+                "../../../../migrations/20261128134801_integration_enforcement_result_history.sql"
+            ),
         ] {
             sqlx::raw_sql(migration).execute(&self.pool).await?;
         }
@@ -1499,7 +1503,9 @@ async fn restore_reopens_affected_evidence_and_carries_unanswered_operations() -
     assert_eq!(history, expected);
     assert!(sqlx::query("UPDATE support_enforcement_results SET superseded_by_restore_event_id=NULL WHERE receipt_revision=2")
         .execute(&db.pool).await.is_err());
-    assert!(sqlx::query("UPDATE support_enforcement_results SET result_digest=repeat('a',64), superseded_by_restore_event_id=$1 WHERE receipt_revision=4")
-        .bind(third).execute(&db.pool).await.is_err());
+    assert!(sqlx::query("UPDATE support_enforcement_replacement_results SET result_digest=repeat('a',64) WHERE operation_id=$1 AND result_epoch=5 AND receipt_revision=4")
+        .bind(apply().operation_id).execute(&db.pool).await.is_err());
+    assert!(sqlx::query("UPDATE support_enforcement_result_history SET superseded_by_restore_event_id=$1 WHERE operation_id=$2 AND receipt_revision=4")
+        .bind(third).bind(apply().operation_id).execute(&db.pool).await.is_err());
     db.cleanup().await
 }

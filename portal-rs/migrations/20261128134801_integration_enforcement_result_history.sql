@@ -1,3 +1,8 @@
+-- A fresh install can inherit the original-history marker through CREATE
+-- TABLE LIKE. Replacement receipts derive their marker from later reopens.
+ALTER TABLE support_enforcement_replacement_results
+    DROP COLUMN IF EXISTS superseded_by_restore_event_id;
+
 -- Preserve the contract's active epochs and the staff restore's attribution
 -- for original and replacement receipts.
 CREATE OR REPLACE VIEW support_enforcement_current_results AS

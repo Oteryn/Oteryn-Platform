@@ -77,6 +77,7 @@ pub enum Pvp {
 }
 pub type CatalogFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<Character>, Error>> + Send + 'a>>;
+pub type RankingFuture<'a> = Pin<Box<dyn Future<Output = Result<Ranking, Error>> + Send + 'a>>;
 /// Return only currently visible, active characters, with current scope metadata.
 /// Unknown, stale or failed privacy/topology state must return Unavailable.
 /// An empty result must mean an authoritative empty public population.
@@ -89,8 +90,25 @@ pub trait PublicCatalog: Send + Sync {
     fn availability(&self, _kind: Kind) -> Result<(), Error> {
         Ok(())
     }
-
-
+    fn ranking<'a>(
+        &'a self,
+        db: &'a PgPool,
+        kind: Kind,
+        today: Date,
+        filters: &'a Filters,
+    ) -> RankingFuture<'a> {
+        Box::pin(async move {
+            Rankings::from_facts(
+                db,
+                self.characters(kind).await?,
+                kind,
+                today,
+                filters,
+                false,
+            )
+            .await
+        })
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -147,8 +165,7 @@ impl Rankings {
             return Err(Error::Invalid);
         }
         self.catalog.availability(kind)?;
-        let public = self.catalog.characters(kind).await?;
-        Self::from_facts(&self.db, public, kind, today, filters, false).await
+        self.catalog.ranking(&self.db, kind, today, filters).await
     }
 
     async fn from_facts<'e>(
