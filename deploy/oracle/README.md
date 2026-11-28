@@ -554,8 +554,9 @@ install -m 0644 deploy/oracle/staging.Dockerfile deploy/oracle/staging.compose.y
 
 The host needs Python 3.11+, Git, OpenSSL, Docker Engine 28+ with BuildKit and
 Compose v2, at least four CPUs and 10 GiB RAM. The largest running staging
-workload, including the stack and browser qualification, is capped at 2.4 CPUs
-and under 6 GiB RAM. Cargo builds use two jobs and staging-specific cache IDs.
+workload, including the stack and browser qualification, is capped at 2.45 CPUs
+(2.55 with the optional tunnel) and under 6 GiB RAM. Cargo builds use two jobs
+and staging-specific cache IDs.
 The CLI refuses a held production deployment lock or a pending production
 deployment when it starts, before building, and before replacing staging.
 Each check releases its shared read lock immediately.
@@ -585,15 +586,42 @@ the sample SQL and the atlas files. The staging portal is reachable on
 `portal-public`, a second `serve` on the
 same database whose origin comes from `/opt/oteryn-staging/public-origin`
 (one `https://<hostname>` line; without the file it is the loopback origin).
-Put the tunnel hostname there when staging is published behind Cloudflare
-Access, so CSRF, passkeys and mail links match the address people use. The
-staff panel runs only on its own
+Put the public HTTPS hostname there so CSRF, passkeys and mail links match
+the address people use. The staff panel runs only on its own
 host, named in `/opt/oteryn-staging/admin-origin` (one `https://<hostname>`
-line, different from `public-origin`, routed by the same tunnel to port 18080).
+line, different from `public-origin`).
 Cookies are host-only, so staff sign in there separately from the player
 portal; without the file the staff panel stays off. Passkeys are bound to the
 public host, so staff use TOTP on the staff host. Mail goes to the stack's authenticated
 STARTTLS catcher. No Game server or payment provider is connected.
+
+### Optional staging Cloudflare Tunnel
+
+1. Create a remotely managed tunnel for staging in Cloudflare Zero Trust. Set
+   `public-origin` to the HTTPS hostname you will publish. If using a staff
+   hostname, set `admin-origin` as well.
+2. Store the connector token in `/opt/oteryn-staging/tunnel-token` as a nonempty
+   regular file owned by `root:root` with mode `0600`. Use your secret manager
+   or a private root-only editor to populate the file. The deploy helper checks
+   the metadata, then mounts the file read-only into the connector.
+3. Publish each staging hostname in the tunnel dashboard with service
+   `http://portal-public:8080`, preserving the public Host header. Set up the
+   proxied DNS route to that tunnel and keep the staging Cloudflare Access
+   policies on the published hostnames. If browser tests need the staging mail
+   view, add a higher-priority path rule `/__mailpit/.*` to
+   `http://ingress:8080` under Access. Keep Cloudflare's original visitor IP
+   header enabled and leave Pseudo IPv4's overwrite mode off.
+4. Run the normal staging deploy. It waits for the connector to register
+   a connection with Cloudflare. Check `/readyz` locally and through the
+   Access-protected hostname. The helper starts the optional service and selects
+   `OTERYN_TRUSTED_PROXY_MODE=cloudflare-tunnel` for `portal-public` together.
+   Its `OTERYN_TRUSTED_TUNNEL_PEER=172.31.254.2` matches the connector's
+   address on the isolated Docker network.
+
+Without the token file, the deploy uses the loopback ingress on port 18080
+and the existing `X-Forwarded-For` mode. Caddy continues using the forwarded
+mode for its Oracle routes. To roll back staging, switch the DNS route back
+to your fallback and remove the staging token file before redeploying.
 
 ### Staging test accounts
 

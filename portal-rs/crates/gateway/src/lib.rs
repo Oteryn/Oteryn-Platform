@@ -201,8 +201,9 @@ fn source_of(req: &Request, trusted: &[IpAddr]) -> Result<String, ()> {
         return Ok(String::new());
     };
     let peer = peer.0.ip();
-    let shared = oteryn_internal_api::proxy::TrustedProxies::configured().map_err(|_| ())?;
-    if !trusted.contains(&peer) && !shared.0.contains(&peer) {
+    let shared =
+        oteryn_internal_api::proxy::TrustedProxies::configured_forwarded().map_err(|_| ())?;
+    if !trusted.contains(&peer) && !shared.trusts_forwarded_peer(peer) {
         return Ok(peer.to_string());
     }
     let mut chain = Vec::new();

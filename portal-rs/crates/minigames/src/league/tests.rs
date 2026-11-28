@@ -438,7 +438,7 @@ async fn league_quota_isolated_by_trusted_client_source() -> TestResult {
     rate_clock::install(&db.pool).await?;
     let proxy = "192.0.2.1:443".parse::<SocketAddr>()?;
     let mut limiter = RateLimiter::new(db.pool.clone());
-    limiter.trusted_proxies = TrustedProxies(vec![proxy.ip()]);
+    limiter.trusted_proxies = TrustedProxies::parse("192.0.2.1")?;
     let app = web::router(frozen_league(
         db.pool.clone(),
         Trusted {
