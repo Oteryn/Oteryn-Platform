@@ -1989,3 +1989,196 @@ async fn postgres_lifecycle_waits_for_gold_release_to_previous_leader() -> TestR
     assert!(released.financial_obligations_clear);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&db.pool).await?;
+
+    let account = db.account().await?;
+    let (t, intent) = issue(&db, &s, account).await;
+    let (original, mut projection) = publish(&db, &b, &intent, true).await;
+    let original_snapshot = serde_json::to_vec(&projection)?;
+    let mut conflicting_receipt = Receipt::parse(&original)?;
+    conflicting_receipt.outcome = "REJECTED".into();
+    conflicting_receipt.result_code = "CHAR_CMD_ACCOUNT_CLOSE_OBLIGATION".into();
+    conflicting_receipt.result_data = None;
+    let alternative = serde_json::to_vec(&conflicting_receipt)?;
+    assert!(matches!(
+        b.ingest_receipt(
+            &db.pool,
+            &alternative,
+            &seed().sign(&alternative).to_bytes()
+        )
+        .await,
+        Err(Error::Conflict)
+    ));
+    let mut conflicting_projection = projection.clone();
+    conflicting_projection.closures.clear();
+    let conflicting_snapshot = serde_json::to_vec(&conflicting_projection)?;
+    assert!(matches!(
+        b.ingest_projection(
+            &db.pool,
+            &conflicting_snapshot,
+            &seed().sign(&conflicting_snapshot).to_bytes()
+        )
+        .await,
+        Err(Error::Conflict)
+    ));
+
+    assert!(matches!(
+        b.inspect_quarantine(&db.pool, account, t.id).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        boundary(Settings::default(), recovery.clone())
+            .inspect_quarantine(&db.pool, actor, t.id)
+            .await,
+        Err(Error::Disabled)
+    ));
+    let initial = b
+        .inspect_quarantine(&db.pool, actor, t.id)
+        .await?
+        .ok_or("quarantine missing")?;
+    assert!(initial.receipt_quarantined && initial.projection_quarantined);
+    assert_eq!(initial.receipt_sha256, Some(wire::hex(&digest(&original))));
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, t.id, &digest(&original_snapshot))
+            .await,
+        Err(Error::UnknownState)
+    ));
+
+    // The new revision is authentic but contradicts the retained receipt.
+    conflicting_projection
+        .closures
+        .clone_from(&projection.closures);
+    conflicting_projection.closures[0].proof_sha256 = wire::hex(&digest(b"other proof"));
+    conflicting_projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 1).to_string();
+    let ambiguous = serde_json::to_vec(&conflicting_projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &ambiguous, &seed().sign(&ambiguous).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, t.id, &digest(&ambiguous))
+            .await,
+        Err(Error::UnknownState)
+    ));
+
+    projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 2).to_string();
+    let matching = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &matching, &seed().sign(&matching).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    let mut stale_config = runtime_config(true);
+    stale_config.recovery_generation = Some(2);
+    let stale = stale_config
+        .boundary(Arc::new(Local), true)?
+        .ok_or("disabled")?;
+    assert!(matches!(
+        stale
+            .reconcile_quarantine(&db.pool, actor, t.id, &digest(&matching))
+            .await,
+        Err(Error::UnknownState)
+    ));
+    recovery.0.store(4, Ordering::SeqCst);
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, t.id, &digest(&matching))
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+    recovery.0.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, t.id, &digest(&ambiguous))
+            .await,
+        Err(Error::UnknownState)
+    ));
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+    let still_quarantined = b
+        .inspect_quarantine(&db.pool, actor, t.id)
+        .await?
+        .ok_or("quarantine cleared")?;
+    assert!(still_quarantined.receipt_quarantined && still_quarantined.projection_quarantined);
+    assert_eq!(still_quarantined.receipt_sha256, initial.receipt_sha256);
+
+    let result = Receipt::parse(&original)?
+        .result_data
+        .ok_or("closure result missing")?;
+    sqlx::query(
+        "UPDATE account_character_snapshots SET projection_revision='1' WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, t.id, &digest(&matching))
+            .await,
+        Err(Error::UnknownState)
+    ));
+    sqlx::query(
+        "UPDATE account_character_snapshots SET projection_revision=$2 WHERE account_id=$1",
+    )
+    .bind(account)
+    .bind(result.projection_revision)
+    .execute(&db.pool)
+    .await?;
+    let hash = digest(&matching);
+    let (first, second) = tokio::join!(
+        b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+        b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+    );
+    assert_ne!(
+        first?, second?,
+        "only one operator may release the quarantine"
+    );
+    assert!(b.inspect_quarantine(&db.pool, actor, t.id).await?.is_none());
+
+    let operation = wire::id(&intent.operation_id)?;
+    let retained: Vec<u8> =
+        sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts WHERE operation_id=$1")
+            .bind(operation)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(retained, original);
+    let rejected: Vec<u8> = sqlx::query_scalar(
+        "SELECT receipt FROM plat3_closure_receipt_conflicts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(rejected, alternative);
+    for bytes in [&original_snapshot, &conflicting_snapshot] {
+        let archived: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM plat3_closure_projection_evidence WHERE account_id=$1 AND snapshot=$2)")
+            .bind(account).bind(bytes).fetch_one(&db.pool).await?;
+        assert!(archived);
+    }
+    let decisions: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='account.closure.reconciled' AND target=$1 AND actor=$2")
+        .bind(t.id.to_string()).bind(actor).fetch_one(&db.pool).await?;
+    assert_eq!(decisions, 1);
+    // Delivery may repeat the contradictory publication after adjudication.
+    assert!(matches!(
+        b.ingest_receipt(
+            &db.pool,
+            &alternative,
+            &seed().sign(&alternative).to_bytes()
+        )
+        .await,
+        Err(Error::Conflict)
+    ));
+    assert!(b.inspect_quarantine(&db.pool, actor, t.id).await?.is_none());
+    assert!(s.finalize(account).await?);
+    assert!(!s.finalize(account).await?);
+    db.close().await
+}

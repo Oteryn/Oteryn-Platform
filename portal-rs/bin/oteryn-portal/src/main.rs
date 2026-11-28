@@ -79,6 +79,9 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("catalog") {
         return catalog_cli::main().await;
     }
+    if arg.as_deref() == Some("closure-reconcile") {
+        return closure_reconcile_cli::main().await;
+    }
     if std::env::args().nth(1).as_deref() == Some("commerce-refunds-reconcile") {
         return refund_reconcile_cli::main().await;
     }
@@ -822,6 +825,7 @@ mod account_lifecycle_http;
 mod account_closure;
 
 mod catalog_cli;
+mod closure_reconcile_cli;
 mod code_routes;
 mod game_route_cli;
 mod refund_reconcile_cli;
