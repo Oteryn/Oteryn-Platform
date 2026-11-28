@@ -34,6 +34,7 @@ impl StaffSupport {
             && (1..=20).contains(&pending_limit)
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
+        let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
         let notifications = if tickets_enabled || reports_enabled || sanctions_enabled {
             Some(Arc::new(Notifications {
                 pool: pool.clone(),
@@ -74,7 +75,8 @@ impl StaffSupport {
                     sanctions: sanctions_enabled,
                     game_access: false,
                 },
-            ),
+            )
+            .with_staff_enforcement(enforcement),
             pool,
             tickets,
             notifications,
@@ -149,7 +151,7 @@ impl Backend for StaffSupport {
                 target,
                 ..
             } => *target,
-            _ => sqlx::query_scalar("SELECT account_id FROM sanctions WHERE id=$1")
+            _ => sqlx::query_scalar("SELECT account_id FROM support_staff_enforcement WHERE id=$1")
                 .bind(id)
                 .fetch_optional(&mut **tx)
                 .await
@@ -233,9 +235,8 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
-                "SELECT s.id,s.lock_version+(COALESCE(a.version,1)-1),s.public_reason,s.status,NULLIF(a.status,'none')
-                 FROM sanctions s LEFT JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
-                 ORDER BY (COALESCE(a.status,'none') IN ('requested','reviewing')) DESC,s.created_at DESC,s.id DESC
+                "SELECT id,lock_version,public_reason,status,appeal_status FROM support_staff_enforcement
+                 ORDER BY COALESCE(appeal_status IN ('requested','reviewing'),false) DESC,created_at DESC,id DESC
                  LIMIT 30 OFFSET $1"
             }
         };
@@ -305,13 +306,9 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
-                "SELECT s.id,s.lock_version+coalesce(a.version,1)-1 AS lock_version,
-                    s.public_reason AS title,s.status,a.message AS public_message,a.outcome AS public_outcome,
-                    s.moderator_notes AS private_message,s.account_id,s.category,
-                    floor(extract(epoch FROM s.effective_at))::bigint AS effective_at,
-                    floor(extract(epoch FROM s.expires_at))::bigint AS expires_at,NULLIF(a.status,'none') AS appeal_status
-                 FROM sanctions s LEFT JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
-                 WHERE s.id=$1"
+                "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
+                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile
+                 FROM support_staff_enforcement WHERE id=$1"
             }
         };
         let row_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(id);
@@ -341,6 +338,16 @@ impl Backend for StaffSupport {
                 }
             }
             let enforcement = if area == Area::Enforcement {
+                if let (Some(character), Some(profile)) = (
+                    row.try_get::<Option<Uuid>, _>("character_id")?,
+                    row.try_get::<Option<String>, _>("profile")?,
+                ) {
+                    messages.push(StaffMessage {
+                        id: None,
+                        body: format!("{profile} · {character}"),
+                        internal: false,
+                    });
+                }
                 Some(EnforcementDetails {
                     target: row.try_get("account_id")?,
                     category: row.try_get("category")?,
