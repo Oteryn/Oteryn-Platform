@@ -43,3 +43,5 @@ unavailable = Dane świata są niedostępne lub nie zostały zatwierdzone.
 importing = Importowanie
 ready = Gotowa
 failed = Nieudana
+rollback = Przywróć tę migawkę wiki
+rollback_paused = Automatyczna publikacja wiki jest wstrzymana, gdy obowiązuje wybór operatora.
