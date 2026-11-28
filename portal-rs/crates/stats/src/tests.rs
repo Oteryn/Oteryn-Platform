@@ -5,7 +5,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-async fn database() -> Result<Option<PgPool>> {
+async fn database_schema() -> Result<Option<PgPool>> {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("Skipping statistics PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(None);
@@ -21,6 +21,12 @@ async fn database() -> Result<Option<PgPool>> {
     sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await?;
+    Ok(Some(pool))
+}
+async fn database() -> Result<Option<PgPool>> {
+    let Some(pool) = database_schema().await? else {
+        return Ok(None);
+    };
     sqlx::raw_sql(include_str!(
         "../../../migrations/20261105180000_t24_public_snapshots.sql"
     ))
@@ -992,5 +998,311 @@ async fn death_details_expire_while_statistics_disabled() -> Result {
     .fetch_all(&db)
     .await?;
     assert_eq!(keys, vec!["new".to_owned(), "odd".to_owned()]);
+    dispose(db).await
+}
+
+const GAME_AUTHORITY: &str = "oteryn:game:primary";
+const ACCOUNT_AUTHORITY: &str = "oteryn:character-authority:primary";
+
+fn experience_config(key: &str) -> Option<String> {
+    Some(
+        match key {
+            "APP_ENV" | "OTERYN_ENV" => "testing",
+            "PORTAL_PUBLIC_PROJECTIONS_ENABLED"
+            | "PORTAL_G4_SKILLS_SERVING_ENABLED"
+            | "OTERYN_CHARACTER_PROFILES_ENABLED"
+            | "OTERYN_LCFA_ENABLED" => "true",
+            "PORTAL_PUBLIC_PROJECTIONS_AUTHORITY" => GAME_AUTHORITY,
+            "OTERYN_LCFA_SOURCE_AUTHORITY" => ACCOUNT_AUTHORITY,
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+async fn experience_database() -> Result<Option<PgPool>> {
+    let Some(db) = database_schema().await? else {
+        return Ok(None);
+    };
+    oteryn_db::migrate(&db).await?;
+    Ok(Some(db))
+}
+
+async fn publish_experience_cut(
+    db: &PgPool,
+    sample: &Snapshot,
+    revision: i32,
+    experience: i64,
+    new_profile: bool,
+) -> Result {
+    let character = sample.character_ref;
+    let world = sample.world;
+    let observed = sample.observed_at;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=2")
+        .execute(db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+         VALUES ('character_profile','',true,2,1,$1,'null')
+         ON CONFLICT (family,subject,is_watermark) DO UPDATE SET watermark=EXCLUDED.watermark",
+    )
+    .bind(observed)
+    .execute(db)
+    .await?;
+    if new_profile {
+        sqlx::query(
+            "INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload)
+             VALUES ('character_profile',$1,2,$2,$3,$4)
+             ON CONFLICT (family,subject,is_watermark) DO UPDATE
+             SET version=EXCLUDED.version,watermark=EXCLUDED.watermark,payload=EXCLUDED.payload",
+        )
+        .bind(character.to_string())
+        .bind(revision)
+        .bind(observed)
+        .bind(json!({"character_id":character,"profile":[{"name":sample.name,"level":"10","vocation":4,"world_id":world,"guild":[],"guild_visible":true}]}))
+        .execute(db)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO public_character_families_v2
+         (family,character_id,source_authority,epoch,revision,observed,body)
+         VALUES ('character_skills',$1,$2,2,$3,$4,$5)
+         ON CONFLICT (family,character_id) DO UPDATE
+         SET revision=EXCLUDED.revision,observed=EXCLUDED.observed,body=EXCLUDED.body",
+    )
+    .bind(character)
+    .bind(GAME_AUTHORITY)
+    .bind(revision)
+    .bind(observed)
+    .bind(
+        json!([{"world_id":world,"character_revision":revision.to_string(),"level":"10",
+        "total_experience":experience.to_string(),"magic_level":0,
+        "fist_level":10,"club_level":10,"sword_level":10,"axe_level":10,
+        "distance_level":10,"shielding_level":10,"fishing_level":10}]),
+    )
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public_character_families_v2_watermarks VALUES ('character_skills',$1,2,$2)
+         ON CONFLICT (family) DO UPDATE SET complete_through=EXCLUDED.complete_through",
+    )
+    .bind(GAME_AUTHORITY)
+    .bind(observed)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+         source_authority=$1,complete_through=$2,observed_at=$2",
+    )
+    .bind(ACCOUNT_AUTHORITY)
+    .bind(observed)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn allow_experience(db: &PgPool, s: &Snapshot) -> Result {
+    let account = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES ($1,'owner@example.test',now(),'test','active','en')",
+    )
+    .bind(account)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_character_snapshots
+         (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+         VALUES ($1,$2,'1','1',$3,decode(repeat('00',32),'hex'))",
+    )
+    .bind(account)
+    .bind(ACCOUNT_AUTHORITY)
+    .bind(s.observed_at)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+         VALUES ($1,$2,$3,$4,'AVAILABLE')",
+    )
+    .bind(account)
+    .bind(s.character_ref)
+    .bind(s.world)
+    .bind(&s.name)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO character_profiles(account_id,character_id,hidden,show_skills)
+         VALUES ($1,$2,false,true)",
+    )
+    .bind(account)
+    .bind(s.character_ref)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_worker_captures_experience_on_successive_cuts() -> Result {
+    let Some(db) = experience_database().await? else {
+        return Ok(());
+    };
+    let mut character = sample();
+    character.observed_at = character.day.midnight().assume_utc().unix_timestamp() + 3600;
+    allow_experience(&db, &character).await?;
+    let job = StatisticsJob {
+        pool: db.clone(),
+        enabled: true,
+    };
+
+    publish_experience_cut(&db, &character, 1, 100, true).await?;
+    sqlx::query(
+        "UPDATE public_character_families_v2_watermarks SET complete_through=complete_through-1",
+    )
+    .execute(&db)
+    .await?;
+    job.run_configured(experience_config, Some(character.observed_at))
+        .await?;
+    let character_ref = character.character_ref;
+    let experience = |day: Date| {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT experience::text FROM stats_character_daily WHERE character_ref=$1 AND day=$2",
+        )
+        .bind(character_ref)
+        .bind(day)
+        .fetch_one(&db)
+    };
+    assert_eq!(experience(character.day).await?, None);
+
+    // Only completeness advances. The profile cursor has already processed this cut.
+    sqlx::query(
+        "UPDATE public_character_families_v2_watermarks SET complete_through=complete_through+1",
+    )
+    .execute(&db)
+    .await?;
+    job.run_configured(
+        |key| experience_config(key).filter(|_| key != "PORTAL_G4_SKILLS_SERVING_ENABLED"),
+        Some(character.observed_at),
+    )
+    .await?;
+    assert_eq!(experience(character.day).await?, None);
+
+    job.run_configured(experience_config, Some(character.observed_at))
+        .await?;
+    assert_eq!(experience(character.day).await?.as_deref(), Some("100"));
+
+    let first_day = character.day;
+    character.day += time::Duration::DAY;
+    character.observed_at += time::Duration::DAY.whole_seconds();
+    publish_experience_cut(&db, &character, 2, 0, false).await?;
+    job.run_configured(experience_config, Some(character.observed_at))
+        .await?;
+    assert_eq!(experience(first_day).await?.as_deref(), Some("100"));
+    assert_eq!(experience(character.day).await?.as_deref(), Some("0"));
+    dispose(db).await
+}
+
+#[tokio::test]
+async fn postgres_worker_leaves_unqualified_experience_missing() -> Result {
+    let cases = [
+        (
+            "stale epoch",
+            "UPDATE public_character_families_v2 SET epoch=1",
+        ),
+        (
+            "stale watermark",
+            "UPDATE public_character_families_v2_watermarks SET complete_through=complete_through-60",
+        ),
+        (
+            "incomplete skills",
+            "UPDATE public_character_families_v2 SET observed=observed+1",
+        ),
+        (
+            "old observation",
+            "UPDATE public_character_families_v2 SET observed=observed-86400",
+        ),
+        (
+            "conflicting skills",
+            "INSERT INTO public_projection_conflicts SELECT family,character_id::text,epoch,revision FROM public_character_families_v2",
+        ),
+        (
+            "conflicting profiles",
+            "INSERT INTO public_projection_conflicts SELECT family,subject,epoch,version FROM public_snapshots WHERE NOT is_watermark",
+        ),
+        (
+            "wrong world",
+            "UPDATE public_character_families_v2 SET body=jsonb_set(body,'{0,world_id}',to_jsonb(uuidv7()))",
+        ),
+        (
+            "mismatched authority",
+            "UPDATE public_character_families_v2 SET source_authority='other'",
+        ),
+        (
+            "other authority",
+            "UPDATE public_character_families_v2 SET source_authority='other'; UPDATE public_character_families_v2_watermarks SET source_authority='other'",
+        ),
+        (
+            "suppressed skills",
+            "UPDATE public_character_families_v2 SET body='[]'",
+        ),
+        (
+            "suppressed profile",
+            "UPDATE public_snapshots SET payload=jsonb_set(payload,'{profile}','[]') WHERE NOT is_watermark",
+        ),
+        (
+            "hidden character",
+            "UPDATE character_profiles SET hidden=true",
+        ),
+        (
+            "hidden account",
+            "UPDATE accounts SET character_profiles_hidden=true",
+        ),
+        (
+            "skills opt-out",
+            "UPDATE character_profiles SET show_skills=false",
+        ),
+        ("missing privacy", "DELETE FROM character_profiles"),
+        (
+            "unverified account",
+            "UPDATE accounts SET email_verified_at=NULL",
+        ),
+        (
+            "unbound profile",
+            "UPDATE account_characters SET world_id=uuidv7()",
+        ),
+        (
+            "stale ownership",
+            "UPDATE account_character_feed SET complete_through=complete_through-60",
+        ),
+    ];
+    let Some(db) = experience_database().await? else {
+        return Ok(());
+    };
+    let job = StatisticsJob {
+        pool: db.clone(),
+        enabled: true,
+    };
+    for (case, sql) in cases {
+        let mut character = sample();
+        character.observed_at = character.day.midnight().assume_utc().unix_timestamp() + 3600;
+        allow_experience(&db, &character).await?;
+        publish_experience_cut(&db, &character, 1, 100, true).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&db).await?;
+        job.run_configured(experience_config, Some(character.observed_at))
+            .await?;
+        let observed: i64 =
+            sqlx::query_scalar("SELECT count(experience) FROM stats_character_daily")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(observed, 0, "{case}");
+        sqlx::raw_sql(
+            "TRUNCATE stats_character_daily, stats_projection_cursors, public_snapshots,
+                      public_projection_conflicts, public_character_families_v2,
+                      public_character_families_v2_watermarks, account_characters,
+                      account_character_snapshots, character_profiles;
+             DELETE FROM accounts",
+        )
+        .execute(&db)
+        .await?;
+    }
     dispose(db).await
 }

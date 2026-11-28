@@ -1,4 +1,6 @@
 //! Complete current-epoch projections and effects commit together.
+mod experience;
+
 use crate::store::{self, Snapshot};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -33,6 +35,33 @@ fn date(timestamp: i64) -> Result<Date, sqlx::Error> {
     OffsetDateTime::from_unix_timestamp(timestamp)
         .map(|v| v.date())
         .map_err(|_| invalid())
+}
+fn profile_snapshot(
+    character: Uuid,
+    day: Date,
+    observed: i64,
+    profile: &Value,
+    experience: Option<String>,
+) -> Result<Snapshot, sqlx::Error> {
+    let guild = profile
+        .get("guild")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .map(|g| uuid(g, "guild_id"))
+        .transpose()?;
+    Ok(Snapshot {
+        character_ref: character,
+        day,
+        level: text(profile, "level")?.parse().map_err(|_| invalid())?,
+        experience,
+        skills: None,
+        achievement_points: None,
+        minutes_online: None,
+        name: text(profile, "name")?.into(),
+        world: uuid(profile, "world_id")?,
+        guild,
+        observed_at: observed,
+    })
 }
 /// Copied death details expire after 30 days whether or not statistics is
 /// enabled, so turning the feature off never extends their retention.
@@ -94,9 +123,19 @@ async fn purge_death_details(
 impl StatisticsJob {
     /// Disabled jobs do not connect to the database.
     pub async fn run(&self) -> Result<usize, sqlx::Error> {
+        self.run_configured(|key| std::env::var(key).ok(), None)
+            .await
+    }
+
+    pub(crate) async fn run_configured(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+        experience_as_of: Option<i64>,
+    ) -> Result<usize, sqlx::Error> {
         if !self.enabled {
             return Ok(0);
         }
+        let experience = experience::Sources::configured(lookup);
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(65001)")
             .execute(&mut *tx)
@@ -130,25 +169,7 @@ impl StatisticsJob {
                         .ok_or_else(invalid)?;
                     if let Some(p) = profiles.first() {
                         store::partitions(&mut tx, day).await?;
-                        let guild = p
-                            .get("guild")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                            .map(|g| uuid(g, "guild_id"))
-                            .transpose()?;
-                        let s = Snapshot {
-                            character_ref: character,
-                            day,
-                            level: text(p, "level")?.parse().map_err(|_| invalid())?,
-                            experience: None,
-                            skills: None,
-                            achievement_points: None,
-                            minutes_online: None,
-                            name: text(p, "name")?.into(),
-                            world: uuid(p, "world_id")?,
-                            guild,
-                            observed_at: observed,
-                        };
+                        let s = profile_snapshot(character, day, observed, p, None)?;
                         store::snapshot(&mut tx, &s).await?;
                     }
                 }
@@ -210,6 +231,9 @@ impl StatisticsJob {
                 _ => return Err(invalid()),
             }
             sqlx::query("INSERT INTO stats_projection_cursors (family,subject,epoch,version,watermark) VALUES ($1,$2,$3::text::numeric,$4::text::numeric,$5) ON CONFLICT (family,subject) DO UPDATE SET epoch=EXCLUDED.epoch,version=EXCLUDED.version,watermark=EXCLUDED.watermark").bind(family).bind(subject).bind(row.try_get::<String,_>("epoch")?).bind(row.try_get::<String,_>("version")?).bind(observed).execute(&mut *tx).await?;
+        }
+        if let Some(experience) = experience {
+            experience.capture(&mut tx, experience_as_of).await?;
         }
         tx.commit().await?;
         Ok(count)
