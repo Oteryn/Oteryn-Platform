@@ -1,6 +1,6 @@
 # Character statistics
 
-T66 uses the public T65 `store::history` API. Public routes:
+T66 serves bounded public observations. Public routes:
 
 - `/{pl|en}/stats/characters/{id}/{history|experience|rankings|deaths|progress|online}`
 - `/{pl|en}/stats/compare?ids=<2–5 comma-separated UUIDs>&metric=level`
@@ -16,13 +16,20 @@ Charts plot observations only, with exact values in adjacent accessible cards;
 gaps are never interpolated. Daily/weekly/monthly gains require exact endpoints.
 The displayed record is limited to the requested interval, and losses stay signed.
 
-`PORTAL_CHARACTER_STATS_ENABLED` is off by default. The configured router retains
-a denying adapter even if the flag is set: T24b is absent on origin and main has
-no public current T45 profile/privacy API. Integrators must inject `Current`
-through `router(Characters)` with eligible, fresh, same-epoch G-4 profile and
-privacy evidence. The contract is intentionally narrow; browser IDs confer no
-authority. Permissions are checked again after storage reads. Comparison refuses
-all output when any subject is hidden or unavailable.
+`PORTAL_CHARACTER_STATS_ENABLED` is off by default. The configured Game read
+requires testing or preproduction, public projections and public profiles
+enabled, and fresh profile and LCFA evidence with the current T45/T09c privacy
+decision. All subjects in a comparison are checked against one committed cut.
+A hidden subject or a changed profile, ownership epoch or privacy revision
+blocks the comparison.
+
+The configured routes serve dated observations from the current public profile
+and, with `PORTAL_G4_SKILLS_SERVING_ENABLED`, the same-world G-4 skills record.
+XP and skills require the character's current skills permission, a matching
+source and epoch, and a fresh watermark that covers the observation. The dates
+are the source observation days. Older T65 rows need per-observation epoch and
+consent evidence before they can supply Game history. The staging sample and
+injected adapters can still use the bounded T65 `store::history` path.
 
 Rank history requires retained public rank observations from the adapter, not
 inferred historical ranks from a current population. No producer is available
@@ -32,14 +39,16 @@ on the selected date. Positive seven-day net growth is extrapolated with integer
 ceiling division; estimates beyond ten years are unavailable. No game formula is
 invented here.
 
-Progress and online time remain explicitly unavailable. Public achievement
+The progress tab lists available public level, XP and skills observations.
+Private progress and online time remain unavailable. Public achievement
 points are stripped because G-4 facts may be account-scoped. No earned list,
 equipment, outfit, private quest facts, raw participant JSON, source identities
 or account associations are rendered. Online is excluded from navigation and no
-G-8 intervals or rejected activity family are consumed. Death observations are
-restricted to the G-4 rolling 30-day window; retained observations do not claim a
-complete ledger. Event rendering uses a closed field allowlist. Guild/world/sale
-observations carry labels without exposing opaque source identifiers.
+G-8 intervals or rejected activity family are consumed. Configured Game reads
+leave the held G-4 deaths surface inactive. Injected death observations are
+restricted to the G-4 rolling 30-day window. Event rendering uses a closed field
+allowlist. Guild/world/sale observations carry labels without exposing opaque
+source identifiers.
 
 References: plan sections 4, 5.7, 6, 7, 8 and T66; G-4 public families contract;
 Laravel PublicGameDataController::character for 404/503 behavior. No external
