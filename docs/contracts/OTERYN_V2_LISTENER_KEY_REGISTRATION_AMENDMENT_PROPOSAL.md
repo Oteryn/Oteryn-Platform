@@ -31,7 +31,7 @@ Old
 Proposed
 
 ~~~~markdown
-- authenticated service-to-service producer identity from a verified mTLS leaf, matched by both its exact single DNS SAN and SHA-256 of its DER-encoded SubjectPublicKeyInfo (SPKI). Each registered Game client identity belongs to exactly one operation purpose, including native evidence, runtime status, ownership authority and Character projection. Runtime status identity grants access only for its listed canonical scopes. Each operation checks its own purpose and scope as applicable;
+- authenticated service-to-service producer identity from a verified mTLS leaf, matched by both its exact single DNS SAN and SHA-256 of its DER-encoded SubjectPublicKeyInfo (SPKI). Each registered Game client identity belongs to exactly one operation purpose, including native evidence, runtime status, ownership authority, Character projection, and the dedicated recovery locator purpose in Gateway §19.6. Apply this rule to every registered Game client purpose. Runtime status identity grants access only for its listed canonical scopes. Each operation checks its own purpose and scope as applicable;
 - authorization for status ingestion/consumption where required. Validate all Game client registrations and all gameplay listener keys as one configuration snapshot. Preserve exact SAN uniqueness. Refuse any client SPKI shared across purposes and any client SPKI equal to any registered gameplay listener SPKI, regardless of registration order. A listener SPKI grants no client identity or operation authority. Apply the comparison to every key accepted during rotation and to every registered route, including disabled routes. Malformed bindings or collisions make the Game routes governed by that registry unavailable, including native route issuance. Validate before activation and on every update. A failed snapshot cannot serve using partial bindings or cached readiness;
 ~~~~
 
@@ -76,7 +76,7 @@ route_revision = "rt." <registry route version, decimal> "." <first 32 hex of SH
 route descriptor = {world_id, channel_id, host, port, tls_server_name, listener_spki_sha256, alpn, protocol_major, transport_profile}
 ```
 
-The revision remains at most 64 characters (FND-04 grammar). `listener_spki_sha256` is the 64 lowercase hex characters of SHA-256 over the DER SPKI of the gameplay TLS leaf serving this route's `tls_server_name`. Registry publication requires verified certificate inventory for the deployed listener, with a name match and the declared SPKI. An absent, malformed or mismatched field makes the route unavailable. Publish the validated identity and route snapshot atomically. The Runtime Status Projection Contract governs SAN-plus-SPKI client authorization and collision refusal across all routes.
+The revision remains at most 64 characters (FND-04 grammar). `listener_spki_sha256` is the 64 lowercase hex characters of SHA-256 over the DER SPKI of the gameplay TLS leaf serving this route's `tls_server_name`. Registry publication requires verified certificate inventory for the deployed listener, with a name match and the declared SPKI. Game must check the leaf actually loaded into the serving TLS configuration against the Registry name and SPKI before accepting admission or reporting readiness for that revision. Repeat this check on boot and before activating any TLS reload. A missing, malformed or mismatched binding makes the route unavailable. A configured revision or a matching certificate/private-key pair alone cannot establish readiness. Publish the validated identity and route snapshot atomically. The Runtime Status Projection Contract governs SAN-plus-SPKI client authorization and collision refusal across all routes.
 
 The digest binds the revision to one scope and endpoint. The Game node reports the Registry's revision for its scope and compares it with the grant (`ADMISSION_GRANT_ROUTE_STALE` on mismatch). A descriptor change, including a listener key change, advances the version and invalidates outstanding grants for the old revision. Renewal with the same listener key and descriptor keeps the revision. Drain the route for a key cutover until the deployed certificate, Registry and current Game report agree.
 
@@ -178,7 +178,7 @@ Old
 Proposed
 
 ~~~~markdown
-3. Game ships a client release that verifies WebPKI, the route name and ALPN without pinning; qualify the option B staging routes before promotion.
+3. Game ships a client release that verifies WebPKI, the route name and ALPN without pinning. Keep the explicit root mode for existing dev/test routes and qualify the option B staging routes before promotion.
 ~~~~
 
 ### `OTERYN_V2_NATIVE_GATEWAY_LOGIN_CONTRACT.md:577–577`
@@ -241,9 +241,15 @@ Proposed
 
 - Verify correct SAN **and** SPKI, and refuse wrong SAN, wrong key, SAN from a different certificate, absent or ambiguous DNS SAN, untrusted chain and wrong purpose/scope. Exercise all protected operation purposes through the trusted TLS adapter.
 - Refuse equal client keys under different SANs/purposes, equal listener/client keys in both insertion orders, and overlap through a disabled route or a rotation key. Present a verified listener certificate as a client with both unrelated and matching SANs. It must never authorize an operation.
-- Verify missing and malformed fingerprints, a deployed leaf mismatch, concurrent registration/rotation, and fail-closed acquisition and reload with a previously valid snapshot. Verify that a collision serves neither an affected Game operation nor a new native route.
+- Verify missing and malformed fingerprints, a valid replacement TLS pair loaded with a stale Registry SPKI at boot or reload, concurrent registration/rotation, and fail-closed acquisition and reload with a previously valid snapshot. Verify that a collision serves neither an affected Game operation nor a new native route.
 - Verify revisions against shared JCS fixtures. Test renewal with the same key, coordinated key replacement, stale Game evidence and old grant refusal. Confirm the endpoint response has exactly its existing members and WebPKI verifies name, chain and ALPN without a pin.
 - Default off pending acceptance. Stage the client bindings, listener inventory and coordinated Game revision support in staging first. Compare inventory with deployed leaves, rehearse both rotations and the unavailable state, then enable enforcement and route issuance only for the fully qualified snapshot. If rollout fails, suspend affected issuance and exchange until a valid compatible snapshot is restored. Require separate production authorization.
+
+## Game consumers
+
+Game reference commit: `08cd69b736671c080870f653429ff5e5ae5b5042`. The listener boot path in `apps/game-server/src/node/serve.rs` validates the loaded leaf against the registered name and SPKI. Extend `RouteDescriptor` and the revision helper in `crates/gameplay/native-admission-source/src/runtime_status.rs` for shared digest fixtures. `apps/game-server/src/node/runtime_status.rs` continues to report the existing `route_revision` after that validation. The Registry gets the fingerprint from verified deployment inventory. `apps/game-server/src/bin/oteryn-game-ops.rs` is the Game-side RS-A1 key-separation check.
+
+Capability bit: none. Command: none. Coordinate the descriptor and boot configuration behind the enforcement flag. Keep the existing endpoint, status report and admission grant shapes. Pin the accepted, merged amendment and its digest through Game's `docs/contracts/CROSS_REPOSITORY_CONTRACT_LOCK.json` before enabling the coordinated revision. The existing pin continues to identify its baseline.
 
 ## Open questions
 
