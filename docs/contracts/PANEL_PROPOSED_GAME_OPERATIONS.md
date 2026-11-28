@@ -1,6 +1,8 @@
 # Proposed Game operations for the admin and GM panels
 
-**Status PROPOSED.** Governing issue [#2002](https://github.com/Oteryn/Oteryn-Platform/issues/2002). The [panel capability matrix](../architecture/PANELS_CAPABILITY_MATRIX.md#L106-L123) and its [Game contract list](../architecture/PANELS_CAPABILITY_MATRIX.md#L168-L188) supply the starting scope. This proposal also covers the delegated GM rename, economy operations, and the Store and Bazaar wire gaps. Game and Platform owner acceptance is required before any operation can be advertised or enabled.
+**Status: accepted for testing, pre-production and staging (owner 2026-11-28, "1 tak"); production acceptance requires a separate owner decision.** Governing issue [#2002](https://github.com/Oteryn/Oteryn-Platform/issues/2002). The [panel capability matrix](../architecture/PANELS_CAPABILITY_MATRIX.md#L106-L123) and its [Game contract list](../architecture/PANELS_CAPABILITY_MATRIX.md#L168-L188) supply the starting scope. This proposal also covers the delegated GM rename, economy operations, and the Store and Bazaar wire gaps.
+
+Prior status (superseded 2026-11-28): Governing issue [#2002](https://github.com/Oteryn/Oteryn-Platform/issues/2002). The [panel capability matrix](../architecture/PANELS_CAPABILITY_MATRIX.md#L106-L123) and its [Game contract list](../architecture/PANELS_CAPABILITY_MATRIX.md#L168-L188) supply the starting scope. This proposal also covers the delegated GM rename, economy operations, and the Store and Bazaar wire gaps. Game and Platform owner acceptance is required before any operation can be advertised or enabled.
 
 ## Shared controls and wire conventions
 

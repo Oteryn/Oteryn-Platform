@@ -1,4 +1,8 @@
-Status: CANDIDATE revision 2, proposed by Platform on 2026-11-12; revision 2 records the coordinator's Game-side verification and answers (§7.1). Not accepted while Q1, Q10 and Q11 are re-verified on the Game side. The coordinator decided that Game content IDs are the source of truth; the Game side verifies every row below before acceptance. Until then this document authorizes no implementation: the T72 consumer keeps every family listed here unavailable (503).
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "1 tak"); production acceptance requires a separate owner decision.
+
+Q1, Q10 and Q11 remain unavailable (503) in the T72 consumer until the Game-side row verification closes.
+
+Prior status (superseded 2026-11-28): revision 2, proposed by Platform on 2026-11-12; revision 2 records the coordinator's Game-side verification and answers (§7.1). Not accepted while Q1, Q10 and Q11 are re-verified on the Game side. The coordinator decided that Game content IDs are the source of truth; the Game side verifies every row below before acceptance. Until then this document authorizes no implementation: the T72 consumer keeps every family listed here unavailable (503).
 
 # T72 journal definition mapping: `TypedDefinitionRef` to the Platform catalogue
 

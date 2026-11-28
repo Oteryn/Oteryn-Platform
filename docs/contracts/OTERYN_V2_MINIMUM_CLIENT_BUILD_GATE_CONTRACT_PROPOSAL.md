@@ -1,6 +1,7 @@
 # Minimum client build gate v1
 
-Status: **PROPOSED**. Owner decision (b), 2026-11-19: Platform gets this gate,
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "1 tak"); production acceptance requires a separate owner decision.
+Prior status (superseded 2026-11-28): Owner decision (b), 2026-11-19: Platform gets this gate,
 as a contract and then an implementation, before Game ADR-0024 (Game private
 gameplay CA, Oteryn-Game #3327) is accepted. ADR-0024 rests on it.
 Design notes, data model and rollout runbook:

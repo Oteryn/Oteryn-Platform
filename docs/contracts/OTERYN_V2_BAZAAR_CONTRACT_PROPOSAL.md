@@ -1,4 +1,4 @@
-Status: PROPOSED by Platform, pending acceptance by the game owner (coordinator).
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "1 tak"); production acceptance requires a separate owner decision.
 
 # Oteryn-v2 Bazaar contract proposal (G-7)
 

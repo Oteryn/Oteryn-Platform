@@ -1,4 +1,4 @@
-Status: PROPOSED revision 2 by Platform, pending acceptance by the game owner (coordinator).
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "1 tak"); production acceptance requires a separate owner decision.
 
 # Oteryn-v2 statistics projection families — G-8
 
