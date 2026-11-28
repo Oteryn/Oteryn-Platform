@@ -305,7 +305,7 @@ async fn provider_request_encrypts_only_the_reference() -> Result<()> {
     let (vapid, _) = ece::generate_keypair_and_auth_secret()?;
     let vapid = p256::SecretKey::from_slice(vapid.raw_components()?.private_key())?;
     let vapid =
-        VapidSignatureBuilder::from_base64_no_sub(&URL_SAFE_NO_PAD.encode(vapid.to_bytes()))?;
+        VapidKey::from_base64(&URL_SAFE_NO_PAD.encode(vapid.to_bytes())).ok_or_else(denied)?;
     let (receiver, auth) = ece::generate_keypair_and_auth_secret()?;
     let subscription = Subscription {
         endpoint: ENDPOINT.into(),
@@ -330,5 +330,55 @@ async fn provider_request_encrypts_only_the_reference() -> Result<()> {
     let bytes = request.into_body().collect().await?.to_bytes();
     let payload = ece::decrypt(&receiver.raw_components()?, &auth, &bytes)?;
     assert_eq!(payload, reference.to_string().as_bytes());
+    Ok(())
+}
+
+#[test]
+fn vapid_authorization_is_a_verifiable_es256_jwt_for_the_endpoint_origin() -> Result<()> {
+    use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+
+    let secret = p256::SecretKey::from_slice(&[7u8; 32])?;
+    let key =
+        VapidKey::from_base64(&URL_SAFE_NO_PAD.encode(secret.to_bytes())).ok_or_else(denied)?;
+    let now = 1_800_000_000;
+    let value = key
+        .authorization(ENDPOINT, ORIGIN, now)
+        .ok_or_else(denied)?;
+    let (token, public) = value
+        .strip_prefix("vapid t=")
+        .and_then(|rest| rest.split_once(", k="))
+        .ok_or_else(denied)?;
+    let public = URL_SAFE_NO_PAD.decode(public)?;
+    // The advertised key is the uncompressed SEC1 point of the configured secret.
+    assert_eq!(
+        public,
+        p256::PublicKey::from_sec1_bytes(&public)?
+            .to_sec1_bytes()
+            .to_vec()
+    );
+    assert_eq!(
+        p256::PublicKey::from_sec1_bytes(&public)?,
+        secret.public_key()
+    );
+    assert_eq!((public.len(), public[0]), (65, 4));
+    let (signed, signature) = token.rsplit_once('.').ok_or_else(denied)?;
+    let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature)?)?;
+    VerifyingKey::from_sec1_bytes(&public)?.verify(signed.as_bytes(), &signature)?;
+    let (head, claims) = signed.split_once('.').ok_or_else(denied)?;
+    let head: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(head)?)?;
+    assert_eq!(head["alg"], "ES256");
+    assert_eq!(head["typ"], "JWT");
+    let claims: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims)?)?;
+    assert_eq!(claims["aud"], "https://fcm.googleapis.com");
+    assert_eq!(claims["sub"], ORIGIN);
+    let exp = claims["exp"].as_u64().ok_or_else(denied)?;
+    assert!(exp > now && exp <= now + 24 * 60 * 60);
+    // A tampered claim set no longer verifies.
+    let forged = signed.replacen('.', ".e30", 1);
+    assert!(
+        VerifyingKey::from_sec1_bytes(&public)?
+            .verify(forged.as_bytes(), &signature)
+            .is_err()
+    );
     Ok(())
 }

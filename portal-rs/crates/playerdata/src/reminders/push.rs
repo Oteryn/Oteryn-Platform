@@ -22,10 +22,6 @@ use oteryn_web::session::{self, BrowserSession, SessionLayer};
 use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
-use web_push::{
-    ContentEncoding, PartialVapidSignatureBuilder, SubscriptionInfo, VapidSignatureBuilder,
-    WebPushMessageBuilder, request_builder,
-};
 
 type HttpResult<T> = std::result::Result<T, StatusCode>;
 
@@ -50,7 +46,7 @@ pub fn router(pool: PgPool) -> Router {
             pool,
             flags,
             &transport.contact,
-            URL_SAFE_NO_PAD.encode(transport.key.get_public_key()),
+            URL_SAFE_NO_PAD.encode(transport.key.public_key()),
         ),
         _ => Router::new(),
     }
@@ -469,7 +465,7 @@ pub trait Transport: Send + Sync {
 
 /// Browser Push API transport. Endpoints and authentication headers are kept out of logs.
 pub struct WebPushTransport {
-    key: PartialVapidSignatureBuilder,
+    key: VapidKey,
     contact: String,
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
@@ -493,7 +489,7 @@ impl WebPushTransport {
         }
         let private_key =
             std::env::var("OTERYN_JOURNAL_PUSH_VAPID_PRIVATE_KEY").map_err(|_| invalid())?;
-        let key = VapidSignatureBuilder::from_base64_no_sub(&private_key).map_err(|_| invalid())?;
+        let key = VapidKey::from_base64(&private_key).ok_or_else(invalid)?;
         let connector = HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
             .map_err(|_| invalid())?
@@ -531,8 +527,115 @@ impl Transport for WebPushTransport {
     }
 }
 
+/// VAPID application server key (RFC 8292): a P-256 private scalar.
+#[derive(Clone)]
+struct VapidKey(p256::ecdsa::SigningKey);
+
+impl VapidKey {
+    /// Raw 32-byte private scalar, base64url without padding.
+    fn from_base64(encoded: &str) -> Option<Self> {
+        let raw = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        if raw.len() != 32 {
+            return None;
+        }
+        p256::ecdsa::SigningKey::from_slice(&raw).ok().map(Self)
+    }
+
+    /// Uncompressed SEC1 public key, as the browser `applicationServerKey`.
+    fn public_key(&self) -> Vec<u8> {
+        uncompressed(&p256::PublicKey::from(self.0.verifying_key()))
+    }
+
+    /// `Authorization` value: ES256 JWT for the endpoint origin, valid for 12 hours.
+    fn authorization(&self, endpoint: &str, contact: &str, now_s: u64) -> Option<String> {
+        use p256::ecdsa::{Signature, signature::Signer};
+        let origin = url::Url::parse(endpoint).ok()?.origin();
+        if !origin.is_tuple() {
+            return None;
+        }
+        let claims = serde_json::json!({
+            "aud": origin.ascii_serialization(),
+            "exp": now_s.checked_add(12 * 60 * 60)?,
+            "sub": contact,
+        });
+        let signed = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ES256"}"#),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).ok()?)
+        );
+        let signature: Signature = self.0.sign(signed.as_bytes());
+        Some(format!(
+            "vapid t={signed}.{}, k={}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            URL_SAFE_NO_PAD.encode(self.public_key())
+        ))
+    }
+}
+
+fn uncompressed(key: &p256::PublicKey) -> Vec<u8> {
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    key.to_sec1_point(false).as_bytes().to_vec()
+}
+
+/// RFC 8291 message encryption in one RFC 8188 `aes128gcm` record (rs 4096).
+fn encrypt_aes128gcm(p256dh: &str, auth: &str, plaintext: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::{Aes128Gcm, KeyInit, Nonce, aead::Aead};
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    const RECORD_SIZE: u32 = 4096;
+    // Single record: plaintext, the 0x02 delimiter and the 16-byte tag fit in `rs`.
+    if plaintext.len() > 3800 {
+        return None;
+    }
+    let receiver_raw = URL_SAFE_NO_PAD.decode(p256dh).ok()?;
+    let receiver = p256::PublicKey::from_sec1_bytes(&receiver_raw).ok()?;
+    let auth = URL_SAFE_NO_PAD.decode(auth).ok()?;
+    let ephemeral = ephemeral_secret()?;
+    let sender_raw = uncompressed(&ephemeral.public_key());
+    let shared = p256::ecdh::diffie_hellman(ephemeral.to_nonzero_scalar(), receiver.as_affine());
+    let mut key_info = b"WebPush: info\0".to_vec();
+    key_info.extend_from_slice(&receiver_raw);
+    key_info.extend_from_slice(&sender_raw);
+    let mut ikm = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(&auth), shared.raw_secret_bytes())
+        .expand(&key_info, &mut ikm)
+        .ok()?;
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).ok()?;
+    let prk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+    let mut cek = [0u8; 16];
+    prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+        .ok()?;
+    let mut nonce = [0u8; 12];
+    prk.expand(b"Content-Encoding: nonce\0", &mut nonce).ok()?;
+    let mut record = plaintext.to_vec();
+    record.push(0x02);
+    let ciphertext = Aes128Gcm::new_from_slice(&cek)
+        .ok()?
+        .encrypt(&Nonce::from(nonce), record.as_slice())
+        .ok()?;
+    let mut body = salt.to_vec();
+    body.extend_from_slice(&RECORD_SIZE.to_be_bytes());
+    body.push(u8::try_from(sender_raw.len()).ok()?);
+    body.extend_from_slice(&sender_raw);
+    body.extend_from_slice(&ciphertext);
+    Some(body)
+}
+
+fn ephemeral_secret() -> Option<p256::SecretKey> {
+    // A random 32-byte string is a valid scalar except with probability ~2^-32.
+    for _ in 0..4 {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).ok()?;
+        if let Ok(secret) = p256::SecretKey::from_slice(&bytes) {
+            return Some(secret);
+        }
+    }
+    None
+}
+
 fn push_request(
-    key: &PartialVapidSignatureBuilder,
+    key: &VapidKey,
     contact: &str,
     subscription: &Subscription,
     reference: Uuid,
@@ -541,27 +644,28 @@ fn push_request(
     if !endpoint_allowed(&subscription.endpoint) {
         return Err(failure().into());
     }
-    let info = SubscriptionInfo::new(
-        &subscription.endpoint,
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| failure())?
+        .as_secs();
+    let authorization = key
+        .authorization(&subscription.endpoint, contact, now_s)
+        .ok_or_else(failure)?;
+    let reference = reference.to_string();
+    let body = encrypt_aes128gcm(
         &subscription.keys.p256dh,
         &subscription.keys.auth,
-    );
-    let mut signature = key.clone().add_sub_info(&info);
-    signature.add_claim("sub", contact);
-    let mut message = WebPushMessageBuilder::new(&info);
-    message.set_vapid_signature(signature.build().map_err(|_| failure())?);
-    message.set_ttl(0);
-    let reference = reference.to_string();
-    message.set_payload(ContentEncoding::Aes128Gcm, reference.as_bytes());
-    let request = request_builder::build_request::<Bytes>(message.build().map_err(|_| failure())?);
-    // web-push uses http 0.2. Transfer only the validated URI and constructed headers
-    // to the existing Hyper generation, without redirect handling or request logging.
-    let mut outbound = axum::http::Request::post(request.uri().to_string());
-    for (name, value) in request.headers() {
-        outbound = outbound.header(name.as_str(), value.as_bytes());
-    }
-    let mut outbound = outbound
-        .body(Full::new(request.into_body()))
+        reference.as_bytes(),
+    )
+    .ok_or_else(failure)?;
+    // No redirect handling or request logging; the endpoint is the validated URI.
+    let mut outbound = axum::http::Request::post(subscription.endpoint.as_str())
+        .header("TTL", "0")
+        .header(header::CONTENT_ENCODING, "aes128gcm")
+        .header(header::CONTENT_LENGTH, body.len())
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::AUTHORIZATION, authorization)
+        .body(Full::new(Bytes::from(body)))
         .map_err(|_| failure())?;
     if let Some(value) = outbound.headers_mut().get_mut(header::AUTHORIZATION) {
         value.set_sensitive(true);
