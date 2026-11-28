@@ -1,7 +1,10 @@
 //! Staff-only presentation and publication controls for immutable world versions.
 use std::sync::Arc;
 
-use crate::{WorldOptions, WorldStore};
+use crate::{
+    WorldOptions, WorldStore,
+    catalog::{self, CatalogStore, Source},
+};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -73,9 +76,16 @@ fn routes<A: AccountStateReader + 'static>(pool: PgPool, enabled: bool, accounts
         pool,
         enabled,
     });
-    Router::new()
+    let routes = Router::new()
         .route("/admin/world", get(page::<A>).post(change::<A>))
-        .with_state(state)
+        .with_state(state);
+    if catalog::publication_enabled()
+        && let Ok(Some(source)) = Source::configured()
+    {
+        routes.layer(Extension(source))
+    } else {
+        routes
+    }
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +143,8 @@ struct Page {
     versions: Vec<Version>,
     candidates: Vec<Candidate>,
     can_publish: bool,
+    rollback_target: Option<String>,
+    rollback_paused: bool,
     can_change_visibility: bool,
     can_change_names: bool,
     selected: String,
@@ -152,6 +164,8 @@ struct Labels {
     inspect: String,
     active: String,
     publish: String,
+    rollback: String,
+    rollback_paused: String,
     entities: String,
     allowed: String,
     names: String,
@@ -268,13 +282,14 @@ async fn page<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
+    rollback_source: Option<Extension<Source>>,
     headers: HeaderMap,
     Query(q): Query<Selection>,
 ) -> Response {
     if let Err(status) = authorize(&s, context, Permission::ViewGameCatalogSnapshots).await {
         return status.into_response();
     }
-    match load_page(&s, context, session, headers, q).await {
+    match load_page(&s, context, session, headers, q, rollback_source).await {
         Ok(page) => oteryn_web::render(&page),
         Err(status) => status.into_response(),
     }
@@ -285,6 +300,7 @@ async fn load_page<A: AccountStateReader>(
     session: BrowserSession,
     headers: HeaderMap,
     q: Selection,
+    rollback_source: Option<Extension<Source>>,
 ) -> Result<Page, StatusCode> {
     if q.compare.is_some() && (q.version.is_none() || q.version == q.compare) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
@@ -299,8 +315,14 @@ async fn load_page<A: AccountStateReader>(
         .active_version_id()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let catalog_active: Option<Uuid> = sqlx::query_scalar("SELECT v.version_id FROM world_catalog_publication p JOIN world_catalog_versions v USING(snapshot_id) WHERE p.singleton")
-        .fetch_optional(&s.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+    let (catalog_active, rollback_paused): (Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT v.version_id,p.rollback_selected AND p.snapshot_id IS NOT NULL
+         FROM world_catalog_publication p LEFT JOIN world_catalog_versions v USING(snapshot_id)
+         WHERE p.singleton",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .map_err(unavailable)?;
     let active = catalog_active.or(legacy_active);
     let requested = q.version.or(active);
     let versions: Vec<Version> = sqlx::query_as(
@@ -382,6 +404,19 @@ async fn load_page<A: AccountStateReader>(
         && !catalog
         && !current_legacy
         && has_permission(Permission::ActivateGameCatalogSnapshots).await?;
+    let rollback_target = match (&rollback_source, selected) {
+        (Some(Extension(source)), Some(version))
+            if import_ready
+                && catalog
+                && !current_catalog
+                && has_permission(Permission::ActivateGameCatalogSnapshots).await? =>
+        {
+            CatalogStore::rollback_target(&s.pool, source, version)
+                .await
+                .map_err(catalog_error)?
+        }
+        _ => None,
+    };
     let can_change_visibility = import_ready
         && (current_legacy || current_catalog)
         && has_permission(Permission::ManageGameCatalogProfiles).await?;
@@ -405,6 +440,8 @@ async fn load_page<A: AccountStateReader>(
             inspect,
             active,
             publish,
+            rollback,
+            rollback_paused,
             entities,
             allowed,
             names,
@@ -441,7 +478,11 @@ async fn load_page<A: AccountStateReader>(
             native_quest_records,
             native_pending_contract
         ),
-        csrf: if can_publish || can_change_visibility || can_change_names {
+        csrf: if can_publish
+            || rollback_target.is_some()
+            || can_change_visibility
+            || can_change_names
+        {
             session
                 .csrf_token()
                 .await
@@ -452,6 +493,8 @@ async fn load_page<A: AccountStateReader>(
         versions,
         candidates,
         can_publish,
+        rollback_target,
+        rollback_paused: rollback_paused && rollback_source.is_some(),
         can_change_visibility,
         can_change_names,
         selected: selected.map(|v| v.to_string()).unwrap_or_default(),
@@ -476,9 +519,21 @@ struct ChangeForm {
 async fn change<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
     Extension(context): Extension<CheckContext>,
+    rollback_source: Option<Extension<Source>>,
     Form(form): Form<ChangeForm>,
 ) -> Response {
-    match mutate(&s, context, form).await {
+    let result = if form.action == "rollback" {
+        mutate_with_rollback(
+            &s,
+            context,
+            form,
+            rollback_source.as_ref().map(|Extension(source)| source),
+        )
+        .await
+    } else {
+        mutate(&s, context, form).await
+    };
+    match result {
         Ok(()) => Redirect::to("/admin/world").into_response(),
         Err(status) => status.into_response(),
     }
@@ -488,8 +543,17 @@ async fn mutate<A: AccountStateReader>(
     context: CheckContext,
     form: ChangeForm,
 ) -> Result<(), StatusCode> {
+    mutate_with_rollback(s, context, form, None).await
+}
+
+async fn mutate_with_rollback<A: AccountStateReader>(
+    s: &Panel<A>,
+    context: CheckContext,
+    form: ChangeForm,
+    rollback_source: Option<&Source>,
+) -> Result<(), StatusCode> {
     let permission = match form.action.as_str() {
-        "publish" => Permission::ActivateGameCatalogSnapshots,
+        "publish" | "rollback" => Permission::ActivateGameCatalogSnapshots,
         "visibility" => Permission::ManageGameCatalogProfiles,
         "names" => Permission::ManageGameCatalogTranslations,
         _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
@@ -499,6 +563,22 @@ async fn mutate<A: AccountStateReader>(
     if !s.enabled {
         return Err(StatusCode::NOT_FOUND);
     }
+    let rollback = if form.action == "rollback" {
+        let source = rollback_source.ok_or(StatusCode::NOT_FOUND)?;
+        if !context.mfa_verified {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let target = CatalogStore::rollback_target(&s.pool, source, form.version)
+            .await
+            .map_err(catalog_error)?
+            .ok_or(StatusCode::CONFLICT)?;
+        CatalogStore::validate_retained(&s.pool, &target)
+            .await
+            .map_err(catalog_error)?;
+        Some((source, target))
+    } else {
+        None
+    };
     let mut tx = s.pool.begin().await.map_err(unavailable)?;
     oteryn_db::mutation_budget(&mut tx)
         .await
@@ -579,13 +659,32 @@ async fn mutate<A: AccountStateReader>(
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
-    // Native publication belongs exclusively to verified background refresh. Staff
-    // may approve its records, but cannot route it through the legacy/map pointer
-    // or author replacement Game names.
-    if catalog_snapshot.is_some() && form.action != "visibility" {
+    // Native records have a dedicated pointer and immutable Game names.
+    if catalog_snapshot.is_some() && !matches!(form.action.as_str(), "visibility" | "rollback") {
         return Err(StatusCode::CONFLICT);
     }
-    let (target, before, after) = if form.action == "publish" {
+    let (target, before, after) = if let Some((source, target)) = rollback {
+        // Recheck against the source high-water mark under the publication lock.
+        if CatalogStore::rollback_target(&mut *tx, source, form.version)
+            .await
+            .map_err(catalog_error)?
+            .as_deref()
+            != Some(target.as_str())
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        sqlx::query(
+            "UPDATE world_catalog_publication
+             SET configured_snapshot_id=COALESCE(configured_snapshot_id,snapshot_id),
+                 snapshot_id=$1,rollback_selected=true WHERE singleton",
+        )
+        .bind(&target)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let after = json!({"snapshot_id":target});
+        (target, json!({"snapshot_id":catalog_active}), after)
+    } else if form.action == "publish" {
         if active == Some(form.version) {
             return Err(StatusCode::CONFLICT);
         }
@@ -728,6 +827,12 @@ async fn authorize<A: AccountStateReader>(
             tx.commit().await.map_err(unavailable)?;
             Err(StatusCode::FORBIDDEN)
         }
+    }
+}
+fn catalog_error(error: catalog::Error) -> StatusCode {
+    match error {
+        catalog::Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::CONFLICT,
     }
 }
 fn unavailable(_: sqlx::Error) -> StatusCode {

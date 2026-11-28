@@ -1,8 +1,8 @@
 //! Public wiki projection of verified complete capabilities. This does not activate
 //! maps or grant the independent Platform world_visibility approval.
-use super::{Candidate, Error, Result, Source};
+use super::{Candidate, Error, Fence, Result, Source, verify};
 use crate::Entity;
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -70,6 +70,11 @@ fn jsonb_compatible(value: &serde_json::Value) -> bool {
         _ => true,
     }
 }
+struct WikiProjection {
+    categories: Vec<String>,
+    entities: Vec<(&'static str, String, serde_json::Value)>,
+}
+
 impl Candidate {
     /// Admin-selected source provenance and the publication switch are checked by
     /// the caller. This projects only complete cache categories, never approvals.
@@ -77,11 +82,7 @@ impl Candidate {
         self.publish_if_current(db, None).await
     }
 
-    pub(super) async fn publish_if_current(
-        &self,
-        db: &PgPool,
-        observed: Option<&Option<String>>,
-    ) -> Result<()> {
+    async fn wiki_projection(&self, db: &PgPool) -> Result<WikiProjection> {
         let mut categories = Vec::new();
         let mut entities = Vec::new();
         for (capability, kind) in KINDS {
@@ -110,14 +111,39 @@ impl Candidate {
             categories.push(capability.to_owned());
             entities.extend(records);
         }
+        Ok(WikiProjection {
+            categories,
+            entities,
+        })
+    }
+
+    pub(super) async fn publish_if_current(
+        &self,
+        db: &PgPool,
+        observed: Option<&Option<String>>,
+    ) -> Result<()> {
+        let WikiProjection {
+            categories,
+            entities,
+        } = self.wiki_projection(db).await?;
         let mut tx = db.begin().await.map_err(|_| Error::Unavailable)?;
         // One publication lock orders switches, including unsupported replacements.
-        let (configured, active): (Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT configured_snapshot_id,COALESCE(configured_snapshot_id,snapshot_id) FROM world_catalog_publication WHERE singleton FOR UPDATE",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable)?;
+        let (configured, active, operator_selected): (Option<String>, Option<String>, bool) =
+            sqlx::query_as(
+                "SELECT configured_snapshot_id, COALESCE(configured_snapshot_id,snapshot_id),
+                        rollback_selected AND snapshot_id IS NOT NULL
+                 FROM world_catalog_publication WHERE singleton FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if operator_selected {
+            return if configured.as_deref() == Some(self.snapshot_id()) {
+                Ok(())
+            } else {
+                Err(Error::ProvenanceConflict)
+            };
+        }
         if let Some(observed) = observed {
             if &active != observed && active.as_deref() != Some(self.snapshot_id()) {
                 return Err(Error::ProvenanceConflict);
@@ -176,7 +202,7 @@ impl Candidate {
             .await
             .map_err(|_| Error::Unavailable)?;
         if categories.is_empty() {
-            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=NULL WHERE singleton")
+            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=NULL,rollback_selected=false WHERE singleton")
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| Error::Unavailable)?;
@@ -220,7 +246,7 @@ impl Candidate {
                     .await
                     .map_err(|_| Error::Unavailable)?;
             }
-            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1 WHERE singleton")
+            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1,rollback_selected=false WHERE singleton")
                 .bind(self.snapshot_id())
                 .execute(&mut *tx)
                 .await
@@ -228,6 +254,17 @@ impl Candidate {
         }
         tx.commit().await.map_err(|_| Error::Unavailable)
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct RetainedSnapshot {
+    artifact: Vec<u8>,
+    artifact_sha256: String,
+    source_revision: String,
+    authority_epoch: String,
+    ruleset_id: String,
+    content_profile_id: String,
+    capabilities: Vec<String>,
 }
 
 /// Source-bound public reader. A missing/invalid configuration never falls back
@@ -257,15 +294,109 @@ impl CatalogStore {
             ready,
         }
     }
+    pub(crate) async fn rollback_target<'e>(
+        db: impl PgExecutor<'e>,
+        source: &Source,
+        version: Uuid,
+    ) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT c.snapshot_id FROM world_catalog_versions v
+             JOIN world_versions w ON w.id=v.version_id
+             JOIN world_catalog_candidates c USING(snapshot_id)
+             JOIN world_catalog_publication p ON p.singleton
+             JOIN world_catalog_candidates pinned
+               ON pinned.snapshot_id=COALESCE(p.configured_snapshot_id,p.snapshot_id)
+             WHERE pinned.snapshot_id=$1 AND pinned.artifact_sha256=$2 AND pinned.source_revision=$3
+               AND pinned.authority_epoch=$4 AND pinned.ruleset_id=$5 AND pinned.content_profile_id=$6
+               AND v.version_id=$7 AND w.status='ready' AND c.snapshot_id<>p.snapshot_id
+               AND (p.rollback_selected OR p.snapshot_id=pinned.snapshot_id)
+               AND c.authority_epoch=p.authority_epoch
+               AND (c.authority_epoch,c.ruleset_id,c.content_profile_id)
+                   = (pinned.authority_epoch,pinned.ruleset_id,pinned.content_profile_id)
+               AND NOT EXISTS (SELECT 1 FROM world_catalog_retired_epochs r
+                               WHERE r.authority_epoch=c.authority_epoch)",
+        )
+        .bind(&source.fence.snapshot_id)
+        .bind(&source.expected_sha256)
+        .bind(&source.fence.source_revision)
+        .bind(&source.fence.authority_epoch)
+        .bind(&source.fence.ruleset_id)
+        .bind(&source.fence.content_profile_id)
+        .bind(version)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| Error::Unavailable)
+    }
+
+    /// Reapply the current verifier and Wiki eligibility to retained immutable
+    /// bytes before taking the publication lock.
+    pub(crate) async fn validate_retained(db: &PgPool, snapshot_id: &str) -> Result<()> {
+        let stored: RetainedSnapshot = sqlx::query_as(
+            "SELECT c.artifact,c.artifact_sha256,c.source_revision,c.authority_epoch,
+                    c.ruleset_id,c.content_profile_id,v.capabilities
+             FROM world_catalog_candidates c JOIN world_catalog_versions v USING(snapshot_id)
+             WHERE c.snapshot_id=$1",
+        )
+        .bind(snapshot_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::ProvenanceConflict)?;
+        let fence = Fence {
+            source_revision: stored.source_revision,
+            authority_epoch: stored.authority_epoch,
+            ruleset_id: stored.ruleset_id,
+            content_profile_id: stored.content_profile_id,
+            snapshot_id: snapshot_id.to_owned(),
+        };
+        let candidate = tokio::task::spawn_blocking(move || {
+            verify(
+                &stored.artifact,
+                format!("{}\n", stored.artifact_sha256).as_bytes(),
+                &fence,
+            )
+        })
+        .await
+        .map_err(|_| Error::Unavailable)??;
+        let projection = candidate.wiki_projection(db).await?;
+        if stored
+            .capabilities
+            .iter()
+            .any(|cap| !projection.categories.contains(cap))
+        {
+            return Err(Error::UnsupportedCapability);
+        }
+        Ok(())
+    }
+
     async fn selection(&self) -> Result<Option<(Uuid, Vec<String>)>> {
         if !self.ready.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
         let source = self.source.as_ref().ok_or(Error::Unavailable)?;
-        sqlx::query_as("SELECT v.version_id,v.capabilities FROM world_catalog_publication p JOIN world_catalog_versions v USING(snapshot_id) JOIN world_catalog_candidates c USING(snapshot_id) WHERE p.singleton AND (p.authority_epoch IS NULL OR p.authority_epoch=c.authority_epoch) AND (p.configured_snapshot_id IS NULL OR p.configured_snapshot_id=c.snapshot_id) AND c.snapshot_id=$1 AND c.artifact_sha256=$2 AND c.source_revision=$3 AND c.authority_epoch=$4 AND c.ruleset_id=$5 AND c.content_profile_id=$6")
-            .bind(&source.fence.snapshot_id).bind(&source.expected_sha256).bind(&source.fence.source_revision)
-            .bind(&source.fence.authority_epoch).bind(&source.fence.ruleset_id).bind(&source.fence.content_profile_id)
-            .fetch_optional(&self.pool).await.map_err(|_| Error::Unavailable)
+        sqlx::query_as(
+            "SELECT v.version_id,v.capabilities FROM world_catalog_publication p
+             JOIN world_catalog_versions v USING(snapshot_id)
+             JOIN world_catalog_candidates c USING(snapshot_id)
+             JOIN world_catalog_candidates pinned
+               ON pinned.snapshot_id=COALESCE(p.configured_snapshot_id,p.snapshot_id)
+             WHERE p.singleton
+               AND (p.authority_epoch IS NULL OR p.authority_epoch=c.authority_epoch)
+               AND (p.rollback_selected OR p.snapshot_id=pinned.snapshot_id)
+               AND (c.authority_epoch,c.ruleset_id,c.content_profile_id)
+                   = (pinned.authority_epoch,pinned.ruleset_id,pinned.content_profile_id)
+               AND pinned.snapshot_id=$1 AND pinned.artifact_sha256=$2 AND pinned.source_revision=$3
+               AND pinned.authority_epoch=$4 AND pinned.ruleset_id=$5 AND pinned.content_profile_id=$6",
+        )
+        .bind(&source.fence.snapshot_id)
+        .bind(&source.expected_sha256)
+        .bind(&source.fence.source_revision)
+        .bind(&source.fence.authority_epoch)
+        .bind(&source.fence.ruleset_id)
+        .bind(&source.fence.content_profile_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| Error::Unavailable)
     }
     pub async fn active_version_id(&self) -> Result<Option<Uuid>> {
         Ok(self.selection().await?.map(|s| s.0))

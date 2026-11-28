@@ -4,6 +4,7 @@
 <body class="op-theme"><main class="op-panel op-stack"><h1>{{ labels.title }}</h1><nav class="op-tabs" aria-label="{{ labels.title }}"><a href="/admin">{{ labels.back }}</a></nav>
 <section class="op-stack" id="catalog-status">
 <h2>{{ labels.candidates }}</h2>
+{% if rollback_paused %}<p>{{ labels.rollback_paused }}</p>{% endif %}
 {% if candidates.is_empty() %}<p>{{ labels.unavailable }}</p>{% endif %}
 {% for candidate in candidates %}
 <article class="op-card op-stack">
@@ -27,6 +28,7 @@
 {% if !selected.is_empty() %}
 <h2>{{ labels.version }}</h2><p><code>{{ selected }}</code></p>{% for v in versions %}{% if v.id.to_string() == selected %}<p><code>{{ v.source_commit }}</code></p>{% endif %}{% endfor %}
 {% if can_publish %}<form class="op-stack" method="post" action="/admin/world"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="publish"><input type="hidden" name="version" value="{{ selected }}"><button class="op-button">{{ labels.publish }}</button></form>{% endif %}
+{% if let Some(snapshot) = rollback_target %}<form class="op-stack" method="post" action="/admin/world"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="rollback"><input type="hidden" name="version" value="{{ selected }}"><p><code>{{ snapshot }}</code></p><button class="op-button">{{ labels.rollback }}</button></form>{% endif %}
 <h2>{{ labels.validation }}</h2><div class="op-table-wrap" role="region" aria-label="{{ labels.validation }}" tabindex="0"><pre>{{ report }}</pre></div><h2>{{ labels.entities }}</h2>
 {% for row in rows %}<article class="op-stack"><h3>{{ row.kind }} / {{ row.key }}</h3>
 {% if can_change_visibility %}<form class="op-stack" method="post" action="/admin/world"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="visibility"><input type="hidden" name="version" value="{{ selected }}"><input type="hidden" name="kind" value="{{ row.kind }}"><input type="hidden" name="key" value="{{ row.key }}">

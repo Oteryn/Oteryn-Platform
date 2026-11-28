@@ -43,3 +43,5 @@ unavailable = World data is unavailable or has not been approved.
 importing = Importing
 ready = Ready
 failed = Failed
+rollback = Roll back to this Wiki snapshot
+rollback_paused = Automatic Wiki publication is paused while an operator selection is active.
