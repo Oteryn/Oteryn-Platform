@@ -27,6 +27,12 @@ pub(super) async fn queue(pool: &PgPool) -> Result<Vec<QueueItem>, Error> {
     sqlx::query("SELECT id,restore_event_id,operation_id,account_id,reason FROM character_restore_queue WHERE resolved_at IS NULL ORDER BY id LIMIT 1000")
         .fetch_all(pool).await?.into_iter().map(|r| Ok(QueueItem { id:r.try_get("id")?, event_id:r.try_get("restore_event_id")?, operation_id:r.try_get("operation_id")?, account_id:r.try_get("account_id")?, reason:r.try_get("reason")? })).collect()
 }
+fn add_count(count: i64, additional: u64) -> Result<i64, Error> {
+    count
+        .checked_add(i64::try_from(additional).map_err(|_| Error::Unavailable)?)
+        .ok_or(Error::Unavailable)
+}
+
 impl Restore {
     pub(crate) async fn alarm_missing_intent(
         tx: &mut Transaction<'_, Postgres>,
@@ -121,14 +127,16 @@ impl Restore {
                 return Err(Error::Unavailable);
             }
             sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation) VALUES ($1,$2,$3)").bind(notice.id).bind(raw).bind(&notice.new_generation).execute(&mut *tx).await?;
+            let restored = notice.restored.parse().map_err(|_| Error::BadInput)?;
+            let generation = notice.new_generation.parse().map_err(|_| Error::BadInput)?;
             let store_count = if let Some(store) = &self.store {
-                store
-                    .reopen(
-                        &mut tx,
-                        notice.id,
-                        notice.restored.parse().map_err(|_| Error::BadInput)?,
-                        notice.new_generation.parse().map_err(|_| Error::BadInput)?,
-                    )
+                store.reopen(&mut tx, notice.id, restored, generation).await?
+            } else {
+                0
+            };
+            let enforcement_count = if let Some(enforcement) = &self.enforcement {
+                enforcement
+                    .reopen(&mut tx, notice.id, restored, generation)
                     .await?
             } else {
                 0
@@ -157,21 +165,53 @@ impl Restore {
                 "UPDATE character_restore_notices SET reopened_count=$2 WHERE restore_event_id=$1",
             )
             .bind(notice.id)
-            .bind(count + i64::try_from(store_count).map_err(|_| Error::Unavailable)?)
+            .bind(add_count(add_count(count, store_count)?, enforcement_count)?)
             .execute(&mut *tx)
             .await?;
         }
         let row=sqlx::query("SELECT reopened_count,(SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1 AND new_receipt_id IS NULL) AS outstanding FROM character_restore_notices WHERE restore_event_id=$1").bind(notice.id).fetch_one(&mut *tx).await?;
         let mut outstanding: i64 = row.try_get("outstanding")?;
         if store_installed {
-            outstanding += sqlx::query_scalar::<_, i64>("SELECT count(*) FROM store_reconcile_state WHERE restore_event_id=$1 AND resolved_receipt_id IS NULL")
+            let store_outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM store_reconcile_state WHERE restore_event_id=$1 AND resolved_receipt_id IS NULL")
                 .bind(notice.id).fetch_one(&mut *tx).await?;
+            outstanding = outstanding
+                .checked_add(store_outstanding)
+                .ok_or(Error::Unavailable)?;
         }
+        outstanding = add_count(
+            outstanding,
+            self.enforcement_outstanding(&mut tx, notice.id).await?,
+        )?;
         if outstanding == 0 {
             sqlx::query("UPDATE character_restore_notices SET acknowledged_at=coalesce(acknowledged_at,clock_timestamp()) WHERE restore_event_id=$1").bind(notice.id).execute(&mut *tx).await?;
         }
         let response = wire::status(notice.id, row.try_get("reopened_count")?, outstanding);
         tx.commit().await?;
         Ok(response)
+    }
+
+    async fn enforcement_outstanding(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        event: Uuid,
+    ) -> Result<u64, Error> {
+        if let Some(enforcement) = &self.enforcement {
+            return enforcement.outstanding(tx, event).await;
+        }
+        // Existing results need an adapter to establish which work is still valid.
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('support_enforcement_results') IS NOT NULL")
+                .fetch_one(&mut **tx)
+                .await?;
+        if installed
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM support_enforcement_results)",
+            )
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(0)
     }
 }

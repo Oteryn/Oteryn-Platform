@@ -20,10 +20,10 @@
 //! | `playerdata/journal/{records,cursor}` (G-10) | `PORTAL_PLAYERDATA_G10_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_ITEMS_SAN` |
 //! | `playerdata/progress/{record,watermark}` (G-11) | `PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_PROGRESS_SAN` |
 //! | `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_READER_IDENTITY` |
-//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED`, and `PORTAL_GAME_RESTORE_NOTICE_ENABLED` not `true` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
+//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
 //!
-//! The enforcement results group stays off while the restore notice is on:
-//! the notice does not yet reopen enforcement results (wire contract §6.4, E6).
+//! When restore notices are enabled, the enforcement results group requires a
+//! configured restore authority and identity so both routes can reconcile evidence.
 //! Character commands and both character-service exchanges also require
 //! `OTERYN_ENV` `testing` or `preprod`, as the enablement runbook states.
 //! So do both journal ingest purposes (T72, G-11 §9 rollout), which also need
@@ -230,6 +230,46 @@ impl restore::StoreReconciliation for StoreRestore {
     }
 }
 
+#[derive(Debug)]
+struct EnforcementRestore;
+
+impl restore::EnforcementReconciliation for EnforcementRestore {
+    fn reopen<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+        restored: u64,
+        generation: u64,
+    ) -> restore::ReconciliationCountFuture<'a> {
+        Box::pin(async move {
+            let count = enforcement::reopen_in_tx(tx, event, restored, generation)
+                .await
+                .map_err(restore_error)?;
+            u64::try_from(count).map_err(|_| restore::Error::Unavailable)
+        })
+    }
+
+    fn outstanding<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+    ) -> restore::ReconciliationCountFuture<'a> {
+        Box::pin(async move {
+            let count = enforcement::outstanding_count_in_tx(tx, event)
+                .await
+                .map_err(restore_error)?;
+            u64::try_from(count).map_err(|_| restore::Error::Unavailable)
+        })
+    }
+}
+
+fn restore_error(error: enforcement::Error) -> restore::Error {
+    match error {
+        enforcement::Error::Conflict => restore::Error::Conflict,
+        _ => restore::Error::Unavailable,
+    }
+}
+
 /// Built routers; `stats` and `families` also answer their own families on the
 /// shared v2 watermark path.
 pub struct Routes {
@@ -302,10 +342,21 @@ impl Routes {
         let store_reconciliation = store_delivery.enabled().then(|| {
             Arc::new(StoreRestore(store_delivery.clone())) as Arc<dyn restore::StoreReconciliation>
         });
+        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
+        enforcement_settings.reader_enabled &= valid;
+        let restore_configured = restore_settings.available()
+            && bindings.iter().any(|binding| binding.group == restore::GROUP);
+        enforcement_settings.results_enabled &=
+            valid && (!on("PORTAL_GAME_RESTORE_NOTICE_ENABLED") || restore_configured);
+        let enforcement_reconciliation = (restore_configured
+            && enforcement_settings.results_enabled
+            && bindings.iter().any(|binding| binding.group == enforcement::RESULTS_GROUP))
+        .then(|| Arc::new(EnforcementRestore) as Arc<dyn restore::EnforcementReconciliation>);
         let characters = oteryn_web::internal_character_services_router(
             services::Services::new(pool.clone(), service_settings),
             restore_settings,
             store_reconciliation,
+            enforcement_reconciliation,
             command_settings,
             identities.clone(),
         )
@@ -399,9 +450,6 @@ impl Routes {
         let journal =
             journal::configured_router(pool.clone(), &journal_settings, identities.clone());
 
-        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
-        enforcement_settings.reader_enabled &= valid;
-        enforcement_settings.results_enabled &= valid && !on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
         let enforcement =
             enforcement::router(pool.clone(), enforcement_settings, identities.clone());
         // G-4 character families: ingest only on this listener; the T24

@@ -852,8 +852,20 @@ async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> Tes
             );
         }
     }
-    // Results stay off while the restore notice cannot reopen them (§6.4).
+    // Results and restore can coexist when both have a qualified identity.
     let app = app_without_lcfa(&enforcement_on(true)).await?;
+    assert_eq!(
+        status(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(&app, RESTORE, ENFORCEMENT_RESULTS_PATH).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    // Results stay off while the restore notice cannot reopen them (§6.4).
+    let mut values = enforcement_on(true);
+    values.remove(RESTORE_IDENTITY);
+    let app = app_without_lcfa(&values).await?;
     assert_eq!(
         status(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH).await?,
         StatusCode::SERVICE_UNAVAILABLE
