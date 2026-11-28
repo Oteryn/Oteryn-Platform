@@ -1,5 +1,6 @@
 [package]
 name = "oteryn-portal"
+default-run = "oteryn-portal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
