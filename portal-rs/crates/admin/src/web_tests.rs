@@ -192,6 +192,10 @@ fn localized_responsive_labelled_template() {
             newsletter_label: None,
             forum_label: Some(text(lang, "forum")),
             editorial_links: vec![("/admin/news", text(lang, "cms-news"))],
+            section_links: Vec::new(),
+            privileged_grants: None,
+            grant_viewer: Uuid::nil(),
+            next_grant: None,
             enforcement_link: Some("Enforcement".into()),
             audit_link: Some(text(lang, "audit-link")),
             downloads_link: None,
@@ -618,6 +622,69 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .execute(&pool)
         .await
         .unwrap();
+    let navigation_actor = Uuid::now_v7();
+    let navigation_identity = Some(StaffIdentity {
+        account: navigation_actor,
+        mfa_satisfied: true,
+    });
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(navigation_actor)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let navigation =
+        app(pool.clone(), navigation_identity, true).layer(Extension(PortalNavigation {
+            reports_enabled: false,
+            console_enabled: true,
+            tickets_enabled: true,
+            commerce_enabled: true,
+        }));
+    let links = [
+        ("/console/dashboard", Permission::GameOpsRead),
+        ("/admin/support/tickets", Permission::ManageSupportTickets),
+        ("/admin/commerce", Permission::ReconcilePayments),
+    ];
+    let html = |response: Response| async {
+        let bytes = to_bytes(response.into_body(), 100_000).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    let body = html(request(navigation.clone(), "/admin?lang=en", "staff.test").await).await;
+    for (href, _) in links {
+        assert!(!body.contains(&format!("href=\"{href}\"")));
+    }
+    for (_, permission) in links {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,$2)")
+            .bind(role)
+            .bind(permission.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let body = html(
+        request(
+            app(pool.clone(), navigation_identity, true),
+            "/admin?lang=en",
+            "staff.test",
+        )
+        .await,
+    )
+    .await;
+    for (href, _) in links {
+        assert!(!body.contains(&format!("href=\"{href}\"")));
+    }
+    let body = html(request(navigation, "/admin?lang=en", "staff.test").await).await;
+    for (href, _) in links {
+        assert!(body.contains(&format!("href=\"{href}\"")), "missing {href}");
+    }
+    for (_, permission) in links {
+        sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission=$2")
+            .bind(role)
+            .bind(permission.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     exercise_client_build(&pool, identity, role).await;
     // Feature routes require their own permission on top of panel access.
     assert_eq!(

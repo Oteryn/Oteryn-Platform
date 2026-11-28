@@ -85,13 +85,16 @@ impl StaffSession for Session {
     }
 }
 fn app(db: &Fixture) -> Router {
+    app_for(db, db.actor.account)
+}
+fn app_for(db: &Fixture, actor: Uuid) -> Router {
     router(
         db.pool.clone(),
         PanelConfig {
             admin_panel: true,
             host: "staff.test".into(),
         },
-        Session(db.actor.account, db.pool.clone()),
+        Session(actor, db.pool.clone()),
         PortalIdentity::configured(db.pool.clone()),
     )
 }
@@ -101,7 +104,15 @@ async fn insert_account(db: &Fixture, id: Uuid, status: &str) -> TestResult {
     Ok(())
 }
 async fn browser(db: &Fixture) -> TestResult<(String, String)> {
-    let response = app(db)
+    let (cookie, csrf, _) = role_page(db, app(db), db.actor.account).await?;
+    Ok((cookie, csrf))
+}
+async fn role_page(
+    db: &Fixture,
+    routes: Router,
+    actor: Uuid,
+) -> TestResult<(String, String, String)> {
+    let response = routes
         .oneshot(
             Request::get("/admin/roles")
                 .header("host", "staff.test")
@@ -127,11 +138,19 @@ async fn browser(db: &Fixture) -> TestResult<(String, String)> {
         .to_owned();
     assert!(html.contains("value=\"create\""));
     assert!(html.contains("value=\"set-permissions\""));
-    crate::test_staff::browser(&db.pool, db.actor.account, &cookie).await?;
-    Ok((cookie, csrf))
+    crate::test_staff::browser(&db.pool, actor, &cookie).await?;
+    Ok((cookie, csrf, html))
 }
 async fn post(db: &Fixture, cookie: &str, csrf: &str, body: String) -> TestResult<StatusCode> {
-    Ok(app(db)
+    post_role(app(db), cookie, csrf, body).await
+}
+async fn post_role(
+    routes: Router,
+    cookie: &str,
+    csrf: &str,
+    body: String,
+) -> TestResult<StatusCode> {
+    Ok(routes
         .oneshot(
             Request::post("/admin/roles")
                 .header("host", "staff.test")
@@ -1094,5 +1113,134 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
         let retry: u64 = response.headers()["retry-after"].to_str()?.parse()?;
         assert!((1..=60).contains(&retry));
     }
+    db.close().await
+}
+
+#[tokio::test]
+async fn panel_protected_grant_requires_independent_live_approval() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let requester = db.actor.account;
+    let approver = Uuid::now_v7();
+    let target = Uuid::now_v7();
+    for account in [requester, approver, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(&db.pool)
+        .await?;
+    let assign = "INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)";
+    sqlx::query(assign)
+        .bind(approver)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let requester_app = enabled(requester);
+    let approver_app = enabled(approver);
+    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    let submit = |action| format!("action={action}&account={target}&role={role}");
+    assert_eq!(
+        post_role(requester_app.clone(), &cookie, &csrf, submit("grant")).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_role(app(&db), &cookie, &csrf, submit("request-grant")).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post_role(
+            requester_app.clone(),
+            &cookie,
+            &csrf,
+            submit("request-grant")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let assigned = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+        )
+        .bind(target)
+        .bind(role)
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert!(!assigned().await?);
+    let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
+    assert!(html.contains(&target.to_string()));
+    assert!(html.contains("platform_admin"));
+    let request: Uuid = html
+        .split("name=\"grant_request\" value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .ok_or("missing grant approval form")?
+        .parse()?;
+    let approve =
+        |version| format!("action=approve-grant&grant_request={request}&version={version}");
+    assert_eq!(
+        post_role(requester_app, &cookie, &csrf, approve(1)).await?,
+        StatusCode::FORBIDDEN
+    );
+    let approve_as_second = |version| {
+        post_role(
+            approver_app.clone(),
+            &second_cookie,
+            &second_csrf,
+            approve(version),
+        )
+    };
+    assert_eq!(approve_as_second(2).await?, StatusCode::FORBIDDEN);
+
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+        .bind(requester)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(approve_as_second(1).await?, StatusCode::FORBIDDEN);
+    sqlx::query(assign)
+        .bind(requester)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+
+    sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission='audit.view'")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(approve_as_second(1).await?, StatusCode::FORBIDDEN);
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'audit.view')")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT refuse_grant_audit
+        CHECK (action <> 'rbac.role.granted') NOT VALID",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(approve_as_second(1).await?, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!assigned().await?);
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT refuse_grant_audit")
+        .execute(&db.pool)
+        .await?;
+
+    let (first, second) = tokio::join!(approve_as_second(1), approve_as_second(1));
+    let outcomes = [first?, second?];
+    assert!(outcomes.contains(&StatusCode::SEE_OTHER));
+    assert!(outcomes.contains(&StatusCode::FORBIDDEN));
+    assert!(assigned().await?);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='rbac.role.granted' AND actor=$1 AND target=$2 AND request_id=$3",
+    )
+    .bind(approver)
+    .bind(target.to_string())
+    .bind(request)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(count, 1);
     db.close().await
 }
