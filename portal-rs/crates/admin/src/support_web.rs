@@ -1,6 +1,7 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
 use crate::web::{self, PanelConfig, StaffSession};
+use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{Path, Query, State},
@@ -15,8 +16,20 @@ struct Panel<A, B> {
     pool: PgPool,
     auth: Authorizer<A>,
     backend: B,
+    game_enforcement: bool,
+}
+impl<A, B: Backend> Panel<A, B> {
+    fn game_profiles(&self) -> &[GameSanctionProfile] {
+        if self.game_enforcement
+            && let Some(issuer) = self.backend.game_sanction_issuer()
+        {
+            return issuer.profiles();
+        }
+        &[]
+    }
 }
 const MAX_PAGE: u32 = 10000;
+const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 
 #[derive(Deserialize, Default)]
 struct Paging {
@@ -64,6 +77,7 @@ pub fn configured_router_from<B: Backend>(
                 web::PortalIdentity::configured_from(pool.clone(), lookup),
             ),
             backend: backend.clone(),
+            game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
         });
         routes = routes.merge(web::configured_guard_from(
             area_routes(area, state),
@@ -88,6 +102,8 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
             pool: pool.clone(),
             auth: Authorizer::new(pool.clone(), accounts.clone()),
             backend: backend.clone(),
+            // The injected issuer supplies the configured profiles for this constructor.
+            game_enforcement: true,
         });
         routes = routes.merge(web::guarded(
             area_routes(area, state),
@@ -113,7 +129,12 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
 ) -> Router {
     let routes = Router::new();
     let routes = if area == Area::Enforcement {
-        routes.route("/admin/moderation/enforcement/create", get(create_page))
+        routes
+            .route(
+                "/admin/moderation/enforcement/create",
+                get(create_page::<A, B>),
+            )
+            .route(APPEALS_PATH, get(appeal_queue::<A, B>))
     } else {
         routes
     };
@@ -232,8 +253,9 @@ async fn list<A: AccountStateReader, B: Backend>(
     );
     if area == Area::Enforcement {
         body.push_str(&format!(
-            "<li><a href=\"/admin/moderation/enforcement/create\">{}</a></li>",
-            text(lang, "create")
+            "<li><a href=\"/admin/moderation/enforcement/create\">{}</a></li><li><a href=\"{APPEALS_PATH}\">{}</a></li>",
+            text(lang, "create"),
+            text(lang, "appeal_queue"),
         ));
     }
     for record in records {
@@ -262,6 +284,91 @@ async fn list<A: AccountStateReader, B: Backend>(
     }
     shell(lang, body)
 }
+
+#[derive(sqlx::FromRow)]
+struct QueueAppeal {
+    id: Uuid,
+    title: String,
+    status: String,
+}
+
+#[derive(Template)]
+#[template(
+    ext = "html",
+    source = r#"
+<nav><a href="{{ enforcement_path }}">{{ self.t("enforcement") }}</a></nav>
+<h2>{{ self.t("appeal_queue") }}</h2>
+{% if rows.is_empty() %}
+<p>{{ self.t("appeal_queue_empty") }}</p>
+{% else %}
+<ul>
+{% for row in rows %}
+    <li><a href="{{ enforcement_path }}/{{ row.id }}">{{ row.title }}</a> · {{ self.status(row.status.as_str()) }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if let Some(next) = next %}
+<a href="{{ path }}?page={{ next }}">{{ self.t("next") }}</a>
+{% endif %}
+"#
+)]
+struct AppealsPage<'a> {
+    lang: &'a str,
+    path: &'static str,
+    enforcement_path: &'static str,
+    rows: &'a [QueueAppeal],
+    next: Option<u32>,
+}
+
+impl AppealsPage<'_> {
+    fn t(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+
+    fn status(&self, appeal: &str) -> String {
+        self.t(&format!("appeal-{appeal}"))
+    }
+}
+
+async fn appeal_queue<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
+    Query(paging): Query<Paging>,
+    headers: HeaderMap,
+) -> Response {
+    const PAGE_SIZE: usize = 30;
+    let page = paging.page.unwrap_or(1);
+    if !(1..=MAX_PAGE).contains(&page) {
+        return status(Error::Invalid);
+    }
+    let rows = sqlx::query_as::<_, QueueAppeal>(
+        "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
+         FROM support_appeal_workflows a
+         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
+         WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
+         ORDER BY a.created_at DESC, a.sanction_id DESC
+         LIMIT $1 OFFSET $2",
+    )
+    .bind((PAGE_SIZE + 1) as i64)
+    .bind(i64::from(page - 1) * PAGE_SIZE as i64)
+    .fetch_all(&s.pool)
+    .await;
+    let Ok(rows) = rows else {
+        return status(Error::Unavailable);
+    };
+    let lang = language(&headers);
+    let page = AppealsPage {
+        lang,
+        path: APPEALS_PATH,
+        enforcement_path: base(Area::Enforcement),
+        rows: &rows[..rows.len().min(PAGE_SIZE)],
+        next: (rows.len() > PAGE_SIZE && page < MAX_PAGE).then_some(page + 1),
+    };
+    match page.render() {
+        Ok(body) => shell(lang, body),
+        Err(_) => status(Error::Unavailable),
+    }
+}
+
 async fn show<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(area): Extension<Area>,
@@ -299,9 +406,10 @@ async fn show<A: AccountStateReader, B: Backend>(
             .await,
             Ok(true)
         );
-    render_record(area, record, session, headers, false, character_cases).await
+    render_record(area, record, session, headers, false, character_cases, &[]).await
 }
-async fn create_page(
+async fn create_page<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
     Extension(session): Extension<BrowserSession>,
     headers: HeaderMap,
 ) -> Response {
@@ -316,7 +424,16 @@ async fn create_page(
         forum_post: None,
         enforcement: None,
     };
-    render_record(Area::Enforcement, record, session, headers, true, false).await
+    render_record(
+        Area::Enforcement,
+        record,
+        session,
+        headers,
+        true,
+        false,
+        s.game_profiles(),
+    )
+    .await
 }
 async fn render_record(
     area: Area,
@@ -325,6 +442,7 @@ async fn render_record(
     headers: HeaderMap,
     create: bool,
     character_cases: bool,
+    game_profiles: &[GameSanctionProfile],
 ) -> Response {
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
@@ -494,8 +612,65 @@ async fn render_record(
             text(lang, action)
         ));
     }
+    if !game_profiles.is_empty() {
+        let form = GameSanctionForm {
+            lang,
+            path: base(Area::Enforcement),
+            request_key: Uuid::now_v7(),
+            version: record.version,
+            profiles: game_profiles,
+            csrf: &csrf,
+        };
+        let Ok(form) = form.render() else {
+            return status(Error::Unavailable);
+        };
+        body.push_str(&form);
+    }
     shell(lang, body)
 }
+
+#[derive(Template)]
+#[template(
+    ext = "html",
+    source = r#"
+<h3>{{ self.t("issue_game_sanction") }}</h3>
+<form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="lock_version" value="{{ version }}">
+  <input type="hidden" name="action" value="issue_game_sanction">
+  <label class="op-field">{{ self.t("game_profile") }}
+    <select class="op-input" name="profile" required>
+      {% for profile in profiles %}
+      <option value="{{ profile.as_str() }}">{{ self.t(profile.as_str()) }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="op-field">{{ self.t("target") }} <input class="op-input" name="target" maxlength="36" required></label>
+  <label class="op-field">{{ self.t("character") }} <input class="op-input" name="character" maxlength="36" required></label>
+  <label class="op-field">{{ self.t("effective_at") }} <input class="op-input" type="number" name="effective_at" min="1" required></label>
+  <label class="op-field">{{ self.t("expires_at") }} <input class="op-input" type="number" name="expires_at" min="1" required></label>
+  <label class="op-field">{{ self.t("reason_code") }} <input class="op-input" type="number" name="reason_code" min="1" max="65535" required></label>
+  <label class="op-field">{{ self.t("game_public_reason") }} <textarea class="op-input" name="public_reason" maxlength="120" required></textarea></label>
+  <label class="op-field">{{ self.t("moderator_notes") }} <textarea class="op-input" name="moderator_notes" maxlength="8000"></textarea></label>
+  <button class="op-button" type="submit">{{ self.t("issue_game_sanction") }}</button>
+</form>
+"#
+)]
+struct GameSanctionForm<'a> {
+    lang: &'a str,
+    path: &'static str,
+    request_key: Uuid,
+    version: i64,
+    profiles: &'a [GameSanctionProfile],
+    csrf: &'a str,
+}
+
+impl GameSanctionForm<'_> {
+    fn t(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+}
+
 const SANCTION_FIELDS: &[&str] = &[
     "target",
     "category",
@@ -524,6 +699,14 @@ async fn change<A: AccountStateReader, B: Backend>(
     if input.command.area() != area {
         return status(Error::Invalid);
     }
+    let destination = if let Command::IssueGameSanction(sanction) = &input.command {
+        if !s.game_profiles().contains(&sanction.profile) {
+            return status(Error::NotFound);
+        }
+        base(area).to_owned()
+    } else {
+        format!("{}/{id}", base(area))
+    };
     match execute(
         &s.pool,
         &s.auth,
@@ -535,7 +718,7 @@ async fn change<A: AccountStateReader, B: Backend>(
     )
     .await
     {
-        Ok(()) => Redirect::to(&format!("{}/{id}", base(area))).into_response(),
+        Ok(()) => Redirect::to(&destination).into_response(),
         Err(e) => status(e),
     }
 }
@@ -563,6 +746,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn game_sanction_form_requires_a_timed_character_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fields = format!(
+            "lock_version=1&action=issue_game_sanction&target={}&character={}&reason_code=42&public_reason=Reason&moderator_notes=&effective_at=100",
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        for profile in ["MUTE", "JAIL"] {
+            let form = format!("{fields}&profile={profile}&expires_at=200");
+            let input = serde_urlencoded::from_str::<Input>(&form)?;
+            assert_eq!(input.command.area(), Area::Enforcement);
+            assert_eq!(input.command.validate(), Ok(()));
+            assert!(
+                serde_urlencoded::from_str::<Input>(&format!("{form}&decision_revision=1"))
+                    .is_err()
+            );
+        }
+        for invalid in [
+            format!("{fields}&profile=BAN&expires_at=200"),
+            format!("{fields}&profile=MUTE&expires_at="),
+            format!("{fields}&profile=JAIL&expires_at=100"),
+            format!("{fields}&profile=JAIL&expires_at=9223372036854775807"),
+            format!(
+                "{}&profile=MUTE&expires_at=200",
+                fields.replace("reason_code=42", "reason_code=0")
+            ),
+        ] {
+            if let Ok(input) = serde_urlencoded::from_str::<Input>(&invalid) {
+                assert_eq!(input.command.validate(), Err(Error::Invalid));
+            }
+        }
+        Ok(())
     }
     #[test]
     fn localized_labels_and_escaping() {
