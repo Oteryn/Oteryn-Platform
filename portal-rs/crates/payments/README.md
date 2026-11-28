@@ -26,9 +26,18 @@ webhooks refuse refunds until a reversal consumer exists. Terminal states cannot
 A successful event writes its receipt, minimal invoice, new state and
 `wallet.top_up` job in one transaction. The intent row lock serializes concurrent
 events. The outbox key is the intent ID. `TopUpJob` documents the payload: intent
-ID, account ID, amount and currency. Amount is the purchased minor-unit quantity;
-the future wallet handler must define conversion and deduplicate by intent ID.
-No wallet call or handler registration is included.
+ID, account ID, amount in minor units and currency.
+
+The portal worker registers `wallet.top_up` when `OTERYN_PAYMENTS_ENABLED=true`
+and `OTERYN_WALLET_ENABLED=true`. Without both flags, queued jobs are retained.
+The handler locks the payment intent, requires state `succeeded`, and checks
+that the account, amount and currency match across the intent, job and linked
+browser checkout. The coin quantity comes from the
+immutable `store_web_topups` package snapshot. The handler uses the
+payment intent ID as the wallet operation ID, with kind `top_up` and reason
+`wallet-top-up:<intent_id>`. Redelivery uses the same identity and can credit
+the intent only once. The credit and its `wallet.top_up.credited` audit entry
+commit together.
 
 The provider refund operation has a deterministic refund key. Generic signed refund
 events are rejected atomically; this module does not implement staff refund
@@ -87,10 +96,21 @@ chargeback after a refund changes only the state. When the unreserved
 coin balance no longer covers the credit (spent or reserved), nothing is
 debited (never partially, never below zero): the order is flagged
 `review_required` with code `COIN_ORDER_REVERSAL_REVIEW_REQUIRED` and the payer
-gets a `coin_purchase_holds` row that freezes new purchasing until staff
-resolve it (no release path exists yet). A reversal before any credit holds the
-order in `processing` for review and fences a later payment, which is retained
-and credits nothing; a failed order cannot be reversed.
+gets a `coin_purchase_holds` row that blocks new native coin purchases.
+A reversal before any credit holds the order in `processing` for review and
+fences a later payment, which is retained and credits nothing. A failed order
+cannot be reversed.
+
+With the sandbox coin feature and `OTERYN_ADMIN_PLAYERS=true`, staff with
+verified MFA, `admin.access` and `payments.coin_hold.release` can submit
+`release-coin-hold` from the player detail page with the hold ID and a reason.
+The action removes the matching active hold, records it in
+`coin_purchase_hold_releases` with the releasing staff member, reason and debt
+still owed on that order, and writes the `players.coin_hold.released` audit entry
+in the same transaction. On retry the staff service returns the recorded order
+for the released hold ID. An unknown hold ID conflicts.
+The outstanding debt remains recorded against the held reversal. Later wallet
+credits repay it before adding to the spendable balance.
 
 A payer is refused (409, audited as `coin_purchase.payment_refused`) at order
 creation, checkout and sandbox payment, before any provider call or credit,
