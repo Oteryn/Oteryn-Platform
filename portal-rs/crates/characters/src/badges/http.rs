@@ -77,7 +77,7 @@ pub fn configured(pool: PgPool) -> Service<LocalEvidence> {
     Service {
         pool,
         enabled: std::env::var("OTERYN_ACCOUNT_BADGES_ENABLED").as_deref() == Ok("true"),
-        evidence: LocalEvidence,
+        evidence: LocalEvidence::configured(),
     }
 }
 pub async fn show<E: Evidence>(

@@ -85,7 +85,7 @@ async fn disabled_anonymous_bad_locale() -> Result<(), Box<dyn std::error::Error
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://portal@127.0.0.1:1/unreachable")?,
         enabled: false,
-        evidence: LocalEvidence,
+        evidence: LocalEvidence::default(),
     };
     assert_eq!(
         http::show(&service, None, "en", Ok(String::new()))
@@ -155,6 +155,11 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     ))
     .execute(&pool)
     .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261105160000_t27_premium_ledger.sql"
+    ))
+    .execute(&pool)
+    .await?;
     let account = Uuid::now_v7();
     let other = Uuid::now_v7();
     let id = Uuid::now_v7();
@@ -178,7 +183,8 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     };
     service.save(account, &selection).await?;
     assert_eq!(service.owner(account).await?.selection, selection);
-    assert_eq!(service.public(account, id).await?.achievements.len(), 5);
+    let PublicView { badges } = service.public(account, id).await?;
+    assert_eq!(badges, vec![("account-age".into(), 3)]);
     assert_eq!(service.loyalty_character(account).await?, Some(id));
     assert!(matches!(service.owner(other).await, Err(Error::Denied)));
     let mut bad = selection.clone();
@@ -219,11 +225,11 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     let local = Service {
         pool: pool.clone(),
         enabled: true,
-        evidence: LocalEvidence,
+        evidence: LocalEvidence::default(),
     };
     assert_eq!(
         local.owner(account).await?.facts.badges,
-        vec![("account-age".into(), 3)]
+        vec![("account-age".into(), 3), ("loyalty".into(), 0)]
     );
     assert_eq!(
         http::save(
