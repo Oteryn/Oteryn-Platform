@@ -321,3 +321,300 @@ async fn unavailable_catalog_never_serves_prior_allow_or_empty_success() -> Resu
     assert!(!body.contains("No matching public records"));
     Ok(())
 }
+
+const SOURCE: &str = "oteryn:game:primary";
+
+#[tokio::test]
+async fn postgres_configured_growth_rankings() -> Result {
+    const CHILD: &str = "OTERYN_TEST_CONFIGURED_GROWTH_CHILD";
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("Skipping configured growth PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "rankings::tests::postgres_configured_growth_rankings",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ENV", "testing")
+            .env("APP_ENV", "testing")
+            .env("PORTAL_STAGING_SAMPLE_DATA", "false")
+            .env("PORTAL_GROWTH_RANKINGS_ENABLED", "true")
+            .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+            .env("PORTAL_G4_SKILLS_SERVING_ENABLED", "true")
+            .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", SOURCE)
+            .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+            .env("OTERYN_LCFA_ENABLED", "true")
+            .env("OTERYN_LCFA_SOURCE_AUTHORITY", SOURCE)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("growth_test_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let db = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            root.connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", schema.as_str())]),
+        )
+        .await?;
+    oteryn_db::migrate(&db).await?;
+    let result = configured_growth_scenarios(&db).await;
+    db.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    result
+}
+
+async fn configured_growth_scenarios(db: &PgPool) -> Result {
+    let mut a = character();
+    a.name = "Aldric".into();
+    let mut b = character();
+    b.name = "Beren".into();
+    b.vocation = 4;
+    b.pvp = Pvp::Hardcore;
+    let now = time::OffsetDateTime::now_utc();
+    let end = now.date().previous_day().unwrap();
+    for (c, pvp, xp) in [(&a, "optional", "180"), (&b, "hardcore", "240")] {
+        publish_growth_character(db, c, pvp, now.unix_timestamp()).await?;
+        for (days, value) in [(30, "90"), (7, "95"), (1, "100"), (0, xp)] {
+            let day = end - time::Duration::days(days);
+            seed(db, c, day, Some(value)).await?;
+            sqlx::query(
+                "UPDATE stats_character_daily SET observed_at=$3 WHERE character_ref=$1 AND day=$2",
+            )
+            .bind(c.id)
+            .bind(day)
+            .bind((now - time::Duration::days(days + 1)).unix_timestamp())
+            .execute(db)
+            .await?;
+        }
+    }
+    refresh_growth_watermarks(db).await?;
+
+    let app = configured_router(db.clone());
+    let path = "/en/stats/rankings/yesterday";
+    let (status, body) = growth_response(&app, path).await?;
+    if status != 200 {
+        return Err(format!("qualified growth returned {status}, expected 200").into());
+    }
+    assert!(body.find("Beren").unwrap() < body.find("Aldric").unwrap());
+    assert!(body.contains(">140<"));
+    assert!(body.contains(">80<"));
+    for (kind, gain) in [("week", 145), ("month", 150), ("record", 140)] {
+        let (status, body) = growth_response(&app, &format!("/en/stats/rankings/{kind}")).await?;
+        assert_eq!(status, 200, "{kind}");
+        assert!(body.contains(&format!(">{gain}<")), "{kind}");
+    }
+    let query = format!("{path}?world={}&vocation=4&pvp=hardcore", b.world);
+    let (status, body) = growth_response(&app, &query).await?;
+    assert_eq!(status, 200);
+    assert!(body.contains("Beren"));
+    assert!(!body.contains("Aldric"));
+    assert_eq!(
+        growth_response(&app, "/en/stats/rankings/oldest").await?.0,
+        503
+    );
+
+    sqlx::query(
+        "UPDATE stats_character_daily SET experience=NULL WHERE character_ref=$1 AND day=$2",
+    )
+    .bind(a.id)
+    .bind(end)
+    .execute(db)
+    .await?;
+    assert_eq!(growth_response(&app, &query).await?.0, 503);
+    sqlx::query(
+        "UPDATE stats_character_daily SET experience=180 WHERE character_ref=$1 AND day=$2",
+    )
+    .bind(a.id)
+    .bind(end)
+    .execute(db)
+    .await?;
+
+    // Hold a real history read in flight while a restrictive privacy change commits.
+    let mut gate = db.begin().await?;
+    sqlx::query("LOCK TABLE ONLY stats_character_daily IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await?;
+    let overlap = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let (status, body) = growth_response(&app, path)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((status, body))
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks
+                 WHERE relation='stats_character_daily'::regclass AND NOT granted)",
+            )
+            .fetch_one(&mut *gate)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    sqlx::query("UPDATE character_profiles SET hidden=true WHERE character_id=$1")
+        .bind(b.id)
+        .execute(db)
+        .await?;
+    gate.commit().await?;
+    let (status, body) = overlap.await??;
+    assert_eq!(status, 503);
+    assert!(!body.contains("Beren"));
+
+    let (status, body) = growth_response(&app, path).await?;
+    assert_eq!(status, 200);
+    assert!(body.contains("Aldric"));
+    assert!(!body.contains("Beren"));
+
+    sqlx::query(
+        "UPDATE public_character_families_v2_watermarks SET complete_through=complete_through-90",
+    )
+    .execute(db)
+    .await?;
+    assert_eq!(growth_response(&app, path).await?.0, 503);
+    refresh_growth_watermarks(db).await?;
+    sqlx::query("UPDATE world_status SET pvp_type=NULL WHERE id=$1")
+        .bind(a.world)
+        .execute(db)
+        .await?;
+    assert_eq!(growth_response(&app, path).await?.0, 503);
+    sqlx::query("UPDATE world_status SET pvp_type='optional' WHERE id=$1")
+        .bind(a.world)
+        .execute(db)
+        .await?;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=2")
+        .execute(db)
+        .await?;
+    assert_eq!(growth_response(&app, path).await?.0, 503);
+    Ok(())
+}
+
+async fn growth_response(app: &axum::Router, path: &str) -> Result<(u16, String)> {
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(path).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.headers()["cache-control"], "no-store, private");
+    let status = response.status().as_u16();
+    let body = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    Ok((status, body))
+}
+
+async fn publish_growth_character(db: &PgPool, c: &Character, pvp: &str, now: i64) -> Result {
+    let account = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+                 VALUES($1,$1::uuid::text||'@test.invalid','unused','active',now(),'en')",
+    )
+    .bind(account)
+    .execute(db)
+    .await?;
+    sqlx::query("INSERT INTO account_character_snapshots
+        (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+        VALUES($1,$2,'1','1',$3,sha256(uuid_send($1)))")
+        .bind(account).bind(SOURCE).bind(now).execute(db).await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+                 VALUES($1,$2,$3,$4,'AVAILABLE')",
+    )
+    .bind(account)
+    .bind(c.id)
+    .bind(c.world)
+    .bind(&c.name)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO character_profiles(account_id,character_id,hidden,show_skills)
+                 VALUES($1,$2,false,true)",
+    )
+    .bind(account)
+    .bind(c.id)
+    .execute(db)
+    .await?;
+    sqlx::query("INSERT INTO world_status(id,name,pvp_type) VALUES($1,$2,$3)")
+        .bind(c.world)
+        .bind(&c.world_name)
+        .bind(pvp)
+        .execute(db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload)
+                 VALUES('character_profile',$1,1,1,$2,$3)",
+    )
+    .bind(c.id.to_string())
+    .bind(now)
+    .bind(serde_json::json!({"character_id": c.id,
+            "profile": [{"world_id": c.world, "name": c.name, "vocation": c.vocation,
+                "level": "10", "guild": [], "guild_visible": false}]}))
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public_character_families_v2
+                 VALUES('character_skills',$1,$2,1,1,$3,$4)",
+    )
+    .bind(c.id)
+    .bind(SOURCE)
+    .bind(now)
+    .bind(
+        serde_json::json!([{"world_id": c.world, "character_revision": "1",
+            "level": "10", "total_experience": "240", "magic_level": 0, "fist_level": 10,
+            "club_level": 10, "sword_level": 10, "axe_level": 10, "distance_level": 10,
+            "shielding_level": 10, "fishing_level": 10}]),
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn refresh_growth_watermarks(db: &PgPool) -> Result {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=1")
+        .execute(db)
+        .await?;
+    sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+                 VALUES('character_profile','',true,1,1,$1,'null'::jsonb)
+                 ON CONFLICT (family,subject,is_watermark) DO UPDATE SET watermark=EXCLUDED.watermark")
+        .bind(now).execute(db).await?;
+    sqlx::query(
+        "INSERT INTO public_character_families_v2_watermarks VALUES('character_skills',$1,1,$2)
+                 ON CONFLICT (family) DO UPDATE SET complete_through=EXCLUDED.complete_through",
+    )
+    .bind(SOURCE)
+    .bind(now)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                 source_authority=$1,complete_through=$2,observed_at=$2",
+    )
+    .bind(SOURCE)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
