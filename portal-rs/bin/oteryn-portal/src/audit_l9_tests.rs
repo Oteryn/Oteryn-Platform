@@ -148,6 +148,15 @@ async fn fixture(name: &str, mode: &str) -> Result {
             .env_remove("OTERYN_TERMS_VERSION")
             .env_remove("OTERYN_PRIVACY_VERSION");
     }
+    if name == "production_badge_selection_uses_current_evidence" {
+        command
+            .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+            .env("OTERYN_LCFA_ENABLED", "true")
+            .env(
+                "OTERYN_LCFA_SOURCE_AUTHORITY",
+                "oteryn:character-authority:primary",
+            );
+    }
     if name == "missing_mail_refuses_admission" {
         command.env_remove("OTERYN_SMTP_HOST");
     }
@@ -651,6 +660,233 @@ async fn production_badge_redirects() -> Result {
         "PG production_badge_redirects {:.3}s",
         start.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_badge_selection_uses_current_evidence() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture(
+            "production_badge_selection_uses_current_evidence",
+            "starttls",
+        )
+        .await;
+    }
+    let db = database().await?;
+    let owner = account(&db.pool, "badge-owner@example.test").await?;
+    let character = uuid::Uuid::now_v7();
+    let world = uuid::Uuid::now_v7();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
+        .bind("oteryn:character-authority:primary").execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','3',floor(extract(epoch FROM clock_timestamp()))::bigint,decode(repeat('00',32),'hex'))")
+        .bind(owner).bind("oteryn:character-authority:primary").execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Badge Hero','AVAILABLE')")
+        .bind(owner).bind(character).bind(world).execute(&db.pool).await?;
+    sqlx::query(
+        "INSERT INTO character_profiles(account_id,character_id,hidden) VALUES($1,$2,false)",
+    )
+    .bind(owner)
+    .bind(character)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO premium_authority(account_id,authority_revision) VALUES($1,3)")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    // A ten-day grant shortened to three days, plus a still-future grant.
+    sqlx::query("INSERT INTO premium_ledger(request_id,account_id,actor_id,event_type,duration_days,reason_sha256,entitlement_id,lifecycle_revision,delta_seconds,effective_from,effective_until)
+        SELECT uuidv7(),$1,$1,event_type,days,decode(repeat('00',32),'hex'),entitlement,revision,delta,base+starts,base+ends
+        FROM (SELECT date_trunc('second',now()) AS base,uuidv7() AS first,uuidv7() AS future) seed
+        CROSS JOIN LATERAL (VALUES
+            ('GRANT',10,first,1,864000,interval '-5 days',interval '5 days'),
+            ('REVOKE',NULL,first,2,-604800,interval '-5 days',interval '-2 days'),
+            ('GRANT',10,future,3,864000,interval '5 days',interval '15 days')
+        ) events(event_type,days,entitlement,revision,delta,starts,ends)")
+        .bind(owner).execute(&db.pool).await?;
+
+    let creation: uuid::Uuid = sqlx::query_scalar("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+        VALUES(uuidv7(),uuidv7(),'badge-create','CreateCharacter',$1,'{}','{}') RETURNING id")
+        .bind(owner).fetch_one(&db.pool).await?;
+    sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+        .bind(creation)
+        .bind(
+            serde_json::json!({
+                "contract_version":1,"operation":"PublishCharacterCommandReceiptV1",
+                "source_authority":"oteryn:character-authority:primary",
+                "command":"CreateCharacter","operation_id":creation,
+                "outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":character,
+                "account_id":owner,"world_id":world,"name":"Badge Hero","character_revision":"1",
+                "projection_epoch":"1","projection_revision":"1",
+                "recovery_generation":"1","decided_at":"1790000000"
+            })
+            .to_string(),
+        )
+        .execute(&db.pool)
+        .await?;
+
+    let browser = browser(&db.pool, Some(owner)).await?;
+    let app = app(db.pool.clone());
+    let path = "/en/account/badges";
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            path,
+            &browser,
+            "10.0.0.1:1234",
+            "192.0.2.1",
+            "",
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 1024 * 1024).await?.to_vec())?;
+    assert!(html.contains("Badge Hero"));
+
+    let service = oteryn_characters::badges::http::configured(db.pool.clone());
+    let facts = service.owner(owner).await?.facts;
+    assert_eq!(
+        facts.badges,
+        vec![("account-age".into(), 3), ("loyalty".into(), 3)]
+    );
+    assert!(
+        facts
+            .characters
+            .iter()
+            .all(|character| character.earned.is_none())
+    );
+
+    let submission = format!("badge=loyalty&profile={character}&ranking={character}");
+    let response = app
+        .oneshot(request(
+            "POST",
+            path,
+            &browser,
+            "10.0.0.1:1234",
+            "192.0.2.1",
+            &submission,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let stored = service.owner(owner).await?.selection;
+    assert_eq!(stored.profile, Some(character));
+    assert_eq!(stored.loyalty, Some(character));
+    assert_eq!(stored.badges, ["loyalty"]);
+    assert_eq!(
+        service.public(owner, character).await?.badges,
+        vec![("loyalty".into(), 3)]
+    );
+    assert_eq!(service.loyalty_character(owner).await?, Some(character));
+
+    let (revision, last_issued): (i64, bool) = sqlx::query_as("SELECT authority_revision,last_issued_at IS NOT NULL FROM premium_authority WHERE account_id=$1")
+        .bind(owner).fetch_one(&db.pool).await?;
+    assert_eq!((revision, last_issued), (3, false));
+    let materialized: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM loyalty_state WHERE account_id=$1)")
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!materialized);
+
+    // A normal roster refresh keeps the selection; either privacy hide suppresses it.
+    sqlx::query(
+        "UPDATE account_character_snapshots SET projection_revision='4' WHERE account_id=$1",
+    )
+    .bind(owner)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(service.loyalty_character(owner).await?, Some(character));
+    sqlx::query(
+        "UPDATE character_profiles SET hidden=true WHERE account_id=$1 AND character_id=$2",
+    )
+    .bind(owner)
+    .bind(character)
+    .execute(&db.pool)
+    .await?;
+    assert!(service.public(owner, character).await?.badges.is_empty());
+    assert_eq!(service.loyalty_character(owner).await?, None);
+    sqlx::query(
+        "UPDATE character_profiles SET hidden=false WHERE account_id=$1 AND character_id=$2",
+    )
+    .bind(owner)
+    .bind(character)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET character_profiles_hidden=true WHERE id=$1")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(service.loyalty_character(owner).await?, None);
+    sqlx::query("UPDATE accounts SET character_profiles_hidden=false WHERE id=$1")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    let successor = account(&db.pool, "badge-successor@example.test").await?;
+    let transfer: uuid::Uuid = sqlx::query_scalar("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json)
+        VALUES(uuidv7(),uuidv7(),'badge-transfer','TransferCharacterOwnership',$1,$2,$3,'{}') RETURNING id")
+        .bind(owner).bind(successor)
+        .bind(serde_json::json!({"character_id":character}).to_string())
+        .fetch_one(&db.pool).await?;
+    assert_eq!(service.loyalty_character(owner).await?, None);
+    sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+        .bind(transfer)
+        .bind(
+            serde_json::json!({
+                "contract_version":1,"operation":"PublishCharacterCommandReceiptV1",
+                "source_authority":"oteryn:character-authority:primary",
+                "command":"TransferCharacterOwnership","operation_id":transfer,
+                "outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":character,
+                "from_account_id":owner,"to_account_id":successor,"character_revision":"2",
+                "projection_epoch":"1","from_projection_revision":"5","to_projection_revision":"1",
+                "recovery_generation":"1","decided_at":"1790000000"
+            })
+            .to_string(),
+        )
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(service.loyalty_character(owner).await?, None);
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_badge_refusals_preserve_selection() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture("production_badge_refusals_preserve_selection", "starttls").await;
+    }
+    let db = database().await?;
+    let owner = account(&db.pool, "badge-refusals@example.test").await?;
+    let browser = browser(&db.pool, Some(owner)).await?;
+    let app = app(db.pool.clone());
+    let path = "/en/account/badges";
+    let post = |body: &str| request("POST", path, &browser, "10.0.0.1:1234", "192.0.2.1", body);
+    let response = app.clone().oneshot(post("badge=account-age")?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+    let row = || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT to_jsonb(s) FROM account_badge_selections s WHERE account_id=$1",
+        )
+        .bind(owner)
+        .fetch_one(&db.pool)
+    };
+    let saved = row().await?;
+    let mut missing_csrf = post("")?;
+    missing_csrf.headers_mut().remove("x-csrf-token");
+    let mut foreign_origin = post("")?;
+    foreign_origin
+        .headers_mut()
+        .insert(header::ORIGIN, "https://foreign.example.test".parse()?);
+    let ineligible = post(&format!("profile={}", uuid::Uuid::now_v7()))?;
+    for (case, submission) in [
+        ("missing CSRF", missing_csrf),
+        ("foreign Origin", foreign_origin),
+        ("ineligible character", ineligible),
+    ] {
+        let response = app.clone().oneshot(submission).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+        assert_eq!(row().await?, saved, "{case}");
+    }
+    db.close().await?;
     Ok(())
 }
 
