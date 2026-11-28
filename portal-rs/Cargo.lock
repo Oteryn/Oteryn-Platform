@@ -2785,6 +2785,7 @@ dependencies = [
  "oteryn-content",
  "oteryn-core",
  "oteryn-db",
+ "oteryn-gameauth",
  "oteryn-internal-api",
  "oteryn-notify",
  "oteryn-playerdata",
