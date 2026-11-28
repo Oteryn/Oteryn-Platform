@@ -72,6 +72,20 @@ pub(super) async fn profiles(
         .collect())
 }
 
+pub(super) async fn world_names(
+    pool: &PgPool,
+    worlds: &[Uuid],
+) -> Result<HashMap<Uuid, String>, sqlx::Error> {
+    if worlds.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as("SELECT id,name FROM world_status WHERE id=ANY($1)")
+        .bind(worlds)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub(super) fn vocation_key(value: &str) -> Option<&'static str> {
     match value {
         "0" => Some("vocation-0"),

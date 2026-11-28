@@ -419,9 +419,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 )?);
             let app = app.merge(oteryn_playerdata::items::configured_router(db.clone()));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
-            let app = app.merge(oteryn_playerdata::logins::web::configured_router(
-                db.clone(),
-            ));
+            let app = owner_surfaces::mount(app, db.clone());
             let app = mfa_http::configured(app, db.clone())?;
             let app = app.merge(oteryn_web::search::routes(
                 oteryn_web::search::SearchState {
@@ -782,6 +780,7 @@ mod game_login;
 mod game_routes;
 mod gateway;
 mod internal_tls;
+mod owner_surfaces;
 mod seed;
 mod wallet_topup;
 mod worker;

@@ -11,10 +11,17 @@ It uses the standard browser CSRF middleware and the existing Identity field
 validation and privacy event policy.
 
 Website login recency comes from successful login events. The roster uses a
-fresh LCFA cut and shows the watermark in UTC. Game level and vocation are
-read through the existing public profile flag and matched to the private roster.
-The Game login history reader supplies the latest verified Game login if its
-read controls and source are configured. Missing evidence displays Unavailable.
+fresh LCFA cut and resolves world names by registry ID. An expired watermark
+from the configured authority and current epoch remains visible in UTC while
+the roster is withheld. Game level and vocation use the existing public profile
+flag and require the same character ID, world ID and name as the private roster.
+
+The host renders the newest verified Game login through the owner-only G-11
+history reader. It requires the existing default-off progress and login history
+read flags and a configured source. The default-off
+`PANEL_PREMIUM_PAYMENTS` flag enables whole consumed Premium
+days from the Store ledger. Missing or unqualified evidence and the undefined
+loyalty title display Unavailable.
 
 The wallet balance uses the existing independently flagged read.
 The overview shows configured character limits as informational values. The

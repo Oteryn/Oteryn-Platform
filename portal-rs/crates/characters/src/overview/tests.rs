@@ -130,6 +130,7 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
         include_str!("../../../../migrations/20261124100800_gap-11_player_account_edits.sql"),
         include_str!("../../../../migrations/20261105180000_t24_public_snapshots.sql"),
+        include_str!("../../../../migrations/20261105190000_t25_world_registry.sql"),
         include_str!("../../../../migrations/20261115120019_fix_a2-l8_projection_conflicts.sql"),
         include_str!("../../../../migrations/20261105231104_t45_profile_preferences.sql"),
         include_str!("../../../../migrations/20261105220226_t09c_privacy.sql"),
@@ -198,6 +199,12 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','1',0,$3)").bind(id).bind(authority).bind(vec![0u8;32]).execute(&pool).await?;
     let character = Uuid::now_v7();
     let world = Uuid::now_v7();
+    let foreign_world = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_status(id,name) VALUES($1,'Amber Reach'),($2,'Foreign World')")
+        .bind(world)
+        .bind(foreign_world)
+        .execute(&pool)
+        .await?;
     sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')").bind(id).bind(character).bind(world).execute(&pool).await?;
     sqlx::query("UPDATE public_projection_state SET highest_epoch=7 WHERE id=1")
         .execute(&pool)
@@ -222,6 +229,7 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         true,
         settings.clone(),
         Some(authority),
+        None,
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -237,6 +245,8 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     );
     assert!(html.contains("Current game connection"));
     assert!(html.contains("data-roster-verified"));
+    assert!(html.contains("<dt>World</dt><dd>Amber Reach</dd>"));
+    assert!(!html.contains("Foreign World"));
     assert!(html.contains("<dd>412</dd>"));
     assert!(html.contains("<dd>Paladin</dd>"));
     assert!(html.contains("Profile observed"));
@@ -259,6 +269,7 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         true,
         settings.clone(),
         Some(authority),
+        None,
     )
     .await;
     let ambiguous = String::from_utf8(
@@ -270,6 +281,32 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     assert!(!ambiguous.contains("Aldric"));
     sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
         .bind(other)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE public_snapshots SET payload=jsonb_set(payload,'{profile,0,world_id}',to_jsonb($1::text)) WHERE NOT is_watermark")
+        .bind(foreign_world.to_string())
+        .execute(&pool)
+        .await?;
+    let mismatched = load(
+        &pool,
+        Some(id),
+        "pl",
+        true,
+        settings.clone(),
+        Some(authority),
+        None,
+    )
+    .await;
+    let mismatched = String::from_utf8(
+        axum::body::to_bytes(mismatched.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(mismatched.contains("<dt>Świat</dt><dd>Amber Reach</dd>"));
+    assert!(!mismatched.contains("Foreign World"));
+    assert!(!mismatched.contains("<dd>412</dd>"));
+    sqlx::query("UPDATE public_snapshots SET payload=jsonb_set(payload,'{profile,0,world_id}',to_jsonb($1::text)) WHERE NOT is_watermark")
+        .bind(world.to_string())
         .execute(&pool)
         .await?;
     sqlx::query("UPDATE public_snapshots SET watermark=0 WHERE NOT is_watermark")
@@ -287,6 +324,7 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         true,
         settings.clone(),
         Some(authority),
+        None,
     )
     .await;
     let stale_profile = String::from_utf8(
@@ -297,6 +335,29 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     assert!(stale_profile.contains("data-roster-verified"));
     assert!(stale_profile.contains("<dt>Level</dt><dd>Unavailable</dd>"));
     assert!(!stale_profile.contains("Profile observed"));
+    sqlx::query("UPDATE account_character_feed SET complete_through=1793404800 WHERE id=1")
+        .execute(&pool)
+        .await?;
+    let expired = load(
+        &pool,
+        Some(id),
+        "pl",
+        true,
+        settings.clone(),
+        Some(authority),
+        None,
+    )
+    .await;
+    let expired = String::from_utf8(
+        axum::body::to_bytes(expired.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(expired.contains("nieaktualne"));
+    assert!(expired.contains("data-roster-verified"));
+    assert!(expired.contains("2026-10-31 00:00:00 UTC"));
+    assert!(!expired.contains("Aldric"));
+    assert!(!expired.contains("Amber Reach"));
     sqlx::query("UPDATE account_character_feed SET complete_through=0 WHERE id=1")
         .execute(&pool)
         .await?;
