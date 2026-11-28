@@ -2,6 +2,7 @@
 //! router: it composes the public command API with the restore serialization lock.
 //! Use a pool with at least two connections. No account or Game outcome is inferred.
 mod http;
+pub mod operator;
 mod storage;
 mod wire;
 pub use http::router;
@@ -119,5 +120,7 @@ pub struct QueueItem {
     pub account_id: Option<Uuid>,
     pub reason: String,
 }
+#[cfg(test)]
+mod operator_tests;
 #[cfg(test)]
 mod tests;
