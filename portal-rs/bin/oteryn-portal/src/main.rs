@@ -506,6 +506,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
             ));
+            // Puzzle and fixed-set publication lanes supply separate staff routers.
+            let app = operator_routes::mount(app, db.clone(), None, None, &|key| {
+                std::env::var(key).ok()
+            })?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
@@ -782,6 +786,7 @@ mod game_login;
 mod game_routes;
 mod gateway;
 mod internal_tls;
+mod operator_routes;
 mod seed;
 mod wallet_topup;
 mod worker;

@@ -167,3 +167,192 @@ async fn postgres_search_uses_native_catalogue_and_readiness()
     );
     Ok(())
 }
+
+#[path = "../src/operator_routes.rs"]
+mod operator_routes;
+
+#[tokio::test]
+async fn postgres_operator_contributions_require_staff_guards()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, header},
+        routing::post,
+    };
+    use oteryn_admin::rbac::{MutationAuthorization, Permission};
+    use oteryn_identity::mfa::{digest, random_token};
+    use tower::ServiceExt;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL").map_err(|_| "missing test database")?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("operator_mount_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let pool = PgPool::connect_with(
+        root.connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", schema.as_str())]),
+    )
+    .await?;
+    let result = async {
+        oteryn_db::migrate(&pool).await?;
+        let actor: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts (email,password_hash,status,locale,email_verified_at)
+             VALUES ('operator@example.invalid','fixture-hash','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let role: uuid::Uuid =
+            sqlx::query_scalar("INSERT INTO roles (key) VALUES ('composition_test') RETURNING id")
+                .fetch_one(&pool)
+                .await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+            .bind(actor)
+            .bind(role)
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO role_permissions (role_id,permission) SELECT $1,unnest($2::text[])")
+            .bind(role)
+            .bind([Permission::Access.as_str(), Permission::PublishEvents.as_str()])
+            .execute(&pool)
+            .await?;
+        let bearer = random_token()?;
+        let csrf = random_token()?;
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                      user_agent_summary,csrf_token,authorization_generation)
+             SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour',
+                    'test',$2,native_security_generation FROM accounts WHERE id=$3",
+        )
+        .bind(digest(&bearer))
+        .bind(&csrf)
+        .bind(actor)
+        .execute(&pool)
+        .await?;
+        let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
+        let grant = random_token()?;
+        let puzzle_path = "/admin/test-puzzles";
+        let sets_path = "/admin/test-fixed-sets";
+        let public_path = "/public-test";
+        let public = Router::new().route(public_path, post(|| async { StatusCode::NO_CONTENT }));
+        let contribution = |path, permission| {
+            let route = post(|axum::Extension(_): axum::Extension<MutationAuthorization>| async {
+                StatusCode::NO_CONTENT
+            });
+            Some((Router::new().route(path, route), permission))
+        };
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" | "OTERYN_DAILY_PUZZLES_ENABLED" | "OTERYN_COLLECTION_SETS_ENABLED" => {
+                Some("true".into())
+            }
+            "OTERYN_ADMIN_HOST" => Some("staff.example.invalid".into()),
+            "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+            _ => None,
+        };
+        let compose = |lookup: &dyn Fn(&str) -> Option<String>| {
+            operator_routes::mount(
+                public.clone(),
+                pool.clone(),
+                contribution(puzzle_path, Permission::PublishEvents),
+                contribution(sets_path, Permission::ActivateStoreCatalog),
+                lookup,
+            )
+        };
+        let request = |path, host, session, token| {
+            Request::post(path)
+                .header(header::HOST, host)
+                .header(header::ORIGIN, "https://staff.example.invalid")
+                .header(header::COOKIE, session)
+                .header("x-csrf-token", token)
+                .body(Body::empty())
+        };
+        let app = compose(&lookup)?;
+        let send = |path, host, session, token| {
+            let app = app.clone();
+            let request = request(path, host, session, token);
+            async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?.status()) }
+        };
+        assert_eq!(
+            send(public_path, "public.example.invalid", "", "").await?,
+            StatusCode::NO_CONTENT
+        );
+        for path in [puzzle_path, sets_path] {
+            assert_eq!(
+                send(path, "public.example.invalid", "", "").await?,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                send(path, "staff.example.invalid", "", "").await?,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                send(path, "staff.example.invalid", &cookie, &csrf).await?,
+                StatusCode::FORBIDDEN
+            );
+        }
+        sqlx::query(
+            "WITH totp AS (
+                INSERT INTO account_mfa_totp(account_id,secret,confirmed)
+                VALUES ($1,decode('01','hex'),true) RETURNING generation
+             )
+             INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+             SELECT $2,$1,generation,$3,'grant',now()+interval '1 hour' FROM totp",
+        )
+        .bind(actor)
+        .bind(digest(&grant))
+        .bind(digest("fixture-hash"))
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE web_sessions s SET data=jsonb_build_object('mfa_grant',$1::text),
+                authorization_generation=a.native_security_generation
+             FROM accounts a WHERE s.id_hash=$2 AND a.id=s.account_id",
+        )
+        .bind(grant)
+        .bind(digest(&bearer))
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            send(puzzle_path, "staff.example.invalid", &cookie, "").await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(puzzle_path, "staff.example.invalid", &cookie, &csrf).await?,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(sets_path, "staff.example.invalid", &cookie, &csrf).await?,
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("INSERT INTO role_permissions (role_id,permission) VALUES ($1,$2)")
+            .bind(role)
+            .bind(Permission::ActivateStoreCatalog.as_str())
+            .execute(&pool)
+            .await?;
+        assert_eq!(
+            send(sets_path, "staff.example.invalid", &cookie, &csrf).await?,
+            StatusCode::NO_CONTENT
+        );
+        for (path, flag) in [
+            (puzzle_path, "OTERYN_DAILY_PUZZLES_ENABLED"),
+            (sets_path, "OTERYN_COLLECTION_SETS_ENABLED"),
+        ] {
+            let feature_off = |key: &str| if key == flag { None } else { lookup(key) };
+            let disabled = compose(&feature_off)?
+                .oneshot(request(path, "staff.example.invalid", &cookie, &csrf)?)
+                .await?;
+            assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    result
+}
