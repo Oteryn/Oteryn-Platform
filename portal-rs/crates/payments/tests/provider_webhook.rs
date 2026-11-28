@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! OTERYN_PAYMENT_PROVIDER_WEBHOOK_V1 through the real route, the real coin
 //! purchase service and PostgreSQL. Only the wallet host is a test double.
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -24,6 +27,11 @@ use oteryn_payments::{
 };
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -886,6 +894,93 @@ async fn unknown_effect_records_nothing_and_a_retry_applies() -> TestResult {
     assert_eq!(reply["replay"], false);
     assert_eq!(h.state(payer, request).await, OrderState::Refunded);
     assert_eq!(h.balance(payer).await, 0);
+    h.finish().await
+}
+
+async fn assert_retry_applies_once(
+    h: &Harness,
+    app: &Router,
+    body: &[u8],
+    payer: Uuid,
+    order: Uuid,
+) {
+    let decisions = "SELECT count(*) FROM payment_provider_webhook_events";
+    let debits = "SELECT count(*) FROM test_coins WHERE delta < 0";
+    assert_eq!(h.count(decisions).await, 0);
+    assert_eq!(h.count(debits).await, 0);
+    assert_eq!(h.state(payer, order).await, OrderState::Paid);
+    assert_eq!(h.balance(payer).await, 500);
+
+    for replay in [false, true] {
+        let (status, reply) = deliver(app, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["outcome"], "applied");
+        assert_eq!(reply["replay"], replay);
+    }
+    assert_eq!(h.count(decisions).await, 1);
+    assert_eq!(h.count(debits).await, 1);
+    assert_eq!(h.state(payer, order).await, OrderState::Refunded);
+    assert_eq!(h.balance(payer).await, 0);
+}
+
+#[tokio::test]
+async fn stalled_upload_deadline_allows_exact_retry() -> TestResult {
+    let Some(h) = Harness::new().await? else {
+        return Ok(());
+    };
+    let (payer, order, reference) = h.paid_order().await;
+    let app = h.app();
+    let body = event("evt_stalled_upload", "refund", &reference, 499);
+    let timestamp = now();
+    let signature = sign(SECRET.as_bytes(), timestamp, &body).ok_or("could not sign test event")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(axum::serve(listener, app.clone()).into_future());
+    let mut upload = BufReader::new(TcpStream::connect(addr).await?);
+    let prefix = format!(
+        "POST {PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\
+         {TIMESTAMP_HEADER}: {timestamp}\r\n{SIGNATURE_HEADER}: {signature}\r\n\r\n",
+        body.len()
+    );
+    upload.write_all(prefix.as_bytes()).await?;
+    // Send one byte and leave the upload open while waiting for the response.
+    upload.write_all(&body[..1]).await?;
+    let mut status_line = String::new();
+    let result = timeout(Duration::from_secs(6), upload.read_line(&mut status_line)).await;
+    server.abort();
+    result.expect("stalled upload exceeded the handler deadline")?;
+    assert_eq!(status_line.split_whitespace().nth(1), Some("503"));
+
+    assert_retry_applies_once(&h, &app, &body, payer, order).await;
+    h.finish().await
+}
+
+#[tokio::test]
+async fn held_event_lock_deadline_allows_exact_retry() -> TestResult {
+    let Some(h) = Harness::new().await? else {
+        return Ok(());
+    };
+    let (payer, order, reference) = h.paid_order().await;
+    let app = h.app();
+    let event_id = format!("evt_held_lock_{}", Uuid::now_v7());
+    let body = event(&event_id, "refund", &reference, 499);
+
+    let mut lock = h.pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('payment_provider_webhook:' || $1, 0))",
+    )
+    .bind(event_id)
+    .execute(&mut *lock)
+    .await?;
+    // PostgreSQL should stop the lock wait before the handler deadline.
+    let result = timeout(Duration::from_secs(4), deliver(&app, &body)).await;
+    lock.rollback().await?;
+    let (status, reply) = result.expect("event lock exceeded the transaction budget");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply, Value::Null);
+
+    assert_retry_applies_once(&h, &app, &body, payer, order).await;
     h.finish().await
 }
 
