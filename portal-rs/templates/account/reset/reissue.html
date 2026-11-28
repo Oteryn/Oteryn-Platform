@@ -1,0 +1,24 @@
+{% extends "account/register_base.html" %}
+{% block title %}{{ self.text("reset-reissue-title") }}{% endblock %}
+{% block content %}
+<h1>{{ self.text("reset-reissue-title") }}</h1>
+{% if confirmed %}
+<p role="status">{{ self.text("reset-reissue-completed") }}</p>
+{% else if grant.is_empty() %}
+<p class="op-error" role="alert">{{ self.text("reset-reissue-proof-error") }}</p>
+{% else %}
+{% if failed %}<p class="op-error" role="alert">{{ self.text("reset-reissue-confirm-error") }}</p>{% endif %}
+{% if !raw.is_empty() %}
+<p>{{ self.text("reset-reissue-save") }}</p>
+<p class="op-code"><code>{{ raw }}</code></p>
+{% endif %}
+<form class="op-stack" method="post" action="/{{ lang }}/reset-password/reissue/confirm">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="grant" value="{{ grant }}">
+<div class="op-field"><label for="recovery-key">{{ self.text("reset-reissue-key") }}</label><input class="op-input" id="recovery-key" name="recovery_key" autocomplete="off" maxlength="160" spellcheck="false" required></div>
+<button class="op-button op-button--primary" type="submit">{{ self.text("reset-reissue-confirm") }}</button>
+</form>
+{% endif %}
+{% if !confirmed %}<a href="/{{ lang }}/forgot-password">{{ self.text("reset-reissue-new-link") }}</a>{% endif %}
+<a href="/{{ lang }}/login">{{ self.text("reset-login") }}</a>
+{% endblock %}
