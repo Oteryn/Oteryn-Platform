@@ -5,6 +5,7 @@ pub mod drops;
 pub mod hunts;
 pub mod items;
 pub mod journal;
+pub mod journal_export;
 pub mod logins;
 pub mod places;
 pub mod pricing;
