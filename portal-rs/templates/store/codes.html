@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="{{ lang }}" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme op-stack">
+  <main class="op-card op-stack">
+    <h1>{{ title }}</h1>
+    {% if !message.is_empty() %}
+    <p class="op-alert{% if !success %} op-alert--danger{% endif %}" role="{% if success %}status{% else %}alert{% endif %}" tabindex="-1" autofocus>{{ message }}</p>
+    {% endif %}
+    <form method="post" action="/{{ lang }}/shop/codes" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="operation" value="{{ operation }}">
+      <label class="op-field">
+        {% if lang == "pl" %}Kod podarunkowy{% else %}Gift code{% endif %}
+        <input class="op-input" name="code" maxlength="64" required autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <button class="op-button" type="submit">{{ title }}</button>
+    </form>
+  </main>
+</body>
+</html>

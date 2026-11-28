@@ -22,6 +22,198 @@ impl oteryn_admin::web::StaffSession for PausedCodeSession {
 }
 
 #[tokio::test]
+async fn db_gift_code_browser_flow() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let admin = PgPool::connect(&url).await?;
+    let schema = format!("code_browser_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let search = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let search = search.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1 || ',pg_catalog',false)")
+                    .bind(search)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    crate::rate_clock::install(&pool).await?;
+
+    let player = Uuid::now_v7();
+    let cookie = oteryn_identity::mfa::random_token()?;
+    let csrf = oteryn_identity::mfa::random_token()?;
+    sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'code-browser@example.test',now(),'test-credential-hash','active','pl')")
+        .bind(player).execute(&pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,$2,id,'code-browser-test',now()+interval '10 minutes',now()+interval '1 hour',native_security_generation FROM accounts WHERE id=$3")
+        .bind(Sha256::digest(cookie.as_bytes()).to_vec()).bind(&csrf).bind(player).execute(&pool).await?;
+
+    let rewards = [
+        ("coins", "REDE-EMCN-ENSA-2345", 7),
+        ("premium_days", "REDE-EMPR-EMAA-2345", 3),
+        ("item_grant", "REDE-EMET-EMAA-2345", 2),
+        ("coins", "REDE-EMCN-ENSB-2345", 11),
+    ];
+    for (kind, code, amount) in rewards {
+        let batch = Uuid::now_v7();
+        sqlx::query("INSERT INTO code_batches(id,kind,amount,max_per_code,max_per_account,valid_from,valid_until,created_by,note) VALUES($1,$2,$3,1,1,now()-interval '1 minute',now()+interval '1 hour',$4,'Browser redemption regression')")
+            .bind(batch).bind(kind).bind(amount).bind(player).execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO gift_codes(id,batch_id,code_hash,support_prefix) VALUES($1,$2,$3,$4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(batch)
+        .bind(Sha256::digest(code.replace('-', "").as_bytes()).to_vec())
+        .bind(&code[..4])
+        .execute(&pool)
+        .await?;
+    }
+
+    let path = "/pl/shop/codes";
+    let config = |key: &str| match key {
+        "OTERYN_STORE_CODES_ENABLED" | "OTERYN_WALLET_ENABLED" | "OTERYN_PREMIUM_ENABLED" => {
+            Some("true".into())
+        }
+        "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example.test".into()),
+        _ => None,
+    };
+    let app = configured_from(pool.clone(), &config)?;
+    let get_form = || {
+        Request::get(path)
+            .header("cookie", format!("__Host-oteryn_session={cookie}"))
+            .body(Body::empty())
+    };
+    assert_eq!(
+        configured_from(pool.clone(), &|_| None)?
+            .oneshot(get_form()?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = app
+        .clone()
+        .oneshot(Request::get(path).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/pl/login");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/en/shop/codes")
+                .header("cookie", format!("__Host-oteryn_session={cookie}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(response.into_body(), 8192).await?.to_vec())?;
+    assert!(body.contains("Redeem a gift code"));
+
+    let submit = |code: &str, operation: Uuid, token: Option<&str>| {
+        let operation = operation.to_string();
+        let mut fields = vec![("code", code), ("operation", operation.as_str())];
+        if let Some(token) = token {
+            fields.push(("_csrf", token));
+        }
+        Ok::<_, Box<dyn std::error::Error>>(
+            app.clone().oneshot(
+                Request::post(path)
+                    .header("origin", "https://portal.example.test")
+                    .header("cookie", format!("__Host-oteryn_session={cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(serde_urlencoded::to_string(fields)?))?,
+            ),
+        )
+    };
+    for (index, (_, code, _)) in rewards.into_iter().enumerate() {
+        let response = app.clone().oneshot(get_form()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store, private"
+        );
+        let body = String::from_utf8(to_bytes(response.into_body(), 8192).await?.to_vec())?;
+        assert!(body.contains("lang=\"pl\""));
+        assert!(body.contains("Zrealizuj kod"));
+        assert!(body.contains("action=\"/pl/shop/codes\""));
+        assert!(body.contains("name=\"code\""));
+        assert!(body.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
+        let (_, operation) = body
+            .split_once("name=\"operation\" value=\"")
+            .ok_or("missing operation")?;
+        let (operation, _) = operation.split_once('"').ok_or("invalid operation field")?;
+        let operation = Uuid::parse_str(operation)?;
+        assert_eq!(operation.get_version_num(), 7);
+
+        if index == 0 {
+            assert_eq!(
+                submit(code, operation, None)?.await?.status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM code_redemptions")
+                    .fetch_one(&pool)
+                    .await?,
+                0
+            );
+        }
+        if index < 2 {
+            for _ in 0..2 {
+                let response = submit(code, operation, Some(&csrf))?.await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = String::from_utf8(to_bytes(response.into_body(), 8192).await?.to_vec())?;
+                assert!(body.contains("Kod został zrealizowany"));
+                assert!(!body.contains(code));
+            }
+        } else {
+            let response = submit(code, operation, Some(&csrf))?.await?;
+            if index == 2 {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            } else {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(response.headers().contains_key(header::RETRY_AFTER));
+            }
+        }
+    }
+    let response = app
+        .oneshot(
+            Request::post("/pl/shop/codes/redeem")
+                .header("cookie", format!("__Host-oteryn_session={cookie}"))
+                .header("content-type", "application/json")
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(
+                    serde_json::json!({"code": rewards[3].1, "operation": Uuid::now_v7()})
+                        .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let effects: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM code_redemptions), \
+                (SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1), \
+                (SELECT sum(duration_days)::bigint FROM premium_ledger WHERE account_id=$1), \
+                (SELECT count(*) FROM code_game_commands)",
+    )
+    .bind(player)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(effects, (2, rewards[0].2, rewards[1].2, 0));
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn db_codes_production_dispatch_issues_redeems_and_refuses_unfulfillable_items()
 -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
