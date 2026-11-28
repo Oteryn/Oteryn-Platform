@@ -13,8 +13,24 @@ use serde::Deserialize;
 #[derive(Clone)]
 enum Source {
     Custom(Rankings),
-    Growth(super::catalog::GrowthCatalog),
+    Configured {
+        growth: super::catalog::GrowthCatalog,
+        events: super::events::EventCatalog,
+    },
 }
+impl Source {
+    fn availability(&self, kind: Kind) -> Result<(), Error> {
+        match self {
+            Self::Custom(reader) => reader.catalog.availability(kind),
+            Self::Configured { growth, .. } if kind.is_growth() => growth.availability(),
+            Self::Configured { events, .. } if matches!(kind, Kind::NameChanges | Kind::Transfers) => {
+                events.availability()
+            }
+            Self::Configured { .. } => Err(Error::Unsupported),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Surface {
     enabled: bool,
@@ -31,7 +47,10 @@ pub fn configured_router(db: PgPool) -> Router {
             enabled,
         })
     } else {
-        Source::Growth(super::catalog::GrowthCatalog::configured(db))
+        Source::Configured {
+            growth: super::catalog::GrowthCatalog::configured(db.clone()),
+            events: super::events::EventCatalog::configured(db),
+        }
     };
     mount(Surface { enabled, source })
 }
@@ -137,7 +156,7 @@ struct Page {
     message: String,
     hint: String,
     labels: Vec<String>,
-    kinds: Vec<(String, String)>,
+    kinds: Vec<(String, String, bool)>,
     kind: String,
     enabled: bool,
     show_filters: bool,
@@ -175,7 +194,13 @@ async fn handle(
         .to_vec(),
         kinds: Kind::ALL
             .iter()
-            .map(|(_, k)| (k.to_string(), text.get(k)))
+            .map(|(kind, slug)| {
+                (
+                    slug.to_string(),
+                    text.get(slug),
+                    state.source.availability(*kind).is_ok(),
+                )
+            })
             .collect(),
         kind: kind.clone(),
         enabled: state.enabled,
@@ -205,8 +230,18 @@ async fn handle(
         let today = time::OffsetDateTime::now_utc().date();
         let ranking = match &state.source {
             Source::Custom(reader) => reader.load(k, today, &filters).await?,
-            Source::Growth(reader) => reader.load(k, today, &filters).await?,
+            source @ Source::Configured { growth, events } => {
+                source.availability(k)?;
+                if k.is_growth() {
+                    growth.load(k, today, &filters).await?
+                } else {
+                    events.load(k, today, &filters).await?
+                }
+            }
         };
+        if matches!(k, Kind::NameChanges | Kind::Transfers) {
+            page.hint = text.get("observed");
+        }
         page.worlds = ranking.worlds;
         page.world = filters.world.map(|v| v.to_string()).unwrap_or_default();
         page.vocation = filters.vocation.map(|v| v.to_string()).unwrap_or_default();
@@ -244,16 +279,17 @@ async fn handle(
     let status = match result {
         Ok(()) => StatusCode::OK,
         Err(e) => {
-            page.show_filters &= !matches!(e, Error::Unavailable);
+            page.show_filters &= !matches!(e, Error::Unavailable | Error::Unsupported);
             page.message = text.get(match e {
                 Error::Disabled | Error::NotFound => "not-found",
                 Error::Invalid => "invalid",
                 Error::Unavailable => "unavailable",
+                Error::Unsupported => "unsupported",
             });
             match e {
                 Error::Disabled | Error::NotFound => StatusCode::NOT_FOUND,
                 Error::Invalid => StatusCode::BAD_REQUEST,
-                Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                Error::Unavailable | Error::Unsupported => StatusCode::SERVICE_UNAVAILABLE,
             }
         }
     };
@@ -305,7 +341,9 @@ mod tests {
             for (_, key) in Kind::ALL {
                 assert!(!text.get(key).is_empty());
             }
-            assert!(!text.get("unavailable").is_empty());
+            for key in ["unavailable", "unsupported", "observed"] {
+                assert!(!text.get(key).is_empty());
+            }
         }
     }
 }

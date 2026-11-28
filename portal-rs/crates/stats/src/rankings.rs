@@ -1,12 +1,14 @@
 //! Portal-derived rankings over durable daily statistics, never game highscores.
 //! Current public metadata and privacy decisions are required on every read.
-use sqlx::{PgPool, Row};
+use sqlx::{PgExecutor, PgPool, Row};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 use time::Date;
 use uuid::Uuid;
 
 #[path = "rankings_catalog.rs"]
 mod catalog;
+#[path = "rankings_events.rs"]
+mod events;
 #[path = "rankings_http.rs"]
 mod http;
 pub use http::{configured_router, router};
@@ -42,6 +44,19 @@ impl Kind {
             Self::Yesterday | Self::Week | Self::Month | Self::Record
         )
     }
+
+    fn window(self, today: Date) -> Result<(Date, Date), Error> {
+        let end = today.previous_day().ok_or(Error::Invalid)?;
+        let days = match self {
+            Self::Week => 7,
+            Self::Month => 30,
+            _ => 1,
+        };
+        let start = end
+            .checked_sub(time::Duration::days(days))
+            .ok_or(Error::Invalid)?;
+        Ok((start, end))
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Character {
@@ -70,11 +85,18 @@ pub type CatalogFuture<'a> =
 /// sources are unavailable, including when there are no local rows.
 pub trait PublicCatalog: Send + Sync {
     fn characters(&self, kind: Kind) -> CatalogFuture<'_>;
+
+    fn availability(&self, _kind: Kind) -> Result<(), Error> {
+        Ok(())
+    }
+
+
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Disabled,
     Invalid,
+    Unsupported,
     Unavailable,
     NotFound,
 }
@@ -124,12 +146,13 @@ impl Rankings {
         if filters.page == 0 || filters.page > 20_000 || filters.vocation.is_some_and(|v| v > 5) {
             return Err(Error::Invalid);
         }
+        self.catalog.availability(kind)?;
         let public = self.catalog.characters(kind).await?;
         Self::from_facts(&self.db, public, kind, today, filters, false).await
     }
 
-    async fn from_facts(
-        db: &PgPool,
+    async fn from_facts<'e>(
+        db: impl PgExecutor<'e>,
         public: Vec<Character>,
         kind: Kind,
         today: Date,
@@ -202,15 +225,7 @@ impl Rankings {
             }
             entries.sort_by_key(|e| (e.day, e.character.id));
         } else {
-            let end = today.previous_day().ok_or(Error::Invalid)?;
-            let days = match kind {
-                Kind::Week => 7,
-                Kind::Month => 30,
-                _ => 1,
-            };
-            let start = end
-                .checked_sub(time::Duration::days(days))
-                .ok_or(Error::Invalid)?;
+            let (start, end) = kind.window(today)?;
             let rows = match kind {
                 Kind::Yesterday | Kind::Week | Kind::Month => sqlx::query(
                     "SELECT a.character_ref,(b.experience-a.experience)::text AS value,b.day

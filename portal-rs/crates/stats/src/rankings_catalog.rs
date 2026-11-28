@@ -66,20 +66,27 @@ impl GrowthCatalog {
         }
     }
 
-    pub(super) async fn load(
-        &self,
-        kind: Kind,
-        today: Date,
-        filters: &Filters,
-    ) -> Result<Ranking, Error> {
-        if !kind.is_growth()
-            || !(1..=128).contains(&self.source.len())
+    pub(super) fn availability(&self) -> Result<(), Error> {
+        if !(1..=128).contains(&self.source.len())
             || !self
                 .source
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
         {
             return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load(
+        &self,
+        kind: Kind,
+        today: Date,
+        filters: &Filters,
+    ) -> Result<Ranking, Error> {
+        self.availability()?;
+        if !kind.is_growth() {
+            return Err(Error::Unsupported);
         }
         tokio::time::timeout(Duration::from_secs(5), self.read(kind, today, filters))
             .await
@@ -176,8 +183,8 @@ impl GrowthCatalog {
                AND p.watermark BETWEEN clock.now-29 AND clock.now+1
                AND s.complete_through BETWEEN clock.now-29 AND clock.now+1
                AND l.complete_through BETWEEN clock.now-29 AND clock.now+1
-               AND NOT public_projection_conflicted(p.family)
-               AND NOT public_projection_conflicted(s.family)",
+               AND NOT public_projection_conflicted(p.family,'')
+               AND NOT public_projection_conflicted(s.family,'')",
         )
         .bind(&self.source)
         .bind(&self.ownership_source)
@@ -212,6 +219,9 @@ impl GrowthCatalog {
                   AND s.character_id=p.subject::uuid AND s.epoch=p.epoch AND s.source_authority=$4
              LEFT JOIN world_status w ON w.id=(p.payload->'profile'->0->>'world_id')::uuid
              WHERE p.family='character_profile' AND NOT p.is_watermark AND p.epoch=$1::text::numeric
+               AND coalesce(p.payload->>'source_authority',$4)=$4
+               AND NOT public_projection_conflicted(p.family,p.subject)
+               AND NOT public_projection_conflicted('character_skills',p.subject)
              ORDER BY p.subject LIMIT $5",
         )
         .bind(&coverage.epoch)
@@ -234,6 +244,9 @@ impl GrowthCatalog {
             return Ok(None);
         };
         let profile = Profile::deserialize(profile).map_err(|_| Error::Unavailable)?;
+        if profile.vocation > 5 {
+            return Ok(None);
+        }
         let world = profile.world_id.to_string();
         let preferences = self
             .privacy
