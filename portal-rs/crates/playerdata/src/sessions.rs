@@ -26,6 +26,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod replay;
+
 pub const GROUP: &str = "playerdata-journal-sessions";
 pub const IDENTITY: &str = "PORTAL_PLAYERDATA_JOURNAL_SESSIONS_SAN";
 pub const RECORDS: &str = "/internal/v1/playerdata/journal/records";
@@ -207,7 +209,7 @@ async fn handle(
         }
         if uri.path() == RECORDS {
             let r = codec::record_with_party(&bytes, s.party_accepted).map_err(invalid)?;
-            ingest(&s.db, &r).await?;
+            ingest(&s.db, &r, s.config.commands).await?;
             Ok(accepted())
         } else {
             let kind = match uri.path() {
@@ -216,7 +218,7 @@ async fn handle(
                 _ => Exchange::Receipt,
             };
             let v = codec::exchange(&bytes, kind).map_err(invalid)?;
-            exchange(&s.db, &v, &bytes, kind).await
+            exchange(&s.db, &v, &bytes, kind, s.config.ingest).await
         }
     }
     .await;
@@ -264,7 +266,7 @@ pub(crate) async fn erased(
     .await
 }
 
-async fn ingest(db: &PgPool, r: &SessionRecord) -> Result<(), StatusCode> {
+async fn ingest(db: &PgPool, r: &SessionRecord, replay_enabled: bool) -> Result<(), StatusCode> {
     let mut tx = db.begin().await.map_err(unavailable)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,73))")
         .bind(&r.account)
@@ -280,11 +282,7 @@ async fn ingest(db: &PgPool, r: &SessionRecord) -> Result<(), StatusCode> {
         return Err(StatusCode::CONFLICT);
     }
 
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,729))")
-        .bind(&r.authority)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
+    replay::lock_source(&mut tx, &r.authority).await?;
     let stream=sqlx::query("SELECT admitted,(blocked OR retention_floor>applied_through) AS blocked,conflicted,retention_floor::text,recovery_generation::text AS recovery,stored_through::text FROM pd_g9_streams WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3 FOR UPDATE")
  .bind(&r.authority).bind(account).bind(generation).fetch_optional(&mut *tx).await.map_err(unavailable)?.ok_or(StatusCode::CONFLICT)?;
     if stream.try_get::<bool, _>("blocked").map_err(unavailable)? {
@@ -329,7 +327,13 @@ async fn ingest(db: &PgPool, r: &SessionRecord) -> Result<(), StatusCode> {
                 .try_get::<Option<Vec<u8>>, _>("canonical_bytes")
                 .map_err(unavailable)?
             {
-                Some(bytes) if bytes == r.bytes => return Ok(()),
+                Some(bytes) if bytes == r.bytes => {
+                    if replay_enabled {
+                        replay::advance(&mut tx, &r.authority, account, generation, true).await?;
+                        tx.commit().await.map_err(unavailable)?;
+                    }
+                    return Ok(());
+                }
                 None => return Err(StatusCode::CONFLICT),
                 Some(_) => {}
             }
@@ -460,6 +464,7 @@ async fn ingest(db: &PgPool, r: &SessionRecord) -> Result<(), StatusCode> {
     )"#).bind(&r.authority).bind(account).bind(generation).bind(id(&r.session)?).execute(&mut *tx).await.map_err(unavailable)?;
     sqlx::query("UPDATE pd_g9_streams s SET applied_through=least(stored_through,COALESCE((SELECT min(source_revision)-1 FROM pd_g9_records r WHERE r.source_authority=$1 AND r.account_id=$2 AND r.stream_generation=$3 AND NOT resolved),stored_through)) WHERE s.source_authority=$1 AND s.account_id=$2 AND s.stream_generation=$3")
         .bind(&r.authority).bind(account).bind(generation).execute(&mut *tx).await.map_err(unavailable)?;
+    replay::advance(&mut tx, &r.authority, account, generation, replay_enabled).await?;
     tx.commit().await.map_err(unavailable)
 }
 /// Durable Platform outbox admission. Callers supply the already-authorized
@@ -468,12 +473,8 @@ pub async fn enqueue(db: &PgPool, source: &str, raw: &[u8]) -> Result<(), Status
     let v = codec::intent(raw).map_err(invalid)?;
     let digest = hex(&Sha256::digest(raw));
     let mut tx = db.begin().await.map_err(unavailable)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,729))")
-        .bind(source)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-    let admitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pd_g9_streams WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3 AND admitted AND NOT blocked AND NOT conflicted)")
+    replay::lock_source(&mut tx, source).await?;
+    let admitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pd_g9_replay_streams WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3)")
  .bind(source).bind(id(text(&v,"account_id")?)?).bind(id(text(&v,"stream_generation")?)?).fetch_one(&mut *tx).await.map_err(unavailable)?;
     if !admitted {
         return Err(StatusCode::CONFLICT);
@@ -502,6 +503,7 @@ async fn exchange(
     v: &Value,
     raw: &[u8],
     kind: Exchange,
+    ingest_enabled: bool,
 ) -> Result<Vec<u8>, StatusCode> {
     let source = text(v, "source_authority")?;
     if matches!(kind, Exchange::Pending) {
@@ -518,7 +520,7 @@ async fn exchange(
                 )
             })
             .map_err(invalid)? as i64;
-        let rows:Vec<(Uuid,String)>=sqlx::query_as("SELECT operation_id,source_revision::text FROM pd_g9_commands WHERE source_authority=$1 AND receipt IS NULL AND (source_revision,operation_id)>($2::numeric,$3) ORDER BY pd_g9_commands.source_revision,operation_id LIMIT $4")
+        let rows:Vec<(Uuid,String)>=sqlx::query_as("SELECT operation_id,source_revision::text FROM pd_g9_deliverable_commands c WHERE source_authority=$1 AND receipt IS NULL AND (source_revision,operation_id)>($2::numeric,$3) ORDER BY c.source_revision,operation_id LIMIT $4")
   .bind(source).bind(text(v,"after_source_revision")?).bind(id(text(v,"after_operation_id")?)?).bind(max).fetch_all(db).await.map_err(unavailable)?;
         return Ok(format!(
             "{{\"contract_version\":1,\"entries\":[{}]}}",
@@ -531,11 +533,30 @@ async fn exchange(
         )
         .into_bytes());
     }
-    let mut tx = db.begin().await.map_err(unavailable)?;
-    let row=sqlx::query("SELECT intent,binding_digest,receipt FROM pd_g9_commands WHERE operation_id=$1 AND source_authority=$2 FOR UPDATE").bind(id(text(v,"operation_id")?)?).bind(source).fetch_optional(&mut *tx).await.map_err(unavailable)?.ok_or(StatusCode::NOT_FOUND)?;
+    let operation = id(text(v, "operation_id")?)?;
     if matches!(kind, Exchange::Read) {
-        return row.try_get("intent").map_err(unavailable);
+        return sqlx::query_scalar(
+            "SELECT intent FROM pd_g9_deliverable_commands WHERE operation_id=$1 AND source_authority=$2",
+        )
+        .bind(operation)
+        .bind(source)
+        .fetch_optional(db)
+        .await
+        .map_err(unavailable)?
+        .ok_or(StatusCode::NOT_FOUND);
     }
+    let mut tx = db.begin().await.map_err(unavailable)?;
+    replay::lock_source(&mut tx, source).await?;
+    let row = sqlx::query(
+        "SELECT binding_digest, receipt, account_id, stream_generation, gap_from_revision IS NOT NULL AS managed
+         FROM pd_g9_commands WHERE operation_id=$1 AND source_authority=$2 FOR UPDATE",
+    )
+    .bind(operation)
+    .bind(source)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(StatusCode::NOT_FOUND)?;
     if row
         .try_get::<String, _>("binding_digest")
         .map_err(unavailable)?
@@ -556,12 +577,24 @@ async fn exchange(
         tx.commit().await.map_err(unavailable)?;
         return Err(StatusCode::CONFLICT);
     }
-    sqlx::query("UPDATE pd_g9_commands SET receipt=$2 WHERE operation_id=$1")
-        .bind(id(text(v, "operation_id")?)?)
+    let queued = text(v, "outcome")? == "COMMITTED";
+    sqlx::query("UPDATE pd_g9_commands SET receipt=$2,replay_queued=$3 WHERE operation_id=$1")
+        .bind(operation)
         .bind(raw)
+        .bind(queued)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+    if queued && row.try_get::<bool, _>("managed").map_err(unavailable)? {
+        replay::advance(
+            &mut tx,
+            source,
+            row.try_get("account_id").map_err(unavailable)?,
+            row.try_get("stream_generation").map_err(unavailable)?,
+            ingest_enabled,
+        )
+        .await?;
+    }
     tx.commit().await.map_err(unavailable)?;
     Ok(accepted())
 }

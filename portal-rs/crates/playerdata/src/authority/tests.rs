@@ -2508,7 +2508,24 @@ async fn r8_bank_restore_generation() {
 #[tokio::test]
 async fn r8_pending_numeric_page() {
     let Some(db) = Db::open().await else { return };
-    db.exec("INSERT INTO pd_g9_commands SELECT uuidv7(),'game.test',rev,uuidv7(),uuidv7(),''::bytea,repeat('a',64),NULL FROM unnest(ARRAY[2,10]) rev",&[]).await;
+    let account = Uuid::now_v7().to_string();
+    let generation = Uuid::now_v7().to_string();
+    db.account(&account, "1", "1").await;
+    db.exec(
+        "INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted)
+         VALUES('game.test',$1::uuid,$2::uuid,true)",
+        &[&account, &generation],
+    )
+    .await;
+    for revision in [10, 2] {
+        let operation = Uuid::now_v7();
+        let intent = format!(
+            r#"{{"contract_version":1,"command":"ReplayGameJournalRecords","issuer_authority":"OTERYN_PLATFORM_GAME_JOURNAL","audience":"OTERYN_GAME_GAME_JOURNAL","source_revision":"{revision}","operation_id":"{operation}","account_id":"{account}","stream_generation":"{generation}","from_revision":"1","through_revision":"2","issued_at":"1793836900","expires_at":"1793837200"}}"#
+        );
+        crate::sessions::enqueue(&db.pool, "game.test", intent.as_bytes())
+            .await
+            .unwrap();
+    }
     let san = "sessions.oteryn.internal";
     let identities = Arc::new(
         IdentityMap::new(vec![Binding {
