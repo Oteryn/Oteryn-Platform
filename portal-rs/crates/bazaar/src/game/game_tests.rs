@@ -218,6 +218,240 @@ async fn postgres_staged_outbox_replay_refusal_conflict_and_restore() {
 }
 
 #[tokio::test]
+async fn postgres_admission_requires_current_audited_unconflicted_receipts() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use sqlx::{Acquire, AssertSqlSafe, Connection, postgres::PgConnectOptions};
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIP PostgreSQL Bazaar admission: PORTAL_TEST_DATABASE_URL unset");
+        return;
+    };
+    let schema = format!("bazaar_admission_{}", Uuid::now_v7().simple());
+    let mut root = PgConnection::connect(&url).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut root)
+        .await
+        .unwrap();
+    let options = url
+        .parse::<PgConnectOptions>()
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    Outbox::reopen(&mut tx, 3, 1).await.unwrap();
+    let outbox = Outbox {
+        settings: Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    };
+    let mut authority = Authority {
+        config: AuthorityConfig {
+            enabled: true,
+            contract_sha256: Some(PINNED_CONTRACT_SHA256),
+            v2_receipts_accepted: true,
+            eligibility_and_escrow_accepted: true,
+            inbox_and_item_classes_accepted: true,
+            common_recovery_scope_qualified: true,
+            signing_and_retention_accepted: true,
+            receipt_authority: "oteryn:character-authority:primary".into(),
+            projection_authority: "oteryn:game:primary".into(),
+            snapshot_keys: vec![(
+                "fixture-example-1".into(),
+                ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key(),
+            )],
+            ..AuthorityConfig::default()
+        },
+        fence: RecoveryFence {
+            projection_epoch: 3,
+            recovery_generation: 1,
+        },
+    };
+    let now = 1790000003;
+    let mut staged = Vec::new();
+    for offset in 0..24 {
+        let actor = if offset < 12 { uid("13") } else { uid("16") };
+        let operation = Uuid::now_v7();
+        let intent = admission_hold(17 + offset, operation, actor);
+        outbox
+            .stage(&mut tx, &Account(true), actor, operation, &intent, 3, 1)
+            .await
+            .unwrap();
+        staged.push((operation, intent));
+    }
+    let next = Uuid::now_v7();
+    let candidate = admission_hold(41, next, uid("13"));
+    let attempt = async |tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, epoch, generation| {
+        outbox
+            .stage(
+                tx,
+                &Account(true),
+                uid("13"),
+                next,
+                &candidate,
+                epoch,
+                generation,
+            )
+            .await
+    };
+    assert!(matches!(attempt(&mut tx, 3, 1).await, Err(Error::Backlog)));
+    let receipt = |operation, generation| {
+        format!(
+            r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV1","source_authority":"oteryn:character-authority:primary","command":"HoldBazaarGold","operation_id":"{operation}","outcome":"REJECTED","result_code":"CHAR_CMD_BAZAAR_HOLD_CONFLICT","result_data":null,"recovery_generation":"{generation}","decided_at":"{now}"}}"#
+        )
+    };
+    for (operation, _) in &staged {
+        assert_eq!(
+            authority
+                .receive(
+                    &mut tx,
+                    &authority.config.receipt_authority,
+                    receipt(operation, 1).as_bytes(),
+                    now
+                )
+                .await
+                .unwrap(),
+            ReceiptResult::Stored
+        );
+    }
+    assert!(
+        matches!(attempt(&mut tx, 3, 1).await, Err(Error::Backlog)),
+        "24 unaudited receipts must still fill the backlog"
+    );
+
+    let audit_payload = |intent: &PreparedIntent, receipt: &str, generation| {
+        BazaarAuthorityDecisionV1 {
+            intent_sha256: Sha256::digest(intent.bytes()).to_vec(),
+            receipt_sha256: Sha256::digest(receipt.as_bytes()).to_vec(),
+            recovery_generation: generation,
+        }
+        .encode_to_vec()
+    };
+    for generation in [1, 2] {
+        let (operation, intent) = &staged[generation as usize - 1];
+        let raw = receipt(operation, generation);
+        let fence = authority.fence;
+        if generation == 2 {
+            assert_eq!(
+                authority
+                    .receive(
+                        &mut tx,
+                        &authority.config.receipt_authority,
+                        raw.as_bytes(),
+                        now
+                    )
+                    .await
+                    .unwrap(),
+                ReceiptResult::Stored
+            );
+        }
+        let audit = DecisionIdentity {
+            event_id: Uuid::now_v7(),
+            transaction_id: Uuid::now_v7(),
+            operation_id: *operation,
+            ordinal: 1,
+            count: 1,
+        };
+        let payload = audit_payload(intent, &raw, generation);
+        let peer = &authority.config.projection_authority;
+        assert!(matches!(
+            authority
+                .decision(
+                    &mut tx,
+                    peer,
+                    &audit,
+                    &audit_payload(intent, "", generation),
+                    b"audit"
+                )
+                .await,
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            attempt(&mut tx, fence.projection_epoch, generation).await,
+            Err(Error::Backlog)
+        ));
+        assert_eq!(
+            authority
+                .decision(&mut tx, peer, &audit, &payload, b"audit")
+                .await
+                .unwrap(),
+            ReceiptResult::Stored
+        );
+        let mut probe = tx.begin().await.unwrap();
+        attempt(&mut probe, fence.projection_epoch, generation)
+            .await
+            .unwrap();
+        probe.rollback().await.unwrap();
+
+        if generation == 1 {
+            assert_eq!(
+                authority
+                    .decision(&mut tx, peer, &audit, &payload, b"conflicting envelope")
+                    .await
+                    .unwrap(),
+                ReceiptResult::Quarantined
+            );
+            assert!(matches!(attempt(&mut tx, 3, 1).await, Err(Error::Backlog)));
+            // A later matching audit still cannot clear the quarantine.
+            let fresh_audit = DecisionIdentity {
+                event_id: Uuid::now_v7(),
+                transaction_id: Uuid::now_v7(),
+                ..audit
+            };
+            assert_eq!(
+                authority
+                    .decision(&mut tx, peer, &fresh_audit, &payload, b"audit")
+                    .await
+                    .unwrap(),
+                ReceiptResult::Stored
+            );
+            assert!(matches!(attempt(&mut tx, 3, 1).await, Err(Error::Backlog)));
+            let (other, other_intent) = &staged[1];
+            let other_audit = DecisionIdentity {
+                event_id: Uuid::now_v7(),
+                transaction_id: Uuid::now_v7(),
+                operation_id: *other,
+                ..audit
+            };
+            let other_payload = audit_payload(other_intent, &receipt(other, 1), 1);
+            authority
+                .decision(&mut tx, peer, &other_audit, &other_payload, b"audit")
+                .await
+                .unwrap();
+            Outbox::reopen(&mut tx, 4, 2).await.unwrap();
+            authority.fence = RecoveryFence {
+                projection_epoch: 4,
+                recovery_generation: 2,
+            };
+            assert!(matches!(attempt(&mut tx, 4, 2).await, Err(Error::Backlog)));
+        }
+    }
+    tx.rollback().await.unwrap();
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut root)
+        .await
+        .unwrap();
+}
+
+fn admission_hold(revision: u64, operation: Uuid, actor: Uuid) -> PreparedIntent {
+    PreparedIntent::parse(
+        &HOLD
+            .replace("\"17\"", &format!("\"{revision}\""))
+            .replace(&uid("1").to_string(), &operation.to_string())
+            .replace(&uid("13").to_string(), &actor.to_string()),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
 async fn postgres_projection_ordering_poison_watermark_and_epoch_fences() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
