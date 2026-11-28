@@ -276,7 +276,16 @@ async fn assert_game_issuance_dispatch(
     });
     let command = Command::IssueGameSanction(sanction);
     assert_eq!(
-        execute(pool, auth, &TestBackend(false, None), context, key, 1, &command).await,
+        execute(
+            pool,
+            auth,
+            &TestBackend(false, None),
+            context,
+            key,
+            1,
+            &command
+        )
+        .await,
         Err(Error::NotFound)
     );
     assert_eq!(
@@ -293,7 +302,16 @@ async fn assert_game_issuance_dispatch(
         Err(Error::NotFound)
     );
     assert_eq!(
-        execute(pool, auth, &TestBackend(true, None), context, key, 2, &command).await,
+        execute(
+            pool,
+            auth,
+            &TestBackend(true, None),
+            context,
+            key,
+            2,
+            &command
+        )
+        .await,
         Err(Error::Invalid)
     );
     let unverified = CheckContext {
@@ -301,15 +319,42 @@ async fn assert_game_issuance_dispatch(
         ..context
     };
     assert_eq!(
-        execute(pool, auth, &TestBackend(true, None), unverified, key, 1, &command).await,
+        execute(
+            pool,
+            auth,
+            &TestBackend(true, None),
+            unverified,
+            key,
+            1,
+            &command
+        )
+        .await,
         Err(Error::Denied)
     );
     assert_eq!(
-        execute(pool, auth, &TestBackend(true, None), context, key, 1, &command).await,
+        execute(
+            pool,
+            auth,
+            &TestBackend(true, None),
+            context,
+            key,
+            1,
+            &command
+        )
+        .await,
         Ok(())
     );
     assert_eq!(
-        execute(pool, auth, &TestBackend(true, None), context, key, 1, &command).await,
+        execute(
+            pool,
+            auth,
+            &TestBackend(true, None),
+            context,
+            key,
+            1,
+            &command
+        )
+        .await,
         Err(Error::Conflict)
     );
     let rows: Vec<(Uuid, String)> =
@@ -439,16 +484,18 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
         .await
         .unwrap();
 
-    let app = |enabled, outcome| {
-        web::configured_router_from(pool.clone(), TestBackend(false, outcome), &|key| match key {
-            "OTERYN_ADMIN_PANEL" => Some("true".into()),
-            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
-            "OTERYN_MFA_KEY" => Some("12".repeat(32)),
-            "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
-            _ => None,
-        })
-        .unwrap()
-    };
+    let app =
+        |enabled, outcome| {
+            web::configured_router_from(pool.clone(), TestBackend(false, outcome), &|key| match key
+            {
+                "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+                "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
+                _ => None,
+            })
+            .unwrap()
+        };
     let target = Uuid::now_v7();
     let character = Uuid::now_v7();
     let path = format!("/admin/moderation/enforcement/{}", Uuid::now_v7());
