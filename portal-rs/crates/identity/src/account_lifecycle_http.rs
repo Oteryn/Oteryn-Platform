@@ -42,7 +42,22 @@ impl termination::Boundary for TerminationBoundary {
         proof: &'a ActorProof,
     ) -> BoundaryFuture<'a> {
         Box::pin(async move {
-            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp() AND sudo_until>clock_timestamp() AND sudo_until<=clock_timestamp()+interval '15 minutes')").bind(Sha256::digest(proof.0.as_bytes()).to_vec()).bind(account).fetch_one(&mut **tx).await?;
+            // Evaluate expiry after the row lock has been acquired, including after any wait.
+            let valid: bool = sqlx::query_scalar(
+                "WITH locked_session AS MATERIALIZED (
+                     SELECT idle_expires_at, absolute_expires_at, sudo_until
+                     FROM web_sessions WHERE id_hash=$1 AND account_id=$2 FOR UPDATE
+                 )
+                 SELECT EXISTS(SELECT 1 FROM locked_session
+                     WHERE idle_expires_at>clock_timestamp()
+                       AND absolute_expires_at>clock_timestamp()
+                       AND sudo_until>clock_timestamp()
+                       AND sudo_until<=clock_timestamp()+interval '15 minutes')",
+            )
+            .bind(Sha256::digest(proof.0.as_bytes()).to_vec())
+            .bind(account)
+            .fetch_one(&mut **tx)
+            .await?;
             if valid {
                 Ok(())
             } else {
@@ -904,7 +919,115 @@ fn test_game_terminations(
 mod deletion_tests {
     use super::*;
     use axum::{body::Body, http::Request};
+    use std::time::Duration;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn postgres_logout_wins_before_closure_request() -> Result<(), Box<dyn std::error::Error>>
+    {
+        check_sudo_race(false).await
+    }
+
+    #[tokio::test]
+    async fn postgres_expired_sudo_wins_before_closure_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_sudo_race(true).await
+    }
+
+    async fn check_sudo_race(cancel: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        };
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = sudo_race(&pool, cancel).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        let (result, pending) = result?;
+        assert!(
+            matches!(result, Err(termination::Error::Unauthorized)),
+            "{result:?}"
+        );
+        assert_eq!(pending, cancel);
+        Ok(())
+    }
+
+    async fn sudo_race(
+        pool: &PgPool,
+        cancel: bool,
+    ) -> Result<(termination::Result<()>, bool), Box<dyn std::error::Error>> {
+        let account = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale)
+             VALUES('closure-race@example.test','!fixture','active','en') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        let password = "closure race fixture password";
+        let service = test_game_terminations(pool)?;
+        if cancel {
+            let actor = test_termination_actor(pool, account, password).await?;
+            service
+                .request(account, &actor, password, "TERMINATE")
+                .await?;
+        }
+        let actor = test_termination_actor(pool, account, password).await?;
+        let mut revocation = pool.begin().await?;
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *revocation)
+            .await?;
+        let change = if cancel {
+            "UPDATE web_sessions SET sudo_until=clock_timestamp() WHERE id_hash=$1"
+        } else {
+            "DELETE FROM web_sessions WHERE id_hash=$1"
+        };
+        assert_eq!(
+            sqlx::query(change)
+                .bind(Sha256::digest(actor.0.as_bytes()).to_vec())
+                .execute(&mut *revocation)
+                .await?
+                .rows_affected(),
+            1
+        );
+        let mutation = async {
+            if cancel {
+                service.cancel(account, &actor, password).await
+            } else {
+                service
+                    .request(account, &actor, password, "TERMINATE")
+                    .await
+                    .map(|_| ())
+            }
+        };
+        tokio::pin!(mutation);
+        let result = tokio::select! {
+            result = &mut mutation => {
+                revocation.commit().await?;
+                result
+            }
+            blocked = tokio::time::timeout(Duration::from_secs(5), wait_for_session_lock(pool, holder)) => {
+                blocked??;
+                revocation.commit().await?;
+                mutation.await
+            }
+        };
+        Ok((result, service.has_pending(account).await?))
+    }
+
+    async fn wait_for_session_lock(pool: &PgPool, holder: i32) -> Result<(), sqlx::Error> {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                               WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     #[tokio::test]
     async fn postgres_delete_with_character_creates_pending_game_closure()

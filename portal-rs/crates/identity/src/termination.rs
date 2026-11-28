@@ -129,6 +129,7 @@ pub trait Boundary: std::fmt::Debug + Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Revalidate the actor and hold its authorization through the mutation.
     fn authorize<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
@@ -260,14 +261,16 @@ impl Terminations {
         if locked.status != "active" {
             return Err(Error::Unavailable);
         }
-        self.boundary.authorize(&mut tx, account, proof).await?;
         verify_password(current_password, locked.password_hash).await?;
+        self.boundary.authorize(&mut tx, account, proof).await?;
         if let Some(pending) = pending(&mut tx, account).await? {
             tx.commit().await?;
             return Ok(pending);
         }
         self.boundary.check_blockers(&mut tx, account).await?;
         check_role_survivors(&mut tx, account).await?;
+        // Sudo may have expired while waiting for one of the blocker locks.
+        self.boundary.authorize(&mut tx, account, proof).await?;
         let termination: Termination = sqlx::query_as("INSERT INTO account_terminations (account_id,scheduled_for) VALUES ($1,now()+make_interval(days=>$2)) RETURNING *")
             .bind(account).bind(self.config.grace_days).fetch_one(&mut *tx).await?;
         self.boundary.requested(&mut tx, &termination).await?;
@@ -291,9 +294,10 @@ impl Terminations {
         if !matches!(locked.status.as_str(), "active" | "suspended") {
             return Err(Error::Unavailable);
         }
-        self.boundary.authorize(&mut tx, account, proof).await?;
         verify_password(current_password, locked.password_hash).await?;
-        let termination = pending(&mut tx, account).await?.ok_or(Error::NoPending)?;
+        let termination = pending(&mut tx, account).await?;
+        self.boundary.authorize(&mut tx, account, proof).await?;
+        let termination = termination.ok_or(Error::NoPending)?;
         self.boundary.cancelled(&mut tx, &termination).await?;
         sqlx::query(
             "UPDATE account_terminations SET cancelled_at=now(),updated_at=now() WHERE id=$1",
