@@ -97,10 +97,11 @@ async fn immediate_change_revert_and_cooldown() -> TestResult {
         return Ok(());
     };
     let handle = crate::native_recovery_test_support::handle(&db.pool, id).await?;
+    assert!(!crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
     assert_eq!(s.request(id, input(true, false)).await?, Outcome::Requested);
     let (confirm, revert) = tokens(&db.pool).await?;
     assert_eq!(s.confirm("not-a-token").await?, Outcome::Refused);
-    assert!(!crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
+    assert!(crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
     assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
     assert!(crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
     assert_eq!(s.confirm(&confirm).await?, Outcome::Refused);
@@ -271,7 +272,7 @@ async fn replay_concurrency_session_revocation_and_collision() -> TestResult {
             .bind(id)
             .fetch_one(&db.pool)
             .await?;
-    assert_eq!(generation, 2);
+    assert_eq!(generation, 3);
     sqlx::query("UPDATE accounts SET email_change_blocked_until='-infinity'")
         .execute(&db.pool)
         .await?;
@@ -356,17 +357,59 @@ async fn postgres_integrated_recovery_proof_confirm_revert_and_refusals() -> Tes
     request.proof = key.clone();
     request.email = "invalid".into();
     assert_eq!(service.request(account, request).await?, Outcome::Refused);
+    sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash) VALUES(uuidv7(),$1,'test',decode(repeat('00',32),'hex'))").bind(account).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at) VALUES(uuidv7(),$1,uuidv7(),'test',1,1,9999999999,9999999999)").bind(account).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 day','test',$3)").bind(vec![0u8;32]).bind(account).bind("a".repeat(64)).execute(&db.pool).await?;
+    // A failure writing the confirmation mail must also roll back key consumption
+    // and revocation, so the owner can retry the request with the same key.
+    sqlx::query(
+        "ALTER TABLE account_email_change_mail ADD CONSTRAINT reject_test_mail CHECK (false)",
+    )
+    .execute(&db.pool)
+    .await?;
+    let mut request = input(true, false);
+    request.proof = key.clone();
+    assert!(service.request(account, request).await.is_err());
+    let live: bool = sqlx::query_scalar(
+        "SELECT (SELECT used_at IS NULL FROM account_recovery_keys WHERE account_id=$1)
+            AND (SELECT revoked_at IS NULL FROM oauth_token_families WHERE account_id=$1)
+            AND (SELECT revoked_at IS NULL FROM device_sessions WHERE account_id=$1)
+            AND EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1)
+            AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1)",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(live);
+    sqlx::query("ALTER TABLE account_email_change_mail DROP CONSTRAINT reject_test_mail")
+        .execute(&db.pool)
+        .await?;
     let mut request = input(true, false);
     request.proof = key.clone();
     assert_eq!(service.request(account, request).await?, Outcome::Requested);
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT (SELECT used_at IS NOT NULL FROM account_recovery_keys WHERE account_id=$1)
+            AND (SELECT revoked_at IS NOT NULL FROM oauth_token_families WHERE account_id=$1)
+            AND (SELECT revoked_at IS NOT NULL FROM device_sessions WHERE account_id=$1)
+            AND NOT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1)
+            AND (SELECT email='old@example.invalid' FROM accounts WHERE id=$1)",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(
+        revoked,
+        "consumption must revoke authorizations before address confirmation"
+    );
     let mut replay = input(true, false);
     replay.proof = key;
     assert_eq!(service.request(account, replay).await?, Outcome::Refused);
-    sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash) VALUES(uuidv7(),$1,'test',decode(repeat('00',32),'hex'))").bind(account).execute(&db.pool).await?;
+    // A family issued after the request still has to be revoked at confirmation.
+    sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash) VALUES(uuidv7(),$1,'test',decode(repeat('01',32),'hex'))").bind(account).execute(&db.pool).await?;
     let (confirm, revert) = tokens(&db.pool).await?;
     assert_eq!(service.confirm(&confirm).await?, Outcome::Changed);
     let state:(String,i64,bool)=sqlx::query_as("SELECT email,native_security_generation,(SELECT bool_and(revoked_at IS NOT NULL) FROM oauth_token_families WHERE account_id=$1) FROM accounts WHERE id=$1").bind(account).fetch_one(&db.pool).await?;
-    assert_eq!(state, ("new@example.invalid".into(), 2, true));
+    assert_eq!(state, ("new@example.invalid".into(), 3, true));
     assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
     assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
     assert_eq!(service.revert(&revert).await?, Outcome::Refused);
@@ -375,7 +418,7 @@ async fn postgres_integrated_recovery_proof_confirm_revert_and_refusals() -> Tes
             .bind(account)
             .fetch_one(&db.pool)
             .await?;
-    assert_eq!(state, ("old@example.invalid".into(), 3));
+    assert_eq!(state, ("old@example.invalid".into(), 4));
     db.close().await?;
     Ok(())
 }
@@ -923,39 +966,51 @@ async fn r5_old_address_stays_reserved_through_the_revert_window() -> TestResult
 }
 
 #[tokio::test]
-async fn r5_no_chained_primary_change_inside_the_revert_window() -> TestResult {
+async fn primary_changes_resume_after_72_hours_without_reactivating_old_links() -> TestResult {
     let Some((db, s, id)) = setup().await? else {
         return Ok(());
     };
     assert_eq!(s.request(id, input(true, false)).await?, Outcome::Requested);
-    let (confirm, revert) = tokens(&db.pool).await?;
+    let (confirm, first_revert) = tokens(&db.pool).await?;
     assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
-    // Past the 72-hour block, the first change can still be reverted.
-    sqlx::query("UPDATE accounts SET email_change_blocked_until=now() WHERE id=$1")
-        .bind(id)
-        .execute(&db.pool)
-        .await?;
-    let next = || {
-        let mut r = input(true, false);
-        r.email = "third@example.invalid".into();
-        r.email_confirmation = r.email.clone();
-        r
-    };
-    assert_eq!(s.request(id, next()).await?, Outcome::Refused);
-    assert_eq!(s.revert(&revert).await?, Outcome::Reverted);
+    let hold: bool = sqlx::query_scalar(
+        "SELECT a.email_change_blocked_until = c.applied_at + interval '72 hours'
+         FROM accounts a JOIN account_email_changes c ON c.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(hold);
+    for address in ["third@example.invalid", "new@example.invalid"] {
+        let next = || Request {
+            email: address.into(),
+            email_confirmation: address.into(),
+            ..input(true, false)
+        };
+        assert_eq!(s.request(id, next()).await?, Outcome::Refused);
+        // Move the account to the end of the hold, with earlier revert links still live.
+        sqlx::query("UPDATE accounts SET email_change_blocked_until=clock_timestamp() WHERE id=$1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("DELETE FROM account_email_change_mail")
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(s.request(id, next()).await?, Outcome::Requested);
+        let (confirm, latest_revert) = tokens(&db.pool).await?;
+        assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
+        assert_eq!(s.revert(&first_revert).await?, Outcome::Refused);
+        if address == "new@example.invalid" {
+            assert_eq!(s.revert(&latest_revert).await?, Outcome::Reverted);
+            assert_eq!(s.revert(&latest_revert).await?, Outcome::Refused);
+        }
+    }
     let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
         .bind(id)
         .fetch_one(&db.pool)
         .await?;
-    assert_eq!(email, "old@example.invalid");
-    // Once nothing is revertible, a new change is accepted again.
-    sqlx::query("UPDATE accounts SET email_change_blocked_until=now() WHERE id=$1")
-        .bind(id)
-        .execute(&db.pool)
-        .await?;
-    assert_eq!(s.request(id, next()).await?, Outcome::Requested);
-    db.close().await?;
-    Ok(())
+    assert_eq!(email, "third@example.invalid");
+    db.close().await
 }
 
 #[tokio::test]
