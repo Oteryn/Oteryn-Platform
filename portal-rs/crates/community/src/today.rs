@@ -3,6 +3,7 @@
 mod http;
 mod operator;
 mod presentation;
+mod reconcile;
 mod schema;
 mod selection;
 mod store;

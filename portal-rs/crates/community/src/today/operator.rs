@@ -16,13 +16,15 @@ use axum::{
 use oteryn_admin::{rbac::Permission, web::configured_guard};
 
 pub(super) fn router(state: Surface) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_guard(
+    let reconciliation = super::reconcile::router(&state)?;
+    Ok(configured_guard(
         Router::new()
             .route("/admin/today", get(page))
             .with_state(state.clone()),
         state.db,
         Permission::GameWorldRead,
-    )
+    )?
+    .merge(reconciliation))
 }
 
 #[derive(Template)]

@@ -3,7 +3,48 @@ use super::{
     schema::{self, Publication},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
+use uuid::Uuid;
+
+pub(super) const CONFLICT_FAMILY: &str = "world_daily";
+
+pub(super) fn conflict_subject(authority: &str, world: Uuid) -> String {
+    format!("{authority}/{world}")
+}
+
+pub(super) async fn lock_epoch(
+    connection: &mut PgConnection,
+) -> Result<Option<String>, sqlx::Error> {
+    // Publications and operator reconciliation serialize on the same epoch fence.
+    sqlx::query_scalar(
+        "SELECT highest_epoch::text FROM public_projection_state WHERE id=1 FOR UPDATE",
+    )
+    .fetch_one(connection)
+    .await
+}
+
+async fn record_conflict(
+    connection: &mut PgConnection,
+    subject: &str,
+    epoch: &str,
+    revision: &str,
+    new_conflict: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public_projection_conflicts(family,subject,epoch,revision)
+         VALUES ($1,$2,$3::numeric,$4::numeric)
+         ON CONFLICT (family,subject) DO UPDATE SET epoch=EXCLUDED.epoch,revision=EXCLUDED.revision
+         WHERE $5",
+    )
+    .bind(CONFLICT_FAMILY)
+    .bind(subject)
+    .bind(epoch)
+    .bind(revision)
+    .bind(new_conflict)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
 
 pub(super) async fn apply(
     db: &PgPool,
@@ -18,12 +59,7 @@ pub(super) async fn apply(
         return Err(Error::Unauthorized);
     }
     let mut tx = db.begin().await?;
-    // All public families share the existing recovery fence and lock ordering.
-    let highest: Option<String> = sqlx::query_scalar(
-        "SELECT highest_epoch::text FROM public_projection_state WHERE id=1 FOR UPDATE",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let highest = lock_epoch(&mut tx).await?;
     if let Publication::Snapshot(s) = publication {
         let id = schema::world_id(&s.world_id)?;
         if !config.worlds.contains(&id)
@@ -49,7 +85,7 @@ pub(super) async fn apply(
             let id = schema::world_id(&s.world_id)?;
             let content = s.content()?;
             let fingerprint = Sha256::digest(content.as_bytes()).to_vec();
-            let old = sqlx::query("SELECT epoch::text,revision::text,content,fingerprint,conflicted FROM today_snapshots WHERE authority=$1 AND world_id=$2")
+            let old = sqlx::query("SELECT epoch::text,revision::text,fingerprint,conflicted FROM today_snapshots WHERE authority=$1 AND world_id=$2")
                 .bind(authority).bind(id).fetch_optional(&mut *tx).await?;
             if let Some(old) = old {
                 let old_epoch: String = old.try_get("epoch")?;
@@ -64,10 +100,30 @@ pub(super) async fn apply(
                         tx.commit().await?;
                         return Ok("accepted");
                     }
+                    record_conflict(
+                        &mut tx,
+                        &conflict_subject(authority, id),
+                        epoch,
+                        &s.projection_revision,
+                        true,
+                    )
+                    .await?;
                     sqlx::query("UPDATE today_snapshots SET conflicted=true WHERE authority=$1 AND world_id=$2")
                         .bind(authority).bind(id).execute(&mut *tx).await?;
                     tx.commit().await?;
                     return Err(Error::Conflict);
+                }
+                if old.try_get::<bool, _>("conflicted")? {
+                    // Legacy quarantines only have a boolean. Preserve their last known
+                    // pair before replacing it, without moving an already recorded fence.
+                    record_conflict(
+                        &mut tx,
+                        &conflict_subject(authority, id),
+                        &old_epoch,
+                        &old_revision,
+                        false,
+                    )
+                    .await?;
                 }
             }
             // A later publication never silently reconciles a quarantined conflict.
