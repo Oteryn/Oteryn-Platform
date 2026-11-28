@@ -58,7 +58,7 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    // Test-only seeding prints one JSON object on stdout, so it runs before logging starts.
+    // Seed commands print one JSON object on stdout, so they run before logging starts.
     if std::env::args().nth(1).as_deref() == Some("seed") {
         return seed::main().await;
     }
@@ -69,6 +69,9 @@ async fn main() -> ExitCode {
     // Operator route publication prints one JSON object, so it also runs before logging.
     if std::env::args().nth(1).as_deref() == Some("game-route") {
         return game_route_cli::main().await;
+    }
+    if arg.as_deref() == Some("first-admin") {
+        return first_admin_cli::main().await;
     }
     if arg.as_deref() == Some("admin-cli") {
         return admin_cli::main().await;
@@ -777,6 +780,7 @@ mod tests {
 mod admin_cli;
 mod bootstrap_intent;
 mod coin_purchases;
+mod first_admin_cli;
 mod game_ingress;
 mod game_login;
 mod game_routes;
