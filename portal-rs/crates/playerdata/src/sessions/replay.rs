@@ -1,4 +1,5 @@
-use super::{codec, hex, unavailable};
+//! Issue durable G-9 gap intents and reconcile them against applied records.
+use super::{Value, codec, hex, id, text, unavailable};
 use axum::http::StatusCode;
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -53,14 +54,14 @@ pub(super) async fn advance(
                 floor(extract(epoch FROM statement_timestamp()))::bigint
          FROM pd_g9_replay_streams s
          CROSS JOIN LATERAL (
-             SELECT source_revision, purged_at, expires_at
+             SELECT source_revision, canonical_bytes IS NOT NULL AS retained, purged_at, expires_at
              FROM pd_g9_records
              WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3
-               AND source_revision>s.stored_through
+               AND source_revision>s.stored_through AND source_revision<=s.highest_seen
              ORDER BY source_revision LIMIT 1
          ) r
          WHERE s.source_authority=$1 AND s.account_id=$2 AND s.stream_generation=$3
-           AND r.source_revision>s.stored_through+1 AND r.purged_at IS NULL
+           AND r.source_revision>s.stored_through+1 AND r.retained AND r.purged_at IS NULL
            AND r.expires_at>extract(epoch FROM statement_timestamp())
            AND NOT EXISTS (SELECT 1 FROM pd_g9_commands c
                            WHERE c.source_authority=$1 AND c.account_id=$2 AND c.stream_generation=$3
@@ -89,11 +90,14 @@ pub(super) async fn advance(
     sqlx::query(
         "INSERT INTO pd_g9_commands
             (operation_id, source_authority, source_revision, account_id, stream_generation,
-             intent, binding_digest, gap_from_revision, gap_through_revision)
-         SELECT $4,$1,$5::numeric,$2,$3,$6,$7,$8::numeric,$9::numeric
+             intent, binding_digest, gap_from_revision, gap_through_revision, replay_through)
+         SELECT $4,$1,$5::numeric,$2,$3,$6,$7,$8::numeric,$9::numeric,$9::numeric
          FROM pd_g9_replay_streams
          WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3
-           AND stored_through+1=$8::numeric",
+           AND stored_through+1=$8::numeric
+           AND recovery_generation=coalesce(
+               nullif((SELECT max(new_recovery_generation)::numeric
+                       FROM character_restore_notices),0), recovery_generation)",
     )
     .bind(source)
     .bind(account)
@@ -104,6 +108,30 @@ pub(super) async fn advance(
     .bind(digest)
     .bind(from)
     .bind(through)
+    .execute(tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(())
+}
+
+pub(super) async fn insert_intent(
+    tx: &mut PgConnection,
+    source: &str,
+    raw: &[u8],
+    intent: &Value,
+) -> Result<(), StatusCode> {
+    sqlx::query(
+        "INSERT INTO pd_g9_commands(operation_id,source_authority,source_revision,account_id,
+                                    stream_generation,intent,binding_digest)
+         VALUES($1,$2,$3::numeric,$4,$5,$6,$7)",
+    )
+    .bind(id(text(intent, "operation_id")?)?)
+    .bind(source)
+    .bind(text(intent, "source_revision")?)
+    .bind(id(text(intent, "account_id")?)?)
+    .bind(id(text(intent, "stream_generation")?)?)
+    .bind(raw)
+    .bind(hex(&Sha256::digest(raw)))
     .execute(tx)
     .await
     .map_err(unavailable)?;

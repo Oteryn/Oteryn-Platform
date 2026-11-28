@@ -464,14 +464,15 @@ async fn ingest(db: &PgPool, r: &SessionRecord, replay_enabled: bool) -> Result<
     )"#).bind(&r.authority).bind(account).bind(generation).bind(id(&r.session)?).execute(&mut *tx).await.map_err(unavailable)?;
     sqlx::query("UPDATE pd_g9_streams s SET applied_through=least(stored_through,COALESCE((SELECT min(source_revision)-1 FROM pd_g9_records r WHERE r.source_authority=$1 AND r.account_id=$2 AND r.stream_generation=$3 AND NOT resolved),stored_through)) WHERE s.source_authority=$1 AND s.account_id=$2 AND s.stream_generation=$3")
         .bind(&r.authority).bind(account).bind(generation).execute(&mut *tx).await.map_err(unavailable)?;
-    replay::advance(&mut tx, &r.authority, account, generation, replay_enabled).await?;
+    // Acknowledged restores fence new commands to the accepted recovery cut.
+    let issue = replay_enabled && (recovery == 0 || admitted_recovery == recovery);
+    replay::advance(&mut tx, &r.authority, account, generation, issue).await?;
     tx.commit().await.map_err(unavailable)
 }
 /// Durable Platform outbox admission. Callers supply the already-authorized
 /// exact intent and the producer partition; no public endpoint issues commands.
 pub async fn enqueue(db: &PgPool, source: &str, raw: &[u8]) -> Result<(), StatusCode> {
     let v = codec::intent(raw).map_err(invalid)?;
-    let digest = hex(&Sha256::digest(raw));
     let mut tx = db.begin().await.map_err(unavailable)?;
     replay::lock_source(&mut tx, source).await?;
     let admitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pd_g9_replay_streams WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3)")
@@ -494,8 +495,7 @@ pub async fn enqueue(db: &PgPool, source: &str, raw: &[u8]) -> Result<(), Status
         tx.commit().await.map_err(unavailable)?;
         return Err(StatusCode::CONFLICT);
     }
-    sqlx::query("INSERT INTO pd_g9_commands(operation_id,source_authority,source_revision,account_id,stream_generation,intent,binding_digest) VALUES($1,$2,$3::numeric,$4,$5,$6,$7)")
- .bind(id(text(&v,"operation_id")?)?).bind(source).bind(text(&v,"source_revision")?).bind(id(text(&v,"account_id")?)?).bind(id(text(&v,"stream_generation")?)?).bind(raw).bind(digest).execute(&mut *tx).await.map_err(unavailable)?;
+    replay::insert_intent(&mut tx, source, raw, &v).await?;
     tx.commit().await.map_err(unavailable)
 }
 async fn exchange(
