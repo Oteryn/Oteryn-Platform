@@ -1,12 +1,13 @@
 //! Public name lookup. Projection facts never establish Platform privacy permission.
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, RawQuery, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use oteryn_characters::badges::{Evidence, Service as BadgeService};
 use oteryn_web::search::{Hit, Provider, segment};
 use sqlx::PgPool;
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -14,10 +15,17 @@ use uuid::Uuid;
 
 #[path = "profiles_details.rs"]
 pub mod details;
+#[path = "loyalty_ranking.rs"]
+mod loyalty_ranking;
 
 pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = Result<bool, Unavailable>> + Send + 'a>>;
 #[derive(Debug)]
 pub struct Unavailable;
+impl From<sqlx::Error> for Unavailable {
+    fn from(_: sqlx::Error) -> Self {
+        Self
+    }
+}
 /// T45/T09c seam: resolve current ownership and monotonic privacy floors at serve time.
 /// True means publicly visible; missing, ambiguous or unreadable policy must error.
 /// Implementations must include account-wide hiding and current character hiding.
@@ -75,7 +83,7 @@ impl Directory {
     }
 
     async fn identity(&self, lookup: Lookup<'_>) -> Result<Option<Identity>, Unavailable> {
-        load(self, lookup, false)
+        load(self, lookup, false, None)
             .await?
             .map(|(id, character, fields)| {
                 let id = Uuid::parse_str(&id).map_err(|_| Unavailable)?;
@@ -128,10 +136,12 @@ fn search_provider(directory: Directory) -> Provider {
 }
 
 pub fn configured_router(db: PgPool) -> Router {
-    router(
+    router_with_badges(
         db.clone(),
         enabled(),
-        Arc::new(crate::privacy::Authority::configured(db)),
+        Arc::new(crate::privacy::Authority::configured(db.clone())),
+        oteryn_characters::badges::http::configured(db),
+        std::env::var("PORTAL_PUBLIC_RANKINGS_ENABLED").as_deref() == Ok("true"),
     )
 }
 pub fn router(db: PgPool, enabled: bool, privacy: Arc<dyn Privacy>) -> Router {
@@ -145,17 +155,63 @@ pub fn router_with_details(
     privacy: Arc<dyn Privacy>,
     details: Arc<dyn details::PublicDetails>,
 ) -> Router {
-    if !enabled {
-        return Router::new();
-    }
-    Router::new()
-        .route("/{lang}/characters", get(search))
-        .route("/{lang}/characters/{name}", get(profile))
-        .with_state(Directory {
+    routes(
+        Directory {
             db,
             privacy,
             details,
-        })
+        },
+        enabled,
+        false,
+        None,
+    )
+}
+
+/// Mount public selections with the same revalidation service as the owner route.
+pub fn router_with_badges<E: Evidence + 'static>(
+    db: PgPool,
+    profiles_enabled: bool,
+    privacy: Arc<dyn Privacy>,
+    service: BadgeService<E>,
+    rankings_enabled: bool,
+) -> Router {
+    let badges = service
+        .enabled
+        .then(|| Arc::new(service) as Arc<dyn details::Selections>);
+    routes(
+        Directory {
+            db,
+            privacy,
+            details: Arc::new(details::MissingDetails),
+        },
+        profiles_enabled,
+        rankings_enabled,
+        badges,
+    )
+}
+
+fn routes(
+    state: Directory,
+    profiles_enabled: bool,
+    rankings_enabled: bool,
+    badges: Option<Arc<dyn details::Selections>>,
+) -> Router {
+    let mut router = Router::new();
+    if profiles_enabled {
+        router = router
+            .route("/{lang}/characters", get(search))
+            .route("/{lang}/characters/{name}", get(profile));
+    }
+    if let Some(selections) = badges {
+        if rankings_enabled {
+            router = router.route(
+                "/{lang}/rankings/loyalty/{world}",
+                loyalty_ranking::route(&state.db),
+            );
+        }
+        router = router.layer(Extension(selections));
+    }
+    router.with_state(state)
 }
 fn language(locale: &str) -> Option<bool> {
     match locale {
@@ -165,17 +221,35 @@ fn language(locale: &str) -> Option<bool> {
     }
 }
 fn text(en: bool, key: &str) -> String {
+    localized(
+        en,
+        key,
+        [
+            include_str!("../../../templates/profiles/en.ftl"),
+            include_str!("../../../templates/profiles/pl.ftl"),
+        ],
+    )
+}
+
+fn badge_text(en: bool, key: &str) -> String {
+    localized(
+        en,
+        key,
+        [
+            include_str!("../../../templates/badges/en.ftl"),
+            include_str!("../../../templates/badges/pl.ftl"),
+        ],
+    )
+}
+
+fn localized(en: bool, key: &str, [english, polish]: [&str; 2]) -> String {
     use fluent_bundle::{FluentBundle, FluentResource};
     let mut bundle = FluentBundle::new(vec![if en {
         unic_langid::langid!("en")
     } else {
         unic_langid::langid!("pl")
     }]);
-    let source = if en {
-        include_str!("../../../templates/profiles/en.ftl")
-    } else {
-        include_str!("../../../templates/profiles/pl.ftl")
-    };
+    let source = if en { english } else { polish };
     if let Ok(resource) = FluentResource::try_new(source.to_owned()) {
         let _ = bundle.add_resource(resource);
     }
@@ -241,6 +315,11 @@ fn page(en: bool, status: StatusCode, message: &str, character: Option<Character
                     value.unwrap_or_else(|| text(en, "unavailable")),
                 )
             })
+            .chain(
+                c.badges
+                    .into_iter()
+                    .map(|(key, value)| (badge_text(en, &key), value.to_string())),
+            )
             .collect(),
         death_link,
         comment: c.comment,
@@ -309,9 +388,12 @@ struct Character {
     sections: Vec<(&'static str, Option<String>)>,
     #[serde(skip)]
     comment: String,
+    #[serde(skip)]
+    badges: Vec<(String, i64)>,
 }
 async fn profile(
     State(state): State<Directory>,
+    selections: Option<Extension<Arc<dyn details::Selections>>>,
     Path((locale, name)): Path<(String, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
@@ -321,7 +403,14 @@ async fn profile(
     if !valid_name(&name) || query.is_some() {
         return page(en, StatusCode::BAD_REQUEST, "invalid", None);
     }
-    match load(&state, Lookup::Name(&name), true).await {
+    match load(
+        &state,
+        Lookup::Name(&name),
+        true,
+        selections.as_ref().map(|s| s.0.as_ref()),
+    )
+    .await
+    {
         Ok(Some((_, character, _))) => page(en, StatusCode::OK, "", Some(character)),
         Ok(None) => page(en, StatusCode::NOT_FOUND, "missing", None),
         Err(_) => page(en, StatusCode::SERVICE_UNAVAILABLE, "unavailable", None),
@@ -336,6 +425,7 @@ async fn load(
     state: &Directory,
     lookup: Lookup<'_>,
     include_details: bool,
+    selections: Option<&dyn details::Selections>,
 ) -> Result<Option<(String, Character, details::Visibility)>, Unavailable> {
     let (name, subject) = match lookup {
         Lookup::Name(name) => (Some(name), None),
@@ -400,6 +490,11 @@ async fn load(
         let extra = state.details.current(&subject).await.unwrap_or_default();
         add_details(&mut character, value, extra, &fields);
     }
+    let badges = if let Some(selections) = selections {
+        details::profile_badges(&state.db, selections, id, world, &character.name).await
+    } else {
+        None
+    };
     if !state.privacy.visible(id).await? {
         return Ok(None);
     }
@@ -424,6 +519,16 @@ async fn load(
         .map_err(|_| Unavailable)?
     {
         return Err(Unavailable);
+    }
+    if let Some((profile, candidate, values)) = badges
+        && details::badge_candidate(&mut final_cut, profile, world, &character.name)
+            .await
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(&candidate)
+    {
+        character.badges = values;
     }
     final_cut.commit().await.map_err(|_| Unavailable)?;
     let current = time::OffsetDateTime::now_utc().unix_timestamp();
