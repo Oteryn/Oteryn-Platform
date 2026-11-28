@@ -206,6 +206,7 @@ impl web::Source for Source {
     {
         Box::pin(async {
             Ok(web::Snapshot {
+                world_version_id: Uuid::from_u128(0x01900000_0000_7000_8000_000000000001),
                 world_version: "857f15f376907c592bb28d854fccff18a15cdf87".into(),
                 account: self.owner,
                 character: self.character,
@@ -604,4 +605,272 @@ async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
     let html = std::str::from_utf8(&body).expect("html");
     assert!(html.contains("href=\"/en/login\""));
     assert!(html.contains("href=\"/en/wiki/places\""));
+}
+
+#[tokio::test]
+async fn postgres_owner_map_marks_progress_only_for_matching_publication()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        tiles::{Bounds, Level, Manifest, Tile},
+        web::Viewer,
+    };
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_world::{WorldOptions, WorldStore};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct Fixture {
+        owner: Uuid,
+        character: Uuid,
+        complete: bool,
+        publication: Uuid,
+        commit: String,
+    }
+
+    impl web::Source for Fixture {
+        fn load_owned(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            now: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<web::Snapshot>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let mut definitions = Vec::new();
+                let mut spawns = Vec::new();
+                let mut progress = Vec::new();
+                for (key, x, kills) in [("rat", 100, 10), ("wolf", 125, 4), ("troll", 150, 0)] {
+                    let mut point = spawn();
+                    point.key = format!("{key}-site");
+                    point.creature = key.into();
+                    point.cell.x = x;
+                    spawns.push(point);
+                    definitions.push(Definition {
+                        key: key.into(),
+                        ..definition()
+                    });
+                    let Payload::Bestiary(mut record) = self::progress(kills) else {
+                        return Err(Error::Unavailable);
+                    };
+                    record.race_key = key.into();
+                    progress.push(Payload::Bestiary(record));
+                }
+                Ok(web::Snapshot {
+                    world_version_id: self.publication,
+                    world_version: self.commit.clone(),
+                    account: self.owner,
+                    character: self.character,
+                    observed_at_ms: now,
+                    world_observed_at_ms: now,
+                    baseline_complete: self.complete,
+                    level: 20,
+                    definitions,
+                    spawns,
+                    progress,
+                    pace: vec![],
+                })
+            })
+        }
+    }
+
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED PostgreSQL bestiary overlay: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let schema = format!("bestiary_overlay_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&pool)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+        .execute(&pool)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+
+    let owner = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let version_id = Uuid::now_v7();
+    let commit = "a".repeat(40);
+    let owner_token = "a".repeat(64);
+    let other_token = "b".repeat(64);
+    for (account, token) in [(owner, &owner_token), (other, &other_token)] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')")
+            .bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES ($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind("c".repeat(64)).execute(&pool).await?;
+    }
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(version_id)
+        .bind(&commit)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(version_id)
+        .execute(&pool)
+        .await?;
+
+    let dir = tempfile::tempdir()?;
+    let floor_dir = dir.path().join(&commit).join("7");
+    std::fs::create_dir_all(floor_dir.join("0/0"))?;
+    let tile = floor_dir.join("0/0/0.webp");
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([38, 55, 71, 255]))
+        .save_with_format(&tile, image::ImageFormat::WebP)?;
+    let manifest = Manifest {
+        format_version: 1,
+        world_version: commit.clone(),
+        floor: 7,
+        tile_size: 256,
+        bounds: Bounds {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+        },
+        levels: vec![Level {
+            z: 0,
+            width: 256,
+            height: 256,
+            columns: 1,
+            rows: 1,
+        }],
+        tiles: vec![Tile {
+            path: "0/0/0.webp".into(),
+            sha256: format!("{:x}", Sha256::digest(std::fs::read(&tile)?)),
+        }],
+    };
+    std::fs::write(
+        floor_dir.join("manifest.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    let viewer = Viewer {
+        enabled: true,
+        directory: dir.path().into(),
+        world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+    };
+
+    let mut qualified = None;
+    let different_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(different_id)
+        .bind(&commit)
+        .execute(&pool)
+        .await?;
+    let different_commit = "b".repeat(40);
+    for (token, complete, publication, source_commit, expected, overlay) in [
+        (
+            &owner_token,
+            true,
+            version_id,
+            &commit,
+            StatusCode::OK,
+            true,
+        ),
+        (
+            &other_token,
+            true,
+            version_id,
+            &commit,
+            StatusCode::FORBIDDEN,
+            false,
+        ),
+        (
+            &owner_token,
+            false,
+            version_id,
+            &commit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            false,
+        ),
+        (
+            &owner_token,
+            true,
+            version_id,
+            &different_commit,
+            StatusCode::OK,
+            false,
+        ),
+        (
+            &owner_token,
+            true,
+            different_id,
+            &commit,
+            StatusCode::OK,
+            false,
+        ),
+    ] {
+        let app = web::router(
+            pool.clone(),
+            true,
+            Arc::new(Fixture {
+                owner,
+                character,
+                complete,
+                publication,
+                commit: source_commit.clone(),
+            }),
+        )
+        .layer(Extension(viewer.clone()));
+        let response = app.oneshot(
+            Request::get(format!("/en/atlas/bestiary/{character}?class=&difficulty=&stars=&x=125&y=200&z=7&zoom=0"))
+                .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+                .body(Body::empty())?,
+        ).await?;
+        assert_eq!(response.status(), expected);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        assert_eq!(response.headers()[header::VARY], "Cookie");
+        let response_csp = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .map_or(Ok(""), |value| value.to_str())?;
+        let has_nonce = response_csp.contains("nonce-");
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        if overlay {
+            assert!(has_nonce);
+            qualified = Some(html);
+        } else {
+            assert!(!html.contains("id=\"bestiary-overlay\""));
+        }
+    }
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let html = qualified.ok_or("missing owner response")?;
+    assert!(html.contains("/static/atlas/viewer.js"));
+    assert!(html.contains("&#34;x&#34;:125"));
+    if let Ok(directory) = std::env::var("PORTAL_BESTIARY_TEST_OUTPUT") {
+        let directory = std::path::Path::new(&directory);
+        std::fs::write(directory.join("bestiary-map.html"), &html)?;
+        std::fs::copy(tile, directory.join("bestiary-tile.webp"))?;
+    }
+    let (_, overlay) = html
+        .split_once("id=\"bestiary-overlay\"")
+        .ok_or("missing map overlay")?;
+    let (overlay, _) = overlay.split_once("</ul>").ok_or("missing marker list")?;
+    for (creature, label, colour) in [
+        ("rat", "Completed", "#93e5ab"),
+        ("wolf", "In progress", "#ffdc78"),
+        ("troll", "Not started", "#b7c4d1"),
+    ] {
+        assert!(
+            overlay.split("</li>").any(|marker| {
+                marker.contains(creature) && marker.contains(label) && marker.contains(colour)
+            }),
+            "missing {label} marker for {creature}"
+        );
+    }
+    Ok(())
 }

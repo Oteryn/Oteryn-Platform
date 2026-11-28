@@ -7,13 +7,19 @@
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="stylesheet" href="/static/css/components.css">
   <link rel="stylesheet" href="/static/atlas/bestiary.css">
+  {% if overlay.is_some() %}
+  <meta name="referrer" content="no-referrer">
+  <link rel="stylesheet" href="/static/atlas/viewer.css">
+  <script src="/static/atlas/viewer.js" nonce="{{ nonce }}" defer></script>
+  <script nonce="{{ nonce }}">{% include "bestiary/overlay.js" %}</script>
+  {% endif %}
 </head>
 <body class="op-theme">
 <main id="main" class="op-stack bestiary">
   <h1>{{ text.get("title")? }}</h1>
   <p><a href="/{{ lang }}/atlas/bestiary">{{ text.get("characters")? }}</a></p>
   <p>{{ text.get("notice")? }}</p>
-  <p>{{ text.get("version")? }} · {{ version }}</p>
+  <p>{{ text.get("version")? }} · {{ version.0 }}<wbr>{{ version.1 }}</p>
   <form class="op-panel op-stack" method="get">
     <label class="op-field">{{ text.get("class")? }}
       <select class="op-input" name="class">
@@ -49,6 +55,9 @@
     {% endif %}
     <p><a href="/{{ lang }}/wiki/places">{{ text.get("places")? }}</a></p>
   </section>
+  {% if let Some(view) = overlay %}
+  {% include "bestiary/map.html" %}
+  {% endif %}
   <section class="op-stack">
     <h2>{{ text.get("locations")? }}</h2>
     {% if rows.is_empty() %}
@@ -65,7 +74,7 @@
       <ul>
         {% for point in row.points_on_map %}
         <li><svg width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="{{ row.colour }}" stroke="black"/></svg>
-          <a href="/{{ lang }}/atlas?x={{ point.x }}&amp;y={{ point.y }}&amp;z={{ point.floor }}">{{ point.label }}</a>
+          <a href="/{{ lang }}/atlas?x={{ point.cell.x }}&amp;y={{ point.cell.y }}&amp;z={{ point.cell.floor }}&amp;version={{ publication }}">{{ point.label }}</a>
         </li>
         {% endfor %}
       </ul>

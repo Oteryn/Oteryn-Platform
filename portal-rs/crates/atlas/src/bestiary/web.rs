@@ -10,13 +10,20 @@ use axum::{
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_playerdata::authority::CollectionEvidence;
-use oteryn_web::session::{BrowserSession, SessionLayer};
+use oteryn_web::{
+    CspNonce,
+    session::{BrowserSession, SessionLayer},
+};
+
 use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[path = "overlay.rs"]
+mod overlay;
 
 /// Implementations revalidate current account/character ownership and transfer,
 /// erasure, restore fences before AND after reading. They call `journal` for
@@ -33,6 +40,8 @@ pub trait Source: Send + Sync {
 }
 #[derive(Debug)]
 pub struct Snapshot {
+    /// Active publication UUID and the source commit used by its tile manifests.
+    pub world_version_id: Uuid,
     pub world_version: String,
     pub account: Uuid,
     pub character: Uuid,
@@ -64,7 +73,20 @@ pub fn enabled() -> bool {
 }
 
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
-    router(pool, enabled(), Arc::new(Unavailable))
+    let flags = crate::config::Flags::configured();
+    let viewer = crate::web::Viewer {
+        enabled: flags.viewer,
+        directory: std::env::var_os("OTERYN_ATLAS_DIRECTORY")
+            .map(Into::into)
+            .unwrap_or_default(),
+        world: oteryn_world::WorldStore::new(
+            pool.clone(),
+            oteryn_world::WorldOptions {
+                enabled: flags.world,
+            },
+        ),
+    };
+    router(pool, enabled(), Arc::new(Unavailable)).layer(Extension(viewer))
 }
 
 #[derive(Clone)]
@@ -73,6 +95,7 @@ struct LandingState {
     enabled: bool,
 }
 
+/// Add a `crate::web::Viewer` request extension to enable the shared map.
 pub fn router(pool: sqlx::PgPool, enabled: bool, source: Arc<dyn Source>) -> Router {
     let state = LandingState {
         pool: pool.clone(),
@@ -185,8 +208,10 @@ fn status(e: Error) -> StatusCode {
 async fn page(
     State(source): State<Arc<dyn Source>>,
     Path((lang, character)): Path<(String, Uuid)>,
-    Query(filters): Query<Filters>,
+    Query(query): Query<PageQuery>,
     Extension(session): Extension<BrowserSession>,
+    viewer: Option<Extension<crate::web::Viewer>>,
+    nonce: Option<Extension<CspNonce>>,
 ) -> Response {
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -199,11 +224,81 @@ async fn page(
         Some(now) => now,
         None => return unavailable(&lang),
     };
-    match show(source.as_ref(), account, character, &lang, &filters, now).await {
-        Ok(body) => Html(body).into_response(),
+    match owner_page(
+        source.as_ref(),
+        (account, character),
+        &lang,
+        query,
+        now,
+        viewer,
+        nonce,
+    )
+    .await
+    {
+        Ok(response) => response,
         Err(Error::Unavailable) => unavailable(&lang),
         Err(e) => status(e).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageQuery {
+    #[serde(default, deserialize_with = "optional_text")]
+    class: Option<String>,
+    #[serde(default, deserialize_with = "optional_text")]
+    difficulty: Option<String>,
+    #[serde(default, deserialize_with = "optional_stars")]
+    stars: Option<u8>,
+    x: Option<u32>,
+    y: Option<u32>,
+    z: Option<u8>,
+    zoom: Option<u32>,
+}
+
+async fn owner_page(
+    source: &dyn Source,
+    (account, character): (Uuid, Uuid),
+    lang: &str,
+    mut query: PageQuery,
+    now: u64,
+    viewer: Option<Extension<crate::web::Viewer>>,
+    nonce: Option<Extension<CspNonce>>,
+) -> Result<Response> {
+    if query.x.is_some() != query.y.is_some() {
+        return Err(Error::BadInput);
+    }
+    let filters = Filters {
+        class: query.class.take(),
+        difficulty: query.difficulty.take(),
+        stars: query.stars,
+    };
+    let (snapshot, map) = load_map(source, account, character, lang, &filters, now).await?;
+    let overlay = match viewer {
+        Some(Extension(viewer)) => overlay::View::load(&viewer, &snapshot, &map, &query).await?,
+        None => None,
+    };
+    let nonce = match (overlay.is_some(), nonce) {
+        (true, Some(Extension(CspNonce(nonce)))) => nonce,
+        (true, None) => {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        (false, _) => String::new(),
+    };
+    let body = render(lang, map, &snapshot, &filters, overlay, &nonce)?;
+    let mut response = Html(body).into_response();
+    if !nonce.is_empty() {
+        let csp = format!(
+            "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        );
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            csp.parse().map_err(|_| Error::Unavailable)?,
+        );
+    }
+    Ok(response)
 }
 
 fn unavailable(lang: &str) -> Response {
@@ -220,6 +315,18 @@ pub async fn show(
     filters: &Filters,
     now: u64,
 ) -> Result<String> {
+    let (snapshot, map) = load_map(source, account, character, lang, filters, now).await?;
+    render(lang, map, &snapshot, filters, None, "")
+}
+
+async fn load_map(
+    source: &dyn Source,
+    account: Uuid,
+    character: Uuid,
+    lang: &str,
+    filters: &Filters,
+    now: u64,
+) -> Result<(Snapshot, Map)> {
     if !matches!(lang, "pl" | "en")
         || character.get_version_num() != 7
         || character.get_variant() != uuid::Variant::RFC4122
@@ -254,7 +361,7 @@ pub async fn show(
         filters,
         now,
     )?;
-    render(lang, map, s.world_version, filters, &s.definitions)
+    Ok((s, map))
 }
 fn fresh(observed: u64, now: u64) -> bool {
     now.checked_sub(observed).is_some_and(|age| age <= 10_000)
@@ -262,9 +369,12 @@ fn fresh(observed: u64, now: u64) -> bool {
 
 #[derive(Template)]
 #[template(path = "bestiary/page.html", config = "src/bestiary/askama.toml")]
-struct Page {
-    lang: String,
-    version: String,
+struct Page<'a> {
+    lang: &'a str,
+    version: (&'a str, &'a str),
+    publication: Uuid,
+    overlay: Option<overlay::View>,
+    nonce: &'a str,
     text: Text,
     classes: Vec<(String, bool)>,
     difficulties: Vec<(String, bool)>,
@@ -286,9 +396,7 @@ struct Row {
     points_on_map: Vec<Location>,
 }
 struct Location {
-    x: u16,
-    y: u16,
-    floor: u8,
+    cell: crate::spawns::Cell,
     label: String,
 }
 struct Text(FluentBundle<FluentResource>);
@@ -332,9 +440,10 @@ fn options<'a>(
 fn render(
     lang: &str,
     map: Map,
-    version: String,
+    snapshot: &Snapshot,
     filters: &Filters,
-    definitions: &[Definition],
+    overlay: Option<overlay::View>,
+    nonce: &str,
 ) -> Result<String> {
     let strings = Text::new(lang)?;
     let text = |key| strings.get(key).map_err(|_| Error::Unavailable);
@@ -371,9 +480,7 @@ fn render(
                 None => String::new(),
             };
             locations.push(Location {
-                x: p.cell.x,
-                y: p.cell.y,
-                floor: p.cell.floor,
+                cell: p.cell,
                 label: format!(
                     "{} ({}, {}, {}){}",
                     p.spawn, p.cell.x, p.cell.y, p.cell.floor, chance
@@ -414,15 +521,18 @@ fn render(
         });
     }
     Page {
-        lang: lang.into(),
-        version,
+        lang,
+        version: snapshot.world_version.split_at(20),
+        publication: snapshot.world_version_id,
+        overlay,
+        nonce,
         text: strings,
         classes: options(
-            definitions.iter().map(|d| d.class.as_str()),
+            snapshot.definitions.iter().map(|d| d.class.as_str()),
             filters.class.as_deref(),
         ),
         difficulties: options(
-            definitions.iter().map(|d| d.difficulty.as_str()),
+            snapshot.definitions.iter().map(|d| d.difficulty.as_str()),
             filters.difficulty.as_deref(),
         ),
         stars: filters.stars,
