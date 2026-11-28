@@ -36,6 +36,10 @@ pub fn router(pool: PgPool, service: Service) -> Router {
         .route(&format!("{API}/balance"), get(balance))
         .route(&format!("{API}/orders"), post(create))
         .route(&format!("{API}/requests/{{request_id}}"), get(status))
+        .route(
+            &format!("{API}/requests/{{request_id}}/reconcile"),
+            post(reconcile),
+        )
         .with_state(service.clone());
     let path = format!("{CHECKOUT_PATH}{{order_id}}");
     let page = match service {
@@ -200,6 +204,21 @@ async fn status(
             let (service, payer) = payer(&service, &headers).await?;
             let request = canonical_id(&request_id).ok_or(CoinError::Invalid)?;
             service.order(payer, request).await
+        }
+        .await,
+    )
+}
+
+async fn reconcile(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    Path(request_id): Path<String>,
+) -> Response {
+    reply(
+        async {
+            let (service, payer) = payer(&service, &headers).await?;
+            let request = canonical_id(&request_id).ok_or(CoinError::Invalid)?;
+            service.reconcile(payer, request).await
         }
         .await,
     )
