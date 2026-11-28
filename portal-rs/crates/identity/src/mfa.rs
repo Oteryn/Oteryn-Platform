@@ -12,6 +12,8 @@ use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
 
 type Tx<'a> = Transaction<'a, Postgres>;
+const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1J0cWNnLg$5wDTmQ1PJJorXDWlZfJnbjZkEATuPz4DMxaPpZ9azV0";
+static RECOVERY_HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// Session adapters use this key with their typed server-side session API.
 pub const SESSION_GRANT_KEY: &str = "mfa_grant";
 /// An authorization snapshot, never a checked-out connection or an open transaction.
@@ -380,10 +382,6 @@ impl Mfa {
             .bind(id)
             .execute(&mut **tx)
             .await?;
-        sqlx::query("DELETE FROM native_admissions WHERE account_id=$1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
         // A game OAuth code approved before MFA carries no MFA proof; the
         // families it would open get the new generation, so refuse it here.
         sqlx::query("UPDATE oauth_authorization_codes SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL")
@@ -392,6 +390,68 @@ impl Mfa {
             .await?;
         Ok(())
     }
+    /// Disable MFA without issuing a session or changing the password. The
+    /// recovery proof and every revocation commit under the same account lock.
+    pub async fn disable_with_recovery_key(
+        &self,
+        email: &str,
+        recovery_key: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let email = crate::accounts::normalize_email(email);
+        if email.len() > 254
+            || !email.is_ascii()
+            || !email_address::EmailAddress::is_valid(&email)
+            || recovery_key.is_empty()
+            || recovery_key.len() > 160
+        {
+            return Ok(false);
+        }
+        let permit = RECOVERY_HASH_SLOTS.acquire().await.map_err(|_| error())?;
+        let mut tx = self.pool.begin().await?;
+        let account: Option<AccountId> = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE lower(email)=$1 AND status='active'
+             AND email_verified_at IS NOT NULL AND login_mfa_required FOR UPDATE",
+        )
+        .bind(email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
+             AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let has_proof = stored.is_some();
+        let hash = stored.unwrap_or_else(|| DUMMY_PASSWORD_HASH.to_owned());
+        let raw = crate::recovery_key::normalize(recovery_key);
+        let verified = tokio::task::spawn_blocking(move || {
+            // Cancellation must not free an Argon2 slot before its work ends.
+            let _permit = permit;
+            password::verify(&raw, &hash)
+        })
+        .await
+        .map_err(|_| error())?;
+        let Some(id) = account.filter(|_| has_proof && verified) else {
+            return Ok(false);
+        };
+
+        // Account triggers revoke web sessions and fence native credentials.
+        for statement in [
+            "UPDATE account_recovery_keys SET used_at=now(),updated_at=now() WHERE account_id=$1",
+            "UPDATE accounts SET login_mfa_required=false,updated_at=now() WHERE id=$1",
+            "DELETE FROM account_mfa_totp WHERE account_id=$1",
+            "DELETE FROM account_recovery_codes WHERE account_id=$1",
+            "INSERT INTO account_recovery_key_events (account_id,kind) VALUES ($1,'used')",
+        ] {
+            sqlx::query(statement).bind(id).execute(&mut *tx).await?;
+        }
+        crate::recovery_key::revoke_authorizations(&mut tx, id).await?;
+        Self::audit(&mut tx, Some(id), "mfa.disabled_by_recovery").await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn token(
         tx: &mut Tx<'_>,
         id: AccountId,
@@ -417,10 +477,9 @@ impl Mfa {
         }
         .find_by_email(&input.email)
         .await?;
-        let dummy = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1J0cWNnLg$5wDTmQ1PJJorXDWlZfJnbjZkEATuPz4DMxaPpZ9azV0";
         let hash = account
             .as_ref()
-            .map_or(dummy, |a| a.password_hash.as_str())
+            .map_or(DUMMY_PASSWORD_HASH, |a| a.password_hash.as_str())
             .to_owned();
         let verified = Self::password(&input.password, &hash).await?;
         let mut tx = self.pool.begin().await?;

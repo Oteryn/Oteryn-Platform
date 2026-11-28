@@ -15,7 +15,7 @@ use oteryn_web::{
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
 use sqlx::PgPool;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub fn configured_router(pool: PgPool) -> Router {
     let enabled = std::env::var("OTERYN_ACCOUNT_LOGIN").is_ok_and(|v| v == "true");
@@ -154,10 +154,7 @@ async fn submit(
     headers: HeaderMap,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
-    let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Ok(Denial::Unavailable.response(language, false));
-    };
-    let source = match limiter.trusted_proxies.client_ip(peer, &headers) {
+    let source = match submission_source(&limiter, peer, &headers) {
         Ok(ip) => ip,
         Err(e) => return Ok(e.response(language, false)),
     };
@@ -166,36 +163,65 @@ async fn submit(
         .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
         .await
     {
+        record_password_submission(&pool, source, None).await?;
         return Ok(e.response(language, false));
     }
-    let Ok(Form(input)) = form else {
+    let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
+        record_password_submission(&pool, source, None).await?;
         return refuse(language, &session).await;
     };
-    if !input.valid() {
-        return refuse(language, &session).await;
-    }
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
     if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
+        record_password_submission(&pool, source, None).await?;
         return Ok(e.response(language, false));
     }
     if session.account_id().await.is_some() {
+        record_password_submission(&pool, source, None).await?;
         return Ok(redirect(&format!("/{}/", language.code())));
     }
     let email = input.email.clone();
-    let account = login::authenticate_authorized(&pool, input)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    // OTERYN_NATIVE_LOGIN_CHALLENGE_V1: every attempt counts for the source, a
-    // refusal also for the identity; a no-op while the flag is off.
-    oteryn_gameauth::oauth::challenge::record_sign_in(&pool, &email, source, account.is_none())
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let account = login::authenticate_authorized(&pool, input).await;
+    record_password_submission(
+        &pool,
+        source,
+        matches!(account, Ok(None)).then_some(email.as_str()),
+    )
+    .await?;
+    let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
         establish(&pool, language, &session, proof).await
     } else {
         record_failure(&pool).await;
         refuse(language, &session).await
     }
+}
+
+pub(crate) fn submission_source(
+    limiter: &RateLimiter,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Result<IpAddr, Denial> {
+    let Some(Extension(ConnectInfo(peer))) = peer else {
+        return Err(Denial::Unavailable);
+    };
+    limiter.trusted_proxies.client_ip(peer, headers)
+}
+
+/// Every password submission counts for its source. A credential refusal also
+/// counts for the identity. The shared recorder is a no-op with the flag off.
+pub(crate) async fn record_password_submission(
+    pool: &PgPool,
+    source: IpAddr,
+    refused_email: Option<&str>,
+) -> Result<(), StatusCode> {
+    oteryn_gameauth::oauth::challenge::record_sign_in(
+        pool,
+        refused_email.unwrap_or_default(),
+        source,
+        refused_email.is_some(),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 /// Count credential refusals without storing any account or network identifiers.
