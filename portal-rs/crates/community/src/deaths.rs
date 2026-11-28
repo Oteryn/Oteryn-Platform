@@ -235,7 +235,14 @@ pub(crate) fn web_link(en: bool, name: &str) -> String {
     )
 }
 
-/// Configured serving retains the G-4 Q7 activation hold.
+/// The accepted G-4 rev 4 readers require an explicit qualification decision
+/// for the enabled families. The disposable testing feed keeps its own opt-in.
+pub(crate) fn g4_public_serving_qualified(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("PORTAL_PUBLIC_PROJECTIONS_ENABLED").as_deref() == Some("true")
+        && (get("PORTAL_G4_PUBLIC_SERVING_QUALIFIED").as_deref() == Some("true")
+            || crate::sample_public_feed(get))
+}
+
 /// The shared V2 watermark is mounted once by [`crate::v2_watermark`].
 pub fn configured_router(db: PgPool) -> Router {
     configured(db, Part::Payload)
@@ -275,9 +282,6 @@ fn configured(db: PgPool, part: Part) -> Router {
     if part == Part::Watermark {
         return ingest;
     }
-    // The revision 4 wire is accepted. Q7 still requires qualified retained-set,
-    // privacy revocation and exact producer/consumer evidence before serving.
-    const ACTIVATION_QUALIFIED: bool = false;
     ingest.merge(web::router_with_qualification(
         db.clone(),
         Arc::new(crate::privacy::Authority::configured(db)),
@@ -285,7 +289,7 @@ fn configured(db: PgPool, part: Part) -> Router {
             enabled: serving_requested(),
             source_authority: authority,
         },
-        ACTIVATION_QUALIFIED || crate::sample_public_feed(|key| std::env::var(key).ok()),
+        g4_public_serving_qualified(|key| std::env::var(key).ok()),
     ))
 }
 #[cfg(test)]

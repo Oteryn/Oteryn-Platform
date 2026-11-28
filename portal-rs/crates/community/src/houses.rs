@@ -50,7 +50,7 @@ pub struct Config {
 }
 #[derive(Clone)]
 struct Houses {
-    contract_accepted: bool,
+    serving_qualified: bool,
     db: PgPool,
     config: Config,
     privacy: Arc<dyn OwnerVisibility>,
@@ -74,10 +74,10 @@ fn routes<S: Clone + Send + Sync + 'static>(
     privacy: Arc<dyn OwnerVisibility>,
     config: Config,
     part: Part,
-    contract_accepted: bool,
+    serving_qualified: bool,
 ) -> Router<S> {
     let state = Houses {
-        contract_accepted,
+        serving_qualified,
         db,
         config: config.clone(),
         privacy,
@@ -155,8 +155,7 @@ fn configured<S: Clone + Send + Sync + 'static>(db: PgPool, part: Part) -> Route
             }),
         },
         part,
-        crate::world_directories::CONTRACT_ACCEPTED
-            || crate::sample_public_feed(|key| std::env::var(key).ok()),
+        crate::deaths::g4_public_serving_qualified(|key| std::env::var(key).ok()),
     )
 }
 #[derive(serde::Deserialize, Default)]
@@ -223,7 +222,7 @@ async fn load(
 ) -> Result<Vec<House>, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     let world = picker.selected();
-    if !state.contract_accepted {
+    if !state.serving_qualified {
         return Err(unavailable);
     }
     let privacy_cut = crate::privacy::Cut::read(&state.db)

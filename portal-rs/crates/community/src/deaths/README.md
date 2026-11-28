@@ -23,13 +23,15 @@ CharacterId, otherwise the whole object is dropped. CharacterIds and creature ke
 are never rendered, linked or resolved from a name. Revision 3 name-only labels
 still retained are never shown. No cause is inferred from an empty killer list.
 
-All activation requires `APP_ENV=testing|preproduction` and
-`PORTAL_PUBLIC_PROJECTIONS_ENABLED=true`, a valid
-`PORTAL_PUBLIC_PROJECTIONS_AUTHORITY`, and the existing purpose-specific
-`PORTAL_PUBLIC_PROJECTIONS_SAN` certificate mapping. Independently:
+Both ingestion and presentation require `OTERYN_ENV=testing|preprod`,
+`APP_ENV=testing|preproduction`, `PORTAL_PUBLIC_PROJECTIONS_ENABLED=true`,
+and a valid `PORTAL_PUBLIC_PROJECTIONS_AUTHORITY`. The switches default to off.
 
-- `PORTAL_DEATHS_V2_INGEST_ENABLED=true` enables ingestion.
-- `PORTAL_DEATHS_ENABLED=true` enables presentation.
+- `PORTAL_DEATHS_V2_INGEST_ENABLED=true` enables ingestion with the existing
+  purpose-specific `PORTAL_PUBLIC_PROJECTIONS_SAN` certificate mapping.
+- `PORTAL_DEATHS_ENABLED=true` requests presentation.
+- `PORTAL_G4_PUBLIC_SERVING_QUALIFIED=true` permits presentation for qualified
+  G-4 feeds. The disposable testing sample feed retains its separate opt-in.
 - `PORTAL_DEATHS_INGEST_REQUESTS_PER_MINUTE` is 1..6000 (default 6000).
   Invalid settings disable ingestion. The shared database budget is per route
   for the entire certificate group, stricter than per-certificate limits.
@@ -38,10 +40,11 @@ The binary supplies the T45/T09c privacy authority. Victim disclosure requires
 current unique LCFA ownership and a visible character with deaths permission.
 Player killer disclosure uses current visibility of the recorded CharacterId.
 
-The configured public router retains the G-4 Q7 activation hold. Revision 4
-accepts the wire and semantics. Enabled pages return localized 503 while the
-producer, retained-set rebuild, privacy revocation and activation qualification
-are pending. The injectable router serves isolated consumer qualification tests.
+G-4 revision 4 accepts the wire and serving semantics. Set the qualification
+switch only after the enabled families have passed Q7 qualification for the
+target environment, including producer interoperability, retained-set rebuild
+and privacy revocation. Enabled pages return localized 503 while qualification
+is missing.
 See [GAP-16](../../../../../docs/product/GAP-16-PUBLIC-DEATHS-AND-KILLS.md).
 
 Presentation also requires eligible same-epoch T24 profile facts and fresh profile
@@ -69,8 +72,8 @@ remain coordinator dependencies. This task does not enable them.
 
 ## Verification
 
-The four PostgreSQL tests use isolated schemas and
-`PORTAL_TEST_DATABASE_URL`; when unset they print a skip notice. They cover
+The PostgreSQL tests use isolated schemas and `PORTAL_TEST_DATABASE_URL`.
+The configured-reader regression requires PostgreSQL. These tests cover
 replacement, replay, occurrence conflicts, suppression, rate refusal, shared epoch
 fencing, privacy refusal, unknown/ambiguous names, stale evidence, public identity
 redaction, retention and concurrent suppression fencing. Transport/schema tests also cover success and bad input.

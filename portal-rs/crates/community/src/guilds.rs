@@ -239,14 +239,14 @@ fn configured_with(db: PgPool, part: Part, get: impl Fn(&str) -> Option<String>)
     if part == Part::Watermark {
         return ingest;
     }
-    pages::router_with_contract(
+    pages::router_with_qualification(
         db.clone(),
         Arc::new(crate::privacy::Authority::configured(db)),
         Config {
             source_authority,
             enabled: crate::world_directories::guilds_enabled(&get),
         },
-        crate::world_directories::CONTRACT_ACCEPTED || crate::sample_public_feed(&get),
+        crate::deaths::g4_public_serving_qualified(&get),
     )
     .merge(ingest)
 }
