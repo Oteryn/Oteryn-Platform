@@ -106,3 +106,13 @@ plaintext production mode. `TRUSTED_PROXIES` is a comma-separated list of exact 
 addresses, validated once per process; absent/empty trusts no forwarding headers.
 Every browser limiter and abuse adapter uses this policy. Invalid entries refuse
 startup. Proxies must append/overwrite `X-Forwarded-For` correctly.
+
+The portal defaults to `OTERYN_TRUSTED_PROXY_MODE=forwarded`.
+Set it to `cloudflare-tunnel` for a directly connected cloudflared origin and
+set `OTERYN_TRUSTED_TUNNEL_PEER` to the connector's exact IP address or source
+socket address. Use an address reserved exclusively for the connector, such as
+an isolated container IP or loopback on a host where all local processes are
+trusted. In this mode a request uses `CF-Connecting-IP` only if its TCP peer
+matches and exactly one header contains a single IP address. All other
+requests use the socket peer's IP. The portal ignores `X-Forwarded-For` in
+tunnel mode.

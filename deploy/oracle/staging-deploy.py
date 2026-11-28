@@ -366,6 +366,24 @@ def admin_origin(public):
     return admin
 
 
+def tunnel_environment():
+    path = ROOT / 'tunnel-token'
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or (info.st_uid, info.st_gid) != (0, 0) or info.st_size == 0):
+        raise Refusal('tunnel-token must be a nonempty root-owned regular file (0600)')
+    if public_origin() == ORIGIN:
+        raise Refusal('public-origin is required with tunnel-token')
+    return {
+        'COMPOSE_PROFILES': 'edge-tunnel',
+        'STAGING_PROXY_MODE': 'cloudflare-tunnel',
+        'STAGING_TUNNEL_TOKEN_FILE': str(path),
+    }
+
+
 def random_hex_key():
     return hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest()
 
@@ -565,7 +583,12 @@ def seed(directory, entity, args, *, output=False):
 
 
 def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
-    compose(directory, 'down', '--remove-orphans', '--timeout', '15')
+    tunnel = tunnel_environment()
+    if tunnel:
+        compose(directory, 'pull', 'cloudflared', env=tunnel)
+    # Include cloudflared in teardown even when the operator removed the token.
+    compose(directory, 'down', '--remove-orphans', '--timeout', '15',
+            env={'COMPOSE_PROFILES': 'edge-tunnel'})
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
@@ -584,7 +607,12 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         compose(directory, *psql, data=sample_sql)
     except subprocess.SubprocessError:
         raise Refusal('staging sample data could not be applied') from None
-    compose(directory, 'up', '-d', 'portal', 'portal-public', 'worker', 'ingress', 'sample-feed')
+    services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
+    if tunnel:
+        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', *services,
+                'cloudflared', env=tunnel)
+    else:
+        compose(directory, 'up', '-d', *services)
     wait_ready()
 
 

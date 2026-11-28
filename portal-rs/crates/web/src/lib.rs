@@ -698,7 +698,7 @@ mod tests {
         );
         let db = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
         let mut limiter = ratelimit::RateLimiter::new(db);
-        limiter.trusted_proxies = ratelimit::TrustedProxies(vec!["10.0.0.1".parse()?]);
+        limiter.trusted_proxies = ratelimit::TrustedProxies::parse("10.0.0.1")?;
         assert_eq!(
             resolved(Some(limiter.clone()), "10.0.0.1:443", Some("203.0.113.7")).await?,
             (StatusCode::OK, "203.0.113.7".to_owned())
