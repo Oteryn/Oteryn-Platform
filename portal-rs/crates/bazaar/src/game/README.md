@@ -185,14 +185,23 @@ transfer and generation in `bazaar_audit` as
 `refused_unpublished_bind_conflict`. The report is retained once per transfer
 and generation.
 
+### Resync certification
+
+For C2, evidence can change behind a saved listing or operation cursor between
+pages. Certification requires the saved scan evidence epoch to match the
+issuer's current evidence epoch. A mismatch resets both cursors to the
+beginning, saves the current epoch, and returns `ResyncEvidenceChanged`. After
+three failed scans, the worker pauses the resync scan until two consecutive
+calls observe the same evidence epoch
+(`authority_evidence.rs:101–119,235–259`, `runtime/worker.rs:42–48`).
+
 ### Remaining lifecycle review gaps
 
 | Review ID | Behavior | Classification |
 | --- | --- | --- |
-| C2 | Evidence for a listing outside the item delivery reconciliation queue can still commit behind a saved listing or operation cursor. | KNOWN GAP |
-| C3 | Evidence changes outside the item delivery reconciliation queue do not trigger a new scan after certification (`authority_evidence.rs`). | KNOWN GAP |
+| C3 | After certification, a non-delivery operation evidence write can advance the issuer evidence epoch without queuing a recheck. The marker can remain valid because the saved epoch is checked for presence only (`delivery_work.rs:41–73,78–90`, `authority_evidence.rs:120–122,446–460`). | KNOWN GAP |
 | C5 | The review identifies C5 as pre-existing. Its scenario and source location are unspecified in the review summary. | KNOWN GAP |
-| C6 | The staging backlog counts receipt heads outside the configured generation. Dispatched operations without a receipt head and current-generation receipts awaiting audit do not count toward that limit (`game_store.rs`). | KNOWN GAP |
+| C6 | The outbox insert trigger initializes a receipt head at generation zero for each staged operation. The staging backlog counts heads outside the configured generation, including staged and dispatched operations without receipts. A current-generation receipt can remove an operation from the count before independent decision audit and conflict checks make the evidence usable (`portal-rs/migrations/20261115214000_fix_a3-04-bazaar_reconciliation.sql:113–136`, `game_store.rs:107–110`, `authority_evidence.rs:948–955,985–998`). | KNOWN GAP |
 | C8 | A higher-generation Escrow commitment can follow an earlier rejection. Receipt admission detects the opposite outcome reversal and can still store this late commitment after the listing has been refused (`authority.rs`). | KNOWN GAP |
 | C10 | `settle_locked` can enter settlement without its own fresh Game evidence check. The worker checks handoff evidence in subsequent steps (`../repository.rs`). | KNOWN GAP |
 | C13 | The item delivery worker uses the latest retained Escrow receipt to build the handoff without rechecking the current item custody STATUS at that step (`runtime/worker.rs`). | KNOWN GAP |
@@ -222,5 +231,5 @@ above.
 | k01-epoch-binding#5 | Retirement remains immutable and the current refused Bind supplies the generation-specific evidence. See `authority_tests.rs:5376`. |
 | k01-epoch-binding#6 | Accepted restore notice fences Bazaar while the configuration is behind. See the restore notice cell and `recovery_tests.rs:570`. |
 | k01-epoch-binding#8 | Store delivery intake and its restore fence are Store entry points and have no Bazaar listing transition. Store now compares the receipt generation with acknowledged Character restore notices (`portal-rs/crates/store/src/delivery.rs:181–189`). |
-| f06-bazaar-gold#11 | Identity checks active wallet reservations and current listing owner/leader. The pending outbid Gold release actor is still absent from this predicate. Closure admission is outside the Bazaar state table (`portal-rs/crates/identity/src/account_lifecycle_http.rs:48–64`, `portal-rs/crates/identity/src/termination/game_closure/runtime.rs:249–264`). |
+| f06-bazaar-gold#11 | Identity checks active wallet reservations, owners and leaders of open listings, and buyers with a Gold bid in `pending` or `releasing` phase. For a releasing bid, it also checks the linked same-listing `ReleaseBazaarGold` intent's `buyer_account_id`. A pending outbid release blocks closure for that buyer even when they are no longer the leader. If the release buyer account is missing, any retained Gold bid row for that listing and account blocks closure while the release is pending. Closure admission is outside the Bazaar state table (`portal-rs/crates/identity/src/account_lifecycle_http.rs:81–85`, `portal-rs/crates/identity/src/termination/game_closure/runtime.rs:273–292`). |
 | f05-bazaar-character#7 | Character Services still checks pending CC1 commands without a Bazaar outbox lookup. Service admission is outside the Bazaar state table (`portal-rs/crates/characters/src/services/mod.rs:174–191`). |
