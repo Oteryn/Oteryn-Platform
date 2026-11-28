@@ -2075,3 +2075,166 @@ async fn unpaid_browser_credit_blocks_termination() -> TestResult {
     ));
     db.close().await
 }
+
+#[tokio::test]
+async fn configured_enforcement_alarm_reads_publication_and_current_results() -> TestResult {
+    use oteryn_internal_api::canonical;
+    use oteryn_support::sanctions::enforcement::{
+        Command, Intent, Profile, Receipt, digest, ingest,
+    };
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    const KIND: &str = "support.enforcement-result-overdue";
+    const ALARM: &str = "support.enforcement_result_overdue";
+    const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
+    const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
+    const TEST: &str =
+        "worker::tests::configured_enforcement_alarm_reads_publication_and_current_results";
+    let mode = std::env::var(CHILD).ok();
+    if mode.is_none() {
+        if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        }
+        for mode in ["true", "off"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, mode)
+                .env_remove(FLAG)
+                .envs((mode == "true").then_some((FLAG, mode)))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "flag {mode}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    }
+
+    #[derive(Clone, Default)]
+    struct Alarms(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Alarms {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().name() == ALARM
+                && let Ok(mut alarms) = self.0.lock()
+            {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "operation_ref" {
+                            alarms.push(format!("{value:?}"));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let mut registry = configured(db.pool.clone()).await?;
+    if mode.as_deref() == Some("off") {
+        assert!(!registry.schedules.contains_key(KIND));
+        assert!(!registry.handlers.contains_key(KIND));
+        assert!(registry.disabled.iter().any(|kind| kind == KIND));
+        return db.close().await;
+    }
+    assert!(
+        registry.schedules.contains_key(KIND),
+        "enforcement alarm must be scheduled"
+    );
+    registry.schedules.retain(|kind, _| kind == KIND);
+    let alarms = Alarms::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
+
+    let overdue = Uuid::now_v7();
+    for (position, operation_id, age, result) in [
+        (1i64, overdue, 300, None),
+        (2, Uuid::now_v7(), 240, None),
+        (3, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+        (
+            4,
+            Uuid::now_v7(),
+            300,
+            Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
+        ),
+    ] {
+        let command = Command {
+            operation_id,
+            sanction_stream_id: Uuid::now_v7(),
+            intent: Intent::Apply,
+            profile: Profile::Mute,
+            decision_revision: 1,
+            prior_decision_revision: None,
+            policy_revision: 1,
+            account_id: Uuid::now_v7(),
+            character_id: Uuid::now_v7(),
+            effective_at_ms: Some(1_700_000_000_000),
+            expires_at_ms: Some(1_700_003_600_000),
+            reason_code: Some(1),
+            decided_at_ms: 1_700_000_000_000,
+            audit_ref: Uuid::now_v7(),
+            correlation_id: Uuid::now_v7(),
+        };
+        let bytes = command.encode()?;
+        let command_digest = digest(&bytes);
+        query("INSERT INTO support_enforcement_commands
+            (position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,
+             character_id,command,command_digest,created_at)
+            VALUES ($1,$2,$3,1,'APPLY','MUTE',$4,$5,$6,$7,statement_timestamp()-make_interval(secs=>$8))")
+            .bind(position).bind(operation_id).bind(command.sanction_stream_id)
+            .bind(command.account_id).bind(command.character_id).bind(bytes).bind(&command_digest)
+            .bind(f64::from(age)).execute(&db.pool).await?;
+        if let Some((state, code)) = result {
+            let receipt = include_str!(
+                "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+            )
+            .trim_end()
+            .replace(
+                "019a0000-0000-7000-8000-000000000101",
+                &operation_id.to_string(),
+            )
+            .replace(
+                "019a0000-0000-7000-8000-000000000201",
+                &command.sanction_stream_id.to_string(),
+            )
+            .replace(
+                "54184dd57a532cf775eb9096898f9ca22c2f258e33f5693afc3af40a3511035f",
+                &command_digest,
+            )
+            .replace("\"APPLIED\"", &format!("\"{state}\""))
+            .replace("\"OK\"", &format!("\"{code}\""));
+            let value = canonical::decode(receipt.as_bytes(), 1024, 4)?;
+            ingest(&db.pool, &Receipt::decode(&value)?, receipt.as_bytes()).await?;
+        }
+    }
+    let journal = async || -> Result<_, sqlx::Error> {
+        let commands: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(c) FROM support_enforcement_commands c ORDER BY position",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        let results: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(r) FROM support_enforcement_results r ORDER BY operation_id,receipt_revision",
+        ).fetch_all(&db.pool).await?;
+        Ok((commands, results))
+    };
+    let before = journal().await?;
+    registry.schedule(&db.pool).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let state: String =
+        query_scalar("SELECT state FROM outbox WHERE kind=$1 AND schedule_slot IS NOT NULL")
+            .bind(KIND)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(state, "done");
+    assert_eq!(
+        *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
+        [overdue.to_string()]
+    );
+    assert_eq!(journal().await?, before);
+    db.close().await
+}
