@@ -507,6 +507,12 @@ async fn authenticate(
             .bind(family).bind(account).bind(now)
             .fetch_optional(&mut *tx).await.map_err(get)?
             .ok_or(RecoveryError::HandleRejected)?;
+        if crate::devices::suspension_invalidated_family(tx, account, family)
+            .await
+            .map_err(get)?
+        {
+            return Err(RecoveryError::HandleRejected);
+        }
         family_expires = Some(
             current
                 .try_get::<i64, _>("absolute_expires_at")
