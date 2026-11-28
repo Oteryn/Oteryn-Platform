@@ -37,6 +37,7 @@ fn router(pool: PgPool, enabled: bool) -> Router {
             "/{lang}/account/privacy",
             get(show).post(update).put(update),
         )
+        .route_layer(oteryn_playerdata::store::opt_out::privacy(pool.clone()))
         .route_layer(axum::middleware::from_fn_with_state(
             sessions,
             oteryn_web::session::middleware,
