@@ -15,8 +15,12 @@ All three flags must explicitly equal `true`:
 - `OTERYN_CHARACTER_COMMANDS_ENABLED`
 - `OTERYN_CHARACTER_COMMAND_CREATE_ENABLED`
 
-`OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY` must match the private command consumer.
-No private listener, production configuration or feature activation is added here.
+The browser routes and account navigation require a configured internal mTLS listener
+in `OTERYN_ENV=testing` or `preprod`, with `PORTAL_CHARACTER_COMMANDS_ENABLED=true`
+and at least one dedicated DNS SAN in `PORTAL_CHARACTER_COMMAND_IDENTITIES`.
+An invalid identity registry or an identity shared across purposes keeps creation
+unavailable. `OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY` must be valid and match
+`PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY` exactly.
 
 T22 already supplies the public durable command API. T44 is absent in the base and
 has no dependency branch. The local eligibility seam uses the identity crate's public
@@ -71,11 +75,10 @@ focus, world filtering, reserved-name feedback, suggestions, creation, exact rep
 CSRF refusal and independent Origin refusal passed. The input contrast measured
 16.24:1 in the light theme; the existing design-system tests validate both themes.
 A repeated browser submission left exactly one command row.
-The sex and vocation choice (#1937) is covered by router and PostgreSQL tests; it
-has not been qualified in a browser.
+The browser spec submits the sex and vocation choices (#1937) through the public
+router and checks the resulting intent in PostgreSQL.
 
-The standard binary has a pre-existing startup collision: its redirect router also
-mounts `GET /register`, already registered by the web router. It panics during router
-composition before listening. Browser qualification therefore used a temporary local
-harness of the same public router and registration configuration. Resolving that
-unrelated collision is outside this task's allowed paths.
+The public router handles legacy redirects as a fallback for unmatched paths.
+The concrete `GET /register` route takes precedence over the legacy `/register`
+alias. It serves the registration form or the paused registration page, and redirects
+an authenticated user to `/account`.

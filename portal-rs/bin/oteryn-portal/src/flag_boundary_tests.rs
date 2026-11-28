@@ -485,6 +485,7 @@ mod flag_boundary {
 
     fn enable_route_profile(command: &mut Command, tls: &Path) -> TestResult {
         command.envs(FLAGS.iter().map(|flag| (*flag, "true")));
+        command.envs(crate::game_routes::CHARACTER_CREATION_TEST_EXCHANGE);
         command.envs([
             // Restore notice and Store delivery are mutually exclusive at startup.
             ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "false"),

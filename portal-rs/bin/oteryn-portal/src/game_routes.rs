@@ -48,8 +48,9 @@ use axum::{
     routing::post_service,
 };
 use base64::Engine;
-use oteryn_characters::{bootstrap, commands, overview, restore, services};
+use oteryn_characters::{bootstrap, commands, create_web, overview, restore, services};
 use oteryn_community::families;
+use oteryn_core::Environment;
 use oteryn_internal_api::{
     canonical::{self, Value},
     guard::{Binding, ConfigError, Identity, IdentityMap},
@@ -78,6 +79,34 @@ const WORLD_DAILY_KILLS_PATH: &str = "/internal/v2/game-public/world-daily-kills
 const WATERMARK_BUFFER: usize = 4096;
 
 type Values = BTreeMap<String, String>;
+
+fn qualified_environment(environment: Environment) -> bool {
+    matches!(environment, Environment::Testing | Environment::Preprod)
+}
+
+fn character_command_settings(
+    values: &Values,
+    qualified: bool,
+    registry: &Result<Vec<Binding>, ConfigError>,
+) -> commands::Settings {
+    commands::Settings {
+        enabled: qualified
+            && values
+                .get("PORTAL_CHARACTER_COMMANDS_ENABLED")
+                .map(String::as_str)
+                == Some("true")
+            && registry.as_ref().is_ok_and(|bindings| {
+                bindings
+                    .iter()
+                    .any(|binding| binding.group == commands::GROUP)
+            }),
+        source_authority: values
+            .get("PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY")
+            .cloned()
+            .unwrap_or_default(),
+        ..commands::Settings::default()
+    }
+}
 
 fn receipt_settings(
     values: &Values,
@@ -119,13 +148,22 @@ pub struct Configuration {
 }
 impl Configuration {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::new(
+        let config = Self::new(
             std::env::vars_os()
                 .filter_map(|(key, value)| {
                     Some((key.into_string().ok()?, value.into_string().ok()?))
                 })
                 .collect(),
-        )
+        )?;
+        let qualified = config
+            .values
+            .get("OTERYN_ENV")
+            .and_then(|value| Environment::parse(value).ok())
+            .is_some_and(qualified_environment);
+        let mut exchange = character_command_settings(&config.values, qualified, &config.registry);
+        exchange.enabled &= crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
+        create_web::Settings::configure_exchange(exchange);
+        Ok(config)
     }
     fn new(values: Values) -> Result<Self, ConfigError> {
         validate_store_restore(&values)?;
@@ -227,23 +265,20 @@ impl Routes {
     ) -> Self {
         let get = |key: &str| values.get(key).cloned();
         let on = |key: &str| values.get(key).map(String::as_str) == Some("true");
-        let qualified = matches!(
-            environment,
-            oteryn_core::Environment::Testing | oteryn_core::Environment::Preprod
-        );
+        let qualified = qualified_environment(environment);
+        let command_settings = character_command_settings(values, qualified, &registry);
         let bindings = registry;
         let valid = bindings.is_ok();
         let bindings = bindings.unwrap_or_default();
         // Validated in `bindings`; the empty map refuses every peer.
         let identities = Arc::new(IdentityMap::new(bindings.clone()).unwrap_or_default());
 
-        let authority = get("PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY").unwrap_or_default();
-        let command_settings = commands::Settings {
-            enabled: valid && qualified && on("PORTAL_CHARACTER_COMMANDS_ENABLED"),
-            source_authority: authority.clone(),
-            ..commands::Settings::default()
-        };
-        let service_settings = receipt_settings(values, valid, qualified, authority);
+        let service_settings = receipt_settings(
+            values,
+            valid,
+            qualified,
+            command_settings.source_authority.clone(),
+        );
         let restore_settings = restore::Settings {
             enabled: valid && on("PORTAL_GAME_RESTORE_NOTICE_ENABLED"),
             source_authority: get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
@@ -637,6 +672,196 @@ async fn watermark(State(diverted): State<Diverted>, request: Request, next: Nex
         Ok(response) => response,
         Err(never) => match never {},
     }
+}
+
+#[cfg(test)]
+pub(super) const CHARACTER_CREATION_TEST_EXCHANGE: [(&str, &str); 3] = [
+    (
+        "OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY",
+        "oteryn:character-authority:primary",
+    ),
+    (
+        "PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY",
+        "oteryn:character-authority:primary",
+    ),
+    (
+        CHARACTER_COMMAND_IDENTITIES,
+        r#"{"character-authority.example.invalid":[]}"#,
+    ),
+];
+
+#[tokio::test]
+async fn browser_character_creation_follows_exchange_readiness()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_characters::create_web::{BrowserContext, configured_router};
+    use std::{env, process::Command};
+
+    const TEST: &str = "game_routes::browser_character_creation_follows_exchange_readiness";
+    const EXPECT_READY: &str = "OTERYN_TEST_CREATE_EXCHANGE_READY";
+    if let Ok(expected) = env::var(EXPECT_READY) {
+        let _config = Configuration::from_env()?;
+        let ready = expected == "true";
+        let mut registry = oteryn_ui::Registry::default();
+        oteryn_characters::navigation::register(&mut registry);
+        let chrome = registry.chrome("en", "/en/", oteryn_ui::Account::Anonymous);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let app: Router = configured_router(pool, |(), _| async { Ok(BrowserContext::default()) });
+        let status = app
+            .layer(axum::Extension(()))
+            .oneshot(Request::get("/en/account/characters/new").body(Body::empty())?)
+            .await?
+            .status();
+        let database = browser_creation_submissions().await?;
+        assert_eq!(
+            (chrome.link("create-character").is_some(), status),
+            (
+                ready,
+                if ready {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            ),
+        );
+        if let Some((first, retry, count)) = database {
+            let status = if ready {
+                StatusCode::FOUND
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!((first, retry, count), (status, status, i64::from(ready)));
+        }
+        return Ok(());
+    }
+
+    let defaults = [
+        ("OTERYN_ENV", "testing"),
+        ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+        ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
+        ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
+        ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
+        ("OTERYN_CHARACTER_CREATE_WEB_ENABLED", "true"),
+        ("OTERYN_CHARACTER_COMMANDS_ENABLED", "true"),
+        ("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED", "true"),
+        ("PORTAL_CHARACTER_COMMANDS_ENABLED", "true"),
+    ];
+    for (key, value, ready) in [
+        ("OTERYN_ENV", Some("production"), false),
+        ("PORTAL_CHARACTER_COMMANDS_ENABLED", None, false),
+        (
+            "PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY",
+            Some("wrong-source"),
+            false,
+        ),
+        ("OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY", None, false),
+        (CHARACTER_COMMAND_IDENTITIES, None, false),
+        (CHARACTER_COMMAND_IDENTITIES, Some("{}"), false),
+        (
+            CHARACTER_COMMAND_IDENTITIES,
+            Some(r#"{"character-authority.example.invalid":["scope"]}"#),
+            false,
+        ),
+        (
+            RESTORE_IDENTITY,
+            Some("character-authority.example.invalid"),
+            false,
+        ),
+        ("OTERYN_INTERNAL_TLS_BIND", None, false),
+        ("OTERYN_ENV", Some("testing"), true),
+        ("OTERYN_ENV", Some("preprod"), true),
+    ] {
+        let mut child = Command::new(env::current_exe()?);
+        child
+            .args(["--exact", TEST])
+            .env_clear()
+            .envs(defaults)
+            .envs(CHARACTER_CREATION_TEST_EXCHANGE)
+            .env(EXPECT_READY, ready.to_string());
+        match value {
+            Some(value) => child.env(key, value),
+            None => child.env_remove(key),
+        };
+        if let Some(database) = env::var_os("PORTAL_TEST_DATABASE_URL") {
+            child.env("PORTAL_TEST_DATABASE_URL", database);
+        }
+        let output = child.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{key}={value:?}\n{stdout}",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn browser_creation_submissions()
+-> Result<Option<(StatusCode, StatusCode, i64)>, Box<dyn std::error::Error>> {
+    use oteryn_characters::create_web::{BrowserContext, configured_router};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!(
+            "SKIPPED PostgreSQL character creation assertions: PORTAL_TEST_DATABASE_URL is unset"
+        );
+        return Ok(None);
+    };
+    let admin = PgPool::connect(&url).await?;
+    let schema = format!("create_gate_{}", oteryn_core::new_id().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let pool = PgPoolOptions::new()
+        .connect_with(
+            url.parse::<PgConnectOptions>()?
+                .options([("search_path", schema.as_str())]),
+        )
+        .await?;
+    for migration in [
+        include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
+        include_str!("../../../migrations/20261105220209_accounts_native_security_generation.sql"),
+        include_str!("../../../migrations/20261105160001_t22_character_commands.sql"),
+        include_str!("../../../migrations/20261105190000_t25_world_registry.sql"),
+        include_str!("../../../migrations/20261105220231_t22c_creation_policy.sql"),
+        include_str!("../../../migrations/20261125100001_gap01_create_requests_by_account.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await?;
+    }
+    let account = oteryn_core::new_id();
+    let world = oteryn_core::new_id();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,'create@example.invalid','test-only','active','en')")
+        .bind(account).execute(&pool).await?;
+    sqlx::query("INSERT INTO world_status(id,name) VALUES ($1,'Creation Test World')")
+        .bind(world)
+        .execute(&pool)
+        .await?;
+    let csrf = "a".repeat(64);
+    let context = BrowserContext {
+        account_id: Some(account),
+        csrf_token: csrf.clone(),
+        ..BrowserContext::default()
+    };
+    let app: Router = configured_router(pool.clone(), |context: BrowserContext, _| async {
+        Ok(context)
+    });
+    let app = app.layer(axum::Extension(context));
+    let submission = oteryn_core::new_id();
+    let post = || {
+        Request::post("/en/account/characters/new")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("name=Aldric&world={world}&submission={submission}&_csrf={csrf}&sex=Male&vocation=Knight")))
+    };
+    let first = app.clone().oneshot(post()?).await?.status();
+    let retry = app.oneshot(post()?).await?.status();
+    let count = sqlx::query_scalar("SELECT count(*) FROM character_commands")
+        .fetch_one(&pool)
+        .await?;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(Some((first, retry, count)))
 }
 
 #[cfg(test)]

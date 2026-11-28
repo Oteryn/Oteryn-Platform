@@ -1,5 +1,5 @@
 use super::{page, service::*};
-use crate::commands::{Sex, Vocation};
+use crate::commands::{self, Sex, Vocation};
 use axum::{
     Extension, Form, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::{future::Future, marker::PhantomData};
+use std::{future::Future, marker::PhantomData, sync::OnceLock};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -53,6 +53,22 @@ struct Web<S, F> {
     marker: PhantomData<S>,
 }
 
+static EXCHANGE_AUTHORITY: OnceLock<Option<String>> = OnceLock::new();
+
+impl Settings {
+    /// Publish the validated private command configuration once, at host startup.
+    pub fn configure_exchange(exchange: commands::Settings) {
+        EXCHANGE_AUTHORITY
+            .get_or_init(|| exchange.available().then_some(exchange.source_authority));
+    }
+
+    pub(crate) fn exchange_ready(&self) -> bool {
+        self.available()
+            && EXCHANGE_AUTHORITY.get().and_then(Option::as_deref)
+                == Some(self.commands.source_authority.as_str())
+    }
+}
+
 /// Uses exact true flags; missing configuration keeps both account and game features off.
 pub fn configured_router<S, F, Fut, A>(pool: PgPool, session: F) -> Router<A>
 where
@@ -62,7 +78,7 @@ where
     A: Clone + Send + Sync + 'static,
 {
     let settings = Settings::configured();
-    if !settings.mounted() {
+    if !settings.exchange_ready() {
         return Router::new();
     }
     router(pool, settings, session)
