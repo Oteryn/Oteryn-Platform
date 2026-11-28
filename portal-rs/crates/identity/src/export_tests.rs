@@ -249,3 +249,231 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn journal_opt_in_is_off_by_default() -> TestResult {
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (id, token) = journal_owner(&pool, "off", 'a').await?;
+    let app = router(pool.clone(), ExportConfig { enabled: true });
+    let response = app
+        .clone()
+        .oneshot(journal_post(&token, Some("include_journal=true"), true)?)
+        .await?;
+    let opted_in_status = response.status();
+    drop(response);
+
+    let ordinary = app.oneshot(journal_post(&token, None, true)?).await?;
+    assert_eq!(ordinary.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(ordinary.into_body(), 1024 * 1024).await?;
+    let document: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(document["account"]["id"], id.to_string());
+    assert!(document.get("journal").is_none());
+    deadline_database::close(pool, admin, schema).await?;
+    assert_eq!(opted_in_status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+async fn journal_owner(
+    pool: &PgPool,
+    name: &str,
+    cookie: char,
+) -> Result<(Uuid, String), sqlx::Error> {
+    let id = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,'test-hash','active','en',now()) RETURNING id",
+    )
+    .bind(format!("{name}@example.invalid"))
+    .fetch_one(pool)
+    .await?;
+    let token = cookie.to_string().repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES($1,$2,$3,'journal export test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(id)
+    .bind("c".repeat(64))
+    .execute(pool)
+    .await?;
+    Ok((id, token))
+}
+
+fn journal_post(
+    token: &str,
+    query: Option<&str>,
+    csrf: bool,
+) -> Result<axum::http::Request<axum::body::Body>, Box<dyn std::error::Error>> {
+    let path = "/en/account/privacy/export";
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(query.map_or_else(|| path.to_owned(), |query| format!("{path}?{query}")))
+        .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
+        .extension(ConnectInfo("192.0.2.1:1000".parse::<SocketAddr>()?));
+    if csrf {
+        request = request.header("x-csrf-token", "c".repeat(64));
+    }
+    Ok(request.body(axum::body::Body::empty())?)
+}
+
+#[derive(Default)]
+struct TestJournalSource(std::sync::atomic::AtomicUsize);
+
+impl JournalSource for TestJournalSource {
+    fn snapshot(
+        &self,
+        owner: Uuid,
+    ) -> futures_util::future::BoxFuture<'_, Result<JournalSnapshot, JournalSourceError>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            Ok(JournalSnapshot {
+                g9: serde_json::json!({"owner": owner, "sessions": ["private-journal-marker"]}),
+                g10: serde_json::json!({"status": "unavailable"}),
+                g11: serde_json::json!({"status": "gap"}),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> TestResult {
+    use axum::Extension;
+    use std::sync::{Arc, atomic::Ordering};
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (id, token) = journal_owner(&pool, "journal-owner", 'a').await?;
+    let (_, other_session) = journal_owner(&pool, "other", 'b').await?;
+    sqlx::query("UPDATE web_sessions SET account_id=$1, sudo_until=NULL WHERE id_hash=$2")
+        .bind(id)
+        .bind(Sha256::digest(other_session.as_bytes()).to_vec())
+        .execute(&pool)
+        .await?;
+    let source = Arc::new(TestJournalSource::default());
+    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let query = Some("include_journal=true");
+    let opted_in = |session, csrf| journal_post(session, query, csrf);
+    let unavailable = app.clone().oneshot(opted_in(&token, true)?).await?;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let app = app.layer(Extension(JournalExportSource(source.clone())));
+    let invalid = app
+        .clone()
+        .oneshot(journal_post(&token, Some("include_journal=maybe"), true)?)
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    for (session, csrf) in [(&token, false), (&other_session, true)] {
+        let response = app.clone().oneshot(opted_in(session, csrf)?).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let mut foreign = opted_in(&token, true)?;
+    foreign
+        .headers_mut()
+        .insert(header::ORIGIN, "https://foreign.example.invalid".parse()?);
+    assert_eq!(
+        app.clone().oneshot(foreign).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(source.0.load(Ordering::Relaxed), 0);
+
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes'")
+        .execute(&pool)
+        .await?;
+    let (first, second) = tokio::join!(
+        app.clone().oneshot(opted_in(&token, true)?),
+        app.clone().oneshot(opted_in(&other_session, true)?),
+    );
+    let (first, second) = (first?, second?);
+    let (success, refusal) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(success.status(), StatusCode::OK);
+    assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        success.headers()[header::CACHE_CONTROL],
+        "no-store, private"
+    );
+    assert_eq!(success.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        success.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"account-data.json\""
+    );
+    let bytes = axum::body::to_bytes(success.into_body(), 1024 * 1024).await?;
+    let document: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(document["account"]["id"], id.to_string());
+    assert_eq!(document["journal"]["g9"]["owner"], id.to_string());
+    assert_eq!(
+        document["journal"]["g9"]["sessions"][0],
+        "private-journal-marker"
+    );
+    assert_eq!(document["journal"]["g10"]["status"], "unavailable");
+    assert_eq!(document["journal"]["g11"]["status"], "gap");
+    assert_eq!(source.0.load(Ordering::Relaxed), 1);
+
+    sqlx::query("UPDATE journal_export_requests SET limited_from=clock_timestamp()-interval '23 hours 59 minutes'")
+        .execute(&pool)
+        .await?;
+    let still_limited = app.clone().oneshot(opted_in(&token, true)?).await?;
+    assert_eq!(still_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    sqlx::raw_sql(
+        "UPDATE journal_export_requests SET limited_from=clock_timestamp()-interval '24 hours';
+                   DELETE FROM web_rate_limits",
+    )
+    .execute(&pool)
+    .await?;
+    let renewed = app.clone().oneshot(opted_in(&token, true)?).await?;
+    assert_eq!(renewed.status(), StatusCode::OK);
+    let renewed_bytes = axum::body::to_bytes(renewed.into_body(), 1024 * 1024).await?;
+    assert_eq!(source.0.load(Ordering::Relaxed), 2);
+
+    let events: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, after FROM audit_log WHERE actor=$1 AND action LIKE 'playerdata.journal.export.%'
+         ORDER BY created_at,id",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await?;
+    let count = |event| events.iter().filter(|(action, _)| action == event).count();
+    assert_eq!(count("playerdata.journal.export.requested"), 9);
+    assert_eq!(count("playerdata.journal.export.refused"), 7);
+    assert_eq!(count("playerdata.journal.export.delivered"), 2);
+    let mut delivered_sizes = Vec::new();
+    for (action, data) in &events {
+        assert_eq!(data["families"], serde_json::json!(["g9", "g10", "g11"]));
+        assert!(!data.to_string().contains("private-journal-marker"));
+        if action == "playerdata.journal.export.delivered" {
+            delivered_sizes.push(data["size"].as_u64());
+        }
+    }
+    assert_eq!(
+        delivered_sizes,
+        [Some(bytes.len() as u64), Some(renewed_bytes.len() as u64)]
+    );
+    let (other_owner, other_token) = journal_owner(&pool, "revoked", 'd').await?;
+    let revoked = app.oneshot(opted_in(&other_token, true)?).await?;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
+        .bind(other_owner)
+        .execute(&pool)
+        .await?;
+    assert!(
+        axum::body::to_bytes(revoked.into_body(), 1024 * 1024)
+            .await
+            .is_err()
+    );
+    assert_eq!(source.0.load(Ordering::Relaxed), 2);
+    let refusal: i32 = sqlx::query_scalar(
+        "SELECT (after->>'status')::integer FROM audit_log
+         WHERE actor=$1 AND action='playerdata.journal.export.refused'",
+    )
+    .bind(other_owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(refusal, 403);
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
