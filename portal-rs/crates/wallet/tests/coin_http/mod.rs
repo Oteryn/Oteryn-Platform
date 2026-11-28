@@ -436,6 +436,141 @@ async fn refusal_fixtures_and_invalid_inputs_use_exact_bodies() {
     db.close().await;
 }
 #[tokio::test]
+async fn internal_reservation_operations_are_excluded_from_coin_reconciliation() {
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let (seller, buyer, fill, reserve) = ids();
+    let release = id();
+    let ledger = db.ledger(&[seller, buyer]);
+    fund(&ledger, seller, 100).await;
+    ledger.reserve(reserve, seller, 30).await.unwrap();
+    ledger.settle(fill, reserve, buyer, 10).await.unwrap();
+    ledger.release(release, seller, reserve).await.unwrap();
+    let router = app(ledger, enabled());
+
+    let mut cancellation = parse(&fixture("cancellations-request.json"));
+    set(
+        &mut cancellation,
+        "operation_id",
+        Value::String(release.to_string()),
+    );
+    let mut changed_cancellation = cancellation.clone();
+    set(
+        &mut changed_cancellation,
+        "reservation_id",
+        Value::String(id().to_string()),
+    );
+    let mut mutations = Vec::new();
+    for (route, body) in [
+        ("offers", fixture("offers-request.json")),
+        ("settlements", fixture("settlements-request.json")),
+        ("cancellations", canonical::encode(&cancellation).unwrap()),
+        (
+            "cancellations",
+            canonical::encode(&changed_cancellation).unwrap(),
+        ),
+    ] {
+        mutations.push(
+            call(
+                router.clone(),
+                &format!("/internal/v1/coins/market/{route}"),
+                Some(body),
+                true,
+            )
+            .await,
+        );
+    }
+    let mut lookups = Vec::new();
+    for key in [reserve, fill, release] {
+        lookups.push(
+            call(
+                router.clone(),
+                &format!("/internal/v1/coins/operations/{key}"),
+                None,
+                true,
+            )
+            .await,
+        );
+    }
+    db.close().await;
+    let invalid = (StatusCode::UNPROCESSABLE_ENTITY, fixture("invalid.json"));
+    let conflict = (StatusCode::CONFLICT, fixture("idempotency_conflict.json"));
+    let unknown = (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        fixture("unknown_account.json"),
+    );
+    assert_eq!(
+        (mutations, lookups),
+        (
+            vec![conflict.clone(), invalid.clone(), invalid, conflict],
+            vec![unknown; 3],
+        ),
+        "market offer collision, exact internal fill and release, changed release, and lookup"
+    );
+}
+
+#[tokio::test]
+async fn sell_offer_receipts_replay_and_remain_visible_after_the_hold_closes() {
+    for cancel_remainder in [false, true] {
+        let Some(db) = Database::open().await else {
+            return;
+        };
+        let (seller, buyer, _, _) = ids();
+        let ledger = db.ledger(&[seller, buyer]);
+        fund(&ledger, seller, 100).await;
+        let router = app(db.ledger(&[seller, buyer]), enabled());
+        let mut offer = parse(&fixture("offers-request.json"));
+        let fill = parse(&fixture("settlements-request.json"));
+        if !cancel_remainder {
+            set(&mut offer, "amount", fill.get("amount").unwrap().clone());
+        }
+        let mut requests = vec![("offers", offer), ("settlements", fill)];
+        if cancel_remainder {
+            let mut cancellation = parse(&fixture("cancellations-request.json"));
+            set(
+                &mut cancellation,
+                "operation_id",
+                Value::String(id().to_string()),
+            );
+            requests.push(("cancellations", cancellation));
+        }
+
+        let mut committed = Vec::new();
+        for (route, request) in requests {
+            let path = format!("/internal/v1/coins/market/{route}");
+            let key = member(&request, "operation_id").to_owned();
+            let body = canonical::encode(&request).unwrap();
+            let (status, first) = call(router.clone(), &path, Some(body.clone()), true).await;
+            assert_eq!(status, StatusCode::OK, "{route}");
+            assert_eq!(member(&parse(&first), "result"), "ok");
+            committed.push((path, key, body, first));
+        }
+        let seller_after = ledger.balance(seller).await.unwrap();
+        let buyer_after = ledger.balance(buyer).await.unwrap();
+        assert_eq!(seller_after.reserved, 0);
+        for (path, key, body, first) in committed {
+            let lookup = format!("/internal/v1/coins/operations/{key}");
+            assert_eq!(
+                call(router.clone(), &lookup, None, true).await,
+                (StatusCode::OK, first.clone()),
+                "{path} lookup",
+            );
+            let mut expected = parse(&first);
+            set(&mut expected, "result", Value::String("replay".into()));
+            assert_eq!(
+                call(router.clone(), &path, Some(body), true).await,
+                (StatusCode::OK, canonical::encode(&expected).unwrap()),
+                "{path} replay",
+            );
+        }
+        assert_eq!(ledger.balance(seller).await.unwrap(), seller_after);
+        assert_eq!(ledger.balance(buyer).await.unwrap(), buyer_after);
+        db.close().await;
+    }
+}
+
+#[tokio::test]
 async fn flags_transport_and_peer_provenance_fail_closed_without_database() {
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(20))
