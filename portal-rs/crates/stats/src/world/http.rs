@@ -1,4 +1,4 @@
-use super::{Config, Day, Error, read};
+use super::{Cohort, Config, Day, Error, Report, read};
 use crate::{
     online::{self, CoveragePolicy, WorldTotal},
     store::Visibility,
@@ -22,15 +22,47 @@ pub trait Policy: Visibility + Send + Sync {
 }
 impl Policy for crate::privacy::Authority {
     fn available(&self) -> bool {
-        self.enabled() && (crate::privacy::GAME_STATISTICS_ACCEPTED || crate::staging::enabled())
+        self.enabled() && crate::staging::enabled()
     }
 }
 #[derive(Clone)]
 struct World {
     db: PgPool,
     config: Config,
-    policy: Arc<dyn Policy>,
+    observations: Observations,
     kills: Option<KillFeed>,
+}
+
+#[derive(Clone)]
+enum Observations {
+    Configured(Arc<Cohort>),
+    Unavailable,
+    Custom(Arc<dyn Policy>),
+}
+
+impl World {
+    async fn report(&self, world: Uuid, start: Date, end: Date) -> Result<Report, Error> {
+        match &self.observations {
+            Observations::Configured(cohort) => tokio::time::timeout(
+                Duration::from_secs(2),
+                cohort.read(&self.db, world, start, end),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?,
+            Observations::Custom(policy) if policy.available() => {
+                read(
+                    &self.db,
+                    self.config,
+                    world,
+                    start,
+                    end,
+                    &PolicyRef(policy.as_ref()),
+                )
+                .await
+            }
+            _ => Err(Error::Unavailable),
+        }
+    }
 }
 
 /// Accepted feed settings paired with independently qualified retained-set coverage.
@@ -61,27 +93,48 @@ pub fn router_with_kills<S: Clone + Send + Sync + 'static>(
     policy: Arc<dyn Policy>,
     kills: Option<KillFeed>,
 ) -> Router<S> {
+    routes(World {
+        db,
+        config,
+        observations: Observations::Custom(policy),
+        kills,
+    })
+}
+
+fn routes<S: Clone + Send + Sync + 'static>(state: World) -> Router<S> {
     Router::new()
         .route("/stats/world", get(page))
         .route("/pl/stats/world", get(page))
         .route("/en/stats/world", get(page))
-        .with_state(World {
-            db,
-            config,
-            policy,
-            kills,
-        })
+        .with_state(state)
 }
-/// G-8 revision 2 is proposed. Service configuration supplies no accepted
-/// world-kill coverage, even when the testing ingest switch is set.
+
+/// G-8 remains unqualified. Observations use the accepted profile and G-4
+/// death projections and the current Platform profile authority.
 pub fn configured_router<S: Clone + Send + Sync + 'static>(db: PgPool) -> Router<S> {
-    router(
-        db.clone(),
-        Config {
+    let source = std::env::var("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY").unwrap_or_default();
+    let qualified = oteryn_core::restricted_environment(|key| std::env::var(key).ok())
+        && std::env::var("PORTAL_PUBLIC_PROJECTIONS_ENABLED").as_deref() == Ok("true")
+        && std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() == Ok("true")
+        && (1..=128).contains(&source.len())
+        && source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b));
+    let cohort = qualified.then(|| {
+        Arc::new(Cohort {
+            privacy: oteryn_characters::profile::authority::Authority::configured(db.clone()),
+            source,
+            sample: crate::staging::enabled(),
+        })
+    });
+    routes(World {
+        db,
+        config: Config {
             enabled: std::env::var("PORTAL_WORLD_STATS_ENABLED").as_deref() == Ok("true"),
         },
-        Arc::new(crate::privacy::Authority::configured(db)),
-    )
+        observations: cohort.map_or(Observations::Unavailable, Observations::Configured),
+        kills: None,
+    })
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -243,17 +296,7 @@ async fn page(
             page.start = start.to_string();
             page.end = end.to_string();
             if !page.worlds.is_empty() {
-                if state.policy.available()
-                    && let Ok(report) = read(
-                        &state.db,
-                        state.config,
-                        world,
-                        start,
-                        end,
-                        &PolicyRef(state.policy.as_ref()),
-                    )
-                    .await
-                {
+                if let Ok(report) = state.report(world, start, end).await {
                     page.observations_available = true;
                     page.days = report.days;
                     if sample_totals {

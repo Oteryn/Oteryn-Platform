@@ -463,3 +463,200 @@ async fn qualified_daily_kills_render_with_utc_coverage_and_freshness() -> Resul
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn configured_world_cohort_requires_current_privacy_and_projection_evidence() -> Result {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED configured world cohort PostgreSQL test");
+        return Ok(());
+    };
+    const AUTHORITY: &str = "oteryn:game:cohort";
+    const OWNERSHIP: &str = "oteryn:game:cohort-ownership";
+    const CHILD: &str = "OTERYN_WORLD_COHORT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "world::tests::configured_world_cohort_requires_current_privacy_and_projection_evidence",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("APP_ENV", "testing")
+            .env("OTERYN_ENV", "testing")
+            .env("PORTAL_WORLD_STATS_ENABLED", "true")
+            .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+            .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", AUTHORITY)
+            .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+            .env("OTERYN_LCFA_ENABLED", "true")
+            .env("OTERYN_LCFA_SOURCE_AUTHORITY", OWNERSHIP)
+            .env_remove("PORTAL_STAGING_SAMPLE_DATA")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let schema = format!("world_cohort_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&db)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+        .execute(&db)
+        .await?;
+    oteryn_db::migrate(&db).await?;
+    let world = Uuid::now_v7();
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let now = time::OffsetDateTime::now_utc();
+    let day = now.date().previous_day().ok_or("previous day")?;
+    let observed = day.midnight().assume_utc().unix_timestamp();
+    let fresh = now.unix_timestamp();
+    sqlx::query("INSERT INTO world_status(id,name) VALUES($1,'Cohort World')")
+        .bind(world)
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'cohort@example.invalid','test','active','en',now())")
+        .bind(account).execute(&db).await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,complete_through=$2,observed_at=$2 WHERE id=1")
+        .bind(OWNERSHIP).bind(fresh).execute(&db).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','1',$3,$4)")
+        .bind(account).bind(OWNERSHIP).bind(fresh).bind([0_u8; 32].as_slice()).execute(&db).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Cohort Character','AVAILABLE')")
+        .bind(account).bind(character).bind(world).execute(&db).await?;
+    sqlx::query(
+        "INSERT INTO character_profiles(account_id,character_id,hidden,show_deaths) VALUES($1,$2,false,true)",
+    )
+    .bind(account)
+    .bind(character)
+    .execute(&db)
+    .await?;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=1 WHERE id=1")
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload) VALUES ('character_profile','',true,1,1,$1,$2),('character_profile',$3,false,1,1,$4,$5)")
+        .bind(fresh)
+        .bind(serde_json::json!({"source_authority": AUTHORITY}))
+        .bind(character.to_string())
+        .bind(observed)
+        .bind(serde_json::json!({"source_authority": AUTHORITY, "profile": [{
+            "world_id": world, "name": "Cohort Character", "level": "4242", "guild": []
+        }]}))
+        .execute(&db).await?;
+    sqlx::query("INSERT INTO public_deaths_v2_watermark(id,authority,epoch,complete_through) VALUES(1,$1,1,$2)")
+        .bind(AUTHORITY).bind(fresh).execute(&db).await?;
+    sqlx::query("INSERT INTO public_deaths_v2(subject,authority,epoch,revision,digest,deaths,observed) VALUES($1,$2,1,1,$3,$4,$5)")
+        .bind(character.to_string()).bind(AUTHORITY).bind([0_u8; 32].as_slice())
+        .bind(serde_json::json!([{
+            "death_occurrence_id": Uuid::now_v7(), "occurred_at": (observed + 1).to_string(),
+            "level": "4242", "pvp": false, "killers": []
+        }]))
+        .bind(fresh).execute(&db).await?;
+    let job = crate::worker::StatisticsJob {
+        pool: db.clone(),
+        enabled: true,
+    };
+    assert_eq!(job.run().await?, 2);
+
+    let app = http::configured_router::<()>(db.clone());
+    let path = format!("/en/stats/world?world={world}&start={day}&end={day}");
+    let report = || async {
+        let response = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let status = response.status();
+        let body = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        Ok::<_, Box<dyn std::error::Error>>((status, body))
+    };
+    let (status, body) = report().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Level 4242: Characters 1"));
+    let deaths = |body: &str, value| {
+        body.contains(&format!(
+            "<h3>Daily deaths of characters observed in this world</h3><p>{value}</p>"
+        ))
+    };
+    assert!(deaths(&body, "1"));
+    assert!(body.contains("<h2>Online history</h2><p>Unavailable</p>"));
+    assert!(!body.contains("<dd>"));
+    assert!(!body.contains("Cohort Character"));
+    assert!(!body.contains(&character.to_string()));
+
+    sqlx::query("UPDATE character_profiles SET show_deaths=false")
+        .execute(&db)
+        .await?;
+    let (_, body) = report().await?;
+    assert!(body.contains("Level 4242: Characters 1"));
+    assert!(deaths(&body, "Unavailable"));
+    sqlx::query("UPDATE character_profiles SET show_deaths=true")
+        .execute(&db)
+        .await?;
+
+    sqlx::query("UPDATE public_deaths_v2 SET deaths='[]',revision=2")
+        .execute(&db)
+        .await?;
+    // The new retained set takes effect before the worker refreshes its copy.
+    assert!(deaths(&report().await?.1, "0"));
+
+    sqlx::query("UPDATE public_deaths_v2_watermark SET complete_through=complete_through-60")
+        .execute(&db)
+        .await?;
+    assert!(deaths(&report().await?.1, "Unavailable"));
+
+    sqlx::query("UPDATE public_deaths_v2_watermark SET complete_through=$1")
+        .bind(fresh)
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO public_projection_conflicts VALUES('character_deaths',$1,1,2)")
+        .bind(character.to_string())
+        .execute(&db)
+        .await?;
+    assert!(deaths(&report().await?.1, "Unavailable"));
+    sqlx::query("DELETE FROM public_projection_conflicts")
+        .execute(&db)
+        .await?;
+    sqlx::query("DELETE FROM public_deaths_v2")
+        .execute(&db)
+        .await?;
+    let (status, body) = report().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Level 4242: Characters 1"));
+    assert!(deaths(&body, "Unavailable"));
+
+    sqlx::query("UPDATE character_profiles SET hidden=true")
+        .execute(&db)
+        .await?;
+    let (status, body) = report().await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.contains("Level 4242"));
+    sqlx::query("UPDATE character_profiles SET hidden=false")
+        .execute(&db)
+        .await?;
+    sqlx::query("UPDATE public_snapshots SET watermark=watermark-60 WHERE is_watermark")
+        .execute(&db)
+        .await?;
+    assert_eq!(report().await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("UPDATE public_snapshots SET watermark=$1 WHERE is_watermark")
+        .bind(fresh)
+        .execute(&db)
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET complete_through=complete_through-120")
+        .execute(&db)
+        .await?;
+    assert_eq!(report().await?.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&db)
+        .await?;
+    Ok(())
+}
