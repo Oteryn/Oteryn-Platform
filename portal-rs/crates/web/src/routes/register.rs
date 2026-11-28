@@ -5,17 +5,24 @@ use crate::{
 };
 use askama::Template;
 use axum::{
-    Extension, Form, Router,
-    extract::{ConnectInfo, State},
+    Extension, Router,
+    extract::{ConnectInfo, RawForm, State, rejection::RawFormRejection},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     routing::get,
+};
+use oteryn_characters::{
+    commands::{Sex, Vocation},
+    create_web::{Creation, Settings, World},
 };
 use oteryn_identity::{
     consents::ConsentConfig,
     register::{self, Registration},
 };
 use std::{collections::BTreeMap, net::SocketAddr};
+
+#[path = "register_character.rs"]
+mod character;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -35,6 +42,8 @@ struct RegisterPage {
     config: ConsentConfig,
     email: String,
     errors: BTreeMap<&'static str, String>,
+    character: Option<CharacterPage>,
+    character_invalid: bool,
 }
 impl RegisterPage {
     fn text(&self, key: &str) -> String {
@@ -43,7 +52,51 @@ impl RegisterPage {
     fn error(&self, field: &str) -> &str {
         self.errors.get(field).map_or("", String::as_str)
     }
+    fn sexes(&self) -> [(&'static str, &'static str); 2] {
+        Sex::ALL.map(|sex| {
+            let label = match (self.lang, sex) {
+                ("pl", Sex::Female) => "Kobieta",
+                ("pl", Sex::Male) => "Mężczyzna",
+                (_, Sex::Female) => "Female",
+                (_, Sex::Male) => "Male",
+            };
+            (sex.wire(), label)
+        })
+    }
+    fn vocations(&self) -> [(&'static str, &'static str); 5] {
+        Vocation::ALL.map(|vocation| {
+            let label = match (self.lang, vocation) {
+                ("pl", Vocation::Knight) => "Rycerz",
+                ("pl", Vocation::Paladin) => "Paladyn",
+                ("pl", Vocation::Sorcerer) => "Czarodziej",
+                ("pl", Vocation::Druid) => "Druid",
+                ("pl", Vocation::Monk) => "Mnich",
+                _ => vocation.wire(),
+            };
+            (vocation.wire(), label)
+        })
+    }
 }
+
+struct CharacterPage {
+    fields: character::Fields,
+    worlds: Vec<World>,
+}
+
+async fn character_page(
+    creation: &Creation,
+    fields: character::Fields,
+) -> Result<CharacterPage, character::Error> {
+    let worlds = creation
+        .worlds()
+        .await
+        .map_err(|_| character::Error::Unavailable)?;
+    if worlds.is_empty() {
+        return Err(character::Error::Unavailable);
+    }
+    Ok(CharacterPage { fields, worlds })
+}
+
 #[derive(Template)]
 #[template(path = "account/register_paused.html")]
 struct PausedPage {
@@ -78,6 +131,7 @@ async fn show(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     value: Option<Extension<ConsentConfig>>,
+    settings: Option<Extension<Settings>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(Redirect::to("/account").into_response());
@@ -90,6 +144,22 @@ async fn show(
     {
         return Ok(paused(language));
     }
+    let settings = settings
+        .map(|Extension(settings)| settings)
+        .unwrap_or_default();
+    let character = if settings.available() {
+        let creation = Creation::new(state.db.clone(), settings);
+        let Ok(mut page) = character_page(&creation, character::Fields::default()).await else {
+            return Ok(paused(language));
+        };
+        let Ok(name) = creation.suggest().await else {
+            return Ok(paused(language));
+        };
+        page.fields.character_name = name;
+        Some(page)
+    } else {
+        None
+    };
     let page = RegisterPage {
         lang: language.code(),
         language,
@@ -100,6 +170,8 @@ async fn show(
         config,
         email: String::new(),
         errors: BTreeMap::new(),
+        character,
+        character_invalid: false,
     };
     Ok(crate::render(&page))
 }
@@ -111,9 +183,12 @@ async fn submit(
         Extension<crate::ratelimit::RateLimiter>,
         axum::http::HeaderMap,
     ),
-    value: Option<Extension<ConsentConfig>>,
+    (value, settings): (
+        Option<Extension<ConsentConfig>>,
+        Option<Extension<Settings>>,
+    ),
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    form: Result<Form<Registration>, axum::extract::rejection::FormRejection>,
+    form: Result<RawForm, RawFormRejection>,
 ) -> Result<Response, StatusCode> {
     // Registration starts an identity; it must never replace an authenticated
     // identity or reuse that account's authorization generation for a new one.
@@ -145,39 +220,86 @@ async fn submit(
     {
         return Ok(paused(language));
     }
-    let input = form.map(|Form(input)| input).unwrap_or_default();
-    let errors = register::validate(&input, &config);
-    if !errors.is_empty() {
-        let page = RegisterPage {
-            lang: language.code(),
-            language,
-            csrf: session
-                .csrf_token()
+    let bytes = form.map(|RawForm(bytes)| bytes).unwrap_or_default();
+    let input: Registration = serde_urlencoded::from_bytes(&bytes).unwrap_or_default();
+    let settings = settings
+        .map(|Extension(settings)| settings)
+        .unwrap_or_default();
+    let character = if settings.available() {
+        let fields = serde_urlencoded::from_bytes(&bytes).unwrap_or_default();
+        let creation = Creation::new(state.db.clone(), settings.clone());
+        match character_page(&creation, fields).await {
+            Ok(page) => Some(page),
+            Err(_) => return Ok(paused(language)),
+        }
+    } else {
+        None
+    };
+
+    let mut page = RegisterPage {
+        lang: language.code(),
+        language,
+        csrf: String::new(),
+        errors: register::validate(&input, &config)
+            .into_iter()
+            .map(|(field, key)| (field, language.text(key)))
+            .collect(),
+        email: input.email.clone(),
+        config,
+        character,
+        character_invalid: false,
+    };
+
+    if page.errors.is_empty() {
+        let result = match &page.character {
+            Some(character) => match character.fields.selection(&character.worlds) {
+                Some(selection) => {
+                    character::register(
+                        &state.db,
+                        input,
+                        &page.config,
+                        page.lang,
+                        source,
+                        &settings,
+                        selection,
+                    )
+                    .await
+                }
+                None => Err(character::Error::InvalidCharacter),
+            },
+            None => register::register(&state.db, input, &page.config, page.lang, Some(source))
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            config,
-            email: input.email,
-            errors: errors
-                .into_iter()
-                .map(|(f, k)| (f, language.text(k)))
-                .collect(),
+                .map(|_| ())
+                .map_err(Into::into),
         };
-        let mut response = crate::render(&page);
-        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-        return Ok(response);
+        match result {
+            Ok(()) => {
+                session::rotate(&session, PrivilegeChange::Reissue)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Ok(
+                    Redirect::to(&format!("/{}/register/check-inbox", page.lang)).into_response(),
+                );
+            }
+            Err(character::Error::InvalidCharacter) => page.character_invalid = true,
+            Err(character::Error::Unavailable) => return Ok(paused(language)),
+            Err(character::Error::Backend) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
     }
-    if let Err(error) =
-        register::register(&state.db, input, &config, language.code(), Some(source)).await
-    {
-        return match error {
-            register::Error::Closed | register::Error::LegalUnavailable => Ok(paused(language)),
-            register::Error::Backend(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-        };
-    }
-    session::rotate(&session, PrivilegeChange::Reissue)
+
+    page.csrf = session
+        .csrf_token()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
+    if let Some(character) = &mut page.character {
+        character.fields.character_name =
+            character.fields.character_name.chars().take(29).collect();
+    }
+    let mut response = crate::render(&page);
+    if response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
 }
 async fn inbox(
     Extension(language): Extension<Language>,
@@ -232,9 +354,15 @@ pub fn configured(app: Router) -> Router {
             .collect(),
         ..Default::default()
     };
-    app.layer(Extension(consents)).layer(Extension(csrf))
+    app.layer(Extension(consents))
+        .layer(Extension(csrf))
+        .layer(Extension(Settings::configured()))
 }
 
 #[cfg(test)]
 #[path = "register_authenticated_tests.rs"]
 mod authenticated_tests;
+
+#[cfg(test)]
+#[path = "register_character_tests.rs"]
+mod character_tests;
