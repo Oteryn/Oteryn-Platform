@@ -55,6 +55,14 @@ pub enum Ownership {
     Unavailable,
 }
 
+fn ownership_result(ownership: Ownership) -> Result<(), CoinError> {
+    match ownership {
+        Ownership::Owned => Ok(()),
+        Ownership::NotOwned => Err(CoinError::Forbidden),
+        Ownership::Unavailable => Err(CoinError::Unavailable),
+    }
+}
+
 /// One consistent wallet read for the payer. There is one coin class:
 /// `available` is the whole unreserved balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +87,16 @@ pub trait CoinHost: Send + Sync {
     fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>>;
     /// Whether the payer currently owns the character.
     fn ownership(&self, payer: Uuid, character: Uuid) -> HostFuture<'_, Ownership>;
+    /// Revalidate ownership under the caller's transaction and retain the
+    /// projection fence through its commit. Hosts without a fence refuse.
+    fn ownership_in<'a>(
+        &'a self,
+        _: &'a mut PgConnection,
+        _: Uuid,
+        _: Uuid,
+    ) -> HostFuture<'a, Ownership> {
+        Box::pin(async { Ownership::Unavailable })
+    }
     /// Why the payer may not buy now (`None`: eligible), read (and locked) in
     /// the caller's transaction. A missing account is a restriction.
     fn restriction_in<'a>(
@@ -198,7 +216,7 @@ impl AccountReader for HostAccounts {
 
 macro_rules! order_columns {
     () => {
-        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code"
+        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment"
     };
 }
 
@@ -207,6 +225,8 @@ struct OrderRow {
     order: CoinOrder,
     payer: Uuid,
     intent: Uuid,
+    sandbox_expired: bool,
+    environment: String,
 }
 fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
     let exponent: i16 = row.try_get("exponent")?;
@@ -214,6 +234,8 @@ fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
     Ok(OrderRow {
         payer: row.try_get("payer_account_id")?,
         intent: row.try_get("payment_intent_id")?,
+        sandbox_expired: row.try_get("sandbox_expired")?,
+        environment: row.try_get("environment")?,
         order: CoinOrder {
             version: VERSION,
             order_id: row.try_get("id")?,
@@ -387,11 +409,45 @@ impl CoinPurchases {
     }
 
     async fn owned(&self, payer: Uuid, character: Uuid) -> Result<(), CoinError> {
-        match self.host.ownership(payer, character).await {
-            Ownership::Owned => Ok(()),
-            Ownership::NotOwned => Err(CoinError::Forbidden),
-            Ownership::Unavailable => Err(CoinError::Unavailable),
-        }
+        ownership_result(self.host.ownership(payer, character).await)
+    }
+
+    /// Called under the payer allocation claim. Only sandbox bindings without
+    /// evidence of payment can be retired. Webhooks take the order lock before
+    /// changing the intent or writing evidence. Skip in-flight settlements and
+    /// leave intent rows alone to preserve their intent-before-order lock order.
+    async fn reclaim_expired(&self, tx: &mut PgConnection, payer: Uuid) -> Result<(), CoinError> {
+        sqlx::query(
+            "WITH expired AS (
+                SELECT o.id
+                FROM coin_purchase_orders o
+                JOIN coin_purchase_quotes q ON q.id=o.quote_id
+                WHERE o.payer_account_id=$1 AND o.environment=$2 AND o.state='awaiting_payment'
+                  AND NOT o.review_required AND q.expires_at<=clock_timestamp()
+                  AND q.payer_account_id=o.payer_account_id AND q.environment=o.environment
+                  AND q.consumed_at IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT FROM payment_intents i WHERE i.id=o.payment_intent_id
+                    AND (i.provider<>$3 OR i.account_id<>o.payer_account_id
+                        OR i.amount<>o.minor_units OR i.currency<>o.currency
+                        OR i.state NOT IN ('created','pending'))
+                  )
+                  AND NOT EXISTS (SELECT FROM invoices WHERE intent_id=o.payment_intent_id)
+                  AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=o.id)
+                ORDER BY o.id LIMIT $4 FOR UPDATE OF o SKIP LOCKED
+             )
+             UPDATE coin_purchase_orders o SET state='failed', checkout_url=NULL, code=$5,
+                 sandbox_expired_at=clock_timestamp(), revision=o.revision+1, updated_at=now()
+             FROM expired WHERE o.id=expired.id",
+        )
+        .bind(payer)
+        .bind(&self.settings.environment)
+        .bind(self.provider.name())
+        .bind(MAX_OUTSTANDING_QUOTES)
+        .bind(OrderState::Failed.code())
+        .execute(tx)
+        .await?;
+        Ok(())
     }
 
     pub(crate) fn browser_packages(&self) -> &[PackageDef] {
@@ -451,6 +507,7 @@ impl CoinPurchases {
             .bind(payer)
             .execute(&mut *tx)
             .await?;
+        self.reclaim_expired(&mut tx, payer).await?;
         sqlx::query("DELETE FROM coin_purchase_quotes WHERE id IN (SELECT q.id FROM coin_purchase_quotes q WHERE q.payer_account_id=$1 AND q.consumed_at IS NULL AND q.expires_at<=clock_timestamp() AND q.created_at<=clock_timestamp()-interval '1 hour' AND NOT EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=q.id) ORDER BY q.created_at,q.id LIMIT $2 FOR UPDATE OF q)")
             .bind(payer).bind(QUOTE_PRUNE_BATCH).execute(&mut *tx).await?;
         let mut outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_quotes WHERE payer_account_id=$1 AND (consumed_at IS NULL OR created_at>clock_timestamp()-interval '1 hour' OR EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=coin_purchase_quotes.id AND o.state IN ('awaiting_payment','processing'))) LIMIT $2) q")
@@ -623,6 +680,89 @@ impl CoinPurchases {
             .ok_or(CoinError::NotFound)
     }
 
+    /// Retry a payer's verified payment after restrictions or the wallet
+    /// ceiling clear. The account, intent, order and wallet lock order matches
+    /// webhook settlement and reversal.
+    pub async fn reconcile(&self, payer: Uuid, request: Uuid) -> Result<CoinOrder, CoinError> {
+        self.enabled()?;
+        let found = self
+            .find(payer, request)
+            .await?
+            .ok_or(CoinError::NotFound)?;
+        if found.environment != self.settings.environment {
+            return Err(CoinError::NotFound);
+        }
+        let mut tx = self.pool.begin().await?;
+        let provider = self.provider.name();
+        let account = crate::storage::prepare_intent_account(&mut tx, found.intent, provider)
+            .await
+            .map_err(|error| match error {
+                Error::NotFound => CoinError::Conflict,
+                _ => CoinError::Unavailable,
+            })?;
+        if account != payer {
+            return Err(CoinError::Conflict);
+        }
+        let intent = sqlx::query(
+            "SELECT account_id,state,amount,currency FROM payment_intents
+             WHERE id=$1 AND provider=$2 FOR UPDATE",
+        )
+        .bind(found.intent)
+        .bind(provider)
+        .fetch_one(&mut *tx)
+        .await?;
+        let order = Self::lock_order(&mut tx, found.intent)
+            .await?
+            .ok_or(CoinError::NotFound)?;
+        let order = order_row(&order)?;
+        if order.payer != payer
+            || order.order.request_id != request
+            || intent.try_get::<Uuid, _>("account_id")? != payer
+            || intent.try_get::<i64, _>("amount")? != order.order.price.minor_units
+            || intent.try_get::<String, _>("currency")? != order.order.price.currency
+        {
+            return Err(CoinError::Conflict);
+        }
+        if order.order.state == OrderState::Paid {
+            return Ok(order.order);
+        }
+        if order.order.state != OrderState::Processing
+            || !order.order.review_required
+            || order.order.receipt_id.is_some()
+            || intent.try_get::<String, _>("state")? != "succeeded"
+        {
+            return Err(CoinError::Conflict);
+        }
+        let verified: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
+             ) AND NOT EXISTS (
+                SELECT FROM coin_purchase_reversals WHERE order_id=$3
+             )",
+        )
+        .bind(order.intent)
+        .bind(provider)
+        .bind(order.order.order_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !verified || self.try_credit(&mut tx, &order).await?.is_some() {
+            return Err(CoinError::Conflict);
+        }
+        let reconciled = Self::finish_order(&mut tx, &order, OrderState::Paid, false).await?;
+        audit(
+            &mut tx,
+            Some(payer),
+            "coin_purchase.payment_reconciled",
+            &order.order.order_id.to_string(),
+            request,
+            json!({"state": order.order.state}),
+            json!({"state": reconciled.state, "intent_id": order.intent, "receipt_id": reconciled.receipt_id}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(reconciled)
+    }
+
     /// Replays first (even after quote expiry), then ownership, then one
     /// transaction that rechecks eligibility and the quote and consumes it.
     /// Provider I/O happens after commit under the reserved intent ID.
@@ -694,7 +834,7 @@ impl CoinPurchases {
         if let Some(prior) = prior {
             return Ok(Created::Existing(order_row(&prior)?));
         }
-        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,consumed_at IS NOT NULL AS consumed,expires_at>clock_timestamp() AS live FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
+        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
             .bind(request.quote_id).fetch_optional(&mut *tx).await?.ok_or(CoinError::Conflict)?;
         if quote.try_get::<bool, _>("consumed")? {
             tx.rollback().await?;
@@ -708,8 +848,20 @@ impl CoinPurchases {
             || quote.try_get::<Option<Uuid>, _>("character_id")? != request.character_id
             || quote.try_get::<Uuid, _>("package_id")? != request.package_id
             || quote.try_get::<String, _>("environment")? != self.settings.environment
-            || !quote.try_get::<bool, _>("live")?
         {
+            return Err(CoinError::Conflict);
+        }
+        self.reclaim_expired(&mut tx, payer).await?;
+        if let Some(character) = request.character_id {
+            ownership_result(self.host.ownership_in(&mut tx, payer, character).await)?;
+        }
+        let live: bool = sqlx::query_scalar(
+            "SELECT expires_at>clock_timestamp() FROM coin_purchase_quotes WHERE id=$1",
+        )
+        .bind(request.quote_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !live {
             return Err(CoinError::Conflict);
         }
         let unpaid: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_orders WHERE payer_account_id=$1 AND state IN ('awaiting_payment','processing') LIMIT $2) o")
@@ -926,6 +1078,17 @@ impl CoinPurchases {
         Ok(())
     }
 
+    async fn lock_order(tx: &mut PgConnection, intent: Uuid) -> Result<Option<PgRow>, sqlx::Error> {
+        sqlx::query(concat!(
+            "SELECT ",
+            order_columns!(),
+            " FROM coin_purchase_orders WHERE payment_intent_id=$1 FOR UPDATE"
+        ))
+        .bind(intent)
+        .fetch_optional(tx)
+        .await
+    }
+
     async fn apply(
         &self,
         tx: &mut Transaction<'static, Postgres>,
@@ -939,15 +1102,9 @@ impl CoinPurchases {
         if intent.try_get::<Uuid, _>("account_id")? != prepared_account {
             return Err(Error::InvalidInput);
         }
-        let order = sqlx::query(concat!(
-            "SELECT ",
-            order_columns!(),
-            " FROM coin_purchase_orders WHERE payment_intent_id=$1 FOR UPDATE"
-        ))
-        .bind(event.intent_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let order = Self::lock_order(tx, event.intent_id)
+            .await?
+            .ok_or(Error::NotFound)?;
         let order = order_row(&order).map_err(|_| Error::InvalidInput)?;
         let inserted = sqlx::query("INSERT INTO payment_events (id, provider, provider_event_id, intent_id, state) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (provider,provider_event_id) DO NOTHING")
             .bind(oteryn_core::new_id()).bind(provider).bind(&event.event_id).bind(event.intent_id).bind(event.state.as_str())
@@ -974,6 +1131,21 @@ impl CoinPurchases {
                 return Err(Error::InvalidInput);
             }
             return Ok(WebhookOutcome::Replay);
+        }
+        if order.sandbox_expired && event.state != EventState::Pending {
+            // The sandbox checkout was retired while unpaid. Keep the verified
+            // event and its disposition even if settlement was already in flight.
+            audit(
+                tx,
+                None,
+                "coin_purchase.expired_event_fenced",
+                &order.order.order_id.to_string(),
+                event.intent_id,
+                Value::Null,
+                json!({"event_id": event.event_id, "state": event.state.as_str()}),
+            )
+            .await?;
+            return Ok(WebhookOutcome::Applied);
         }
         let current: String = intent.try_get("state")?;
         // The order lock serializes every reversal of this order.
@@ -1025,49 +1197,21 @@ impl CoinPurchases {
         };
         IntentState::parse(current)?.transition(state)?;
         let mut review = false;
-        if next == OrderState::Paid {
-            // A reversal records its purchase hold under this wallet lock.
-            // Take it before reading restrictions so a settlement that waits
-            // sees the committed hold in a fresh READ COMMITTED snapshot.
-            sqlx::query(
-                "INSERT INTO wallet_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING",
+        if next == OrderState::Paid
+            && let Some(reason) = self.try_credit(tx, order).await.map_err(host_error)?
+        {
+            next = OrderState::Processing;
+            review = true;
+            audit(
+                tx,
+                None,
+                "coin_purchase.payment_held",
+                &order.payer.to_string(),
+                event.intent_id,
+                Value::Null,
+                json!({"order_id": order.order.order_id, "reason": reason}),
             )
-            .bind(order.payer)
-            .execute(&mut **tx)
             .await?;
-            sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
-                .bind(order.payer)
-                .fetch_one(&mut **tx)
-                .await?;
-            let mut restriction = self
-                .restriction(tx, order.payer)
-                .await
-                .map_err(host_error)?;
-            if restriction.is_none() {
-                match self
-                    .host
-                    .credit_in(tx, event.intent_id, order.payer, order.order.coins)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(CoinError::Conflict) => restriction = Some("balance_ceiling".to_owned()),
-                    Err(error) => return Err(host_error(error)),
-                }
-            }
-            if let Some(reason) = restriction {
-                next = OrderState::Processing;
-                review = true;
-                audit(
-                    tx,
-                    None,
-                    "coin_purchase.payment_held",
-                    &order.payer.to_string(),
-                    event.intent_id,
-                    Value::Null,
-                    json!({"order_id": order.order.order_id, "reason": reason}),
-                )
-                .await?;
-            }
         }
         if !order.order.state.may_become(next) {
             return Err(Error::IllegalTransition);
@@ -1077,21 +1221,71 @@ impl CoinPurchases {
             .bind(event.state.as_str())
             .execute(&mut **tx)
             .await?;
+        Self::finish_order(tx, order, next, review || order.order.review_required)
+            .await
+            .map_err(host_error)?;
+        Ok(())
+    }
+
+    /// A reversal records its purchase hold under this wallet lock. Read the
+    /// restrictions after the wait so they include any hold that just committed.
+    async fn try_credit(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        order: &OrderRow,
+    ) -> Result<Option<String>, CoinError> {
+        sqlx::query("INSERT INTO wallet_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(order.payer)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+            .bind(order.payer)
+            .fetch_one(&mut **tx)
+            .await?;
+        if let Some(reason) = self.restriction(tx, order.payer).await? {
+            return Ok(Some(reason));
+        }
+        match self
+            .host
+            .credit_in(tx, order.intent, order.payer, order.order.coins)
+            .await
+        {
+            Ok(()) => Ok(None),
+            Err(CoinError::Conflict) => Ok(Some("balance_ceiling".to_owned())),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn finish_order(
+        tx: &mut PgConnection,
+        order: &OrderRow,
+        next: OrderState,
+        review: bool,
+    ) -> Result<CoinOrder, CoinError> {
         let receipt = if next == OrderState::Paid {
             let receipt = oteryn_core::new_id();
             sqlx::query("INSERT INTO invoices (id,intent_id,account_id,amount,currency) VALUES ($1,$2,$3,$4,$5)")
-                .bind(receipt).bind(event.intent_id).bind(order.payer)
+                .bind(receipt).bind(order.intent).bind(order.payer)
                 .bind(order.order.price.minor_units).bind(&order.order.price.currency)
-                .execute(&mut **tx).await?;
+                .execute(&mut *tx).await?;
             Some(receipt)
         } else {
             None
         };
         let code = if review { REVIEW_CODE } else { next.code() };
-        sqlx::query("UPDATE coin_purchase_orders SET state=$2, revision=revision+1, checkout_url=NULL, receipt_id=$3, code=$4, review_required=review_required OR $5, updated_at=now() WHERE id=$1")
-            .bind(order.order.order_id).bind(next.as_str()).bind(receipt).bind(code).bind(review)
-            .execute(&mut **tx).await?;
-        Ok(())
+        let row = sqlx::query(concat!(
+            "UPDATE coin_purchase_orders SET state=$2, revision=revision+1, checkout_url=NULL,
+                receipt_id=$3, code=$4, review_required=$5, updated_at=now() WHERE id=$1 RETURNING ",
+            order_columns!()
+        ))
+        .bind(order.order.order_id)
+        .bind(next.as_str())
+        .bind(receipt)
+        .bind(code)
+        .bind(review)
+        .fetch_one(tx)
+        .await?;
+        Ok(order_row(&row)?.order)
     }
 
     /// `refunded` or `chargeback`: reverse the credited coins once.

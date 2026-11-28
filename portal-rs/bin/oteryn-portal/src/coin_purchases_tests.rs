@@ -34,7 +34,7 @@ fn packages() -> String {
 /// The real host with a fixed set of owned characters.
 #[derive(Debug)]
 struct TestHost {
-    host: Host,
+    host: Host<lcfa::Projection>,
     owned: Vec<(Uuid, Uuid)>,
     pause: Option<Arc<EligibilityPause>>,
 }
@@ -58,6 +58,14 @@ impl CoinHost for TestHost {
             }
         })
     }
+    fn ownership_in<'a>(
+        &'a self,
+        _: &'a mut PgConnection,
+        payer: Uuid,
+        character: Uuid,
+    ) -> HostFuture<'a, Ownership> {
+        self.ownership(payer, character)
+    }
     fn restriction_in<'a>(
         &'a self,
         connection: &'a mut PgConnection,
@@ -66,7 +74,7 @@ impl CoinHost for TestHost {
         Box::pin(async move {
             let result = self.host.restriction_in(connection, payer).await;
             if let Some(pause) = &self.pause
-                && pause.remaining.fetch_update(
+                && pause.remaining.try_update(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                     |remaining| remaining.checked_sub(1),
@@ -2398,13 +2406,9 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
     let host = Host {
         pool: db.pool.clone(),
         oauth: db.config.clone(),
-        projection: lcfa::Projection::new(
-            db.pool.clone(),
-            settings.clone(),
-            Arc::new(overview::Accounts(db.pool.clone())),
-        ),
+        projection: FencedProjection::new(db.pool.clone(), settings.clone()),
     };
-    let make_service = |host: Host| {
+    let make_service = |host| {
         Arc::new(CoinPurchases::new(
             db.pool.clone(),
             CoinSettings {
@@ -2473,7 +2477,7 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
                 Ownership::NotOwned
             }
             "denied" => {
-                candidate.projection = lcfa::Projection::new(
+                candidate.projection.reader = lcfa::Projection::new(
                     db.pool.clone(),
                     settings.clone(),
                     Arc::new(lcfa::DenyAccounts),
@@ -2500,7 +2504,7 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
                 Ownership::Unavailable
             }
             "unavailable" => {
-                candidate.projection = lcfa::Projection::new(
+                candidate.projection.reader = lcfa::Projection::new(
                     db.pool.clone(),
                     lcfa::Settings::default(),
                     Arc::new(overview::Accounts(db.pool.clone())),
@@ -2588,6 +2592,69 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         sqlx::query("UPDATE account_character_snapshots SET projection_epoch='1',invalid=false WHERE account_id=$1").bind(payer).execute(&db.pool).await?;
         sqlx::query("UPDATE account_character_feed SET complete_through=extract(epoch FROM statement_timestamp())::bigint,observed_at=extract(epoch FROM statement_timestamp())::bigint").execute(&db.pool).await?;
     }
+    let quote_id = Uuid::parse_str(&quote)?;
+    let stored_quote = || {
+        sqlx::query_scalar::<_, Value>("SELECT to_jsonb(q) FROM coin_purchase_quotes q WHERE id=$1")
+            .bind(quote_id)
+            .fetch_one(&db.pool)
+    };
+    let original_quote = stored_quote().await?;
+    let mut blocker = db.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT id FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
+        .bind(quote_id)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let request = request(
+        "POST",
+        &format!("{API}/orders"),
+        Some(&token),
+        Body::from(order_body(Uuid::now_v7(), &quote, Some(mine))),
+    );
+    let pending = tokio::spawn(send(db.app(&service), request));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("UPDATE account_character_snapshots SET invalid=true WHERE account_id=$1")
+        .bind(payer)
+        .execute(&mut *blocker)
+        .await?;
+    blocker.commit().await?;
+    assert_eq!(pending.await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        0
+    );
+    assert_eq!(db.count("SELECT count(*) FROM payment_intents").await?, 0);
+    assert_eq!(stored_quote().await?, original_quote);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_quotes")
+            .await?,
+        1
+    );
+    sqlx::query("UPDATE account_character_snapshots SET invalid=false WHERE account_id=$1")
+        .bind(payer)
+        .execute(&db.pool)
+        .await?;
+
     assert_eq!(
         post(
             db.app(&service),
@@ -3010,5 +3077,205 @@ async fn finalized_closure_read_survives_a_chargeback_waiting_on_the_account() -
     )?;
     assert_eq!(observation["phase"], "FINALIZE");
     assert_eq!(observation["financial_obligations_clear"], true);
+    db.close().await
+}
+
+#[tokio::test]
+async fn expired_sandbox_order_releases_capacity_and_fences_late_events() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let payer = db.account().await?;
+    let service = db.service(vec![]);
+    let token = db.token(payer).await?;
+    let (_, intent, expired_request) = awaiting_order(&db, &service, payer, &token).await?;
+    let spare = quote(db.app(&service), &token).await;
+
+    // Fill the order cap with processing rows that expiry must never reclaim.
+    sqlx::query(
+        "INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at,created_at)
+         SELECT uuidv7(),payer_account_id,package_id,coins,minor_units,currency,exponent,environment,now()-interval '1 minute',now(),now()-interval '2 hours'
+         FROM coin_purchase_quotes CROSS JOIN generate_series(1,99) WHERE consumed_at IS NOT NULL",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,code)
+         SELECT uuidv7(),q.payer_account_id,uuidv7(),q.id,q.package_id,q.coins,q.minor_units,q.currency,q.exponent,q.environment,uuidv7(),'processing','COIN_ORDER_REVIEW_REQUIRED'
+         FROM coin_purchase_quotes q WHERE q.consumed_at IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=q.id)",
+    )
+    .execute(&db.pool)
+    .await?;
+    let original = service.order(payer, expired_request).await?;
+    sqlx::query("UPDATE coin_purchase_quotes SET expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(original.quote_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        post(
+            db.app(&service),
+            &token,
+            order_body(Uuid::now_v7(), &spare, None)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let expired = service.order(payer, expired_request).await?;
+    assert_eq!(expired.state, OrderState::Failed);
+    assert!(expired.checkout_url.is_none());
+    assert!(expired.revision > original.revision);
+
+    for (id, state) in [
+        ("late-paid", EventState::Succeeded),
+        ("second-late-paid", EventState::Succeeded),
+        ("late-refund", EventState::Refunded),
+    ] {
+        let event = coin_event(intent, id, state);
+        assert_eq!(deliver(&service, &event).await?, WebhookOutcome::Applied);
+        assert_eq!(deliver(&service, &event).await?, WebhookOutcome::Replay);
+    }
+    assert_eq!(service.order(payer, expired_request).await?, expired);
+    assert_eq!(top_ups(&db, payer).await, 0);
+    assert_eq!(db.count("SELECT count(*) FROM invoices").await?, 0);
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM audit_log WHERE action='coin_purchase.expired_event_fenced'"
+        )
+        .await?,
+        3
+    );
+
+    // Once the separate rolling issuance window elapses, the catalogue can
+    // independently reclaim the replacement checkout and issue a fresh quote.
+    sqlx::query("UPDATE coin_purchase_quotes SET expires_at=now()-interval '1 second', created_at=now()-interval '2 hours'")
+        .execute(&db.pool)
+        .await?;
+    assert_ne!(quote(db.app(&service), &token).await, spare);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders WHERE state='processing'")
+            .await?,
+        99
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders WHERE state='awaiting_payment'")
+            .await?,
+        0
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn payer_reconciles_verified_payment_once_when_eligible() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let payer = db.account().await?;
+    let token = db.token(payer).await?;
+    let other = db.token(db.account().await?).await?;
+    let service = db.service(vec![]);
+    let app = db.app(&service);
+    let (_, intent, request_id) = awaiting_order(&db, &service, payer, &token).await?;
+    let path = format!("{API}/requests/{request_id}/reconcile");
+    let submit = |app: Router, token: Option<&str>| {
+        app.oneshot(request("POST", &path, token, Body::empty()))
+    };
+    assert_eq!(
+        submit(
+            coin_http::router(db.pool.clone(), None),
+            Some(token.as_str())
+        )
+        .await?
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        submit(app.clone(), None).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        submit(app.clone(), Some(other.as_str())).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            request(
+                "POST",
+                &format!("{API}/requests/invalid/reconcile"),
+                Some(&token),
+                Body::empty()
+            ),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        submit(app.clone(), Some(token.as_str())).await?.status(),
+        StatusCode::CONFLICT
+    );
+
+    sqlx::query(
+        "UPDATE accounts SET email_change_blocked_until=now()+interval '1 day' WHERE id=$1",
+    )
+    .bind(payer)
+    .execute(&db.pool)
+    .await?;
+    let event = coin_event(intent, "held-paid", EventState::Succeeded);
+    assert_eq!(deliver(&service, &event).await?, WebhookOutcome::Applied);
+    assert_eq!(
+        submit(app.clone(), Some(token.as_str())).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(top_ups(&db, payer).await, 0);
+
+    sqlx::query("UPDATE accounts SET email_change_blocked_until=DEFAULT WHERE id=$1")
+        .bind(payer)
+        .execute(&db.pool)
+        .await?;
+    let (left, right) = tokio::join!(
+        submit(app.clone(), Some(token.as_str())),
+        submit(app.clone(), Some(token.as_str())),
+    );
+    for response in [left, right] {
+        let response = response?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65536).await?;
+        let order = json(&body);
+        assert_eq!(order["state"], "paid");
+        assert_eq!(order["review_required"], false);
+        assert!(order["receipt_id"].is_string());
+    }
+    assert_eq!(deliver(&service, &event).await?, WebhookOutcome::Replay);
+    assert!(matches!(
+        deliver(
+            &service,
+            &coin_event(intent, "second-paid", EventState::Succeeded)
+        )
+        .await,
+        Err(PaymentError::IllegalTransition)
+    ));
+    assert_eq!(top_ups(&db, payer).await, 1);
+    let order = service.order(payer, request_id).await?;
+    let invoice: Uuid = sqlx::query_scalar("SELECT id FROM invoices WHERE intent_id=$1")
+        .bind(intent)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(order.receipt_id, Some(invoice));
+    assert_eq!(db.count("SELECT count(*) FROM invoices").await?, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM audit_log WHERE action='coin_purchase.payment_reconciled'")
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM wallet_operations WHERE account_id=$1 AND kind='top_up'"
+        )
+        .bind(payer)
+        .fetch_one(&db.pool)
+        .await?,
+        intent
+    );
     db.close().await
 }
