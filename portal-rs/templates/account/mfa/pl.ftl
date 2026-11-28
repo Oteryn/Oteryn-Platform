@@ -20,3 +20,7 @@ mfa-no-account = Nie masz konta?
 mfa-register = Zarejestruj się
 mfa-settings-back = Wróć do uwierzytelniania dwuskładnikowego
 mfa-devices-empty = Brak zapamiętanych urządzeń do wyświetlenia.
+mfa-disable-title = Wyłącz uwierzytelnianie dwuskładnikowe
+mfa-disable-help = Wpisz zweryfikowany adres e-mail i klucz odzyskiwania konta. Klucz zostanie wykorzystany, a aktywne sesje zostaną zakończone.
+mfa-disable-key = Klucz odzyskiwania konta
+mfa-disable-error = Nie udało się wyłączyć uwierzytelniania dwuskładnikowego. Sprawdź adres e-mail i klucz odzyskiwania.

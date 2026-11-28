@@ -56,6 +56,43 @@ fn credentials(email: &str, password: &str) -> Credentials {
     }
 }
 #[tokio::test]
+async fn postgres_credential_changes_retain_and_retire_admission_bindings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "retire@example.test").await?;
+    let mut observed = Vec::new();
+    for confirm in [true, false] {
+        let attempt = Uuid::now_v7();
+        let ticket = attempt.as_bytes().repeat(2);
+        let digest = id.as_bytes().repeat(2);
+        let response = b"stored response";
+        sqlx::query("INSERT INTO native_admissions(attempt_ref,ticket_hash,request_digest,account_id,response_body,expires_at_ms) VALUES($1,$2,$3,$4,$5,(extract(epoch FROM clock_timestamp())*1000)::bigint+60000)")
+            .bind(attempt).bind(&ticket).bind(&digest).bind(id).bind(response.as_slice()).execute(&db.pool).await?;
+        if confirm {
+            ready(&mfa, id).await?;
+        } else {
+            sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+                .bind(id)
+                .bind(password::hash("changed password")?)
+                .execute(&db.pool)
+                .await?;
+        }
+        let row = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, bool)>(
+            "SELECT ticket_hash,request_digest,response_body,expires_at_ms < (extract(epoch FROM clock_timestamp())*1000)::bigint FROM native_admissions WHERE attempt_ref=$1 AND account_id=$2")
+            .bind(attempt).bind(id).fetch_optional(&db.pool).await?;
+        observed.push((row, Some((ticket, digest, response.to_vec(), true))));
+    }
+    for (actual, expected) in observed {
+        assert_eq!(actual, expected);
+    }
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_mfa_enrollment_and_refusals() -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = database::Database::open().await? else {
         return Ok(());

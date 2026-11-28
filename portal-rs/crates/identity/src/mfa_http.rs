@@ -1,4 +1,5 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
+use crate::login_http::{record_password_submission, submission_source};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -12,6 +13,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     login::Credentials,
     mfa::{Authenticated, Mfa},
+    recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
     Language,
@@ -26,6 +28,8 @@ const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
 const CHALLENGE_PATH: &str = "/mfa/challenge";
+const DISABLE_PATH: &str = "/mfa/disable";
+const DISABLE_FAILED: SessionKey<bool> = SessionKey::new("mfa_disable_failed");
 pub(crate) const GRANT: SessionKey<String> =
     SessionKey::new(oteryn_identity::mfa::SESSION_GRANT_KEY);
 const TRUSTED: &str = "__Host-oteryn_mfa_device";
@@ -73,6 +77,10 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
                 get(show_challenge).post(challenge),
             )
             .route(&format!("{prefix}/mfa/email"), post(email))
+            .route(
+                &format!("{prefix}{DISABLE_PATH}"),
+                get(show_disable).post(disable),
+            )
             .route(&format!("{prefix}/mfa"), get(settings))
             .route(&format!("{prefix}/mfa/enroll"), post(enroll))
             .route(&format!("{prefix}/mfa/confirm"), post(confirm))
@@ -146,13 +154,19 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     let security_request =
         request.uri().path().contains("/mfa") || request.uri().path().ends_with("/login");
     let path = request.uri().path();
+    let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
+        && !recovery_enabled(request.extensions().get::<FeatureFlags>());
     if ["/login", "/pl/login", "/en/login"].contains(&path) {
         let replacement = path.replace("/login", "/mfa/login");
         if let Ok(uri) = replacement.parse() {
             *request.uri_mut() = uri;
         }
     }
-    let mut response = next.run(request).await;
+    let mut response = if recovery_off {
+        StatusCode::NOT_FOUND.into_response()
+    } else {
+        next.run(request).await
+    };
     if security_request {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -205,6 +219,7 @@ struct Page {
     mode: &'static str,
     failed: bool,
     passkeys_enabled: bool,
+    recovery_enabled: bool,
     secret: String,
     codes: Vec<String>,
     devices: Vec<String>,
@@ -255,6 +270,7 @@ async fn page(
             mode,
             failed,
             passkeys_enabled: false,
+            recovery_enabled: false,
             secret,
             codes,
             devices,
@@ -264,10 +280,10 @@ async fn page(
     .await
 }
 async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Response, StatusCode> {
-    let failed_key = if page.mode == "challenge" {
-        CHALLENGE_FAILED
-    } else {
-        FAILED
+    let failed_key = match page.mode {
+        "challenge" => CHALLENGE_FAILED,
+        "disable" => DISABLE_FAILED,
+        _ => FAILED,
     };
     page.failed = page.failed
         || session
@@ -287,6 +303,7 @@ async fn show_login(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
+    flags: Option<Extension<FeatureFlags>>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     render_page(
@@ -297,6 +314,7 @@ async fn show_login(
             mode: "login",
             failed: false,
             passkeys_enabled: crate::passkeys_http::sign_in_available(&uri, &headers),
+            recovery_enabled: recovery_enabled(flags.as_deref()),
             secret: String::new(),
             codes: vec![],
             devices: vec![],
@@ -310,14 +328,87 @@ async fn refusal(
     session: &BrowserSession,
     path: &str,
 ) -> Result<Response, StatusCode> {
-    let failed_key = if path == CHALLENGE_PATH {
-        CHALLENGE_FAILED
-    } else {
-        FAILED
+    let failed_key = match path {
+        CHALLENGE_PATH => CHALLENGE_FAILED,
+        DISABLE_PATH => DISABLE_FAILED,
+        _ => FAILED,
     };
     session.set(failed_key, &true).await.map_err(unavailable)?;
     Ok(redirect(language, path))
 }
+fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
+    std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
+        || flags.is_some_and(|flags| flags.contains(RECOVERY_FEATURE))
+}
+
+async fn show_disable(
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+) -> Result<Response, StatusCode> {
+    if session.account_id().await.is_some() {
+        return Ok(redirect(language, "/mfa"));
+    }
+    page(
+        language,
+        &session,
+        "disable",
+        false,
+        String::new(),
+        vec![],
+        vec![],
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct DisableInput {
+    email: String,
+    recovery_key: String,
+}
+
+async fn disable(
+    State(context): State<Context>,
+    supplied: Option<Extension<RateLimiter>>,
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    form: Result<Form<DisableInput>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, StatusCode> {
+    if session.account_id().await.is_some() {
+        return Ok(redirect(language, "/mfa"));
+    }
+    let limiter = supplied
+        .map(|v| v.0)
+        .unwrap_or_else(|| context.limiter.clone());
+    // Share the account-recovery source budget, including malformed forms.
+    if let Err(response) = charge(
+        &limiter,
+        peer,
+        &headers,
+        language,
+        (None, None, Some("aggregate-recovery-source".into())),
+        &[NamedPolicy::IdentityRecoveryKeyUse],
+    )
+    .await
+    {
+        return Ok(response);
+    }
+    let Ok(Form(input)) = form else {
+        return refusal(language, &session, DISABLE_PATH).await;
+    };
+    if context
+        .mfa
+        .disable_with_recovery_key(&input.email, &input.recovery_key)
+        .await
+        .map_err(unavailable)?
+    {
+        Ok(redirect(language, "/login"))
+    } else {
+        refusal(language, &session, DISABLE_PATH).await
+    }
+}
+
 async fn pending(
     context: &Context,
     session: &BrowserSession,
@@ -470,46 +561,38 @@ async fn login(
     let limiter = supplied
         .map(|v| v.0)
         .unwrap_or_else(|| context.limiter.clone());
-    if let Err(r) = charge(
-        &limiter,
-        peer,
-        &headers,
-        language,
-        (None, None, None),
-        &[NamedPolicy::IdentityLoginSource],
-    )
-    .await
+    let source = match submission_source(&limiter, peer, &headers) {
+        Ok(ip) => ip,
+        Err(error) => return Ok(error.response(language, false)),
+    };
+    let pool = context.mfa.pool();
+    let mut keys = Keys::source(source);
+    if let Err(error) = limiter
+        .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
+        .await
     {
-        return Ok(r);
+        record_password_submission(&pool, source, None).await?;
+        return Ok(error.response(language, false));
     }
     if session.account_id().await.is_some() {
+        record_password_submission(&pool, source, None).await?;
         return Ok(redirect(language, "/"));
     }
-    let Ok(Form(input)) = form else {
+    let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
+        record_password_submission(&pool, source, None).await?;
         return refusal(language, &session, "/login").await;
     };
-    if !input.valid() {
-        return refusal(language, &session, "/login").await;
+    let email = oteryn_identity::accounts::normalize_email(&input.email);
+    keys.email = Some(email.clone());
+    if let Err(error) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
+        record_password_submission(&pool, source, None).await?;
+        return Ok(error.response(language, false));
     }
-    if let Err(r) = charge(
-        &limiter,
-        peer,
-        &headers,
-        language,
-        (
-            None,
-            None,
-            Some(oteryn_identity::accounts::normalize_email(&input.email)),
-        ),
-        &[NamedPolicy::IdentityLogin],
-    )
-    .await
-    {
-        return Ok(r);
+    let challenge = context.mfa.begin_login(&input).await;
+    if !matches!(challenge, Ok(None)) {
+        record_password_submission(&pool, source, None).await?;
     }
-    let email = input.email.clone();
-    if let Some(challenge) = context.mfa.begin_login(&input).await.map_err(unavailable)? {
-        native_sign_in(&context, &limiter, peer, &headers, &email, false).await?;
+    if let Some(challenge) = challenge.map_err(unavailable)? {
         // The logout rotation drops the session; the challenge session keeps
         // a valid post-login target so `establish` can return to it.
         let target = crate::login_http::pending_return(&session)
@@ -548,13 +631,13 @@ async fn login(
         }
         return Ok(redirect(language, CHALLENGE_PATH));
     }
-    if let Some(authorization) = context
-        .mfa
-        .password_session(input)
-        .await
-        .map_err(unavailable)?
-    {
-        native_sign_in(&context, &limiter, peer, &headers, &email, false).await?;
+    let authorization = context.mfa.password_session(input).await;
+    let refused = matches!(authorization, Ok(None));
+    if refused {
+        crate::login_http::record_failure(&pool).await;
+    }
+    record_password_submission(&pool, source, refused.then_some(email.as_str())).await?;
+    if let Some(authorization) = authorization.map_err(unavailable)? {
         let account = authorization.account;
         session
             .set(GRANT, &String::new())
@@ -574,31 +657,7 @@ async fn login(
         crate::sessions_http::complete_login(&context.mfa.pool(), &session, account).await?;
         return home_or_return(language, &session).await;
     }
-    crate::login_http::record_failure(&context.mfa.pool()).await;
-    native_sign_in(&context, &limiter, peer, &headers, &email, true).await?;
     refusal(language, &session, "/login").await
-}
-/// OTERYN_NATIVE_LOGIN_CHALLENGE_V1 counters, as the password adapter feeds
-/// them: every password check counts for the source, a refused one also for
-/// the identity. A no-op while the flag is off.
-async fn native_sign_in(
-    context: &Context,
-    limiter: &RateLimiter,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    email: &str,
-    failed: bool,
-) -> Result<(), StatusCode> {
-    let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let source = limiter
-        .trusted_proxies
-        .client_ip(peer, headers)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    oteryn_gameauth::oauth::challenge::record_sign_in(&context.mfa.pool(), email, source, failed)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -738,6 +797,7 @@ async fn email(
         mode: "",
         failed: false,
         passkeys_enabled: false,
+        recovery_enabled: false,
         secret: String::new(),
         codes: vec![],
         devices: vec![],
