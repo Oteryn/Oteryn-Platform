@@ -1,6 +1,6 @@
 //! Bounded transient-source recovery. Every attempt retains the exact configured
 //! source fences; malformed/integrity failures never turn into a retry bypass.
-use super::{CatalogStore, Error, Result, Source};
+use super::{CatalogStore, Error, Result, Source, review};
 use sqlx::PgPool;
 use std::{
     sync::{
@@ -57,13 +57,13 @@ impl RetryPolicy {
     }
 }
 pub(super) async fn read_source(db: &PgPool, source: &Source, publish: bool) -> Result<String> {
-    read_observed(db, source, publish, None).await
+    read_observed(db, source, publish, &mut None).await
 }
 async fn read_observed(
     db: &PgPool,
     source: &Source,
     publish: bool,
-    observed: Option<&Option<String>>,
+    observed: &mut Option<review::Cut>,
 ) -> Result<String> {
     // A persisted publication is already verified source evidence. All six fences
     // and the independently configured byte SHA must match; no producer I/O here.
@@ -75,10 +75,40 @@ async fn read_observed(
     {
         return Ok(source.fence.snapshot_id.clone());
     }
-    let candidate = source.fetch().await?;
+    if publish && observed.is_none() {
+        *observed = Some(
+            review::cut(db, false)
+                .await
+                .map_err(|_| Error::Unavailable)?,
+        );
+    }
+    let pin = review::Pin::from(source);
+    let authorized = match observed.as_ref() {
+        Some(cut) => review::is_authorized(db, &pin, cut)
+            .await
+            .map_err(|_| Error::Unavailable)?,
+        None => false,
+    };
+    let candidate = if authorized {
+        source.read_persisted(db).await?
+    } else {
+        source.fetch().await?
+    };
     candidate.persist_inactive(db).await?;
-    if publish {
-        candidate.publish_if_current(db, observed).await?;
+    if let Some(cut) = observed.as_ref() {
+        if authorized
+            || review::is_authorized(db, &pin, cut)
+                .await
+                .map_err(|_| Error::Unavailable)?
+        {
+            candidate.publish_if_current(db, Some(cut)).await?;
+        } else if review::candidate(db, candidate.snapshot_id())
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .is_some_and(|candidate| candidate.retired)
+        {
+            return Err(Error::ProvenanceConflict);
+        }
     }
     Ok(candidate.snapshot_id().into())
 }
@@ -93,13 +123,10 @@ pub(super) async fn run(
     // replacement wins over this in-flight fetch.
     let mut observed = None;
     for attempt in 0..policy.max_attempts {
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
-            if publish && observed.is_none() {
-                observed = Some(sqlx::query_scalar("SELECT COALESCE(configured_snapshot_id,snapshot_id) FROM world_catalog_publication WHERE singleton")
-                    .fetch_one(db).await.map_err(|_| Error::Unavailable)?);
-            }
-            read_observed(db, source, publish, observed.as_ref()).await
-        })
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            read_observed(db, source, publish, &mut observed),
+        )
         .await
         .unwrap_or(Err(Error::Unavailable));
         match result {

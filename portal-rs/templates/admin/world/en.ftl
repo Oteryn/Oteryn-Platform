@@ -43,3 +43,16 @@ unavailable = World data is unavailable or has not been approved.
 importing = Importing
 ready = Ready
 failed = Failed
+
+review = Compare with active snapshot
+active_snapshot = Active snapshot
+no_active_snapshot = No native snapshot is active.
+capability_review = Capability coverage and counts (entities / relations / tombstones)
+capability = Capability
+record_changes = Record changes
+record = Record
+no_record_changes = No record changes.
+record_change_limit = Showing the first 50 record changes.
+candidate_retired = This snapshot or its authority epoch has been retired.
+candidate_authorized = Authorized for the next refresh.
+authorize_candidate = Authorize publication

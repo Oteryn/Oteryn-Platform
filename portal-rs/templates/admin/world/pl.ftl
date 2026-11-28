@@ -43,3 +43,16 @@ unavailable = Dane świata są niedostępne lub nie zostały zatwierdzone.
 importing = Importowanie
 ready = Gotowa
 failed = Nieudana
+
+review = Porównaj z aktywną migawką
+active_snapshot = Aktywna migawka
+no_active_snapshot = Brak aktywnej migawki natywnej.
+capability_review = Zakres i liczebność obszarów danych (encje / relacje / usunięcia)
+capability = Obszar danych
+record_changes = Zmiany rekordów
+record = Rekord
+no_record_changes = Brak zmian rekordów.
+record_change_limit = Wyświetlono pierwsze 50 zmian rekordów.
+candidate_retired = Ta migawka lub epoka jej źródła została wycofana.
+candidate_authorized = Zatwierdzono do następnego odświeżenia.
+authorize_candidate = Zatwierdź publikację
