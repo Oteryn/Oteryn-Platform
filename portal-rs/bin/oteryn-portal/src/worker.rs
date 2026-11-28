@@ -1,10 +1,14 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
 use oteryn_db::outbox::{self, Job, PgPool};
 use oteryn_playerdata::reports::{self, weekly};
+use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
+use sqlx::Row;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 #[path = "observability_alerts.rs"]
 mod observability_alerts;
+mod token_retention;
 
 pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 pub type DeliveryFuture<'a> =
@@ -76,10 +80,9 @@ impl Cleanup for EnforcementOverdue {
     }
 }
 
-/// Deletes obsolete verification history in bounded batches, retaining the
-/// entire resend-rate window even when a token was consumed immediately.
+/// Prunes expired credentials in batches and preserves the verification resend window.
 #[derive(Debug)]
-struct VerificationTokenCleanup(PgPool);
+struct TokenCleanup(PgPool);
 const TOKEN_CLEANUP_SQL: &str = "WITH obsolete AS (
     SELECT token_tid FROM (
         SELECT ctid AS token_tid, token_hash, updated_at, greatest((created_at AT TIME ZONE 'UTC') + interval '60 seconds',
@@ -91,23 +94,143 @@ const TOKEN_CLEANUP_SQL: &str = "WITH obsolete AS (
     ORDER BY eligible_at, token_hash LIMIT 1000 FOR UPDATE SKIP LOCKED
 ) DELETE FROM account_email_tokens WHERE ctid = ANY (ARRAY(SELECT token_tid FROM obsolete))";
 
-impl Cleanup for VerificationTokenCleanup {
+impl Cleanup for TokenCleanup {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move {
             sqlx::query(TOKEN_CLEANUP_SQL)
                 .execute(&self.0)
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|error| error.to_string())?;
+            token_retention::prune(&self.0)
+                .await
+                .map_err(|error| error.to_string())
         })
     }
 }
-/// Placeholder until the owning domain supplies its retention implementation.
+
+const ENFORCEMENT_EXPIRY_JOB: &str = "support.enforcement.expire";
+const ENFORCEMENT_ALARM_JOB: &str = "support.enforcement.result-overdue";
+
 #[derive(Debug)]
-pub struct NoopCleanup;
-impl Cleanup for NoopCleanup {
+struct EnforcementExpiry {
+    pool: PgPool,
+    profiles: Profiles,
+}
+
+#[derive(serde::Deserialize)]
+struct DecisionAudit {
+    policy_revision: i64,
+    decided_at_ms: i64,
+    audit_ref: outbox::Uuid,
+    correlation_id: outbox::Uuid,
+}
+
+impl EnforcementExpiry {
+    async fn expire(&self) -> Result<(), enforcement::Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let due = sqlx::query(
+            "SELECT c.sanction_stream_id, c.decision_revision, c.profile,
+                    c.account_id, c.character_id, c.command
+             FROM support_enforcement_commands c
+             WHERE c.intent IN ('APPLY', 'REPLACE')
+               AND CASE c.profile WHEN 'MUTE' THEN $1 WHEN 'JAIL' THEN $2 END
+               AND (convert_from(c.command,'UTF8')::jsonb->>'expires_at_ms')::bigint
+                   <= floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint
+               AND NOT EXISTS (
+                   SELECT 1 FROM support_enforcement_commands newer
+                   WHERE newer.sanction_stream_id = c.sanction_stream_id
+                     AND (newer.decision_revision, newer.position) > (c.decision_revision, c.position)
+               )
+             ORDER BY c.position LIMIT 32",
+        )
+        .bind(self.profiles.enabled(Profile::Mute))
+        .bind(self.profiles.enabled(Profile::Jail))
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in due {
+            let profile = match row.try_get::<&str, _>("profile")? {
+                "MUTE" => Profile::Mute,
+                "JAIL" => Profile::Jail,
+                _ => return Err(enforcement::Error::Encoding),
+            };
+            let audit: DecisionAudit = serde_json::from_slice(row.try_get("command")?)
+                .map_err(|_| enforcement::Error::Encoding)?;
+            let command = Command {
+                operation_id: oteryn_core::new_id(),
+                sanction_stream_id: row.try_get("sanction_stream_id")?,
+                intent: Intent::Expire,
+                profile,
+                decision_revision: row.try_get("decision_revision")?,
+                prior_decision_revision: None,
+                policy_revision: audit.policy_revision,
+                account_id: row.try_get("account_id")?,
+                character_id: row.try_get("character_id")?,
+                effective_at_ms: None,
+                expires_at_ms: None,
+                reason_code: None,
+                decided_at_ms: audit.decided_at_ms,
+                audit_ref: audit.audit_ref,
+                correlation_id: audit.correlation_id,
+            };
+            // The journal rechecks the revision under its publication lock.
+            match enforcement::record(&mut tx, &self.profiles, &command).await {
+                Ok(_) | Err(enforcement::Error::Stale) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl Cleanup for EnforcementExpiry {
     fn clean(&self) -> HandlerFuture<'_> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { self.expire().await.map_err(|error| error.to_string()) })
+    }
+}
+
+#[derive(Debug)]
+struct EnforcementResultAlarm {
+    pool: PgPool,
+    cursor: AtomicI64,
+}
+
+impl EnforcementResultAlarm {
+    async fn emit(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let after = self.cursor.load(Ordering::Relaxed);
+        let overdue: Vec<(i64, outbox::Uuid)> = sqlx::query_as(
+            "SELECT c.position, c.operation_id FROM support_enforcement_commands c
+             WHERE c.position > $1 AND c.created_at <= statement_timestamp() - interval '5 minutes'
+               AND NOT EXISTS (SELECT 1 FROM support_enforcement_results r
+                               WHERE r.operation_id = c.operation_id)
+             ORDER BY c.position LIMIT 64",
+        )
+        .bind(after)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        // Revisit unresolved operations after reaching the end of the journal.
+        let next = overdue.last().map_or(0, |&(position, _)| position);
+        let _ = self
+            .cursor
+            .compare_exchange(after, next, Ordering::Relaxed, Ordering::Relaxed);
+        for (_, operation_id) in overdue {
+            tracing::warn!(
+                name: "support.enforcement_result_overdue",
+                %operation_id,
+                "support.enforcement_result_overdue"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Cleanup for EnforcementResultAlarm {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move { self.emit().await.map_err(|error| error.to_string()) })
     }
 }
 
@@ -239,13 +362,11 @@ async fn execute_observed(
     renewal_started: impl Fn(),
 ) -> Result<(), outbox::Error> {
     let Some(handler) = handler else {
-        outbox::finish(
-            pool,
-            &job,
-            Some(&format!("unknown job kind: {}", job.kind)),
-            true,
-        )
-        .await?;
+        let error = match job.kind.as_str() {
+            "cleanup.support" => format!("retired job kind: {}", job.kind),
+            _ => format!("unknown job kind: {}", job.kind),
+        };
+        outbox::finish(pool, &job, Some(&error), true).await?;
         return Ok(());
     };
     let future = handler.deliver(&job);
@@ -568,12 +689,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         3600,
         Arc::new(oteryn_playerdata::places::PlacesRetention { pool: pool.clone() }),
     )?;
-    registry.cleanup(
-        "cleanup.tokens",
-        3600,
-        Arc::new(VerificationTokenCleanup(pool.clone())),
-    )?;
-    registry.cleanup("cleanup.support", 3600, Arc::new(NoopCleanup))?;
+    registry.cleanup("cleanup.tokens", 3600, Arc::new(TokenCleanup(pool.clone())))?;
     registry.cleanup(
         "cleanup.support-tickets",
         3600,
@@ -589,6 +705,22 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(EnforcementOverdue(
                 oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
             )),
+        )?;
+        registry.cleanup(
+            ENFORCEMENT_EXPIRY_JOB,
+            10,
+            Arc::new(EnforcementExpiry {
+                pool: pool.clone(),
+                profiles: enforcement.profiles,
+            }),
+        )?;
+        registry.cleanup(
+            ENFORCEMENT_ALARM_JOB,
+            10,
+            Arc::new(EnforcementResultAlarm {
+                pool: pool.clone(),
+                cursor: AtomicI64::new(0),
+            }),
         )?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
@@ -638,6 +770,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "league.ingest",
         "identity.email-change",
         "admin.control.expire",
+        ENFORCEMENT_EXPIRY_JOB,
+        ENFORCEMENT_ALARM_JOB,
         "referrals.process",
         "stats.poll",
         ENFORCEMENT_OVERDUE_JOB,

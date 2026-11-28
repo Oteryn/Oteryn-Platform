@@ -17,7 +17,6 @@ const recurring = [
   'cleanup.passkeys',
   'cleanup.rate-limits',
   'cleanup.sessions',
-  'cleanup.support',
   'cleanup.support-tickets',
   'cleanup.tokens',
   'cleanup.world-kills',
@@ -74,6 +73,10 @@ test('two real workers schedule and claim every locally configured recurring job
       `SELECT DISTINCT kind FROM outbox
        WHERE schedule_slot IS NOT NULL AND state='done' AND attempts>0 ORDER BY kind`, [], databaseURL,
     )).map(row => row.kind)).toEqual(recurring);
+    expect(await query(
+      "SELECT id FROM outbox WHERE kind='cleanup.support' AND schedule_slot IS NOT NULL",
+      [], databaseURL,
+    )).toEqual([]);
     expect(await query(
       `SELECT kind,schedule_slot FROM outbox WHERE schedule_slot IS NOT NULL
        GROUP BY kind,schedule_slot HAVING count(*)<>1`, [], databaseURL,

@@ -226,8 +226,14 @@ mod flag_boundary {
         ),
         (
             "cleanup.tokens",
-            "expire email verification history",
-            &["account_email_tokens"],
+            "expire verification history, password resets and OAuth credentials",
+            &[
+                "account_email_tokens",
+                "account_password_resets",
+                "oauth_authorization_codes",
+                "oauth_tokens",
+                "oauth_token_families",
+            ],
             &[],
             &[],
         ),
@@ -295,7 +301,6 @@ mod flag_boundary {
             &[],
         ),
     ];
-    const CORE_JOBS: &[&str] = &["cleanup.support"];
     const DISABLED_JOBS: &[&str] = &[
         "admin.control.expire",
         "bazaar.authority",
@@ -308,6 +313,8 @@ mod flag_boundary {
         "league.ingest",
         "referrals.process",
         "stats.poll",
+        "support.enforcement.expire",
+        "support.enforcement.result-overdue",
         "wallet.top_up",
     ];
 
@@ -1479,7 +1486,6 @@ mod flag_boundary {
         let expected = RETENTION
             .iter()
             .map(|job| job.0)
-            .chain(CORE_JOBS.iter().copied())
             .collect::<BTreeSet<_>>();
         let registered = registry
             .handlers
