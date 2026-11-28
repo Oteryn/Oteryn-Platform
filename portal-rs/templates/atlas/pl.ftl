@@ -14,3 +14,6 @@ east = Wschód
 controls = Sterowanie mapą
 position = X: %x, Y: %y, piętro: %floor, przybliżenie: %zoom
 unavailable = Dane świata są obecnie niedostępne.
+search-label = Znajdź NPC na mapie
+search-button = Szukaj
+search-empty = Nie znaleziono pasujących znaczników NPC.

@@ -12,6 +12,23 @@
   <section id="atlas-viewer" aria-labelledby="atlas-title">
     <h1 id="atlas-title">{{ title }}</h1>
     <p id="help">{{ help }}</p>
+    <form method="get" action="/{{ lang }}/atlas" role="search">
+      <label for="atlas-search">{{ search_label }}</label>
+      <input id="atlas-search" name="q" type="search" value="{{ query }}" maxlength="256" required>
+      <input type="hidden" name="version" value="{{ publication }}">
+      <button type="submit">{{ search_button }}</button>
+    </form>
+    {% if !query.is_empty() %}
+      {% if hits.is_empty() %}
+      <p role="status">{{ search_empty }}</p>
+      {% else %}
+      <ol aria-label="{{ search_label }}">
+        {% for hit in hits %}
+        <li><a href="/{{ lang }}/atlas/{{ hit.floor }}/{{ hit.x }}/{{ hit.y }}?version={{ publication }}">{{ hit.name }} ({{ hit.x }}, {{ hit.y }}, {{ hit.floor }})</a></li>
+        {% endfor %}
+      </ol>
+      {% endif %}
+    {% endif %}
     <nav aria-label="{{ controls }}">
       <button id="out" type="button">{{ zoom_out }}</button>
       <button id="in" type="button">{{ zoom_in }}</button>
