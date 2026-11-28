@@ -48,12 +48,29 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            idle_seconds: 1800,
+            idle_seconds: 2700,
             absolute_seconds: 86400,
         }
     }
 }
 impl SessionConfig {
+    fn from_env() -> Self {
+        let mut config = Self::default();
+        let Some(value) = std::env::var_os("OTERYN_SESSION_IDLE_SECONDS") else {
+            return config;
+        };
+        match value.to_str().and_then(|value| value.parse::<i32>().ok()) {
+            Some(seconds) if (1..=config.absolute_seconds).contains(&seconds) => {
+                config.idle_seconds = seconds;
+            }
+            _ => tracing::warn!(
+                max_seconds = config.absolute_seconds,
+                "OTERYN_SESSION_IDLE_SECONDS must be a positive integer within the absolute session lifetime"
+            ),
+        }
+        config
+    }
+
     pub fn validate(self) -> Result<Self, sqlx::Error> {
         if self.idle_seconds <= 0 || self.absolute_seconds <= 0 {
             return Err(sqlx::Error::Protocol(
@@ -383,7 +400,7 @@ impl SessionLayer {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            config: SessionConfig::default(),
+            config: SessionConfig::from_env(),
             csrf: crate::csrf::CsrfConfig::default(),
         }
     }

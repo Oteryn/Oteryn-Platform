@@ -211,6 +211,175 @@ async fn database_cookie_csrf_and_api_allow_list() -> TestResult {
 }
 
 #[tokio::test]
+async fn database_rejects_duplicate_csrf_headers() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let app = app(db.pool.clone());
+    let (cookie, token) = credentials(&app).await?;
+    let request = || {
+        HttpRequest::post("/form")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://portal.test")
+            .header("x-csrf-token", &token)
+    };
+    let single = app.clone().oneshot(request().body(Body::empty())?).await?;
+    let mut duplicates = Vec::new();
+    for (name, value) in [
+        (header::ORIGIN, "https://portal.test"),
+        (header::HeaderName::from_static("x-csrf-token"), &token),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request().header(&name, value).body(Body::empty())?)
+            .await?;
+        duplicates.push((name, response.status()));
+    }
+    db.close().await?;
+    assert_eq!(single.status(), StatusCode::OK);
+    for (name, status) in duplicates {
+        assert_eq!(status, StatusCode::FORBIDDEN, "duplicate {name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn public_router_session_deadlines() -> TestResult {
+    const EXPECTED_IDLE: &str = "OTERYN_TEST_EXPECTED_SESSION_IDLE_SECONDS";
+    const DEPLOYMENT_IDLE: &str = "OTERYN_SESSION_IDLE_SECONDS";
+
+    if let Ok(expected) = std::env::var(EXPECTED_IDLE) {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(check_public_router_session_deadlines(expected.parse()?));
+    }
+
+    // Run each deployment in its own process so environment changes are isolated.
+    for (value, expected) in [
+        (None, "2700"),
+        (Some("600"), "600"),
+        (Some("invalid"), "2700"),
+        (Some("0"), "2700"),
+        (Some("86401"), "2700"),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "session::tests::public_router_session_deadlines",
+                "--nocapture",
+            ])
+            .env(EXPECTED_IDLE, expected);
+        if let Some(value) = value {
+            child.env(DEPLOYMENT_IDLE, value);
+        } else {
+            child.env_remove(DEPLOYMENT_IDLE);
+        }
+        assert!(
+            child.status()?.success(),
+            "deployment idle setting {value:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn check_public_router_session_deadlines(expected_idle: i32) -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true WHERE singleton")
+        .execute(&db.pool)
+        .await?;
+    oteryn_db::test_support::seed_final_signup_editions(
+        &db.pool,
+        oteryn_identity::consents::DEFAULT_LEGAL_VERSION,
+    )
+    .await?;
+    let app = crate::router(
+        crate::AppState {
+            db: db.pool.clone(),
+        },
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../static"),
+    );
+    let response = app
+        .clone()
+        .oneshot(HttpRequest::get("/en/register").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing session cookie")?;
+    let (name, id) = cookie.split_once('=').ok_or("missing session ID")?;
+    assert_eq!(name, COOKIE_NAME);
+    let digest = hash(id);
+    let deadlines = || async {
+        sqlx::query_as::<_, (i32, OffsetDateTime, OffsetDateTime, OffsetDateTime)>(
+            "SELECT extract(epoch FROM idle_expires_at - last_seen_at)::int,
+                    idle_expires_at, absolute_expires_at, created_at
+             FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(&digest)
+        .fetch_one(&db.pool)
+        .await
+    };
+    let (created_idle, _, absolute, created_at) = deadlines().await?;
+
+    // Make the next request refresh a live session with an earlier idle deadline.
+    sqlx::query("UPDATE web_sessions SET last_seen_at=now()-interval '10 minutes', idle_expires_at=now()+interval '1 minute' WHERE id_hash=$1")
+        .bind(&digest)
+        .execute(&db.pool)
+        .await?;
+    let refresh = || {
+        HttpRequest::get("/en/register")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let response = app.clone().oneshot(refresh()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (refreshed_idle, _, refreshed_absolute, _) = deadlines().await?;
+
+    let explicit = SessionConfig {
+        idle_seconds: 120,
+        absolute_seconds: 300,
+    };
+    let response = app
+        .clone()
+        .layer(Extension(explicit))
+        .oneshot(refresh()?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (explicit_idle, _, explicit_absolute, _) = deadlines().await?;
+
+    let cap: OffsetDateTime = sqlx::query_scalar("UPDATE web_sessions SET absolute_expires_at=now()+interval '30 seconds' WHERE id_hash=$1 RETURNING absolute_expires_at")
+        .bind(&digest)
+        .fetch_one(&db.pool)
+        .await?;
+    let response = app.oneshot(refresh()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, capped_idle, capped_absolute, _) = deadlines().await?;
+    db.close().await?;
+
+    assert_eq!((absolute - created_at).whole_seconds(), 86_400);
+    assert_eq!(
+        (created_idle, refreshed_idle),
+        (expected_idle, expected_idle),
+        "idle lifetimes at creation and after refresh"
+    );
+    assert_eq!(refreshed_absolute, absolute);
+    assert_eq!(
+        explicit_idle, 120,
+        "request-layer override must take precedence"
+    );
+    assert_eq!(explicit_absolute, absolute);
+    assert_eq!(capped_idle, cap);
+    assert_eq!(capped_absolute, cap);
+    Ok(())
+}
+
+#[tokio::test]
 async fn database_rotation_preserves_typed_data_and_revokes_old_id() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
