@@ -9,6 +9,8 @@ use uuid::Uuid;
 pub(crate) mod journal;
 #[path = "hunt_prices.rs"]
 mod prices;
+#[path = "hunts_projection.rs"]
+pub mod projection;
 #[path = "hunts_store.rs"]
 pub mod store;
 #[path = "hunts_web.rs"]
