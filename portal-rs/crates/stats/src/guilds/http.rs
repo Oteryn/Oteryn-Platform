@@ -1,4 +1,6 @@
-use super::{Config, Error, History, Source, Summary, history, list};
+use super::{
+    Config, Error, History, Source, Summary, guild_history, summarize_guilds, validate_cut,
+};
 use askama::Template;
 use axum::{
     Router,
@@ -124,7 +126,9 @@ async fn render(state: App, uri: axum::http::Uri, raw: Option<String>) -> Respon
         return StatusCode::BAD_REQUEST.into_response();
     }
     let result = async {
-        let mut summaries = list(state.config, state.source.as_ref()).await?;
+        let source = state.source.as_ref();
+        let cut = source.disclosure_cut(&[]).await?;
+        let mut summaries = summarize_guilds(source).await?;
         if let Some(name) = &guild {
             for selected in std::iter::once(name).chain(compare.iter()) {
                 if summaries
@@ -146,17 +150,7 @@ async fn render(state: App, uri: axum::http::Uri, raw: Option<String>) -> Respon
         let mut cards = Vec::new();
         for summary in summaries {
             let evidence = if guild.is_some() {
-                Some(
-                    history(
-                        &state.db,
-                        state.config,
-                        state.source.as_ref(),
-                        summary.guild.id,
-                        start,
-                        end,
-                    )
-                    .await?,
-                )
+                Some(guild_history(&state.db, source, &summary.guild, start, end).await?)
             } else {
                 None
             };
@@ -165,6 +159,14 @@ async fn render(state: App, uri: axum::http::Uri, raw: Option<String>) -> Respon
                 history: evidence,
             });
         }
+        let subjects = cards.iter().flat_map(|card| {
+            let observed = card.history.iter().flat_map(|h| h.observations.iter());
+            card.summary
+                .guild
+                .member_ids()
+                .chain(observed.map(|o| o.character))
+        });
+        validate_cut(source, cut, subjects.collect()).await?;
         Ok::<_, Error>(cards)
     }
     .await;

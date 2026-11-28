@@ -1,13 +1,13 @@
 guild-title = Guild statistics
 guild-unavailable = Unavailable
-guild-note = Derived ranking by total level of currently visible members only. Missing progression is unknown. Samples are observations, not a complete membership ledger. Select two unique guild names to compare. Founding dates use Unix seconds in UTC.
+guild-note = Derived ranking by total level of currently visible members only. Missing progression is unknown. Daily profile observations can include former members whose current settings and profile permit disclosure. Coverage depends on the samples collected. Select two unique guild names to compare. Founding dates use Unix seconds in UTC.
 guild-members = Visible members
 guild-level = Total level
 guild-average = Average level
 guild-experience = Experience
 guild-founded = Founded
-guild-history = Member observations
-guild-growth = Experience gain for the same visible cohort at both endpoints
+guild-history = Daily member observations (UTC)
+guild-growth = Experience gain for the current visible cohort (requires both endpoints for every member)
 guild-guild = Guild name
 guild-compare = Compare with guild
 guild-submit = Show
