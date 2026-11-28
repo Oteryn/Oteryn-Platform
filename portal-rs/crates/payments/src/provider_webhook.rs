@@ -7,7 +7,7 @@
 //! a signing secret is configured and the sandbox coin purchases run.
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -37,6 +37,7 @@ pub const VERSION: u64 = 1;
 pub const MAX_BODY_BYTES: usize = 16384;
 /// A timestamp further than this from the portal clock is refused.
 pub const TOLERANCE_SECONDS: i64 = 300;
+const HANDLER_DEADLINE: Duration = Duration::from_secs(5);
 const MIN_SECRET_BYTES: usize = 32;
 const MAX_SECRET_BYTES: usize = 1024;
 
@@ -145,7 +146,7 @@ pub enum Delivery {
     Unauthenticated,
     /// 413: body over `MAX_BODY_BYTES`.
     TooLarge,
-    /// 503: off, or the outcome is unknown (nothing recorded; retry).
+    /// 503: off, or the outcome is unknown and the same event should be retried.
     Unavailable,
 }
 
@@ -335,6 +336,7 @@ impl ProviderWebhook {
         digest: &[u8],
     ) -> Result<Delivery, Error> {
         let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended('payment_provider_webhook:' || $1, 0))",
         )
@@ -480,10 +482,18 @@ async fn receive(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let (parts, body) = request.into_parts();
-    let Ok(body) = to_bytes(body, MAX_BODY_BYTES).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    // Include body collection, pool acquisition and the decision in one deadline.
+    let delivery = sqlx::__rt::timeout(HANDLER_DEADLINE, async {
+        let body = to_bytes(body, MAX_BODY_BYTES).await.ok()?;
+        Some(service.deliver(&parts.headers, &body).await)
+    })
+    .await;
+    let delivery = match delivery {
+        Ok(Some(delivery)) => delivery,
+        Ok(None) => return respond(Delivery::TooLarge),
+        Err(_) => Delivery::Unavailable,
     };
-    let mut response = respond(service.deliver(&parts.headers, &body).await);
+    let mut response = respond(delivery);
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
