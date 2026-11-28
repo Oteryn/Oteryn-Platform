@@ -46,19 +46,19 @@ pub struct Config {
 }
 #[derive(Clone)]
 struct Guilds {
-    contract_accepted: bool,
+    serving_qualified: bool,
     db: PgPool,
     visibility: Arc<dyn PublicVisibility>,
     config: Config,
 }
 pub fn router(db: PgPool, visibility: Arc<dyn PublicVisibility>, config: Config) -> Router {
-    router_with_contract(db, visibility, config, true)
+    router_with_qualification(db, visibility, config, true)
 }
-pub(crate) fn router_with_contract(
+pub(crate) fn router_with_qualification(
     db: PgPool,
     visibility: Arc<dyn PublicVisibility>,
     config: Config,
-    contract_accepted: bool,
+    serving_qualified: bool,
 ) -> Router {
     Router::new()
         .route("/guilds", get(page))
@@ -68,7 +68,7 @@ pub(crate) fn router_with_contract(
         .route("/en/guilds", get(page))
         .route("/en/guilds/{name}", get(page))
         .with_state(Guilds {
-            contract_accepted,
+            serving_qualified,
             db,
             visibility,
             config,
@@ -186,7 +186,7 @@ async fn load(
     name: Option<&str>,
     picker: &WorldPicker,
 ) -> Result<Vec<Guild>, Unavailable> {
-    if !state.contract_accepted {
+    if !state.serving_qualified {
         return Err(Unavailable::Evidence);
     }
     let privacy_cut = crate::privacy::Cut::read(&state.db)
