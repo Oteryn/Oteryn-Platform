@@ -36,7 +36,7 @@ impl Collection {
         }
     }
 
-    pub(super) fn with_journal(
+    pub(crate) fn with_journal(
         pool: PgPool,
         world: WorldStore,
         source: Option<String>,
@@ -58,10 +58,13 @@ impl Collection {
     }
 
     pub(crate) fn has_bestiary_source(&self) -> bool {
-        matches!(
-            self.source,
-            BestiarySource::Projection(_, Some(_)) | BestiarySource::Journal(Some(_))
-        )
+        self.flags.collection
+            && match &self.source {
+                BestiarySource::Projection(_, authority) => authority.is_some(),
+                BestiarySource::Journal(source) => {
+                    source.as_ref().is_some_and(|source| !source.is_empty())
+                }
+            }
     }
 
     async fn progress(
@@ -196,6 +199,7 @@ impl Collection {
         ids: &[Uuid],
         now: u64,
     ) -> Result<()> {
+        self.enabled()?;
         let progress = self.progress(tx, account, character, now).await?;
         // Stable UUID order for overlapping decks. Immutable publications and
         // stream/adapter fences keep all evidence valid through commit.

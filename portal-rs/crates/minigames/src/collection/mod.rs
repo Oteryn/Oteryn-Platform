@@ -188,3 +188,7 @@ pub(crate) fn valid_deck(name: &str, cards: &[Uuid]) -> Result<()> {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../collection_pvp/adapter_tests.rs"]
+mod adapter_tests;
