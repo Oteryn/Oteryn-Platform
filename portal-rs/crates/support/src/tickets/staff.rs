@@ -34,6 +34,7 @@ impl StaffSupport {
             && (1..=20).contains(&pending_limit)
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
+        let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
         let notifications = if tickets_enabled || reports_enabled || sanctions_enabled {
             Some(Arc::new(Notifications {
                 pool: pool.clone(),
@@ -74,7 +75,12 @@ impl StaffSupport {
                     sanctions: sanctions_enabled,
                     game_access: false,
                 },
-            ),
+            )
+            .with_enforcement_profiles(if enforcement.reader_enabled {
+                enforcement.profiles
+            } else {
+                Default::default()
+            }),
             pool,
             tickets,
             notifications,
@@ -149,7 +155,7 @@ impl Backend for StaffSupport {
                 target,
                 ..
             } => *target,
-            _ => sqlx::query_scalar("SELECT account_id FROM sanctions WHERE id=$1")
+            _ => sqlx::query_scalar("SELECT account_id FROM support_staff_sanctions WHERE id=$1")
                 .bind(id)
                 .fetch_optional(&mut **tx)
                 .await
@@ -184,6 +190,8 @@ impl Backend for StaffSupport {
                         .execute(&mut *connection)
                         .await?;
                     if enforcement {
+                        sqlx::query("SELECT id FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE")
+                            .bind(id).execute(&mut *connection).await?;
                         sqlx::query("SELECT sanction_id FROM support_appeal_workflows WHERE sanction_id=$1 AND owner_id=$2 FOR UPDATE")
                             .bind(id).bind(owner).execute(connection).await?;
                     }
@@ -233,8 +241,8 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
-                "SELECT s.id,s.lock_version+(COALESCE(a.version,1)-1),s.public_reason,s.status,NULLIF(a.status,'none')
-                 FROM sanctions s LEFT JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
+                "SELECT s.id,s.lock_version+(COALESCE(a.version,1)-1),s.title,s.status,NULLIF(a.status,'none')
+                 FROM support_staff_sanctions s LEFT JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
                  ORDER BY (COALESCE(a.status,'none') IN ('requested','reviewing')) DESC,s.created_at DESC,s.id DESC
                  LIMIT 30 OFFSET $1"
             }
@@ -305,12 +313,12 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
-                "SELECT s.id,s.lock_version+coalesce(a.version,1)-1 AS lock_version,
-                    s.public_reason AS title,s.status,a.message AS public_message,a.outcome AS public_outcome,
+                "SELECT s.id,s.lock_version+(coalesce(a.version,1)-1) AS lock_version,
+                    s.title,s.status,a.message AS public_message,a.outcome AS public_outcome,
                     s.moderator_notes AS private_message,s.account_id,s.category,
                     floor(extract(epoch FROM s.effective_at))::bigint AS effective_at,
                     floor(extract(epoch FROM s.expires_at))::bigint AS expires_at,NULLIF(a.status,'none') AS appeal_status
-                 FROM sanctions s LEFT JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
+                 FROM support_staff_sanctions s LEFT JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
                  WHERE s.id=$1"
             }
         };
@@ -404,6 +412,29 @@ impl Backend for StaffSupport {
                     .await
             }
             _ => {
+                if let Command::Appeal {
+                    appeal_status,
+                    appeal_outcome,
+                } = command
+                    && let Some((owner, before, after)) = self
+                        .sanctions
+                        .staff_apply_enforcement_appeal(
+                            tx,
+                            context,
+                            (id, version),
+                            appeal_status,
+                            appeal_outcome,
+                        )
+                        .await
+                        .map_err(enforcement_error)?
+                {
+                    notify(tx, notifications, owner, |locale| {
+                        let locale = crate::reports::web::Locale::from(locale);
+                        format!("{}: {}", locale.text(appeal_status), appeal_outcome.trim())
+                    })
+                    .await?;
+                    return Ok((before, after));
+                }
                 self.sanctions
                     .staff_apply(tx, context, (id, version), command, notifications)
                     .await
@@ -411,6 +442,19 @@ impl Backend for StaffSupport {
         }
     }
 }
+fn enforcement_error(error: crate::sanctions::Error) -> StaffError {
+    use crate::sanctions::Error;
+    match error {
+        Error::Disabled | Error::NotFound => StaffError::NotFound,
+        Error::Denied | Error::Authorization(oteryn_admin::rbac::Error::Denied) => {
+            StaffError::Denied
+        }
+        Error::Conflict | Error::RevisionExhausted => StaffError::Conflict,
+        Error::InvalidInput => StaffError::Invalid,
+        _ => StaffError::Unavailable,
+    }
+}
+
 fn ticket_error(error: Error) -> StaffError {
     match error {
         Error::Invalid => StaffError::Invalid,
