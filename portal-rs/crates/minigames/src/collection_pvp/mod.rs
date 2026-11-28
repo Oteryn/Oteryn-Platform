@@ -6,6 +6,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::future::Future;
 use uuid::Uuid;
 
+pub mod fixed_sets;
 mod platform;
 pub use platform::PlatformCollection;
 
@@ -42,6 +43,7 @@ pub trait Collection: Send + Sync {
         owner: Uuid,
         deck: Uuid,
     ) -> impl Future<Output = Result<Value>> + Send;
+    /// Catalogue-backed adapters qualify canonical T90 IDs for durable set grants.
     fn catalogue_required(&self) -> bool {
         false
     }
@@ -585,6 +587,9 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         self.collection.grant(&mut tx, actor, &offer.cards).await?;
         sqlx::query("INSERT INTO collection_pvp_purchases(id,account_id,set_id,version,price,cards) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(request).bind(actor).bind(set).bind(version).bind(price).bind(offer.cards).execute(&mut *tx).await?;
+        if self.collection.catalogue_required() {
+            fixed_sets::store_grants(&mut tx, request).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -706,3 +711,6 @@ fn validate_snapshot(value: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod fixed_sets_tests;
