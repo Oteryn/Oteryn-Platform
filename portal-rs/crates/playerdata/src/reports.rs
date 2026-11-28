@@ -1,17 +1,16 @@
 //! T82 owner-private weekly reports, annotations and downloads.
 //!
-//! T73 is absent in the base. JournalSource is the sole integration seam: it must
-//! recheck current privacy, retention, transfer-receipt cut, restore generation and
-//! contiguous completeness on every call. Cached ownership is never authority.
-//! G-9 revision 2 character_revision and entry-to-durable-logout sessions apply.
-//! G-10 inventory and G-11 progress are deliberately not treated as session drops.
+//! The source rechecks privacy, retention, ownership, restore and completeness
+//! on every call. G-9 sessions are selected by durable logout.
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub mod http;
 mod render;
+mod source;
 mod weekly_notes;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -135,7 +134,14 @@ pub struct Snapshot {
 /// Drops belong to selected sessions and are already included in session loot.
 pub trait JournalSource: std::fmt::Debug + Send + Sync {
     fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot>;
-    fn authorize(&self, account: Uuid, target: Target) -> SourceFuture<'_, ()>;
+    /// Hold the authorization fences through the caller's transaction and
+    /// return the earliest update time for a note in this ownership period.
+    fn authorize<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        account: Uuid,
+        target: Target,
+    ) -> SourceFuture<'a, OffsetDateTime>;
 }
 #[derive(Debug)]
 pub struct DenySource;
@@ -143,7 +149,12 @@ impl JournalSource for DenySource {
     fn snapshot(&self, _: Uuid, _: Week) -> SourceFuture<'_, Snapshot> {
         Box::pin(async { Err(Error::Unavailable) })
     }
-    fn authorize(&self, _: Uuid, _: Target) -> SourceFuture<'_, ()> {
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut Transaction<'_, Postgres>,
+        _: Uuid,
+        _: Target,
+    ) -> SourceFuture<'a, OffsetDateTime> {
         Box::pin(async { Err(Error::Denied) })
     }
 }
@@ -179,6 +190,13 @@ fn counter(value: &str) -> Result<u64> {
         .filter(|v| *v <= i64::MAX as u64)
         .ok_or(Error::Invalid)
 }
+fn session_experience(value: &str) -> Result<u128> {
+    let amount: u128 = value.parse().map_err(|_| Error::Invalid)?;
+    if amount > (i64::MAX as u128) * 65536 || amount.to_string() != value {
+        return Err(Error::Invalid);
+    }
+    Ok(amount)
+}
 fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
     if data.account_id != account
         || !data.complete
@@ -189,7 +207,7 @@ fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
     {
         return Err(Error::Denied);
     }
-    let mut ids = std::collections::BTreeSet::new();
+    let mut times = std::collections::HashMap::new();
     let mut duration = 0_u128;
     let mut gained = 0_u128;
     let mut lost = 0_u128;
@@ -197,7 +215,9 @@ fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
         if session.id.get_version_num() != 7
             || session.character_id.get_version_num() != 7
             || session.character_revision == 0
-            || !ids.insert(session.id)
+            || times
+                .insert(session.id, (session.started_at, session.ended_at))
+                .is_some()
             || session.started_at < 0
             || session.ended_at < session.started_at
             || session.ended_at < week.start
@@ -207,20 +227,16 @@ fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
             return Err(Error::Invalid);
         }
         duration += u128::from(session.duration_seconds);
-        gained += u128::from(counter(&session.experience_gained)?);
-        lost += u128::from(counter(&session.experience_lost)?);
+        gained += session_experience(&session.experience_gained)?;
+        lost += session_experience(&session.experience_lost)?;
     }
     let mut events = std::collections::BTreeSet::new();
     for drop in &data.drops {
-        let session = data
-            .sessions
-            .iter()
-            .find(|s| s.id == drop.session_id)
-            .ok_or(Error::Invalid)?;
+        let &(start, end) = times.get(&drop.session_id).ok_or(Error::Invalid)?;
         if drop.event_id.get_version_num() != 7
             || !events.insert(drop.event_id)
-            || drop.occurred_at < session.started_at
-            || drop.occurred_at > session.ended_at
+            || drop.occurred_at < start
+            || drop.occurred_at > end
             || counter(&drop.quantity)? == 0
             || !valid_key(&drop.item_key)
         {
@@ -278,23 +294,28 @@ impl Reports {
     pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
         self.enabled()?;
         target.validate()?;
-        self.source.authorize(account, target).await?;
-        Ok(sqlx::query_scalar("SELECT body FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3")
-            .bind(account).bind(target.kind()).bind(target.id).fetch_optional(&self.pool).await?)
+        let mut tx = self.pool.begin().await?;
+        let since = self.source.authorize(&mut tx, account, target).await?;
+        let body = sqlx::query_scalar("SELECT body FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND updated_at >= $4")
+            .bind(account).bind(target.kind()).bind(target.id).bind(since).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(body)
     }
     /// Empty text deletes a note. No markup is interpreted, no copied game text.
     pub async fn save_note(&self, account: Uuid, target: Target, body: &str) -> Result<()> {
         self.enabled()?;
         target.validate()?;
         validate_note_body(body)?;
-        self.source.authorize(account, target).await?;
+        let mut tx = self.pool.begin().await?;
+        self.source.authorize(&mut tx, account, target).await?;
         if body.trim().is_empty() {
             sqlx::query("DELETE FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3")
-                .bind(account).bind(target.kind()).bind(target.id).execute(&self.pool).await?;
+                .bind(account).bind(target.kind()).bind(target.id).execute(&mut *tx).await?;
         } else {
-            sqlx::query("INSERT INTO pd_report_notes(account_id,target_kind,target_id,body) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,target_kind,target_id) DO UPDATE SET body=excluded.body,updated_at=now()")
-                .bind(account).bind(target.kind()).bind(target.id).bind(body).execute(&self.pool).await?;
+            sqlx::query("INSERT INTO pd_report_notes(account_id,target_kind,target_id,body,updated_at) VALUES($1,$2,$3,$4,clock_timestamp()) ON CONFLICT(account_id,target_kind,target_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at")
+                .bind(account).bind(target.kind()).bind(target.id).bind(body).execute(&mut *tx).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
     pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
@@ -317,13 +338,14 @@ impl Reports {
     /// each target, omitting inaccessible historical annotations after a transfer.
     pub async fn export_notes(&self, account: Uuid) -> Result<Vec<Note>> {
         self.enabled()?;
-        let rows: Vec<(String, Uuid, String)> = sqlx::query_as("SELECT target_kind,target_id,body FROM pd_report_notes WHERE account_id=$1 ORDER BY target_kind,target_id LIMIT 10001")
-            .bind(account).fetch_all(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<(String, Uuid, String, OffsetDateTime)> = sqlx::query_as("SELECT target_kind,target_id,body,updated_at FROM pd_report_notes WHERE account_id=$1 ORDER BY target_kind,target_id LIMIT 10001")
+            .bind(account).fetch_all(&mut *tx).await?;
         if rows.len() > 10000 {
             return Err(Error::Unavailable);
         }
         let mut result = Vec::new();
-        for (kind, id, body) in rows {
+        for (kind, id, body, updated_at) in rows {
             let target = Target {
                 kind: if kind == "session" {
                     TargetKind::Session
@@ -332,12 +354,13 @@ impl Reports {
                 },
                 id,
             };
-            match self.source.authorize(account, target).await {
-                Ok(()) => result.push(Note { target, body }),
-                Err(Error::Denied) => {}
+            match self.source.authorize(&mut tx, account, target).await {
+                Ok(since) if updated_at >= since => result.push(Note { target, body }),
+                Ok(_) | Err(Error::Denied) => {}
                 Err(error) => return Err(error),
             }
         }
+        tx.commit().await?;
         Ok(result)
     }
     /// Optional reference-only email. Both the report opt-in and T36's optional
