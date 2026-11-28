@@ -32,6 +32,8 @@ oteryn-db = { path = "../db", features = ["test-support"] }
 oteryn-gateway = { path = "../gateway" }
 tower = { version = "0.5.3", features = ["util"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry"] }
 
 [dependencies.ed25519-dalek]
 version = "2.2.0"
