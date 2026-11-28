@@ -5,6 +5,8 @@
 2. Czy etykiety tutor/gm/god wymagają migracji rosteru? Zalecenie: jawna migracja bez automatycznego podnoszenia uprawnień.
 3. Czy wymagamy osobnych kluczy dla środowisk? Zalecenie: tak; zablokować wdrożenie bez rozłącznych list zaufania.
 
+Zaakceptowane 2026-11-28 ("zgoda"): rekomendacje 1-3.
+
 Zaakceptowane: 10 akcji/minutę/aktor, 100/minutę/środowisko oraz 30 sekund
 dopuszczalnej nieaktualności danych przy niedostępności Platform.
 

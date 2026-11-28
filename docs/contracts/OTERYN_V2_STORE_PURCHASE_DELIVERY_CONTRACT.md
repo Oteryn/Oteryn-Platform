@@ -2,7 +2,11 @@
 
 ## Status
 
-`PROPOSED — PLATFORM/GAME STORE PURCHASE DELIVERY CONTRACT — NOT ACCEPTED — OTERYN-GAME GAP REGISTER §32 / Q4 RESOLVED BY OWNER DECISION S-1 (2026-10-15) — AWAITING EXACT-HEAD INDEPENDENT REVIEW`
+`ACCEPTED FOR TESTING, PRE-PRODUCTION AND STAGING — PLATFORM/GAME STORE PURCHASE DELIVERY CONTRACT`
+
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "zgoda"); production acceptance requires a separate owner decision.
+
+Prior status (superseded 2026-11-28): `PLATFORM/GAME STORE PURCHASE DELIVERY CONTRACT — NOT ACCEPTED — OTERYN-GAME GAP REGISTER §32 / Q4 RESOLVED BY OWNER DECISION S-1 (2026-10-15) — AWAITING EXACT-HEAD INDEPENDENT REVIEW`
 
 - Task: **STORE-DELIVERY-CONTRACT-1** (Sol supervising architect).
 - Subordinate to `OTERYN_V2_ENTITLEMENT_GAME_DELIVERY_CONTRACT.md` (the generic contract). This document applies the generic contract to in-game Store purchases and fills the gaps listed in §1. It relaxes no generic rule.
