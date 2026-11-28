@@ -1,13 +1,13 @@
 //! Browser adapter for personal-data exports.
 use crate::export::navigation::{self, SudoReturn};
 use crate::export::{
-    EXPORT_REAUTH_QUERY, ExportConfig, PRODUCER_DEADLINE, confirmation_access, export_account,
-    stream_download_until,
+    EXPORT_REAUTH_QUERY, ExportConfig, JournalExportSource, JournalRequest, PRODUCER_DEADLINE,
+    confirmation_access, export_account, journal_download, stream_download_until,
 };
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::{ConnectInfo, Query, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Redirect, Response},
@@ -25,6 +25,7 @@ use std::net::SocketAddr;
 struct ExportState {
     pool: PgPool,
     config: ExportConfig,
+    journal_enabled: bool,
     limiter: RateLimiter,
 }
 
@@ -129,10 +130,59 @@ async fn confirmation(
     private_response(response)
 }
 
+#[derive(serde::Deserialize)]
+struct JournalQuery {
+    #[serde(default)]
+    include_journal: bool,
+}
+
+// Wrap the existing session/CSRF layer so its early refusals are audited too.
+// The journal opt-in is POST-only; a link cannot preselect it on the ordinary form.
+async fn journal_request(
+    State(state): State<ExportState>,
+    mut request: Request,
+    next: middleware::Next,
+) -> Response {
+    let journal = Query::<JournalQuery>::try_from_uri(request.uri())
+        .map(|Query(query)| query.include_journal);
+    if matches!(journal, Ok(false)) {
+        return next.run(request).await;
+    }
+    if request.method() != Method::POST {
+        return private_response(if journal.is_ok() {
+            Redirect::to(request.uri().path()).into_response()
+        } else {
+            StatusCode::BAD_REQUEST.into_response()
+        });
+    }
+    if !state.config.enabled || !state.journal_enabled {
+        return private_response(StatusCode::NOT_FOUND.into_response());
+    }
+    let session = session_cookie(request.headers()).unwrap_or_default();
+    let audit = match JournalRequest::start(&state.pool, session).await {
+        Ok(audit) => audit,
+        Err(status) => return private_response(status.into_response()),
+    };
+    request.extensions_mut().insert(audit);
+    let response = if journal.is_ok() {
+        next.run(request).await
+    } else {
+        StatusCode::BAD_REQUEST.into_response()
+    };
+    if !response.status().is_success()
+        && let Err(status) = audit.refuse(&state.pool, response.status()).await
+    {
+        return private_response(status.into_response());
+    }
+    private_response(response)
+}
+
 async fn handler(
     State(state): State<ExportState>,
     Extension(language): Extension<Language>,
     supplied: Option<Extension<RateLimiter>>,
+    journal: Option<Extension<JournalRequest>>,
+    source: Option<Extension<JournalExportSource>>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -144,6 +194,15 @@ async fn handler(
         let account = export_account(&state.pool, &state.config, session)
             .await
             .map_err(IntoResponse::into_response)?;
+        let journal = match journal {
+            Some(Extension(journal)) => Some((
+                journal,
+                source
+                    .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?
+                    .0,
+            )),
+            None => None,
+        };
         let limiter = supplied.as_ref().map_or(&state.limiter, |value| &value.0);
         let charge = async {
             let Some(Extension(ConnectInfo(peer))) = peer else {
@@ -159,9 +218,21 @@ async fn handler(
             .await
             .map_err(|error| error.response(language, false))?;
         // Revalidate the session inside the same snapshot used for the download.
-        stream_download_until(&state.pool, &state.config, session, deadline)
-            .await
-            .map_err(IntoResponse::into_response)
+        match journal {
+            Some((journal, source)) => {
+                journal_download(
+                    &state.pool,
+                    &state.config,
+                    session,
+                    journal,
+                    &source,
+                    deadline,
+                )
+                .await
+            }
+            None => stream_download_until(&state.pool, &state.config, session, deadline).await,
+        }
+        .map_err(IntoResponse::into_response)
     };
     let result = match tokio::time::timeout_at(deadline, result).await {
         Ok(result) => result,
@@ -199,10 +270,28 @@ fn private_response(mut response: Response) -> Response {
 }
 
 pub(super) fn router(pool: PgPool, config: ExportConfig) -> Router {
+    router_with_journal_flag(
+        pool,
+        config,
+        std::env::var("OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED").as_deref() == Ok("true"),
+    )
+}
+
+pub(super) fn router_with_journal_flag(
+    pool: PgPool,
+    config: ExportConfig,
+    journal_enabled: bool,
+) -> Router {
     let mut sessions = SessionLayer::new(pool.clone());
     if let Ok(origin) = std::env::var("OTERYN_PUBLIC_ORIGIN") {
         sessions.csrf.trusted_origins.push(origin);
     }
+    let state = ExportState {
+        limiter: RateLimiter::new(pool.clone()),
+        pool,
+        config,
+        journal_enabled,
+    };
     Router::new()
         .route(
             "/pl/account/privacy/export",
@@ -220,9 +309,9 @@ pub(super) fn router(pool: PgPool, config: ExportConfig) -> Router {
             sessions,
             session::middleware,
         ))
-        .with_state(ExportState {
-            limiter: RateLimiter::new(pool.clone()),
-            pool,
-            config,
-        })
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            journal_request,
+        ))
+        .with_state(state)
 }
