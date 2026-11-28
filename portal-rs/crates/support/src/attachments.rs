@@ -3,7 +3,7 @@ use super::tickets::{Error, Tickets, active};
 use axum::{
     Extension,
     body::Bytes,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -18,6 +18,7 @@ use oteryn_web::{
     ratelimit::{ClientSource, NamedPolicy},
     session::{self, BrowserSession, SessionLayer, SignedInSession},
 };
+use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
@@ -37,6 +38,26 @@ pub(super) struct Upload {
     name: String,
     bytes: Bytes,
     request_key: Uuid,
+    message_id: Option<Uuid>,
+}
+
+pub(super) struct Target {
+    ticket: Uuid,
+    message: Option<Uuid>,
+}
+
+impl From<Uuid> for Target {
+    fn from(ticket: Uuid) -> Self {
+        Self {
+            ticket,
+            message: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct DownloadScope {
+    message_id: Option<Uuid>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +92,7 @@ async fn parse(request: Request) -> Result<(header::HeaderValue, Upload), Status
     let mut image = None;
     let mut csrf = None;
     let mut request_key = None;
+    let mut message_id = None;
     while let Some(field) = data.next_field().await.map_err(|e| e.status())? {
         match field.name() {
             Some("_csrf") if csrf.is_none() => {
@@ -91,6 +113,12 @@ async fn parse(request: Request) -> Result<(header::HeaderValue, Upload), Status
                     return Err(StatusCode::UNPROCESSABLE_ENTITY);
                 }
                 request_key = Some(key);
+            }
+            Some("message_id") if message_id.is_none() => {
+                let bytes = field.bytes().await.map_err(|e| e.status())?;
+                message_id = Some(
+                    Uuid::try_parse_ascii(&bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
+                );
             }
             Some("image") if image.is_none() => {
                 let name = field
@@ -115,6 +143,7 @@ async fn parse(request: Request) -> Result<(header::HeaderValue, Upload), Status
             name,
             bytes,
             request_key,
+            message_id,
         },
     ))
 }
@@ -182,7 +211,10 @@ pub(super) async fn ids(
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT s.id FROM ticket_screenshots s JOIN tickets t ON t.id=s.ticket_id
-         WHERE t.id=$1 AND ($2 OR t.account_id=$3) ORDER BY s.id",
+         LEFT JOIN ticket_messages m ON m.id=s.message_id AND m.ticket_id=t.id
+         WHERE t.id=$1 AND ($2 OR t.account_id=$3)
+           AND (s.message_id IS NULL OR NOT m.internal)
+         ORDER BY s.id",
     )
     .bind(ticket)
     .bind(staff)
@@ -222,11 +254,12 @@ pub(super) async fn store(
     tickets: &Tickets,
     actor: Uuid,
     staff: Option<(CheckContext, &MutationAuthorization)>,
-    ticket: Uuid,
+    target: impl Into<Target>,
     request_key: Uuid,
     image: ProcessedImage,
 ) -> Result<Uuid, AttachmentError> {
     tickets.enabled()?;
+    let Target { ticket, message } = target.into();
     let mut tx = tickets.pool.begin().await?;
     let status = if let Some((context, auth)) = staff {
         if context.account != actor {
@@ -256,7 +289,9 @@ pub(super) async fn store(
         scope(&mut tx, actor, false, ticket).await?
     };
     let original: Option<(Uuid, bool)> = sqlx::query_as(
-        "SELECT id, mime_type=$4 AND content=$5 FROM ticket_screenshots
+        "SELECT id, mime_type=$4 AND content=$5
+                    AND ($6::uuid IS NULL OR message_id IS NOT DISTINCT FROM $6)
+         FROM ticket_screenshots
          WHERE ticket_id=$1 AND uploader_id=$2 AND request_key=$3",
     )
     .bind(ticket)
@@ -264,6 +299,7 @@ pub(super) async fn store(
     .bind(request_key)
     .bind(image.mime)
     .bind(&image.content)
+    .bind(message)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((id, matches)) = original {
@@ -282,11 +318,26 @@ pub(super) async fn store(
         &status,
         usize::try_from(count).map_err(|_| AttachmentError::Full)?,
     )?;
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO ticket_screenshots(ticket_id,uploader_id,request_key,mime_type,content)
-         VALUES($1,$2,$3,$4,$5) RETURNING id",
+    // The existing form targets the newest public message. Ticket locking
+    // serializes this choice with replies and keeps retries tied to the first result.
+    let message_id: Uuid = sqlx::query_scalar(
+        "UPDATE ticket_messages SET updated_at=clock_timestamp()
+         WHERE ticket_id=$1 AND NOT internal
+           AND id=COALESCE($2, (SELECT id FROM ticket_messages
+                               WHERE ticket_id=$1 AND NOT internal ORDER BY id DESC LIMIT 1))
+         RETURNING id",
     )
     .bind(ticket)
+    .bind(message)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO ticket_screenshots(ticket_id,message_id,uploader_id,request_key,mime_type,content)
+         VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
+    )
+    .bind(ticket)
+    .bind(message_id)
     .bind(actor)
     .bind(request_key)
     .bind(image.mime)
@@ -304,7 +355,7 @@ pub(super) async fn store(
                 action: "support.ticket_screenshot_added",
                 target: &ticket.to_string(),
                 before: serde_json::Value::Null,
-                after: serde_json::json!({"screenshot_id": id}),
+                after: serde_json::json!({"screenshot_id": id, "message_id": message_id}),
             },
         )
         .await
@@ -348,11 +399,15 @@ pub(super) async fn upload(
         return limiter_response(error, &lang);
     }
     let visible = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=$1 AND ($2 OR account_id=$3))",
+        "SELECT EXISTS(SELECT 1 FROM tickets t WHERE t.id=$1 AND ($2 OR t.account_id=$3)
+           AND ($4::uuid IS NULL OR EXISTS(
+               SELECT 1 FROM ticket_messages m
+               WHERE m.id=$4 AND m.ticket_id=t.id AND NOT m.internal)))",
     )
     .bind(ticket)
     .bind(staff.is_some())
     .bind(actor)
+    .bind(upload.message_id)
     .fetch_one(&tickets.pool)
     .await;
     match visible {
@@ -375,7 +430,10 @@ pub(super) async fn upload(
         &tickets,
         actor,
         staff_auth,
-        ticket,
+        Target {
+            ticket,
+            message: upload.message_id,
+        },
         upload.request_key,
         image,
     )
@@ -389,6 +447,7 @@ pub(super) async fn upload(
 pub(super) async fn read(
     State(tickets): State<Tickets>,
     Path((lang, ticket, id)): Path<(String, Uuid, Uuid)>,
+    Query(scope): Query<DownloadScope>,
     Extension(session): Extension<BrowserSession>,
     staff: Option<Extension<CheckContext>>,
 ) -> Result<Response, StatusCode> {
@@ -398,12 +457,16 @@ pub(super) async fn read(
     let (mime, content): (String, Vec<u8>) = sqlx::query_as(
         "SELECT s.mime_type,s.content FROM ticket_screenshots s
          JOIN tickets t ON t.id=s.ticket_id JOIN accounts a ON a.id=$3
-         WHERE t.id=$1 AND s.id=$2 AND a.status='active' AND ($4 OR t.account_id=$3)",
+         LEFT JOIN ticket_messages m ON m.id=s.message_id AND m.ticket_id=t.id
+         WHERE t.id=$1 AND s.id=$2 AND a.status='active' AND ($4 OR t.account_id=$3)
+           AND (s.message_id IS NULL OR NOT m.internal)
+           AND ($5::uuid IS NULL OR m.id=$5)",
     )
     .bind(ticket)
     .bind(id)
     .bind(actor)
     .bind(staff.is_some())
+    .bind(scope.message_id)
     .fetch_optional(&tickets.pool)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -417,3 +480,6 @@ pub(super) async fn read(
     )
         .into_response())
 }
+
+#[cfg(test)]
+mod tests;
