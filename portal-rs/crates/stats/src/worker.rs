@@ -5,6 +5,8 @@ use sqlx::{PgPool, Row};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
+pub(crate) mod g4_samples;
+
 #[derive(Debug, Clone)]
 pub struct StatisticsJob {
     pub pool: PgPool,
@@ -34,8 +36,7 @@ fn date(timestamp: i64) -> Result<Date, sqlx::Error> {
         .map(|v| v.date())
         .map_err(|_| invalid())
 }
-/// Copied death details expire after 30 days whether or not statistics is
-/// enabled, so turning the feature off never extends their retention.
+/// Expires copied death details and G-4 records independently of sampling.
 #[derive(Debug, Clone)]
 pub struct DeathRetention {
     pub pool: PgPool,
@@ -50,6 +51,7 @@ impl DeathRetention {
             .execute(&mut *tx)
             .await?;
         let n = purge_death_details(&mut tx, false).await?;
+        g4_samples::purge(&mut tx).await?;
         tx.commit().await?;
         Ok(n)
     }
@@ -60,7 +62,7 @@ impl oteryn_db::outbox::Cleanup for DeathRetention {
             self.purge()
                 .await
                 .map(|_| ())
-                .map_err(|_| "statistics death retention failed".to_owned())
+                .map_err(|_| "statistics retention failed".to_owned())
         })
     }
 }
@@ -94,6 +96,14 @@ async fn purge_death_details(
 impl StatisticsJob {
     /// Disabled jobs do not connect to the database.
     pub async fn run(&self) -> Result<usize, sqlx::Error> {
+        self.run_with_g4(g4_samples::Settings::configured().as_ref())
+            .await
+    }
+
+    pub(crate) async fn run_with_g4(
+        &self,
+        g4: Option<&g4_samples::Settings>,
+    ) -> Result<usize, sqlx::Error> {
         if !self.enabled {
             return Ok(0);
         }
@@ -211,8 +221,12 @@ impl StatisticsJob {
             }
             sqlx::query("INSERT INTO stats_projection_cursors (family,subject,epoch,version,watermark) VALUES ($1,$2,$3::text::numeric,$4::text::numeric,$5) ON CONFLICT (family,subject) DO UPDATE SET epoch=EXCLUDED.epoch,version=EXCLUDED.version,watermark=EXCLUDED.watermark").bind(family).bind(subject).bind(row.try_get::<String,_>("epoch")?).bind(row.try_get::<String,_>("version")?).bind(observed).execute(&mut *tx).await?;
         }
+        let sampled = match g4 {
+            Some(settings) => g4_samples::poll(&mut tx, settings).await?,
+            None => 0,
+        };
         tx.commit().await?;
-        Ok(count)
+        Ok(count + sampled)
     }
     /// Runs retention directly for callers of an enabled statistics job.
     pub async fn retention(&self) -> Result<usize, sqlx::Error> {
