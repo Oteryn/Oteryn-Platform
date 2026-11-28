@@ -1,6 +1,7 @@
 //! Verified CATALOG_EXPORT_V1 read cache with independently gated public projection.
 mod cache;
 mod json;
+mod payload;
 mod publication;
 mod refresh;
 mod transport;
@@ -361,11 +362,24 @@ fn sorted_unique<T: Ord>(values: impl IntoIterator<Item = T>) -> bool {
 }
 /// Verify both byte integrity and canonical semantic identity before any persistence.
 pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
+    let expected_sha256 = sidecar.strip_suffix(b"\n").unwrap_or_default();
+    let (snapshot, artifact_sha256) = verify_artifact(raw, expected_sha256, fence)?;
+    Ok(Candidate {
+        snapshot,
+        artifact: raw.to_vec(),
+        artifact_sha256,
+    })
+}
+fn verify_artifact(
+    raw: &[u8],
+    expected_sha256: &[u8],
+    fence: &Fence,
+) -> Result<(Snapshot, String)> {
     if raw.len() > MAX_FILE_BYTES {
         return Err(Error::CapacityExceeded);
     }
     let artifact_sha256 = format!("{:x}", Sha256::digest(raw));
-    if sidecar != format!("{artifact_sha256}\n").as_bytes() {
+    if expected_sha256 != artifact_sha256.as_bytes() {
         return Err(Error::IntegrityMismatch);
     }
     let value: Value = serde_json::from_slice::<json::Unique>(raw)
@@ -377,10 +391,12 @@ pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
             }
         })?
         .0;
-    let mut canonical = json::canonical(&value)?;
-    canonical.push(b'\n');
-    if canonical != raw {
-        return Err(Error::InvalidInput);
+    {
+        let mut canonical = json::canonical(&value)?;
+        canonical.push(b'\n');
+        if canonical != raw {
+            return Err(Error::InvalidInput);
+        }
     }
     let snapshot: Snapshot =
         serde_json::from_value(value.clone()).map_err(|_| Error::InvalidInput)?;
@@ -414,7 +430,7 @@ pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
     {
         return Err(Error::IntegrityMismatch);
     }
-    let mut semantic = value.clone();
+    let mut semantic = value;
     let object = semantic.as_object_mut().ok_or(Error::InvalidInput)?;
     object.remove("snapshot_id");
     object.remove("payload_digest");
@@ -423,12 +439,9 @@ pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
     {
         return Err(Error::IntegrityMismatch);
     }
+    drop(semantic);
     validate(&snapshot)?;
-    Ok(Candidate {
-        snapshot,
-        artifact: raw.to_vec(),
-        artifact_sha256,
-    })
+    Ok((snapshot, artifact_sha256))
 }
 fn validate_timestamp(s: &str) -> Result<()> {
     if s.len() != 20
@@ -529,12 +542,14 @@ fn validate(s: &Snapshot) -> Result<()> {
     {
         return Err(Error::InvalidInput);
     }
-    let mut entities = BTreeSet::new();
+    let mut entities = BTreeMap::new();
     for e in &s.entities {
         supported(&e.capability_id)?;
         if !token(&e.r#type, 64, true)
             || !key(&e.content_key)
-            || !entities.insert(e.content_key.as_str())
+            || entities
+                .insert(e.content_key.as_str(), e.r#type.as_str())
+                .is_some()
             || !e.data.is_object()
         {
             return Err(Error::InvalidInput);
@@ -557,10 +572,10 @@ fn validate(s: &Snapshot) -> Result<()> {
             || !key(&r.relation_key)
             || !relations.insert(r.relation_key.as_str())
             || !key(&r.source)
-            || !entities.contains(r.source.as_str())
+            || !entities.contains_key(r.source.as_str())
             || r.target
                 .as_ref()
-                .is_some_and(|t| !key(t) || !entities.contains(t.as_str()))
+                .is_some_and(|t| !key(t) || !entities.contains_key(t.as_str()))
             || !r.data.is_object()
         {
             return Err(Error::InvalidInput);
@@ -572,7 +587,7 @@ fn validate(s: &Snapshot) -> Result<()> {
         supported(&t.capability_id)?;
         if !key(&t.content_key)
             || !tombstones.insert(&t.content_key)
-            || entities.contains(t.content_key.as_str())
+            || entities.contains_key(t.content_key.as_str())
             || complete.get(t.capability_id.as_str()) != Some(&"complete")
             || t.reason.is_empty()
             || t.reason.len() > 2048
@@ -580,7 +595,7 @@ fn validate(s: &Snapshot) -> Result<()> {
             return Err(Error::InvalidInput);
         }
     }
-    Ok(())
+    payload::validate(s, &entities)
 }
 impl Candidate {
     pub fn snapshot_id(&self) -> &str {

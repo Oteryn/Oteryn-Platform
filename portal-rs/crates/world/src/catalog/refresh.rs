@@ -1,6 +1,6 @@
 //! Bounded transient-source recovery. Every attempt retains the exact configured
 //! source fences; malformed/integrity failures never turn into a retry bypass.
-use super::{CatalogStore, Error, Result, Source};
+use super::{Error, Result, Source, verify_artifact};
 use sqlx::PgPool;
 use std::{
     sync::{
@@ -65,15 +65,40 @@ async fn read_observed(
     publish: bool,
     observed: Option<&Option<String>>,
 ) -> Result<String> {
-    // A persisted publication is already verified source evidence. All six fences
-    // and the independently configured byte SHA must match; no producer I/O here.
-    if publish
-        && CatalogStore::new(db.clone(), Some(source.clone()))
-            .active_version_id()
-            .await?
-            .is_some()
-    {
-        return Ok(source.fence.snapshot_id.clone());
+    if publish {
+        // Match CatalogStore's publication and source fences in the same read
+        // that selects the retained bytes.
+        let fence = &source.fence;
+        let artifact: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT c.artifact
+             FROM world_catalog_publication p
+             JOIN world_catalog_versions v USING(snapshot_id)
+             JOIN world_catalog_candidates c USING(snapshot_id)
+             WHERE p.singleton
+               AND (p.authority_epoch IS NULL OR p.authority_epoch=c.authority_epoch)
+               AND (p.configured_snapshot_id IS NULL OR p.configured_snapshot_id=c.snapshot_id)
+               AND c.snapshot_id=$1 AND c.artifact_sha256=$2 AND c.source_revision=$3
+               AND c.authority_epoch=$4 AND c.ruleset_id=$5 AND c.content_profile_id=$6",
+        )
+        .bind(&fence.snapshot_id)
+        .bind(&source.expected_sha256)
+        .bind(&fence.source_revision)
+        .bind(&fence.authority_epoch)
+        .bind(&fence.ruleset_id)
+        .bind(&fence.content_profile_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if let Some(artifact) = artifact {
+            let fence = fence.clone();
+            let expected_sha256 = source.expected_sha256.clone();
+            return tokio::task::spawn_blocking(move || {
+                verify_artifact(&artifact, expected_sha256.as_bytes(), &fence)
+                    .map(|(snapshot, _)| snapshot.snapshot_id)
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
     }
     let candidate = source.fetch().await?;
     candidate.persist_inactive(db).await?;
