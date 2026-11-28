@@ -449,6 +449,11 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         crate::wallet_topup::register(&mut registry, pool.clone())?;
     }
     if let Some(runtime) = oteryn_bazaar::game::runtime::Runtime::configured(pool.clone()).await? {
+        registry.cleanup(
+            oteryn_bazaar::PORTAL_NOTICE_JOB,
+            1,
+            Arc::new(oteryn_bazaar::PortalNotices(runtime.clone())),
+        )?;
         registry.cleanup("bazaar.authority", 1, Arc::new(runtime))?;
     }
     registry.cleanup(
@@ -629,6 +634,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         observability_alerts::ALERT_JOB,
         observability_alerts::MAIL_JOB,
         "bazaar.authority",
+        oteryn_bazaar::PORTAL_NOTICE_JOB,
         "league.ingest",
         "identity.email-change",
         "admin.control.expire",

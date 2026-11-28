@@ -2,7 +2,7 @@ use super::*;
 use sqlx::AssertSqlSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn notice(kind: NoticeKind) -> BazaarNotice {
     BazaarNotice {
@@ -347,5 +347,408 @@ async fn postgres_notification_record_and_dispatch_share_evidence_lock_order() -
         "postgres_notification_record_and_dispatch_share_evidence_lock_order: {:?}",
         started.elapsed()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_auction_leader_change_captures_only_committed_outbid() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, admin, schema) = auction_database().await?;
+    let listing = Uuid::now_v7();
+    let seller = Uuid::now_v7();
+    let leader = Uuid::now_v7();
+    let challenger = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES($1,$2,'item','auction','coins',100,false,'active',clock_timestamp()+interval '1 day')",
+    )
+    .bind(listing)
+    .bind(seller)
+    .execute(&pool)
+    .await?;
+    let bid = |account| {
+        sqlx::query(
+            "UPDATE bazaar_listings SET leader=$2,leader_max=200,reservation=id WHERE id=$1",
+        )
+        .bind(listing)
+        .bind(account)
+    };
+    bid(leader).execute(&pool).await?;
+    bid(leader).execute(&pool).await?;
+    let mut tx = pool.begin().await?;
+    bid(challenger).execute(&mut *tx).await?;
+    tx.rollback().await?;
+    let recorded = || {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT recipient_id FROM bazaar_notification_outbox WHERE listing_id=$1 AND kind='outbid'",
+        )
+        .bind(listing)
+    };
+    assert!(recorded().fetch_all(&pool).await?.is_empty());
+    bid(challenger).execute(&pool).await?;
+    assert_eq!(recorded().fetch_all(&pool).await?, vec![leader]);
+    drop_auction_database(pool, admin, schema).await
+}
+
+fn fixture_id(n: u128) -> Uuid {
+    Uuid::from_u128(0x0192_a000_0000_7000_8000_0000_0000_0000 + n)
+}
+
+async fn fixture_auction(db: &mut Transaction<'_, Postgres>) -> TestResult<crate::game::Authority> {
+    use crate::game::{
+        Authority, AuthorityConfig, BazaarAuthorityDecisionV1, Outbox, PINNED_CONTRACT_SHA256,
+        PreparedIntent, ReceiptResult, RecoveryFence, Settings, event_wire,
+    };
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/plat3/decisions.json"))?;
+    let vectors = fixture["vectors"]
+        .as_array()
+        .ok_or("missing decision vectors")?;
+    let vector = |name| {
+        vectors
+            .iter()
+            .find(|row| row["name"] == name)
+            .and_then(|row| row["wire"].as_str())
+            .ok_or("missing decision vector")
+    };
+    let key_hex = vectors
+        .iter()
+        .find_map(|row| row["fixture_public_key_hex"].as_str())
+        .ok_or("missing fixture public key")?;
+    let mut key = [0; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16)?;
+    }
+    let world = fixture_id(0x12);
+    let listing = fixture_id(0x20);
+    let seller = fixture_id(0x11);
+    let authority = Authority {
+        config: AuthorityConfig {
+            enabled: true,
+            contract_sha256: Some(PINNED_CONTRACT_SHA256),
+            v2_receipts_accepted: true,
+            eligibility_and_escrow_accepted: true,
+            inbox_and_item_classes_accepted: true,
+            gold_fee_and_headroom_accepted: true,
+            common_recovery_scope_qualified: true,
+            signing_and_retention_accepted: true,
+            receipt_authority: "oteryn:character-authority:primary".into(),
+            projection_authority: "oteryn:game:primary".into(),
+            snapshot_keys: vec![(
+                "fixture-example-1".into(),
+                ed25519_dalek::VerifyingKey::from_bytes(&key)?,
+            )],
+            worlds: vec![world],
+            escrow_account_id: None,
+            character_cooldown_seconds: None,
+            character_history_complete_since: None,
+        },
+        fence: RecoveryFence {
+            projection_epoch: 3,
+            recovery_generation: 3,
+        },
+    };
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    sqlx::query("UPDATE bazaar_game_issuer SET projection_epoch=3,recovery_generation=3")
+        .execute(&mut **db)
+        .await?;
+    sqlx::query("INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at) VALUES($1,$2,'item','auction','coins',10000,false,now()+interval '2 days')")
+        .bind(listing).bind(seller).execute(&mut **db).await?;
+    sqlx::query("INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity) VALUES($1,'fixture-sword','v1',$2,$3,$4,1)")
+        .bind(listing).bind(world).bind(fixture_id(0x21)).bind(fixture_id(0x22)).execute(&mut **db).await?;
+
+    let wire = vector("escrow_intent")?;
+    let intent = PreparedIntent::parse(wire)?;
+    let envelope: serde_json::Value = serde_json::from_str(wire)?;
+    let revision = envelope["source_revision"]
+        .as_str()
+        .ok_or("missing escrow source revision")?;
+    let operation = fixture_id(2);
+    sqlx::query("INSERT INTO bazaar_game_outbox(operation_id,issuance_key,listing_id,actor_id,command,source_revision,intent,binding_digest,projection_epoch,recovery_generation) VALUES($1,$2,$3,$4,$5,$6::text::numeric,$7,$8,3,3)")
+        .bind(operation).bind("notice-test-escrow").bind(listing).bind(seller)
+        .bind(intent.command().wire()).bind(revision).bind(wire).bind(intent.binding_digest())
+        .execute(&mut **db).await?;
+    let receipt = vector("escrow_receipt")?;
+    assert_eq!(
+        authority
+            .receive(
+                db,
+                &authority.config.receipt_authority,
+                receipt.as_bytes(),
+                u64::try_from(now)?
+            )
+            .await?,
+        ReceiptResult::Stored
+    );
+    let payload = BazaarAuthorityDecisionV1 {
+        intent_sha256: Sha256::digest(intent.bytes()).to_vec(),
+        receipt_sha256: Sha256::digest(receipt.as_bytes()).to_vec(),
+        recovery_generation: 3,
+    }
+    .encode_to_vec();
+    let audit = event_wire::EventEnvelope {
+        envelope_revision: 1,
+        event_id: Uuid::now_v7().as_bytes().to_vec(),
+        event_type_id: 6,
+        event_schema_revision: 1,
+        durability_class: 2,
+        privacy_class: 3,
+        retention_profile_id: "PLAT3_AUTHORITY_AUDIT_RETENTION_V1".into(),
+        occurred_at_unix_ms: now * 1000,
+        operation_id: Some(operation.as_bytes().to_vec()),
+        world_id: Some(world.as_bytes().to_vec()),
+        transaction_event: Some(event_wire::TransactionEventRef {
+            transaction_id: Uuid::now_v7().as_bytes().to_vec(),
+            ordinal: 1,
+            count: 1,
+        }),
+        server_build_id: "fixture-game-build".into(),
+        payload_sha256: Sha256::digest(&payload).to_vec(),
+        payload,
+        ..Default::default()
+    };
+    assert_eq!(
+        authority
+            .ingest_decision(
+                db,
+                &authority.config.projection_authority,
+                &audit.encode_to_vec(),
+                u64::try_from(now)?
+            )
+            .await?,
+        ReceiptResult::Stored
+    );
+    let outbox = Outbox {
+        settings: Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    };
+    let status = vector("delivered_status")?
+        .replace(
+            "\"projection_revision\":\"2\"",
+            "\"projection_revision\":\"1\"",
+        )
+        .replace("\"1790000002\"", &format!("\"{now}\""))
+        .replace("DELIVERED", "ESCROWED")
+        .replace("\"custody_revision\":\"2\"", "\"custody_revision\":\"1\"")
+        .replace("000000000004", "000000000002");
+    let policy = format!(
+        "{{\"contract_version\":2,\"operation\":\"PublishBazaarTransferabilityV1\",\"source_authority\":\"oteryn:game:primary\",\"world_id\":\"{world}\",\"projection_epoch\":\"3\",\"projection_revision\":\"4\",\"source_observed_at\":\"{now}\",\"eligibility_revision\":\"4\",\"definitions\":[{{\"definition\":{{\"family\":\"item\",\"production_key\":\"fixture-sword\",\"revision_ref\":\"v1\"}},\"tradeable\":true,\"max_quantity\":1,\"allowed_attribute_keys\":[\"tier\"]}}]}}"
+    );
+    let watermark = format!(
+        "{{\"contract_version\":2,\"operation\":\"PublishBazaarWatermarkV1\",\"source_authority\":\"oteryn:game:primary\",\"projection_epoch\":\"3\",\"complete_through\":\"{now}\",\"observed_at\":\"{now}\"}}"
+    );
+    for projection in [&status, &policy, &watermark] {
+        outbox
+            .ingest(
+                db,
+                &authority.config.projection_authority,
+                projection.as_bytes(),
+                u64::try_from(now)?,
+            )
+            .await?;
+    }
+    authority.finish_resync(db, &[world]).await?;
+    sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,quantity,publication_consent,input_binding) VALUES($1,$1,$2,$3,$4,7,$5,1,true,'notification-fixture')")
+        .bind(listing).bind(world).bind(fixture_id(0x21)).bind(fixture_id(0x22))
+        .bind([1_u8;32].as_slice()).execute(&mut **db).await?;
+    Ok(authority)
+}
+
+#[tokio::test]
+async fn postgres_auction_dispatch_retries_once_and_rechecks_current_evidence() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, admin, schema) = auction_database().await?;
+
+    let listing = fixture_id(0x20);
+    let leader = fixture_id(0x13);
+    let challenger = fixture_id(0x14);
+    let revoked = fixture_id(0x15);
+    let subscribed = fixture_id(0x16);
+    let mut tx = pool.begin().await?;
+    let authority = fixture_auction(&mut tx).await?;
+    for actor in [fixture_id(0x11), leader, challenger, revoked, subscribed] {
+        sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,$2,now(),'synthetic','active','en')")
+            .bind(actor).bind(format!("{actor}@invalid.test")).execute(&mut *tx).await?;
+    }
+    let saved = serde_json::to_string(&SearchQuery {
+        text: "fixture-sword".into(),
+        ..SearchQuery::default()
+    })?;
+    for actor in [revoked, subscribed] {
+        sqlx::query(
+            "INSERT INTO bazaar_saved_searches(account,name,query) VALUES($1,'fixture sword',$2)",
+        )
+        .bind(actor)
+        .bind(&saved)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("UPDATE bazaar_listings SET state='active',ends_at=clock_timestamp()+interval '40 minutes' WHERE id=$1")
+        .bind(listing).execute(&mut *tx).await?;
+    tx.commit().await?;
+    for actor in [revoked, subscribed] {
+        sqlx::query("INSERT INTO bazaar_watches(account,listing_id) VALUES($1,$2)")
+            .bind(actor)
+            .bind(listing)
+            .execute(&pool)
+            .await?;
+    }
+    let lead = |actor| {
+        sqlx::query(
+            "UPDATE bazaar_listings SET leader=$2,leader_max=15000,reservation=id WHERE id=$1",
+        )
+        .bind(listing)
+        .bind(actor)
+    };
+    lead(leader).execute(&pool).await?;
+    lead(challenger).execute(&pool).await?;
+
+    let api = BazaarNotifications {
+        pool: pool.clone(),
+        evidence: AuctionEvidence(authority),
+        sink: PortalInbox,
+        flags: NotificationFlags { enabled: true },
+    };
+    api.fan_out_subscriptions().await?;
+    api.fan_out_subscriptions().await?;
+    let before_revocation: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM bazaar_notification_outbox WHERE recipient_id=$1 AND state='pending' ORDER BY kind",
+    )
+    .bind(revoked)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(before_revocation, ["ending-soon", "matching-search"]);
+    sqlx::query("DELETE FROM bazaar_watches WHERE account=$1")
+        .bind(revoked)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM bazaar_saved_searches WHERE account=$1")
+        .bind(revoked)
+        .execute(&pool)
+        .await?;
+    while api.dispatch_one().await? {}
+
+    let delivered: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT n.account_id,o.kind FROM notifications n
+         JOIN bazaar_notification_outbox o ON o.id=n.id WHERE n.category='bazaar' ORDER BY o.kind",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        delivered,
+        vec![
+            (subscribed, "ending-soon".into()),
+            (subscribed, "matching-search".into()),
+            (leader, "outbid".into()),
+        ]
+    );
+
+    // Simulate replay with a previously materialized delivery identity.
+    sqlx::query("UPDATE bazaar_notification_outbox SET state='pending' WHERE kind='outbid'")
+        .execute(&pool)
+        .await?;
+    assert!(api.dispatch_one().await?);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE account_id=$1")
+        .bind(leader)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 1);
+
+    lead(leader).execute(&pool).await?;
+    sqlx::query("INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason) VALUES($1,1,$2,'fixture moderation hold')")
+        .bind(listing).bind(fixture_id(0x11)).execute(&pool).await?;
+    assert!(api.dispatch_one().await?);
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM bazaar_notification_outbox WHERE recipient_id=$1 AND kind='outbid'",
+    )
+    .bind(challenger)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(state, "suppressed");
+
+    sqlx::query("DELETE FROM bazaar_moderation_holds WHERE listing_id=$1")
+        .bind(listing)
+        .execute(&pool)
+        .await?;
+    let sale = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key)
+         VALUES($1,$2,$3,$4,'coins',10000,1000,9000,$2,'notice-test')",
+    )
+    .bind(sale)
+    .bind(listing)
+    .bind(leader)
+    .bind(fixture_id(0x11))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE bazaar_listings SET state='awaiting_delivery',kind='character' WHERE id=$1",
+    )
+    .bind(listing)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert!(!api.dispatch_one().await?);
+
+    // A completion marker without current delivery evidence cannot produce a win.
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE bazaar_settlements SET completed_at=clock_timestamp() WHERE id=$1")
+        .bind(sale)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE bazaar_listings SET state='completed' WHERE id=$1")
+        .bind(listing)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert!(api.dispatch_one().await?);
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM bazaar_notification_outbox WHERE transition_id=$1 AND kind='won'",
+    )
+    .bind(sale)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(state, "suppressed");
+
+    drop_auction_database(pool, admin, schema).await
+}
+
+async fn auction_database() -> TestResult<(PgPool, PgPool, String)> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let admin = PgPool::connect(&url).await?;
+    let schema = format!("bazaar_notices_{}", Uuid::now_v7().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let path = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |db, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(path)
+                    .execute(db)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+
+    Ok((pool, admin, schema))
+}
+
+async fn drop_auction_database(pool: PgPool, admin: PgPool, schema: String) -> TestResult {
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
     Ok(())
 }
