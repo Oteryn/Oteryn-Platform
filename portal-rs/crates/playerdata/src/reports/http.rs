@@ -379,14 +379,19 @@ pub fn router(service: Reports) -> Router {
         .layer(axum::middleware::from_fn(private))
         .with_state(service)
 }
-/// No source is inferred from public character projections or unaccepted wire.
-/// The dependency owner wires a current, authoritative JournalSource explicitly.
 pub fn configured_router(pool: PgPool) -> Router {
+    configured_router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
     router(Reports {
+        source: Arc::new(source::SessionSource {
+            pool: pool.clone(),
+            authority: crate::sessions::Settings::from_lookup(&get).source,
+        }),
         pool,
-        source: Arc::new(DenySource),
         flags: Flags {
-            enabled: std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").is_ok_and(|v| v == "true"),
+            enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
             weekly_email: false,
         },
     })
