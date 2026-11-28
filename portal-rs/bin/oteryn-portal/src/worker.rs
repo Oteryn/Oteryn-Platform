@@ -54,6 +54,27 @@ impl Cleanup for NativeChallengeCleanup {
         })
     }
 }
+const ENFORCEMENT_OVERDUE_JOB: &str = "support.enforcement-result-overdue";
+const ENFORCEMENT_OVERDUE_ALARM: &str = "support.enforcement_result_overdue";
+
+#[derive(Debug)]
+struct EnforcementOverdue(oteryn_support::enforcement_overdue::Scan);
+impl Cleanup for EnforcementOverdue {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            for operation_ref in self
+                .0
+                .overdue()
+                .await
+                .map_err(|_| "enforcement overdue check failed".to_owned())?
+            {
+                tracing::warn!(name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}");
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Deletes obsolete verification history in bounded batches, retaining the
 /// entire resend-rate window even when a token was consumed immediately.
 #[derive(Debug)]
@@ -494,6 +515,18 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         3600,
         Arc::new(oteryn_support::tickets::Retention { pool: pool.clone() }),
     )?;
+    let enforcement = oteryn_support::sanctions::enforcement::Settings::from_lookup(|key| {
+        std::env::var(key).ok()
+    });
+    if enforcement.reader_enabled {
+        registry.cleanup(
+            ENFORCEMENT_OVERDUE_JOB,
+            15,
+            Arc::new(EnforcementOverdue(
+                oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
+            )),
+        )?;
+    }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
     }
@@ -542,6 +575,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "admin.control.expire",
         "referrals.process",
         "stats.poll",
+        ENFORCEMENT_OVERDUE_JOB,
     ] {
         if !registry.handlers.contains_key(kind) {
             registry.disabled.push(kind.into());
