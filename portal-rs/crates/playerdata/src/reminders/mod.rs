@@ -3,6 +3,7 @@ use crate::dashboard::{Actor, Cut, Flags, Result, denied, fresh};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub mod push;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Rent,

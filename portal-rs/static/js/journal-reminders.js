@@ -1,0 +1,79 @@
+"use strict";
+
+const settings = document.querySelector("#journal-reminders");
+const enable = document.querySelector("#push-enable");
+const revoke = document.querySelector("#push-revoke");
+const feedback = document.querySelector("#push-status");
+const pl = document.documentElement.lang === "pl";
+const supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+async function registration() {
+    const worker = await navigator.serviceWorker.register("/journal-reminders/worker.js");
+    if (worker.active) return worker;
+    const pending = worker.installing || worker.waiting;
+    if (!pending) throw new Error();
+    await new Promise((resolve, reject) => {
+        const check = () => {
+            if (pending.state === "activated" || pending.state === "redundant") {
+                pending.removeEventListener("statechange", check);
+                if (pending.state === "activated") resolve();
+                else reject(new Error());
+            }
+        };
+        pending.addEventListener("statechange", check);
+        check();
+    });
+    return worker;
+}
+
+const ready = supported ? registration().catch(() => null) : Promise.resolve(null);
+
+async function update(method, body) {
+    const response = await fetch(location.pathname, {
+        method,
+        headers: {"Content-Type": "application/json", "X-CSRF-Token": settings.dataset.csrf},
+        body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error();
+}
+
+async function change(optIn) {
+    enable.disabled = true;
+    revoke.disabled = true;
+    try {
+        if (optIn && await Notification.requestPermission() !== "granted") {
+            feedback.textContent = pl ? "Nie udzielono zgody na powiadomienia." : "Notification permission was not granted.";
+            return;
+        }
+        const worker = supported && (optIn
+            ? await ready || await registration()
+            : await navigator.serviceWorker.getRegistration("/journal-reminders/worker.js"));
+        const current = await worker?.pushManager?.getSubscription();
+        if (optIn) {
+            const subscription = current || await worker.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: settings.dataset.key,
+            });
+            const data = subscription.toJSON();
+            if (data.expirationTime != null) data.expirationTime = Math.floor(data.expirationTime);
+            await update("POST", data);
+            feedback.textContent = pl ? "Włączono przypomnienia w przeglądarce." : "Browser reminders enabled.";
+        } else {
+            await update("DELETE", current ? {endpoint: current.endpoint} : {});
+            if (current) await current.unsubscribe();
+            feedback.textContent = pl ? "Wyłączono przypomnienia w przeglądarce." : "Browser reminders revoked.";
+        }
+    } catch {
+        feedback.textContent = pl ? "Nie udało się zmienić przypomnień." : "Could not update browser reminders.";
+    } finally {
+        enable.disabled = !supported;
+        revoke.disabled = false;
+    }
+}
+
+enable.disabled = !supported;
+if (!supported) {
+    feedback.textContent = pl ? "Ta przeglądarka nie obsługuje powiadomień push." : "This browser does not support push notifications.";
+}
+enable.addEventListener("click", () => change(true));
+revoke.addEventListener("click", () => change(false));
