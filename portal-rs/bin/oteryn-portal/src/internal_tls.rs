@@ -15,7 +15,8 @@
 //! With `PORTAL_ADMIN_CONTROL_ENABLED`, it also inserts the admin-control
 //! `VerifiedAgent` (ADR 0047): only when the leaf's single subject CN is
 //! `oteryn-admin-agent/<agent_id>` and that configured agent's identity equals
-//! the verified DNS SAN. The CN selects the entry; the SAN is the authority.
+//! the verified leaf's DNS SAN or SPKI SHA-256. ADM routes receive the matched
+//! identity. Ordinary routes use their own transport proof.
 use crate::game_ingress::{GameIngress, Peer};
 use axum::{
     Router,
@@ -27,7 +28,9 @@ use axum::{
 use oteryn_admin::control_http::{AgentIdentities, VerifiedAgent};
 use oteryn_internal_api::guard::{Identity, VerifiedClient};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use sha2::{Digest, Sha256};
 use std::{io::BufReader, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 const KEYS: [&str; 4] = [
     "OTERYN_INTERNAL_TLS_BIND",
@@ -37,6 +40,7 @@ const KEYS: [&str; 4] = [
 ];
 /// Path prefixes served here; v2 carries the game-public and character-service routes.
 const PREFIXES: [&str; 2] = ["/internal/v1/", "/internal/v2/"];
+const ADMIN_CONTROL_PREFIX: &str = "/internal/v1/admin-control/";
 const MAX_CONNECTIONS: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -132,11 +136,7 @@ fn certificates(
 /// Identity of a verified leaf certificate: its only DNS SAN. Zero or several
 /// DNS names are ambiguous and refused.
 pub fn identity(der: &[u8]) -> Option<Identity> {
-    use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
-    let (rest, certificate) = X509Certificate::from_der(der).ok()?;
-    if !rest.is_empty() {
-        return None;
-    }
+    let certificate = parse_leaf(der)?;
     let names = certificate.subject_alternative_name().ok()??;
     let mut dns = names
         .value
@@ -153,19 +153,37 @@ pub fn identity(der: &[u8]) -> Option<Identity> {
     Identity::san(first).ok()
 }
 
-/// The leaf's subject CN when there is exactly one and it is a string.
-pub fn common_name(der: &[u8]) -> Option<String> {
-    use x509_parser::prelude::{FromDer, X509Certificate};
+fn parse_leaf(der: &[u8]) -> Option<X509Certificate<'_>> {
     let (rest, certificate) = X509Certificate::from_der(der).ok()?;
-    if !rest.is_empty() {
-        return None;
-    }
+    rest.is_empty().then_some(certificate)
+}
+
+/// The CN selects a single configured agent, whose binding must match a
+/// transport identity derived from this same verified leaf.
+fn admin_peer(
+    agents: &AgentIdentities,
+    leaf: &[u8],
+    san: Option<&Identity>,
+) -> Option<(VerifiedAgent, VerifiedClient)> {
+    let certificate = parse_leaf(leaf)?;
     let mut names = certificate.subject().iter_common_name();
-    let first = names.next()?.as_str().ok()?.to_owned();
+    let cn = names.next()?.as_str().ok()?;
     if names.next().is_some() {
         return None;
     }
-    Some(first)
+    let pin = Identity::spki_sha256(Sha256::digest(certificate.public_key().raw).into());
+    [san.cloned(), Some(pin)]
+        .into_iter()
+        .flatten()
+        .find_map(|identity| {
+            let agent = agents.verify(cn, &identity)?;
+            Some((agent, VerifiedClient::from_verified_tls13_http11(identity)))
+        })
+}
+
+fn admin_control_path(path: &str) -> bool {
+    path.strip_prefix(ADMIN_CONTROL_PREFIX)
+        .is_some_and(|endpoint| !endpoint.is_empty() && !endpoint.contains('/'))
 }
 
 /// Bind and serve `app` on the private listener; `None` when not configured.
@@ -238,25 +256,28 @@ pub async fn serve(
             } else {
                 None
             };
+            let agent = agents
+                .as_deref()
+                .and_then(|agents| admin_peer(agents, leaf.as_ref(), identity.as_ref()));
             if identity.is_none()
+                && agent.is_none()
                 && !pinned_peer
                     .as_ref()
                     .is_some_and(|peer| game.recognizes(peer))
             {
                 return;
             }
-            let agent = agents
-                .as_deref()
-                .and_then(|agents| agents.verify(&common_name(leaf.as_ref())?, identity.as_ref()?));
-            let app = if identity.is_some() {
-                app
-            } else {
-                Router::new()
-            };
-            let app = if game.is_configured() {
+            let app = if game.is_configured() || identity.is_none() {
+                let has_san = identity.is_some();
+                let has_agent = agent.is_some();
+                let empty = Router::new();
                 Router::new().fallback_service(tower::service_fn(move |request: Request| {
                     let game = game.clone();
-                    let app = app.clone();
+                    let app = if has_san || has_agent && admin_control_path(request.uri().path()) {
+                        app.clone()
+                    } else {
+                        empty.clone()
+                    };
                     async move {
                         Ok::<_, std::convert::Infallible>(
                             game.dispatch(app, pinned_peer.as_ref(), request).await,
@@ -284,11 +305,11 @@ pub async fn serve(
 
 /// Only `/internal/v1/` and `/internal/v2/` over HTTP/1.1; everything else is
 /// 404 on this port.
-/// The admin-control agent is inserted only when the connection proved one.
+/// ADM routes receive the agent and the transport identity that proved it.
 pub(crate) fn scoped(
     app: Router,
     client: Option<VerifiedClient>,
-    agent: Option<VerifiedAgent>,
+    agent: Option<(VerifiedAgent, VerifiedClient)>,
     peer: SocketAddr,
 ) -> Router {
     app.layer(middleware::from_fn(
@@ -303,11 +324,11 @@ pub(crate) fn scoped(
                 if !PREFIXES.iter().any(|prefix| path.starts_with(prefix)) {
                     return StatusCode::NOT_FOUND.into_response();
                 }
-                if let Some(client) = client {
-                    request.extensions_mut().insert(client);
-                }
-                if let Some(agent) = agent {
+                if let Some((agent, client)) = agent.filter(|_| admin_control_path(path)) {
                     request.extensions_mut().insert(agent);
+                    request.extensions_mut().insert(client);
+                } else if let Some(client) = client {
+                    request.extensions_mut().insert(client);
                 }
                 request.extensions_mut().insert(ConnectInfo(peer));
                 let response: Response = next.run(request).await;

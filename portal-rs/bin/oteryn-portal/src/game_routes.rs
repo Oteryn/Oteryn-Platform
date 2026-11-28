@@ -20,10 +20,10 @@
 //! | `playerdata/journal/{records,cursor}` (G-10) | `PORTAL_PLAYERDATA_G10_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_ITEMS_SAN` |
 //! | `playerdata/progress/{record,watermark}` (G-11) | `PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_PROGRESS_SAN` |
 //! | `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_READER_IDENTITY` |
-//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED`, and `PORTAL_GAME_RESTORE_NOTICE_ENABLED` not `true` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
+//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` with a reconciliation adapter for co-configured restore | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
 //!
-//! The enforcement results group stays off while the restore notice is on:
-//! the notice does not yet reopen enforcement results (wire contract §6.4, E6).
+//! The enforcement results group stays off on restore stacks until the notice
+//! can reopen those results and replacement receipts share its fence (§6.4, E6).
 //! Character commands and both character-service exchanges also require
 //! `OTERYN_ENV` `testing` or `preprod`, as the enablement runbook states.
 //! So do both journal ingest purposes (T72, G-11 §9 rollout), which also need
@@ -79,6 +79,22 @@ const WATERMARK_BUFFER: usize = 4096;
 
 type Values = BTreeMap<String, String>;
 
+/// Installs reconciliation on the same Restore instance that serves the notice.
+/// Supply only with result ingestion that shares the notice transaction's fence.
+type EnforcementRestoreAdapter = fn(restore::Restore) -> restore::Restore;
+
+/// The guard challenges a peerless request only when the route is configured.
+async fn guarded_route_configured(router: &Router, path: &str) -> bool {
+    let Ok(probe) = Request::post(path).body(Body::empty()) else {
+        return false;
+    };
+    router
+        .clone()
+        .oneshot(probe)
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::UNAUTHORIZED)
+}
+
 fn receipt_settings(
     values: &Values,
     valid: bool,
@@ -112,6 +128,7 @@ fn r7_receipt_wallet_flag() {
         );
     }
 }
+
 /// One startup snapshot of every purpose on the shared internal listener.
 pub struct Configuration {
     values: Values,
@@ -141,7 +158,8 @@ pub async fn mount(
     configuration: Configuration,
 ) -> Router {
     let Configuration { values, registry } = configuration;
-    let routes = Routes::with_registry(pool, &values, environment, registry).await;
+    // Link the adapter here once the fenced receipt and restore ports are available.
+    let routes = Routes::with_registry(pool, &values, environment, registry, None).await;
     if !routes.identities_valid {
         tracing::error!(
             "internal identity configuration is invalid or reuses an identity; game routes unavailable"
@@ -216,7 +234,7 @@ impl Routes {
         values: &Values,
         environment: oteryn_core::Environment,
     ) -> Self {
-        Self::with_registry(pool, values, environment, bindings(values)).await
+        Self::with_registry(pool, values, environment, bindings(values), None).await
     }
 
     async fn with_registry(
@@ -224,6 +242,7 @@ impl Routes {
         values: &Values,
         environment: oteryn_core::Environment,
         registry: Result<Vec<Binding>, ConfigError>,
+        enforcement_restore: Option<EnforcementRestoreAdapter>,
     ) -> Self {
         let get = |key: &str| values.get(key).cloned();
         let on = |key: &str| values.get(key).map(String::as_str) == Some("true");
@@ -244,14 +263,24 @@ impl Routes {
             ..commands::Settings::default()
         };
         let service_settings = receipt_settings(values, valid, qualified, authority);
-        let restore_settings = restore::Settings {
-            enabled: valid && on("PORTAL_GAME_RESTORE_NOTICE_ENABLED"),
+        let restore_requested = on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
+        let mut restore_settings = restore::Settings {
+            enabled: valid && restore_requested,
             source_authority: get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
                 .unwrap_or_default(),
             // Reopened intents are answerable only where the command routes may run.
             exchange_available: qualified,
             ..restore::Settings::default()
         };
+        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
+        let enforcement_restore = enforcement_restore.filter(|_| {
+            restore_settings.enabled
+                && qualified
+                && enforcement_settings.results_enabled
+                && [enforcement::READER_GROUP, enforcement::RESULTS_GROUP]
+                    .iter()
+                    .all(|group| bindings.iter().any(|binding| binding.group == *group))
+        });
         let mut store_settings = purchase::Settings::from_lookup(get);
         // Store's domain settings use the contract's legacy environment labels.
         // Adapt the parsed process environment here, never the raw OTERYN_ENV.
@@ -267,14 +296,31 @@ impl Routes {
         let store_reconciliation = store_delivery.enabled().then(|| {
             Arc::new(StoreRestore(store_delivery.clone())) as Arc<dyn restore::StoreReconciliation>
         });
-        let characters = oteryn_web::internal_character_services_router(
+        let command_authority_matches = service_settings.command_authority
+            == command_settings.source_authority
+            && service_settings.command_authority == restore_settings.source_authority;
+        let v2_exchange = services::router(
             services::Services::new(pool.clone(), service_settings),
-            restore_settings,
-            store_reconciliation,
-            command_settings,
             identities.clone(),
-        )
-        .await;
+        );
+        // Preserve the character exchange qualification when constructing Restore
+        // here to attach the enforcement adapter.
+        restore_settings.exchange_available &= command_authority_matches
+            && guarded_route_configured(
+                &v2_exchange,
+                "/internal/v2/game-auth/character-commands/pending",
+            )
+            .await;
+        let restore = restore::Restore::new(pool.clone(), restore_settings)
+            .with_store_reconciliation(store_reconciliation);
+        let restore = match enforcement_restore {
+            Some(attach) => attach(restore),
+            None => restore,
+        };
+        let v1_and_restore = restore::router(restore, command_settings, identities.clone());
+        let enforcement_restore_available = enforcement_restore.is_some()
+            && guarded_route_configured(&v1_and_restore, restore::PATH).await;
+        let characters = v1_and_restore.merge(v2_exchange);
 
         let bootstrap = bootstrap::router(
             bootstrap::Reader::new(
@@ -364,9 +410,9 @@ impl Routes {
         let journal =
             journal::configured_router(pool.clone(), &journal_settings, identities.clone());
 
-        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
-        enforcement_settings.results_enabled &= valid && !on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
+        enforcement_settings.results_enabled &=
+            valid && (!restore_requested || enforcement_restore_available);
         let enforcement =
             enforcement::router(pool.clone(), enforcement_settings, identities.clone());
         // G-4 character families: ingest only on this listener; the T24
@@ -637,6 +683,66 @@ async fn watermark(State(diverted): State<Diverted>, request: Request, next: Nex
         Ok(response) => response,
         Err(never) => match never {},
     }
+}
+
+#[tokio::test]
+async fn enforcement_results_require_a_qualified_restore_adapter()
+-> Result<(), Box<dyn std::error::Error>> {
+    let notice_peer = "restore.oteryn.internal";
+    let results_peer = "enforcement-results.oteryn.internal";
+    let values: Values = [
+        ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
+        ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
+        (RESTORE_IDENTITY, notice_peer),
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED", "true"),
+        (
+            enforcement::READER_IDENTITY,
+            "enforcement-reader.oteryn.internal",
+        ),
+        (enforcement::RESULTS_IDENTITY, results_peer),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect();
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let status = |app: Router, path, san| async move {
+        let client = oteryn_internal_api::guard::VerifiedClient::from_verified_tls13_http11(
+            Identity::san(san)?,
+        );
+        let mut request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from("["))?;
+        request.extensions_mut().insert(client);
+        Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?.status())
+    };
+    use oteryn_core::Environment::{Production, Testing};
+    let adapter: EnforcementRestoreAdapter = std::convert::identity;
+    for (environment, adapter, expected) in [
+        (Testing, Some(adapter), StatusCode::BAD_REQUEST),
+        (Production, Some(adapter), StatusCode::SERVICE_UNAVAILABLE),
+        (Testing, None, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        // The test hook exercises composition through both real guards.
+        // Malformed bodies stop before either service reaches storage.
+        let app = Routes::with_registry(
+            pool.clone(),
+            &values,
+            environment,
+            bindings(&values),
+            adapter,
+        )
+        .await
+        .mount(Router::new());
+        assert_eq!(
+            status(app.clone(), restore::PATH, notice_peer).await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(app, enforcement::RESULTS_PATH, results_peer).await?,
+            expected
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
