@@ -35,10 +35,25 @@ temporary harness directory.
 | `identity.finalize-terminations` | Worker visits a due termination. Its account and pending state remain intact when the required Game closure authority is absent. |
 | `cleanup.journal-payloads` | Closed-account lifecycle handoff and login history are erased once, while an active account's login history is retained. |
 | `identity.account-closure-audit`, `stats.death-retention` | Retention removes aged audit payloads and copied death details while preserving durable closure receipts and recent data. |
-| `cleanup.support` | Scheduled claim and completion. The registered handler is a placeholder with no effect ([worker.rs](../../bin/oteryn-portal/src/worker.rs#L66)). |
 
 The automatic schedule test starts both workers against an empty isolated queue
 and checks that all 24 locally configured recurring kinds complete there.
+It also checks that workers create no new `cleanup.support` slots. Workers
+retire claimable legacy entries as dead letters with a retirement reason.
+
+The portal's PostgreSQL worker tests cover the additional `cleanup.tokens`
+retention. Expired password resets are eligible after their resend window and
+any legacy session fence have elapsed. Expired OAuth codes remain while a native
+challenge references them. Expired token families lose their tokens before the
+family row is deleted. Live families retain used refresh tokens for replay
+detection.
+
+With `PORTAL_GAME_ENFORCEMENT_ENABLED=true`, the worker registers
+`support.enforcement.expire` and `support.enforcement.result-overdue`.
+The PostgreSQL worker tests verify that a due restriction in an enabled profile
+publishes one `EXPIRE` at the existing decision revision and that a command
+with no receipt after five minutes emits `support.enforcement_result_overdue`.
+
 Per-job transient failure, permanent failure and mid-job shutdown are only
 verified where the table describes those paths. Successful closure finalization
 requires Game receipts and a qualified empty character projection. Bazaar
