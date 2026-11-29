@@ -5,6 +5,7 @@ import { heading, openPage, quality, ui } from './checks.mjs';
 const entityKinds = ['items', 'creatures', 'npcs', 'spells', 'quests', 'loot', 'achievements', 'areas'];
 const rankingKinds = ['level', 'experience', 'magic', 'fist', 'club', 'sword', 'axe', 'distance', 'shielding', 'fishing'];
 const growthKinds = ['yesterday', 'week', 'month', 'record', 'oldest', 'anniversaries', 'name-changes', 'transfers', 'sold'];
+const unsupportedGrowthKinds = new Set(['oldest', 'anniversaries', 'sold']);
 const characterTabs = ['history', 'experience', 'rankings', 'deaths', 'progress', 'online'];
 
 async function unavailable(page, lang, path, detail, empty = 'main tbody tr') {
@@ -54,7 +55,10 @@ for (const [suffix, directory, key] of [
 
 for (const [suffix, directory, key] of [
   ...rankingKinds.map(kind => [`/rankings/${kind}`, 'crates/ui/i18n', 'rankings-unavailable']),
-  ...growthKinds.map(kind => [`/stats/rankings/${kind}`, 'templates/stats/rankings', 'unavailable']),
+  ...growthKinds.map(kind => [
+    `/stats/rankings/${kind}`, 'templates/stats/rankings',
+    unsupportedGrowthKinds.has(kind) ? 'unsupported' : 'unavailable',
+  ]),
   ...characterTabs.map(tab => [`/stats/characters/${missingId}/${tab}`, 'templates/stats/character', 'unavailable']),
   ['/stats/guilds', 'templates/stats/guilds', 'guild-unavailable'],
   ['/deaths', 'crates/community/src/deaths', 'unavailable'],

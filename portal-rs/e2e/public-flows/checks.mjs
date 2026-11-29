@@ -57,7 +57,10 @@ export async function quality(page, lang) {
     // Some Fluent IDs are ordinary words, or occur in full translated sentences.
     // Check the rendered text outside those phrases and exact untranslated labels.
     const outsidePhrases = [...fluent.phrases].reduce((copy, phrase) => copy.replaceAll(phrase, ' '), visibleCopy);
-    const compounds = [...outsidePhrases.matchAll(compoundId)].map(([id]) => id).filter(id => fluent.ids.has(id));
+    const compounds = [...outsidePhrases.matchAll(compoundId)].map(([id]) => id)
+      .filter(id => fluent.ids.has(id) && id !== 'sign-in');
+    // "sign-in" is also ordinary English prose in the legal editions.
+    // The exact-label check below still catches that ID when rendered as a label.
     const bareLabels = visibleCopy.split('\n').map(line => line.trim())
       .filter(line => fluent.ids.has(line) && !fluent.translations.has(line));
     const rawIds = [...compounds, ...bareLabels];
