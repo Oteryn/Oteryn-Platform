@@ -33,3 +33,5 @@ pub mod store_sinks;
 pub mod own_use;
 
 pub mod admin_view;
+
+pub mod bazaar_funding;

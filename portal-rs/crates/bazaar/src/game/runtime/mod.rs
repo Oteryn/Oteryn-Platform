@@ -4,6 +4,7 @@ mod browser;
 pub(crate) mod characters;
 mod config;
 mod funding;
+pub(super) use funding::funding_reversal_resolved;
 pub(crate) mod gold;
 mod gold_worker;
 mod invalidation;
@@ -383,11 +384,16 @@ impl Runtime {
             .map_err(core_error)?;
         sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,definition_key,definition_revision,quantity,publication_consent,input_binding) VALUES($1,$2,$3,$4,$5,$6::text::numeric,$7,$8,$9,$10,true,$11)")
             .bind(listing_id).bind(input.request_id).bind(input.world_id).bind(input.seller_character_id).bind(input.asset_id).bind(&input.expected_revision).bind(session_hash.to_vec()).bind(&input.definition_key).bind(&input.definition_revision).bind(i64::from(input.quantity)).bind(binding).execute(&mut *tx).await?;
-        if self.config.tibia_funding && kind == Kind::Character && currency == Currency::Coins {
-            sqlx::query("UPDATE bazaar_listings SET tibia_funding=true WHERE id=$1")
-                .bind(listing_id)
-                .execute(&mut *tx)
-                .await?;
+        let tibia_funding = self.config.tibia_funding && kind == Kind::Character;
+        if currency == Currency::Coins && (tibia_funding || self.config.coin_maturity) {
+            sqlx::query(
+                "UPDATE bazaar_listings SET tibia_funding=$2,mature_coin_funding=$3 WHERE id=$1",
+            )
+            .bind(listing_id)
+            .bind(tibia_funding)
+            .bind(self.config.coin_maturity)
+            .execute(&mut *tx)
+            .await?;
         }
         if kind == Kind::Item {
             sqlx::query("INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity,requested_price) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(listing_id).bind(&input.definition_key).bind(&input.definition_revision).bind(input.world_id).bind(input.seller_character_id).bind(input.asset_id).bind(i64::from(input.quantity)).bind(input.starting_bid).execute(&mut *tx).await?;
@@ -585,6 +591,7 @@ pub(super) fn core_error(e: crate::Error) -> Error {
         crate::Error::IdempotencyConflict => Error::Conflict,
         crate::Error::NotFound => Error::NotFound,
         crate::Error::OutgoingGuard(reason) => Error::OutgoingGuard(reason),
+        crate::Error::CoinsPendingMaturity => Error::CoinsPendingMaturity,
         crate::Error::InvalidInput | crate::Error::Overflow => Error::Invalid,
         _ => Error::Denied,
     }
@@ -613,13 +620,14 @@ impl Runtime {
         self.config.current()?;
         id(&request.to_string())?;
         if action == "pay" {
-            return self.pay_auction(actor, hash, listing).await;
+            return self.pay_auction(actor, hash, listing, request).await;
         }
         if !matches!(action, "resume" | "cancel") {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
+        lock_control_request(&mut tx, request).await?;
         let l: Listing = sqlx::query_as("SELECT * FROM bazaar_listings WHERE id=$1 FOR UPDATE")
             .bind(listing)
             .fetch_optional(&mut *tx)
@@ -680,6 +688,14 @@ impl Runtime {
         tx.commit().await?;
         Ok(())
     }
+}
+
+async fn lock_control_request(db: &mut PgConnection, request: Uuid) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,64005))")
+        .bind(request.to_string())
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn check_bid_request(

@@ -178,7 +178,9 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
         let now = clock(tx).await?;
         let tibia = tibia_funding(tx, &listing).await?;
         if listing.ends_at <= now || (tibia && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM bazaar_auction_payment_windows WHERE listing_id=$1)",
+            "SELECT EXISTS(SELECT 1 FROM bazaar_auction_payment_windows WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_funding_reversals WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_auction_funding_failures WHERE listing_id=$1)",
         ).bind(id).fetch_one(&mut **tx).await?) {
             return Err(Error::IllegalTransition);
         }

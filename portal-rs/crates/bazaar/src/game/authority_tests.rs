@@ -3673,9 +3673,16 @@ async fn character_transfer_receipt(
     .fetch_one(&mut **tx)
     .await
     .unwrap();
+    let character: Uuid = sqlx::query_scalar(
+        "SELECT (intent_json::jsonb->>'character_id')::uuid FROM character_commands WHERE id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap();
     let receipt = format!(
         "{{\"contract_version\":1,\"operation\":\"PublishCharacterCommandReceiptV1\",\"source_authority\":\"oteryn:character-authority:primary\",\"command\":\"TransferCharacterOwnership\",\"operation_id\":\"{operation}\",\"outcome\":\"COMMITTED\",\"result_code\":\"CHAR_CMD_OK\",\"character_id\":\"{}\",\"from_account_id\":\"{from}\",\"to_account_id\":\"{to}\",\"character_revision\":\"8\",\"projection_epoch\":\"{epoch}\",\"from_projection_revision\":\"5\",\"to_projection_revision\":\"6\",\"recovery_generation\":\"{generation}\",\"decided_at\":\"{now}\"}}",
-        uid("31")
+        character
     );
     sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
         .bind(operation)
@@ -5738,12 +5745,13 @@ async fn character_handoff(
 ) {
     db.runtime.tick().await.unwrap();
     let bind = newest_intent(db, listing, Command::Bind).await;
+    let character = id(text(&bind.value, "character_id").unwrap()).unwrap();
     let transfer = id(text(&bind.value, "transfer_operation_id").unwrap()).unwrap();
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
     let data = format!(
         r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"{revision}","transfer_operation_id":"{transfer}","transfer_binding_digest":"{}"}}"#,
-        uid("31"),
+        character,
         uid("32"),
         text(&bind.value, "transfer_binding_digest").unwrap()
     );
@@ -5756,7 +5764,7 @@ async fn character_handoff(
     publish_character_status(
         db,
         &mut tx,
-        (listing, uid("31"), hash),
+        (listing, character, hash),
         status,
         transfer,
         (revision, revision),

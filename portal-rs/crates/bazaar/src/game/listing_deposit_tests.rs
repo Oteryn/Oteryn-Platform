@@ -184,10 +184,17 @@ fn signing_key() -> SigningKey {
 }
 
 async fn activate(db: &BrowserFixture, listing: Uuid) -> String {
+    let character: Uuid =
+        sqlx::query_scalar("SELECT asset_id FROM bazaar_authority_assets WHERE listing_id=$1")
+            .bind(listing)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     let original = decode(vector("locked_character_snapshot").as_bytes(), 262144).unwrap();
     let payload = String::from_utf8(canonical::encode(original.get("snapshot").unwrap()).unwrap())
         .unwrap()
-        .replace(&uid("30").to_string(), &listing.to_string());
+        .replace(&uid("30").to_string(), &listing.to_string())
+        .replace(&uid("31").to_string(), &character.to_string());
     let message = format!(
         "oteryn-v2-bazaar-character-snapshot-v1.{}",
         URL_SAFE_NO_PAD.encode(payload.as_bytes())
@@ -203,14 +210,14 @@ async fn activate(db: &BrowserFixture, listing: Uuid) -> String {
     let now = runtime::now(&mut tx).await.unwrap();
     let data = format!(
         r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"1","eligibility_revision":"4","signed_snapshot":{snapshot}}}"#,
-        uid("31"),
+        character,
         uid("32"),
     );
     committed_fact(db.runtime.authority(), &mut tx, &lock, &data, now).await;
     publish_character_status(
         db,
         &mut tx,
-        (listing, uid("31"), &hash),
+        (listing, character, &hash),
         "locked",
         lock_operation,
         ("1", "1"),
@@ -386,8 +393,18 @@ async fn outgoing_freeze_blocks_a_paid_listing_deposit() -> Result<(), Box<dyn s
 }
 
 async fn tibia_fixture(enabled: bool, charged: bool) -> (BrowserFixture, Uuid, String) {
+    tibia_fixture_with_maturity(enabled, charged, false).await
+}
+
+async fn tibia_fixture_with_maturity(
+    enabled: bool,
+    charged: bool,
+    mature: bool,
+) -> (BrowserFixture, Uuid, String) {
     let mut db = fixture(100).await;
-    std::sync::Arc::make_mut(&mut db.runtime.config).tibia_funding = enabled;
+    let config = std::sync::Arc::make_mut(&mut db.runtime.config);
+    config.tibia_funding = enabled;
+    config.coin_maturity = mature;
     if charged {
         create(&db, auction(uid("61"))).await.unwrap();
     }
@@ -710,10 +727,11 @@ async fn annulment(charged: bool) {
     let (db, listing, hash) = tibia_fixture(true, charged).await;
     fund(&db, uid("13"), 13).await;
     coin_bid(&db, listing, uid("13"), 121).await.unwrap();
-    let end = close(&db, listing, 72 * 3600 + 1).await;
+    let end = close(&db, listing, 72 * 3600 - 3).await;
     assert!(awaiting_payment(&db, listing).await);
     authorize_buyer(&db).await;
     fund(&db, uid("13"), 87).await;
+    wait_for_deadline(&db, end).await;
     let (manual, expiry) = tokio::join!(pay(&db, listing), db.runtime.advance(listing));
     assert!(matches!(manual, Err(Error::Denied)), "{manual:?}");
     expiry.unwrap();
@@ -927,5 +945,467 @@ async fn tibia_flag_off_keeps_full_maximum_for_existing_listing() {
     .await
     .unwrap();
     assert_eq!(windows, 0);
+    db.end().await;
+}
+
+async fn purchase_lot(db: &BrowserFixture, account: Uuid, amount: i64, hold: i16) -> Uuid {
+    fund(db, account, amount).await;
+    let purchase = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO wallet_purchase_lots
+         (purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,
+          sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+         SELECT $1,$2,id,'fixture',$1::text,'fixture:card',false,
+                now(),now()+$4::smallint*interval '24 hours',$4,'fixture',$3,$3
+         FROM wallet_operations WHERE account_id=$2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(purchase)
+    .bind(account)
+    .bind(amount)
+    .bind(hold)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    purchase
+}
+
+#[tokio::test]
+async fn tibia_maturity_refuses_pending_bid() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture_with_maturity(true, false, true).await;
+    let buyer = uid("13");
+    purchase_lot(&db, buyer, 150, 30).await;
+    assert!(matches!(
+        coin_bid(&db, listing, buyer, 121).await,
+        Err(Error::CoinsPendingMaturity)
+    ));
+    assert_eq!(portfolio(&db, buyer).await, (150, 0));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_maturity_close_uses_only_mature_lots() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, hash) = tibia_fixture_with_maturity(true, false, true).await;
+    let buyer = uid("13");
+    let pending = purchase_lot(&db, buyer, 150, 30).await;
+    let mature = purchase_lot(&db, buyer, 100, 0).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    let remaining = |id| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    assert_eq!(remaining(mature).await.unwrap(), 87);
+    close(&db, listing, 1).await;
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(remaining(mature).await.unwrap(), 0);
+    assert_eq!(remaining(pending).await.unwrap(), 150);
+    character_handoff(&db, listing, &hash, (uid("40"), buyer), "DELIVERED", "3").await;
+    let proceeds: (i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT sum(a.gross)::bigint,sum(a.net)::bigint,sum(a.gross-a.net)::bigint,
+                bool_and(s.matures_at=p.matures_at AND s.remaining=a.net)
+         FROM wallet_bazaar_sale_allocations a
+         JOIN wallet_purchase_lots s ON s.purchase_id=a.seller_lot_id
+         JOIN wallet_purchase_lots p ON p.purchase_id=a.purchase_id
+         WHERE a.purchase_id=$1",
+    )
+    .bind(mature)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(proceeds, (100, 90, 10, true));
+    assert_eq!(listing_state(&db, listing).await, crate::State::Completed);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_suspended_seller_cannot_cause_forfeit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 150).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(uid("11"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    close(&db, listing, 72 * 3600 + 1).await;
+    db.runtime.advance(listing).await.unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (150, 0));
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_seller_capacity_failure_during_payment_window_cannot_forfeit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 13).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let end = close(&db, listing, 72 * 3600 - 3).await;
+    fund(&db, uid("11"), oteryn_wallet::MAX_BALANCE - 100).await;
+    fund(&db, uid("13"), 87).await;
+    wait_for_deadline(&db, end).await;
+    db.runtime.advance(listing).await.unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (100, 0));
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_recovery_after_payment_defers_first_handoff() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 150).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    close(&db, listing, 1).await;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'identity.password_reset_completed','password-reset','null','null',$2)",
+    )
+    .bind(buyer)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let _ = db.runtime.advance(listing).await;
+    assert!(!sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM bazaar_all_transfers WHERE listing_id=$1 AND purpose='BAZAAR_SETTLEMENT')",
+    ).bind(listing).fetch_one(&db.pool).await.unwrap());
+    assert_eq!(portfolio(&db, buyer).await, (50, 100));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_expiry_commits_without_character_publication_lock() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 13).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let end = close(&db, listing, 72 * 3600 - 3).await;
+    wait_for_deadline(&db, end).await;
+    let mut receipt = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *receipt)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        db.runtime.advance(listing),
+    )
+    .await;
+    receipt.rollback().await.unwrap();
+    result.unwrap().unwrap();
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (13, 0));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_payment_request_cannot_be_reused_for_another_auction() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, first, _) = tibia_fixture(true, false).await;
+    let second = create(&db, auction(uid("61"))).await.unwrap();
+    activate(&db, second).await;
+    fund(&db, uid("13"), 26).await;
+    for listing in [first, second] {
+        coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+        close(&db, listing, 1).await;
+        assert!(awaiting_payment(&db, listing).await);
+    }
+    authorize_buyer(&db).await;
+    fund(&db, uid("13"), 174).await;
+    let key = Uuid::now_v7();
+    let pay = |listing| {
+        db.runtime
+            .control(uid("13"), buyer_session_hash(), listing, key, "pay")
+    };
+    pay(first).await.unwrap();
+    pay(first).await.unwrap();
+    assert!(matches!(pay(second).await, Err(Error::Conflict)));
+    assert_eq!(portfolio(&db, uid("13")).await, (87, 113));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_deposit_refund_restores_lots_and_uses_stable_uuidv7() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(false, true).await;
+    let seller = uid("11");
+    let purchase = purchase_lot(&db, seller, 50, 0).await;
+    sqlx::query("UPDATE wallet_purchase_lots SET remaining=0 WHERE purchase_id=$1")
+        .bind(purchase)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
+                 VALUES($1,1,$2,50,false)",
+    )
+    .bind(listing)
+    .bind(purchase)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let refund = super::super::listing_deposit::refund(&mut tx, listing)
+        .await
+        .unwrap()
+        .unwrap();
+    let replay = super::super::listing_deposit::refund(&mut tx, listing)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1",
+        )
+        .bind(purchase)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        50
+    );
+    assert_eq!(refund.get_version_num(), 7);
+    assert_eq!(replay, refund);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_winner_sees_applied_reserve() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 13).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let end = close(&db, listing, 1).await;
+    authorize_buyer(&db).await;
+    assert_buyer_payment_page(&db, listing, end + time::Duration::hours(72)).await;
+    let html = buyer_auction_html(&db, listing).await;
+    assert!(html.contains("Bid reserve applied"));
+    assert!(html.contains("<dd>13 Coins</dd>"));
+    db.end().await;
+}
+
+async fn buyer_auction_html(db: &BrowserFixture, listing: Uuid) -> String {
+    let request = axum::http::Request::builder()
+        .uri(format!("/en/bazaar/{listing}"))
+        .header(
+            axum::http::header::COOKIE,
+            format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(db.runtime.browser_router(), request)
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn review_automatic_payment_shows_excess_reserve_released() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 150).await;
+    coin_bid(&db, listing, uid("13"), 1200).await.unwrap();
+    close(&db, listing, 1).await;
+    authorize_buyer(&db).await;
+    let html = buyer_auction_html(&db, listing).await;
+    assert!(html.contains("Excess bid reserve released"));
+    assert!(html.contains("<dd>20 Coins</dd>"));
+    assert!(html.contains("<dd>100 Coins</dd>"));
+    assert!(!html.contains("Amount due"));
+    db.end().await;
+}
+async fn wait_for_deadline(db: &BrowserFixture, end: time::OffsetDateTime) {
+    sqlx::query("SELECT pg_sleep_until($1)")
+        .bind(end + time::Duration::hours(72))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn review_item_bid_refuses_immature_lot_and_preserves_balance() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = BrowserFixture::new().await;
+    let listing = uid("20");
+    let buyer = uid("13");
+    sqlx::query("UPDATE bazaar_listings SET mature_coin_funding=true WHERE id=$1")
+        .bind(listing)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let lot = purchase_lot(&db, buyer, 10_000, 30).await;
+    assert!(matches!(
+        coin_bid(&db, listing, buyer, 10_000).await,
+        Err(Error::CoinsPendingMaturity)
+    ));
+    assert_eq!(lot_remaining(&db, lot).await, 10_000);
+    assert_eq!(portfolio(&db, buyer).await, (10_000, 0));
+    db.end().await;
+}
+
+async fn lot_remaining(db: &BrowserFixture, lot: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1")
+        .bind(lot)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tibia_maturity_manual_payment_waits_for_eligible_funds_and_forfeit_uses_original_lot() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture_with_maturity(true, false, true).await;
+    let buyer = uid("13");
+    let mature = purchase_lot(&db, buyer, 13, 0).await;
+    let pending = purchase_lot(&db, buyer, 100, 30).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    let end = close(&db, listing, 72 * 3600 - 5).await;
+    assert!(awaiting_payment(&db, listing).await);
+    authorize_buyer(&db).await;
+    assert!(matches!(
+        pay(&db, listing).await,
+        Err(Error::CoinsPendingMaturity)
+    ));
+    assert_eq!(lot_remaining(&db, pending).await, 100);
+    wait_for_deadline(&db, end).await;
+    db.runtime.advance(listing).await.unwrap();
+    assert_eq!(portfolio(&db, buyer).await, (100, 0));
+    let allocated: (Uuid, i64) = sqlx::query_as(
+        "SELECT a.purchase_id,a.coins FROM bazaar_auction_annulments n
+         JOIN wallet_lot_allocations a ON a.operation_id=n.forfeit_operation WHERE n.listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(allocated, (mature, 13));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_maturity_trusted_zero_hold_purchase_funds_bid() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture_with_maturity(true, false, true).await;
+    let buyer = uid("13");
+    authorize_buyer(&db).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE accounts SET created_at=now()-interval '100 days' WHERE id=$1")
+        .bind(buyer)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(buyer)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(buyer)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                     VALUES($1,$2,'fixture',$1::uuid::text,499,'EUR','succeeded')")
+            .bind(id).bind(buyer).execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,50)",
+        )
+        .bind(id)
+        .bind(buyer)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO wallet_purchase_lots
+                     (purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,sandbox,
+                      purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+                     VALUES($1,$2,$1,'fixture',$1::uuid::text,'fixture:card',false,
+                            now()-interval '31 days',now()-interval '1 day',30,'fixture',50,0)")
+            .bind(id).bind(buyer).execute(&mut *tx).await.unwrap();
+    }
+    let id = Uuid::now_v7();
+    let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let capture = id.to_string();
+    let lot = oteryn_wallet::PurchaseLot::decide_in(
+        &mut tx,
+        buyer,
+        oteryn_wallet::PurchaseCapture {
+            purchase_id: id,
+            provider: "fixture",
+            capture_id: &capture,
+            method_code: "fixture:card",
+            purchased_at: now,
+            sandbox: false,
+        },
+        oteryn_wallet::PurchasePolicy {
+            revision: "fixture",
+            hold_days: 30,
+            trust_age_days: 90,
+            trust_purchases: 3,
+            trusted_at_quote: true,
+            method_allows_trust: true,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,100)",
+    )
+    .bind(id)
+    .bind(buyer)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    oteryn_wallet::credit_in(&mut tx, id, buyer, 100)
+        .await
+        .unwrap();
+    lot.record_in(&mut tx, id).await.unwrap();
+    tx.commit().await.unwrap();
+    let hold_days: i16 =
+        sqlx::query_scalar("SELECT hold_days FROM wallet_purchase_lots WHERE purchase_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(hold_days, 0);
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    assert_eq!(lot_remaining(&db, id).await, 87);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_window_opened_after_deadline_returns_the_bid_reserve() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    close(&db, listing, 72 * 3600 + 1).await;
+    assert_eq!(portfolio(&db, buyer).await, (13, 0));
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM bazaar_auction_funding_failures WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "window_unavailable");
     db.end().await;
 }

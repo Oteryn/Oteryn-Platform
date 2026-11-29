@@ -234,6 +234,13 @@ impl Runtime {
             tx.commit().await?;
             return Ok(());
         }
+        if l.kind == Kind::Character
+            && l.currency == Currency::Coins
+            && self.reconcile_funding_reversal(&mut tx, &l).await?
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
         if l.state == State::Active
             && crate::repository::tibia_funding(&mut tx, &l)
                 .await
@@ -461,19 +468,20 @@ impl Runtime {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if !self
-                    .authority()
-                    .escrow_ready(&mut tx, &l)
+                let tibia = crate::repository::tibia_funding(&mut tx, &l)
                     .await
-                    .map_err(core_error)?
+                    .map_err(core_error)?;
+                if !tibia
+                    && !self
+                        .authority()
+                        .escrow_ready(&mut tx, &l)
+                        .await
+                        .map_err(core_error)?
                 {
                     return Ok(());
                 }
                 let mut settlement = tx.begin().await?;
-                let result = if crate::repository::tibia_funding(&mut settlement, &l)
-                    .await
-                    .map_err(core_error)?
-                {
+                let result = if tibia {
                     self.close_tibia_auction(&mut settlement, &l).await
                 } else {
                     self.core(None)
@@ -520,6 +528,11 @@ impl Runtime {
                     .map_err(core_error)?;
                 }
                 if l.kind == Kind::Character {
+                    if sale.currency == Currency::Coins
+                        && self.authority().handoff_unissued(&mut tx, id).await?
+                    {
+                        check_handoff_payer(&mut tx, sale.buyer).await?;
+                    }
                     self.transfer(&mut tx, &l, "BAZAAR_SETTLEMENT", Some(&sale))
                         .await?;
                 } else {
@@ -580,7 +593,7 @@ impl Runtime {
         }
         self.return_settled(tx, l).await
     }
-    async fn return_settled(
+    pub(super) async fn return_settled(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         l: &Listing,
@@ -897,6 +910,9 @@ impl Runtime {
             return Err(Error::Unavailable);
         }
         super::characters::verify_bound_custody(&status, &intent, &receipt, &signed)?;
+        if let Some(sale) = sale.filter(|sale| sale.currency == Currency::Coins) {
+            check_handoff_payer(tx, sale.buyer).await?;
+        }
         publish_transfer(tx, l.id, purpose, operation, &transfer, &raw).await
     }
     pub(super) async fn unlock(
@@ -1149,6 +1165,13 @@ impl Runtime {
         .map_err(core_error)
     }
 }
+async fn check_handoff_payer(db: &mut PgConnection, buyer: Uuid) -> Result<(), Error> {
+    oteryn_wallet::check_payer_in(db, buyer)
+        .await
+        .map_err(super::super::coin_ports::wallet_error)
+        .map_err(core_error)
+}
+
 fn funding(s: &Settlement) -> Value {
     Value::Object(vec![
         ("currency".into(), string("COINS")),
@@ -1179,8 +1202,8 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
                  AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
             )))
             OR (l.state='active' AND (l.ends_at<=now() OR a.cancel_requested)
-                AND NOT EXISTS (SELECT 1 FROM bazaar_auction_payment_windows p
-                                WHERE p.listing_id=l.id AND p.deadline>now())
+                AND (a.cancel_requested OR NOT EXISTS (SELECT 1 FROM bazaar_auction_payment_windows p
+                                WHERE p.listing_id=l.id AND p.deadline>now()))
                 AND (a.refusal_code IS NULL OR a.cancel_requested OR EXISTS(
                     SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                      AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')

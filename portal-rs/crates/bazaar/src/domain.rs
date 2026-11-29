@@ -17,6 +17,8 @@ pub enum Error {
     IdempotencyConflict,
     #[error("insufficient funds")]
     InsufficientFunds,
+    #[error("this purchase requires mature coins")]
+    CoinsPendingMaturity,
     #[error(transparent)]
     OutgoingGuard(oteryn_wallet::Refusal),
     #[error("amount overflow")]
