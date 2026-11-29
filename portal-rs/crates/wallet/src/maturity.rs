@@ -421,10 +421,11 @@ pub(crate) async fn disposition(
              RETURNING position,purchase_id,coins
          )
          SELECT d.purchase_id,d.coins,
-                COALESCE(i.state IN ('refunded','chargeback'),false)
-                OR EXISTS(SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
+                (COALESCE(i.state IN ('refunded','chargeback'),false) OR r.id IS NOT NULL) AS reversed,
+                COALESCE(r.outcome IN ('debited','held'),false) AS recovery_recorded
          FROM disposition d LEFT JOIN wallet_purchase_lots l USING (purchase_id)
          LEFT JOIN payment_intents i ON i.id=l.credit_operation_id
+         LEFT JOIN coin_purchase_reversals r ON r.order_id=l.purchase_id
          ORDER BY l.matures_at>$4 DESC NULLS LAST,d.position",
     )
     .bind(source)
@@ -439,14 +440,20 @@ pub(crate) async fn disposition(
     .bind(source)
     .fetch_one(&mut *db)
     .await?;
-    if has_allocations && rows.iter().map(|(_, amount, _)| amount).sum::<i64>() != coins {
+    if has_allocations && rows.iter().map(|lot| lot.coins).sum::<i64>() != coins {
         return Err(Refusal::InsufficientFunds.into());
     }
     Ok(rows)
 }
 
 // The query orders currently immature quantities first for debt recovery.
-pub(crate) type ReturnedLot = (Option<Uuid>, i64, bool);
+#[derive(sqlx::FromRow)]
+pub(crate) struct ReturnedLot {
+    purchase_id: Option<Uuid>,
+    coins: i64,
+    reversed: bool,
+    recovery_recorded: bool,
+}
 
 pub(crate) async fn restore(
     db: &mut PgConnection,
@@ -470,22 +477,33 @@ pub(crate) async fn return_lots(
     operation: Uuid,
     coins: i64,
     reserved_delta: i64,
-    lots: Vec<ReturnedLot>,
+    mut lots: Vec<ReturnedLot>,
     reopening: Option<Uuid>,
 ) -> Result<(), Error> {
-    let mut debt = ledger::credit_deltas(db, operation, account, coins, reserved_delta).await?;
-    for (purchase, amount, reversed) in lots {
-        let recovered = amount.min(debt);
+    // A terminal intent without a debit-bearing reversal record cannot
+    // establish that any of the returned coins are surplus. The cancellable
+    // holds reopened before clawback are covered by the reversal in flight.
+    let mut gross = coins;
+    lots.retain(|lot| {
+        if lot.reversed && !lot.recovery_recorded && lot.purchase_id != reopening {
+            gross -= lot.coins;
+            return false;
+        }
+        true
+    });
+    let mut debt = ledger::credit_deltas(db, operation, account, gross, reserved_delta).await?;
+    for lot in lots {
+        let recovered = lot.coins.min(debt);
         debt -= recovered;
-        if let Some(purchase) = purchase
-            && (!reversed || reopening == Some(purchase))
-            && amount > recovered
+        if let Some(purchase) = lot.purchase_id
+            && (!lot.reversed || reopening == Some(purchase))
+            && lot.coins > recovered
         {
             sqlx::query(
                 "UPDATE wallet_purchase_lots SET remaining=remaining+$2 WHERE purchase_id=$1",
             )
             .bind(purchase)
-            .bind(amount - recovered)
+            .bind(lot.coins - recovered)
             .execute(&mut *db)
             .await?;
         }
