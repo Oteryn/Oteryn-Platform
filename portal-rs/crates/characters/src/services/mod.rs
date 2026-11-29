@@ -62,6 +62,7 @@ impl Settings {
 #[derive(Debug, Clone)]
 pub struct Services {
     pool: PgPool,
+    coin_maturity: bool,
     pub settings: Settings,
 }
 #[derive(Debug, Clone)]
@@ -107,7 +108,11 @@ impl AuditHook for Authority {
 type Wallet = Ledger<Authority, Authority, Authority>;
 impl Services {
     pub fn new(pool: PgPool, settings: Settings) -> Self {
-        Self { pool, settings }
+        Self {
+            pool,
+            coin_maturity: oteryn_wallet::coin_maturity_enabled(),
+            settings,
+        }
     }
     async fn latest_game_time(&self, tx: &mut Transaction<'_, Postgres>) -> Result<u64, Error> {
         let bound = self
@@ -130,6 +135,7 @@ impl Services {
             Authority,
             Authority,
         )
+        .with_coin_maturity(self.coin_maturity)
     }
     /// The actor comes exclusively from the authenticated server session. All writes
     /// including coin reservation and command issuance share this transaction.
@@ -332,7 +338,7 @@ impl Services {
             if financial == "RESERVED" {
                 let reservation: Uuid = row.try_get("reservation_id")?;
                 self.wallet()
-                    .reconcile_reservation_in(
+                    .reconcile_own_use_in(
                         &mut tx,
                         row.try_get("settlement_id")?,
                         account,
