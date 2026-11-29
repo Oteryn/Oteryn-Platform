@@ -1263,3 +1263,196 @@ async fn postgres_maturity_quote_precedes_checkout_confirmation() -> TestResult 
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_store_checkout_proof_is_bound_to_browser_channel() -> TestResult {
+    if !op_auth::enabled() {
+        for maturity in ["true", "false"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "web::tests::postgres_store_checkout_proof_is_bound_to_browser_channel",
+                ])
+                .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
+                .env("OTERYN_COIN_MATURITY_ENABLED", maturity)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "maturity={maturity}: {stdout}"
+            );
+        }
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.expect("PostgreSQL is required");
+    let (buyer, recipient, character, world, key) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES
+          ($1,'buyer@example.test','fixture','active','en',now()),
+          ($2,'recipient@example.test','fixture','active','en',now())",
+    )
+    .bind(buyer)
+    .bind(recipient)
+    .execute(&db.pool)
+    .await?;
+    let mut d = domain(db.pool.clone());
+    d.wallet = d.wallet.with_coin_maturity(true);
+    let revision = catalog(&d).await?;
+    d.wallet
+        .adjust(Uuid::now_v7(), buyer, 500, buyer, "fixture")
+        .await?;
+    d.access = Arc::new(Target { character, world });
+    let purchases = || {
+        crate::purchase::Purchases::new(
+            db.pool.clone(),
+            crate::purchase::Settings {
+                purchase_enabled: true,
+                delivery_enabled: true,
+                environment: "testing".into(),
+                source_authority: "shop-test".into(),
+                peer_identity: "shop-test-peer".into(),
+                enabled_unit_kinds: vec!["ITEM".into()],
+                ..Default::default()
+            },
+            d.wallet.clone(),
+            Policy,
+            crate::premium::repository::Ledger::new(
+                db.pool.clone(),
+                Arc::new(crate::loyalty::stream::http::DatabaseAccounts),
+                false,
+            ),
+        )
+    };
+    let game = crate::purchase::http::router(purchases(), vec![]);
+    d.purchases = Some(Arc::new(purchases()));
+    let wallet = d.wallet.clone();
+    let app = app(db.pool.clone(), Arc::new(d));
+    let (cookie, csrf) = session(&db.pool, buyer).await?;
+    let transfer = format!(
+        "_csrf={csrf}&operation={}&recipient={recipient}&amount=5",
+        Uuid::now_v7()
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(post_request("/en/shop/transfer", &cookie, transfer)?)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    assert_eq!(wallet.balance(recipient).await?.available, 0);
+
+    let fields = format!(
+        "operation={key}&character={character}&world={world}&revision={revision}&offer=potion-pack-10&price=250&quantity=1"
+    );
+    let form = format!("_csrf={csrf}&{fields}");
+    let raw = serde_json::to_vec(&crate::purchase::PurchaseRequest {
+        contract_version: 1,
+        operation: "PurchaseStoreOfferV1".into(),
+        source_authority: "shop-test".into(),
+        purchase_request_id: key.to_string(),
+        account_id: buyer.to_string(),
+        character_id: character.to_string(),
+        world_id: world.to_string(),
+        catalog_revision: revision,
+        offer_key: "potion-pack-10".into(),
+        currency: "COINS".into(),
+        unit_price: "250".into(),
+        quantity: 1,
+    })?;
+    use sha2::{Digest, Sha256};
+    let context = format!("{:x}", Sha256::digest(&raw));
+    let session_hash: Vec<u8> =
+        sqlx::query_scalar("SELECT id_hash FROM web_sessions WHERE account_id=$1")
+            .bind(buyer)
+            .fetch_one(&db.pool)
+            .await?;
+    let binding = Binding {
+        operation: key,
+        effect: Effect::StoreGrant,
+        sender: buyer,
+        recipient: buyer,
+        amount: 250,
+        context: &context,
+    };
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(
+        op_auth::prepare_in(&mut tx, &binding, &session_hash).await?,
+        Challenge::Email
+    );
+    tx.commit().await?;
+    let code: String = sqlx::query_scalar(
+        "SELECT split_part(text_body,'Code: ',2) FROM email_outbox
+         WHERE account_id=$1 AND text_body LIKE '%'||$2::uuid::text||'%'",
+    )
+    .bind(buyer)
+    .bind(key)
+    .fetch_one(&db.pool)
+    .await?;
+    // Keep a verified proof pending without completing its purchase.
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        op_auth::approve_in(&mut tx, &binding, &session_hash, Some(code.parse()?), false).await?
+    );
+    tx.commit().await?;
+
+    use oteryn_internal_api::guard::{Identity, VerifiedClient};
+    let game_request = || -> Result<HttpRequest<Body>, Box<dyn std::error::Error>> {
+        let mut request = HttpRequest::post(crate::purchase::http::PURCHASE_PATH)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(raw.clone()))?;
+        request
+            .extensions_mut()
+            .insert(VerifiedClient::from_verified_tls13_http11(Identity::san(
+                "shop-test-peer",
+            )?));
+        Ok(request)
+    };
+    assert_eq!(
+        game.clone().oneshot(game_request()?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+
+    let (other_cookie, other_csrf) = session(&db.pool, buyer).await?;
+    let other_form = format!("_csrf={other_csrf}&{fields}");
+    assert_eq!(
+        app.clone()
+            .oneshot(post_request("/en/shop", &other_cookie, other_form.clone())?)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    assert_eq!(wallet.balance(buyer).await?.available, 500);
+    assert_eq!(
+        app.clone()
+            .oneshot(post_request("/en/shop", &cookie, form)?)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER,
+    );
+
+    let saved: Vec<u8> = sqlx::query_scalar(
+        "SELECT answer_bytes FROM store_purchase_requests WHERE purchase_request_id=$1",
+    )
+    .bind(key)
+    .fetch_one(&db.pool)
+    .await?;
+    let replay = game.oneshot(game_request()?).await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(to_bytes(replay.into_body(), 2048).await?.as_ref(), saved);
+    assert_eq!(
+        app.oneshot(post_request("/en/shop", &other_cookie, other_form)?)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER,
+    );
+    assert_eq!(wallet.balance(buyer).await?.available, 250);
+    db.close().await
+}

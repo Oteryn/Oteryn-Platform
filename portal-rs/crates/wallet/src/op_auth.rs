@@ -362,23 +362,41 @@ impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::Audit
     }
 }
 
+/// Carry the authenticated browser session and the canonical request digest into
+/// the Wallet debit. These settings belong to the Store purchase transaction.
+pub async fn bind_store_grant_in(
+    tx: &mut Transaction<'_, Postgres>,
+    context: &str,
+    session: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT set_config('oteryn.store_checkout_digest', $1, true),
+                set_config('oteryn.store_checkout_session', encode($2,'hex'), true)",
+    )
+    .bind(context)
+    .bind(session)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// The Store supplies the amount from its locked, authoritative grant quote.
-/// At commit the constraint checks the quote digest against the stored order.
+/// At commit the constraint checks the request digest against the stored order.
 pub(crate) async fn consume_store_grant_in(
     db: &mut PgConnection,
     operation: Uuid,
     account: Uuid,
     amount: i64,
 ) -> Result<(), Error> {
-    let (context, session): (String, Vec<u8>) = sqlx::query_as(
-        "SELECT context,session_hash FROM wallet_op_authorizations
-         WHERE operation_id=$1 AND effect='store_grant' AND sender_id=$2 AND recipient_id=$2",
+    let (context, session): (Option<String>, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT nullif(current_setting('oteryn.store_checkout_digest', true), ''),
+                decode(nullif(current_setting('oteryn.store_checkout_session', true), ''), 'hex')",
     )
-    .bind(operation)
-    .bind(account)
-    .fetch_optional(&mut *db)
-    .await?
-    .ok_or(Refusal::TransferStateUnknown)?;
+    .fetch_one(&mut *db)
+    .await?;
+    let (Some(context), Some(session)) = (context, session) else {
+        return Err(Refusal::TransferStateUnknown.into());
+    };
     consume_in(
         db,
         &Binding {
@@ -629,6 +647,7 @@ mod tests {
             ..transfer
         };
         let mut tx = pool.begin().await?;
+        bind_store_grant_in(&mut tx, &quote_digest, &session).await?;
         assert!(
             consume_store_grant_in(&mut tx, grant.operation, sender, grant.amount)
                 .await
@@ -652,6 +671,7 @@ mod tests {
         tx.rollback().await?;
 
         let mut tx = pool.begin().await?;
+        bind_store_grant_in(&mut tx, &quote_digest, &session).await?;
         assert_eq!(
             prepare_in(&mut tx, &grant, &session).await?,
             Challenge::Ready
@@ -663,6 +683,7 @@ mod tests {
         );
 
         let mut tx = pool.begin().await?;
+        bind_store_grant_in(&mut tx, &quote_digest, &session).await?;
         assert_eq!(
             prepare_in(&mut tx, &grant, &session).await?,
             Challenge::Ready
