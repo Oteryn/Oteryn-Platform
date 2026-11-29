@@ -173,7 +173,7 @@ async fn snapshot(
     )
     .await
     {
-        return response;
+        return *response;
     }
     result(storage::snapshot(&s.db, &value).await)
 }
@@ -207,7 +207,7 @@ async fn watermark(
     )
     .await
     {
-        return response;
+        return *response;
     }
     result(storage::watermark(&s.db, &value).await)
 }

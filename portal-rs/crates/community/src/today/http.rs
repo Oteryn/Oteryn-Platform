@@ -112,7 +112,7 @@ async fn ingest(
     if let Err(response) =
         crate::ingest::budget::check(&state.surface.db, &publisher, route, limit).await
     {
-        return response;
+        return *response;
     }
     match store::apply(&state.surface.db, &state.surface.config, &publication).await {
         Ok(result) => {

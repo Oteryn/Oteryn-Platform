@@ -371,21 +371,23 @@ async fn rate(
     l: Language,
     policy: NamedPolicy,
     token: Option<&str>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(oteryn_web::ratelimit::Denial::Unavailable.response(l, false));
+        return Err(Box::new(
+            oteryn_web::ratelimit::Denial::Unavailable.response(l, false),
+        ));
     };
     let source = limiter
         .trusted_proxies
         .client_ip(peer, headers)
-        .map_err(|e| e.response(l, false))?;
+        .map_err(|e| Box::new(e.response(l, false)))?;
     let mut keys = Keys::source(source);
     keys.account = account.map(|a| a.to_string());
     keys.token = token.map(|t| format!("{:x}", Sha256::digest(t.as_bytes())));
     limiter
         .check(policy, &[keys])
         .await
-        .map_err(|e| e.response(l, false))
+        .map_err(|e| Box::new(e.response(l, false)))
 }
 async fn save(
     State(st): State<Services>,
@@ -409,7 +411,7 @@ async fn save(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     if input.mail_locale.is_none()
         && (input.events_email.is_some() || input.forum_digest_email.is_some())
@@ -479,7 +481,7 @@ async fn unsubscribe_page(
     )
     .await
     {
-        return Ok(response);
+        return Ok(*response);
     }
     let action = format!("/{}/unsubscribe/confirm", l.code());
     Ok(render(page(l, &s, &action, false, true, q.token).await?))
@@ -615,7 +617,7 @@ async fn unsubscribe(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let mut tx = st
         .pool
@@ -804,7 +806,7 @@ async fn delete(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     st.termination
         .request(
@@ -842,7 +844,7 @@ async fn cancel(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     st.termination
         .cancel(id, &proof(&headers), &input.current_password)
