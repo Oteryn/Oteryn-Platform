@@ -459,6 +459,19 @@ impl Database {
             .await
             .unwrap()
     }
+    async fn assert_only_house_wallet(&self) {
+        let (player_wallets, house_wallets): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE account_id <> $1),
+                    COUNT(*) FILTER (WHERE account_id = $1)
+             FROM wallet_accounts",
+        )
+        .bind(Uuid::nil())
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(player_wallets, 0, "no player wallet should be created");
+        assert_eq!(house_wallets, 1, "the Bazaar house wallet must exist");
+    }
     async fn finish(self) {
         self.pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -682,7 +695,7 @@ async fn db_refusals_are_terminal_and_create_only_answers() {
         set(&mut golden, key, v.get(key).unwrap().clone());
     }
     assert_eq!(insufficient, canonical::encode(&golden).unwrap());
-    assert_eq!(db.count("wallet_accounts").await, 0);
+    db.assert_only_house_wallet().await;
     assert_eq!(db.count("wallet_operations").await, 0);
     assert_eq!(db.count("purchase_test_audit").await, 0);
     db.fund(ACCOUNT, 1000).await;
@@ -797,13 +810,13 @@ async fn db_history_cursor_is_stable_private_and_zero_reads_do_not_create_rows()
         string(&array(&value(&zero), "balances")[0], "available"),
         "0"
     );
-    assert_eq!(db.count("wallet_accounts").await, 0);
+    db.assert_only_house_wallet().await;
     let empty = service
         .read(&read_request(true, ACCOUNT, "0", 32), true)
         .await
         .unwrap();
     assert!(array(&value(&empty), "entries").is_empty());
-    assert_eq!(db.count("wallet_accounts").await, 0);
+    db.assert_only_house_wallet().await;
     let other = Uuid::now_v7().to_string();
     db.account(&other, "active").await;
     db.fund(&other, 999).await;
