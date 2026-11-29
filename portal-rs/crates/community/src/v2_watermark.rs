@@ -135,6 +135,13 @@ async fn dispatch(State(targets): State<Arc<Targets>>, request: Request) -> Resp
     {
         return response;
     }
+    if request
+        .extensions()
+        .get::<oteryn_internal_api::guard::PeerAdmissionProbe>()
+        .is_some()
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let (parts, body) = request.into_parts();
     let Ok(bytes): Result<Bytes, _> = axum::body::to_bytes(body, BUFFER_LIMIT).await else {
         return dispatch_failure(StatusCode::BAD_REQUEST);
@@ -234,6 +241,7 @@ mod admission_tests {
         self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy, VerifiedClient,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
     fn guarded(enabled: bool) -> Result<Router, Box<dyn std::error::Error>> {
         let app = Router::new().route(PATH, post(|| async { StatusCode::OK }));
         let identities = Arc::new(IdentityMap::new(vec![Binding {
@@ -295,6 +303,22 @@ mod admission_tests {
                 assert!(r.headers()["cache-control"].to_str()?.contains("no-store"));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admission_probe_succeeds_when_only_guilds_are_enabled() -> TestResult<()> {
+        let disabled = guarded(false)?;
+        let app = router(disabled.clone(), guarded(true)?, disabled.clone(), disabled);
+        let request = Request::post(PATH)
+            .extension(VerifiedClient::from_verified_tls13_http11(Identity::san(
+                "watermark-test",
+            )?))
+            .body(Body::empty())?;
+        assert_eq!(
+            probe(&app, probe_request(&request)).await.status(),
+            StatusCode::NO_CONTENT
+        );
         Ok(())
     }
 }

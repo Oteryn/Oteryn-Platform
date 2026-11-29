@@ -489,3 +489,28 @@ async fn default_ranking_selects_a_world_with_current_results() -> TestResult {
     assert_eq!(home.first().map(|row| row.name.as_str()), Some("Other2"));
     cleanup(pool, db, schema).await
 }
+
+#[tokio::test]
+async fn database_rankings_localize_wire_vocation_six() -> TestResult {
+    let (admin, db, schema) = seeded().await?.ok_or("PostgreSQL required")?;
+    sqlx::query(
+        "UPDATE public_snapshots
+                 SET payload=jsonb_set(payload, '{rows,1,vocation}', '6')
+                 WHERE family='highscores' AND subject=$1",
+    )
+    .bind(format!("{WORLD}:1:0"))
+    .execute(&db)
+    .await?;
+    let app = rankings::router(db.clone(), true, Arc::new(Visible));
+    for (language, label) in [("en", "No vocation"), ("pl", "Bez profesji")] {
+        let (status, html) = send(
+            app.clone(),
+            &format!("/{language}/rankings/level?world={WORLD}"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!("<td>{label}</td>")));
+        assert!(!html.contains("Vocation 6"));
+    }
+    cleanup(admin, db, schema).await
+}

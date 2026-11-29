@@ -1,5 +1,6 @@
 use super::*;
 use oteryn_admin::audit::{self, AuditContext, Entry};
+use oteryn_web::session::BrowserSession;
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -162,6 +163,15 @@ impl Board {
     }
 
     pub async fn create(&self, owner: Uuid, draft: Draft) -> Result<Uuid, Error> {
+        self.create_attempt(owner, draft, None).await
+    }
+
+    pub(super) async fn create_attempt(
+        &self,
+        owner: Uuid,
+        draft: Draft,
+        session: Option<&BrowserSession>,
+    ) -> Result<Uuid, Error> {
         if owner.is_nil() {
             return Err(Error::Denied);
         }
@@ -211,10 +221,25 @@ impl Board {
             .bind(owner).bind(character.id).bind(character.name).bind(character.world).bind(draft.purpose)
             .bind(draft.min_level).bind(draft.max_level).bind(draft.profession).bind(draft.note.trim())
             .bind(draft.starts_at as f64).bind(draft.expires_at as f64).fetch_one(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(id)
     }
     pub async fn report(&self, actor: Uuid, id: Uuid, reason: &str) -> Result<(), Error> {
+        self.report_attempt(actor, id, reason, None).await
+    }
+
+    pub(super) async fn report_attempt(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+        reason: &str,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.authority.active(actor).await.ok_or(Error::Denied)?;
         self.authority
             .reporting_allowed(actor)
@@ -275,10 +300,24 @@ impl Board {
         // A repeated report is idempotent and never overwrites the original evidence.
         sqlx::query("INSERT INTO pd_party_reports(post_id,account_id,reason,created_at,updated_at) VALUES($1,$2,$3,clock_timestamp(),clock_timestamp()) ON CONFLICT(post_id,account_id) DO NOTHING")
             .bind(id).bind(actor).bind(reason.trim()).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
     pub async fn remove(&self, owner: Uuid, id: Uuid) -> Result<(), Error> {
+        self.remove_attempt(owner, id, None).await
+    }
+
+    pub(super) async fn remove_attempt(
+        &self,
+        owner: Uuid,
+        id: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.authority.active(owner).await.ok_or(Error::Denied)?;
         let mut tx = self.db.begin().await?;
         self.authority
@@ -292,6 +331,11 @@ impl Board {
             .bind(id).bind(owner).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(Error::Missing);
+        }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
         }
         tx.commit().await?;
         Ok(())

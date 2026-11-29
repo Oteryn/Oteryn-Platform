@@ -352,7 +352,7 @@ async fn submit(
     };
     let kind = match form.kind.as_str() {
         "link" => {
-            return match campaign.link(actor).await {
+            return match campaign.link_with_session(actor, Some(&session)).await {
                 Ok(_) => Redirect::to(&format!("/{lang}/account/referrals")).into_response(),
                 Err(error) => failure(&lang, error),
             };
@@ -361,7 +361,10 @@ async fn submit(
         "returning" => Kind::Returning,
         _ => return failure(&lang, Error::Invalid),
     };
-    match campaign.email(actor, &form.email, kind).await {
+    match campaign
+        .email_with_session(actor, &form.email, kind, Some(&session))
+        .await
+    {
         Ok(()) | Err(Error::Denied) => {}
         Err(error) => return failure(&lang, error),
     }
@@ -419,7 +422,10 @@ async fn accept(
         Err(error) => return failure(&lang, error),
     };
     if let Some(actor) = session.account_id().await {
-        match campaign.accept(actor, code).await {
+        match campaign
+            .accept_with_session(actor, code, Some(&session))
+            .await
+        {
             Ok(()) => return Redirect::to(&format!("/{lang}/account/referrals")).into_response(),
             Err(error) => return failure(&lang, error),
         }

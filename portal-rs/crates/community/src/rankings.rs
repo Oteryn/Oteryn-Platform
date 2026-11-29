@@ -466,7 +466,7 @@ async fn load(
         .take(PAGE_SIZE)
         .map(|row| {
             let vocation = match row.vocation {
-                0 => lang.text("rankings-vocation-none"),
+                6 => lang.text("rankings-vocation-none"),
                 1..=5 => page.vocations[usize::from(row.vocation)].1.clone(),
                 v => format!("{} {v}", page.vocation_label),
             };

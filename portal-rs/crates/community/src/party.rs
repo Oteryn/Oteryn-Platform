@@ -485,7 +485,7 @@ async fn create(
 ) -> Result<Response, Error> {
     language(&lang)?;
     let owner = account(&board, &session).await?;
-    board.create(owner, draft).await?;
+    board.create_attempt(owner, draft, Some(&session)).await?;
     Ok(Redirect::to(&format!("/{lang}/party")).into_response())
 }
 #[derive(Deserialize)]
@@ -503,7 +503,12 @@ async fn report(
 ) -> Result<Response, Error> {
     language(&lang)?;
     board
-        .report(account(&board, &session).await?, id, &input.reason)
+        .report_attempt(
+            account(&board, &session).await?,
+            id,
+            &input.reason,
+            Some(&session),
+        )
         .await?;
     Ok(Redirect::to(&format!("/{lang}/party")).into_response())
 }
@@ -513,7 +518,9 @@ async fn remove(
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
 ) -> Result<Response, Error> {
     language(&lang)?;
-    board.remove(account(&board, &session).await?, id).await?;
+    board
+        .remove_attempt(account(&board, &session).await?, id, Some(&session))
+        .await?;
     Ok(Redirect::to(&format!("/{lang}/party")).into_response())
 }
 async fn moderation(
