@@ -316,7 +316,7 @@ impl Runtime {
         }
         // This runtime can issue only the legacy Bazaar wire. A maturity
         // listing needs the peer-selected revision before any custody or debit.
-        if currency == Currency::Coins && self.config.coin_maturity {
+        if currency == Currency::Coins && input.kind == "character" && self.config.coin_maturity {
             return Err(Error::Unavailable);
         }
         if !self.authority().fresh(&mut tx).await? {
@@ -390,11 +390,15 @@ impl Runtime {
         sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,definition_key,definition_revision,quantity,publication_consent,input_binding) VALUES($1,$2,$3,$4,$5,$6::text::numeric,$7,$8,$9,$10,true,$11)")
             .bind(listing_id).bind(input.request_id).bind(input.world_id).bind(input.seller_character_id).bind(input.asset_id).bind(&input.expected_revision).bind(session_hash.to_vec()).bind(&input.definition_key).bind(&input.definition_revision).bind(i64::from(input.quantity)).bind(binding).execute(&mut *tx).await?;
         let tibia_funding = self.config.tibia_funding && kind == Kind::Character;
-        if currency == Currency::Coins && tibia_funding {
-            sqlx::query("UPDATE bazaar_listings SET tibia_funding=true WHERE id=$1")
-                .bind(listing_id)
-                .execute(&mut *tx)
-                .await?;
+        if currency == Currency::Coins && (tibia_funding || self.config.coin_maturity) {
+            sqlx::query(
+                "UPDATE bazaar_listings SET tibia_funding=$2,mature_coin_funding=$3 WHERE id=$1",
+            )
+            .bind(listing_id)
+            .bind(tibia_funding)
+            .bind(self.config.coin_maturity)
+            .execute(&mut *tx)
+            .await?;
         }
         if kind == Kind::Item {
             sqlx::query("INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity,requested_price) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(listing_id).bind(&input.definition_key).bind(&input.definition_revision).bind(input.world_id).bind(input.seller_character_id).bind(input.asset_id).bind(i64::from(input.quantity)).bind(input.starting_bid).execute(&mut *tx).await?;
