@@ -823,6 +823,59 @@ Updated English source",
             .status(),
         StatusCode::NOT_FOUND
     );
+    let polish = browser_page_hidden(staff.clone(), &cookie, "pl").await?;
+    assert_eq!(
+        browser_page_submit(
+            staff.clone(),
+            &cookie,
+            token,
+            "pl",
+            &page_hidden(&polish, "expected_revision")?,
+            &page_hidden(&polish, "reviewed_source_revision")?,
+            "Polska strona",
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let delete = async |locale: &str, version: &str| {
+        let version = version.replace('+', "%2B").replace(' ', "%20");
+        Ok::<_, Box<dyn std::error::Error>>(staff.clone().oneshot(
+            Request::post(format!("/admin/pages/new-page/{locale}"))
+                .header("host", "staff.test")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://staff.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={token}&expected_revision={version}&reviewed_source_revision=0&title=Title&body=Content&action=delete"
+                )))?,
+        ).await?.status())
+    };
+    let english = browser_page_hidden(staff.clone(), &cookie, "en").await?;
+    assert_eq!(
+        delete("en", &page_hidden(&english, "expected_revision")?).await?,
+        StatusCode::SEE_OTHER
+    );
+    let orphan = browser_page_hidden(staff.clone(), &cookie, "pl").await?;
+    let orphan_revision = page_hidden(&orphan, "expected_revision")?;
+    assert!(!orphan_revision.is_empty());
+    assert_eq!(page_hidden(&orphan, "reviewed_source_revision")?, "0");
+    assert_eq!(delete("pl", "stale").await?, StatusCode::CONFLICT);
+    assert_eq!(
+        browser_page_submit(
+            staff.clone(),
+            &cookie,
+            token,
+            "pl",
+            &orphan_revision,
+            "0",
+            "Orphan save"
+        )
+        .await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(delete("pl", &orphan_revision).await?, StatusCode::SEE_OTHER);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug='new-page'").fetch_one(&pool).await?;
+    assert_eq!(remaining, 0);
     drop_pages_schema(root, pool, &schema).await?;
     eprintln!(
         "postgres_pages_publication_and_legal_history duration: {:?}",

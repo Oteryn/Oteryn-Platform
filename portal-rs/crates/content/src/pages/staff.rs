@@ -800,17 +800,18 @@ async fn save_page(
     if form.expected_revision != revision {
         return Err(Error::InvalidInput.into());
     }
-    if locale != "en" {
-        let source: Option<i64> = sqlx::query_scalar(
-            "SELECT revision FROM editorial_pages WHERE page_id=$1 AND locale='en'",
+    if locale != "en" && form.action == "save" {
+        let source: i64 = sqlx::query_scalar(
+            "SELECT revision FROM editorial_pages WHERE page_id=$1 AND locale='en' AND body <> ''",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await?
+        .ok_or(SaveError::MissingSource)?;
         if publish_now {
-            form.reviewed_source_revision = source.ok_or(SaveError::MissingSource)?;
+            form.reviewed_source_revision = source;
         }
-        if source != Some(form.reviewed_source_revision) {
+        if source != form.reviewed_source_revision {
             return Err(Error::InvalidInput.into());
         }
     }
@@ -825,13 +826,6 @@ async fn save_page(
             .execute(&mut *tx)
             .await?;
     } else {
-        if locale != "en" {
-            let source_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editorial_pages WHERE page_id=$1 AND locale='en' AND body <> '')")
-                .bind(id).fetch_one(&mut *tx).await?;
-            if !source_exists {
-                return Err(SaveError::MissingSource);
-            }
-        }
         let mut content =
             json!({"title":form.title,"body":form.body,"effective":form.legal_effective_date});
         if legal(slug) && !form.published_at.is_empty() {

@@ -141,6 +141,99 @@ impl Database {
     }
 }
 #[tokio::test]
+async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    for enabled in [false, true] {
+        let app = mount(
+            crate::web::public_router(pool.clone()),
+            EntityState::new(pool.clone(), enabled),
+        )
+        .fallback(oteryn_web::redirects::redirect);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/wiki/getting-started-guide?page=2&secret=hidden")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/pl/wiki/articles/getting-started-guide?page=2"
+        );
+        for path in ["/wiki/bad%2Fslug", "/en/wiki/getting-started-guide"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn entity_editorial_binding_and_markdown_share_a_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    db.entity("items", "first", json!({"name":"First"}), true, true)
+        .await;
+    let guide: Uuid = sqlx::query_scalar("INSERT INTO wiki_guides(id,entity_key,status,published_at) VALUES(uuidv7(),'items:first','published',now()) RETURNING id")
+        .fetch_one(&db.pool).await?;
+    sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+                 VALUES(uuidv7(),$1,1,'en','Title','same-slug','','First editorial text',uuidv7(),''),
+                       (uuidv7(),$1,2,'en','Title','same-slug','','Second editorial text',uuidv7(),'')")
+        .bind(guide).execute(&db.pool).await?;
+    // Pause the first editorial read inside its PostgreSQL statement snapshot.
+    sqlx::raw_sql("ALTER TABLE wiki_revisions RENAME TO fixture_revisions;
+        CREATE FUNCTION fixture_editorial_gate(value text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(hashtextextended(current_schema(),180));
+            RETURN value;
+        END $$;
+        CREATE VIEW wiki_revisions AS
+        SELECT guide_id, version, locale, title, summary,
+               fixture_editorial_gate(slug) AS slug, fixture_editorial_gate(markdown) AS markdown
+        FROM fixture_revisions;").execute(&db.pool).await?;
+    let mut gate = db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(),180))")
+        .execute(&mut *gate)
+        .await?;
+    let app = db.app(true);
+    let mut request = Request::get("/en/wiki/items/first").body(Body::empty())?;
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:12345".parse::<std::net::SocketAddr>()?,
+    ));
+    let response = tokio::spawn(app.oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND $1=ANY(pg_blocking_pids(pid)))")
+                .bind(blocker).fetch_one(&db.pool).await?;
+            if waiting { return Ok::<_, sqlx::Error>(()); }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await??;
+    sqlx::query("UPDATE wiki_guides SET entity_key='items:second',revision_version=2 WHERE id=$1")
+        .bind(guide)
+        .execute(&db.pool)
+        .await?;
+    gate.commit().await?;
+    let response = response.await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("First editorial text"));
+    assert!(!html.contains("Second editorial text"));
+    let (status, html) = db.get("/en/wiki/items/first", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("editorial text"));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_entity_editorial_publication_and_locales() {
     let Some(db) = Database::open().await else {
         return;
