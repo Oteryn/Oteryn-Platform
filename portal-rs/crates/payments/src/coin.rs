@@ -125,6 +125,16 @@ pub struct CoinOrder {
     pub code: String,
 }
 
+impl CoinOrder {
+    pub(crate) fn display_state(&self) -> &'static str {
+        if self.code == crate::order_expiry::CANCELLED_CODE {
+            "cancelled"
+        } else {
+            self.state.as_str()
+        }
+    }
+}
+
 /// A validated `CoinOrderRequest`. The client never sends a price or coin count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoinOrderRequest {

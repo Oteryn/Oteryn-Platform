@@ -2,6 +2,7 @@
 #[path = "coin_store.rs"]
 mod native;
 
+pub(crate) use native::audit as audit_order;
 #[cfg(test)]
 pub(crate) use native::cutover_tests::Host as TestCoinHost;
 pub use native::*;

@@ -244,7 +244,7 @@ fn host_error(error: CoinError) -> Error {
 }
 
 /// Append one `audit_log` row on the caller's connection or transaction.
-async fn audit(
+pub(crate) async fn audit(
     connection: &mut PgConnection,
     actor: Option<Uuid>,
     action: &str,
@@ -1415,7 +1415,9 @@ impl CoinPurchases {
             }
             return Ok(WebhookOutcome::Replay);
         }
-        if order.sandbox_expired && event.state != EventState::Pending {
+        if (order.sandbox_expired && event.state != EventState::Pending)
+            || order.order.code == crate::order_expiry::CANCELLED_CODE
+        {
             // The sandbox checkout was retired while unpaid. Keep the verified
             // event and its disposition even if settlement was already in flight.
             audit(
@@ -2222,6 +2224,113 @@ pub(super) mod cutover_tests {
         assert_eq!((release.available_after, release.reserved_after), (0, 0));
         assert_eq!(oteryn_wallet::outstanding_debt(&mut tx, db.payer).await?, 0);
         tx.commit().await?;
+        db.close().await
+    }
+
+    #[tokio::test]
+    async fn order_expiry_cancels_at_twenty_four_hours_and_replays() -> TestResult {
+        let db = Fixture::open().await?;
+        let request = db.request().await?;
+        let first = db.service.create_order(db.payer, &request).await?;
+        let other_request = db.request().await?;
+        let newer = db.service.create_order(db.payer, &other_request).await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&db.pool)
+            .await?;
+        sqlx::query("UPDATE coin_purchase_orders SET created_at=CASE WHEN id=$1
+                     THEN $3::timestamptz - interval '24 hours' ELSE $3::timestamptz - interval '24 hours' + interval '1 microsecond' END
+                     WHERE id IN ($1,$2)")
+            .bind(first.order_id).bind(newer.order_id).bind(now).execute(&db.pool).await?;
+        let expiry =
+            crate::order_expiry::OrderExpiry::configured(db.pool.clone(), |key| match key {
+                "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+                "OTERYN_ENV" => Some("testing".into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+                _ => None,
+            })
+            .ok_or("expiry fixture is disabled")?;
+
+        assert_eq!(expiry.run_at(now).await?, 1);
+        let cancelled = db.service.order(db.payer, request.request_id).await?;
+        assert_eq!(cancelled.display_state(), "cancelled");
+        assert_eq!(cancelled.code, crate::order_expiry::CANCELLED_CODE);
+        assert_eq!(cancelled.checkout_url, None);
+        assert_eq!(cancelled.revision, first.revision + 1);
+        assert_eq!(
+            db.service.order(db.payer, other_request.request_id).await?,
+            newer
+        );
+        assert_eq!(expiry.run_at(now).await?, 0);
+        assert_eq!(
+            db.service.create_order(db.payer, &request).await?,
+            cancelled
+        );
+        assert_eq!(
+            db.service
+                .sandbox_complete(db.payer, first.order_id, true)
+                .await?,
+            cancelled
+        );
+        let (state, audits): (String, i64) = sqlx::query_as(
+            "SELECT i.state,(SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled' AND target=$1::uuid::text)
+             FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id WHERE o.id=$1",
+        ).bind(first.order_id).fetch_one(&db.pool).await?;
+        assert_eq!((state.as_str(), audits), ("failed", 1));
+
+        let row = db.service.find_order(db.payer, first.order_id).await?;
+        let intent = db.service.ensure_intent(&row).await?;
+        let late_payment = serde_json::to_vec(&PaymentEvent {
+            event_id: "late-payment-after-expiry".into(),
+            intent_id: intent.id,
+            provider_reference: intent.provider_reference,
+            amount: intent.amount,
+            state: IntentState::Succeeded,
+        })?;
+        let signature = db.service.provider.sign(&late_payment)?;
+        assert_eq!(
+            db.service.webhook(&late_payment, &signature).await?,
+            WebhookOutcome::Applied
+        );
+        assert_eq!(
+            db.service.webhook(&late_payment, &signature).await?,
+            WebhookOutcome::Replay
+        );
+        assert_eq!(
+            db.service.order(db.payer, request.request_id).await?,
+            cancelled
+        );
+        assert_eq!(db.service.balance(db.payer).await?.total_coins, 0);
+
+        assert_eq!(
+            expiry.run_at(now + time::Duration::microseconds(1)).await?,
+            1
+        );
+        db.close().await
+    }
+
+    #[tokio::test]
+    async fn voluntary_refund_policy_counts_only_unspent_coins_from_the_purchase() -> TestResult {
+        use crate::refund_policy::{Refusal as RefundRefusal, check_in};
+
+        let mut db = Fixture::open().await?;
+        db.service.coin_maturity = true;
+        let (order, _, ledger) = db.paid_with_captured_service().await?;
+        ledger
+            .adjust(Uuid::now_v7(), db.payer, 500, db.payer, "unrelated coins")
+            .await?;
+
+        let mut tx = db.pool.begin().await?;
+        check_in(&mut tx, db.payer, order.order_id, 40).await?;
+        assert_eq!(
+            check_in(&mut tx, db.payer, order.order_id, 41).await,
+            Err(RefundRefusal::ExceedsUnspent { available: 40 })
+        );
+        assert_eq!(
+            check_in(&mut tx, Uuid::now_v7(), order.order_id, 1).await,
+            Err(RefundRefusal::UnavailablePurchase)
+        );
+        check_in(&mut tx, db.payer, order.order_id, 40).await?;
+        tx.rollback().await?;
         db.close().await
     }
 

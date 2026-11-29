@@ -324,7 +324,7 @@ async fn page(
         order_id: order.order_id,
         coins: order.coins,
         price: order.price.display(),
-        state: locale.text(order.state.as_str()),
+        state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
         sandbox,
     })

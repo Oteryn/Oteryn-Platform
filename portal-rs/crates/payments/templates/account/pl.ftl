@@ -21,6 +21,7 @@ created = Utworzona
 pending = Oczekująca
 succeeded = Opłacona
 failed = Nieudana
+cancelled = Anulowano po 24 godzinach bez płatności
 refunded = Zwrócona
 chargeback = Obciążenie zwrotne
 account = Konto

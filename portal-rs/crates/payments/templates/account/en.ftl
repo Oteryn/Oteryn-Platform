@@ -21,6 +21,7 @@ created = Created
 pending = Pending
 succeeded = Paid
 failed = Failed
+cancelled = Cancelled after 24 hours without payment
 refunded = Refunded
 chargeback = Chargeback
 account = Account

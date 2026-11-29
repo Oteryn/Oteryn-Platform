@@ -177,13 +177,25 @@ impl StripeProvider {
         operation: &str,
         body: String,
     ) -> Result<T, Error> {
-        let mut request = axum::http::Request::builder()
-            .method("POST")
-            .uri(format!("https://api.stripe.com/v1/{resource}"))
-            .header("content-type", "application/x-www-form-urlencoded")
-            .header("idempotency-key", operation)
-            .body(body)
-            .map_err(|_| Error::InvalidInput)?;
+        self.request("POST", resource, Some(operation), body).await
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        resource: &str,
+        operation: Option<&str>,
+        body: String,
+    ) -> Result<T, Error> {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("https://api.stripe.com/v1/{resource}"));
+        if let Some(operation) = operation {
+            builder = builder
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("idempotency-key", operation);
+        }
+        let mut request = builder.body(body).map_err(|_| Error::InvalidInput)?;
         let mut authorization = format!("Bearer {}", self.key)
             .parse::<axum::http::HeaderValue>()
             .map_err(|_| Error::InvalidInput)?;
@@ -193,6 +205,44 @@ impl StripeProvider {
             .await
             .map_err(|_| Error::Unavailable)??;
         serde_json::from_slice(&result).map_err(|_| Error::Unavailable)
+    }
+
+    /// A completed Checkout can still settle asynchronously. An expired,
+    /// unpaid session is the only provider response that authorizes cancellation.
+    pub(crate) async fn expire_session(&self, session: &str) -> Result<bool, Error> {
+        if !webhook::stripe_id(session, "cs_") {
+            return Err(Error::InvalidInput);
+        }
+        #[derive(Deserialize)]
+        struct Expiry {
+            id: String,
+            livemode: bool,
+            status: String,
+            payment_status: String,
+        }
+        let resource = format!("checkout/sessions/{session}");
+        let expiry: Expiry = match self
+            .post(
+                &format!("{resource}/expire"),
+                &format!("expire:{session}"),
+                String::new(),
+            )
+            .await
+        {
+            Ok(expiry) => expiry,
+            // Stripe rejects expire on a session that has already closed.
+            // Retrieve its authoritative state after a rejection or timeout.
+            Err(_) => self.request("GET", &resource, None, String::new()).await?,
+        };
+        match (
+            expiry.id == session && expiry.livemode == self.live,
+            expiry.status.as_str(),
+            expiry.payment_status.as_str(),
+        ) {
+            (true, "expired", "unpaid") => Ok(true),
+            (true, "complete", _) => Ok(false),
+            _ => Err(Error::Unavailable),
+        }
     }
 
     pub(crate) async fn checkout_url(&self, order: Uuid) -> Result<String, Error> {

@@ -106,7 +106,7 @@ impl Transport for Mock {
     }
 }
 
-fn provider(pool: PgPool, transport: Arc<Mock>) -> StripeProvider {
+fn provider(pool: PgPool, transport: Arc<dyn Transport>) -> StripeProvider {
     StripeProvider {
         pool,
         environment: "stripe:production".into(),
@@ -381,6 +381,71 @@ impl Harness {
         assert_eq!(self.coins.balance(self.payer).await?.total_coins, balance);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn stripe_order_expiry_reads_back_already_expired_session() -> TestResult {
+    #[derive(Default)]
+    struct ExpiryMock(Mutex<Vec<Request<String>>>);
+
+    impl Transport for ExpiryMock {
+        fn send(&self, request: Request<String>) -> Reply<'_> {
+            Box::pin(async move {
+                let path = request.uri().path().to_owned();
+                let method = request.method().clone();
+                self.0.lock().map_err(|_| Error::Unavailable)?.push(request);
+                if method == "POST" {
+                    return Err(Error::Unavailable);
+                }
+                let id = path.rsplit('/').next().ok_or(Error::InvalidInput)?;
+                serde_json::to_vec(&json!({
+                    "id": id, "livemode": true, "status": "expired", "payment_status": "unpaid"
+                }))
+                .map_err(|_| Error::Unavailable)
+            })
+        }
+    }
+
+    let h = Harness::new(0).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=now()-interval '25 hours' WHERE id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    let mock = Arc::new(ExpiryMock::default());
+    let stripe = provider(h.pool.clone(), mock.clone());
+    let expiry = crate::order_expiry::OrderExpiry::with_stripe(
+        h.pool.clone(),
+        stripe.environment.clone(),
+        stripe,
+    );
+    assert_eq!(expiry.run().await?, 1);
+    let current = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(current.display_state(), "cancelled");
+    assert_eq!(current.checkout_url, None);
+    assert_eq!(expiry.run().await?, 0);
+    {
+        let calls = mock.0.lock().map_err(|_| "mock poisoned")?;
+        let session = format!("cs_{}", order.order_id.simple());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].method(), "POST");
+        assert_eq!(
+            calls[0].uri().path(),
+            format!("/v1/checkout/sessions/{session}/expire")
+        );
+        assert_eq!(
+            calls[0].headers()["idempotency-key"],
+            format!("expire:{session}")
+        );
+        assert_eq!(calls[1].method(), "GET");
+        assert_eq!(
+            calls[1].uri().path(),
+            format!("/v1/checkout/sessions/{session}")
+        );
+    }
+    h.assert_state(&order, OrderState::Failed, 0).await?;
+    h.close().await
 }
 
 fn event(id: &str, kind: &str, object: Value) -> Value {

@@ -27,7 +27,7 @@ mod property_tests;
 mod maturity;
 pub use maturity::{
     MaturityBalance, PurchaseCapture, PurchaseLot, PurchasePolicy, coin_maturity_enabled,
-    purchase_maturity_receipt_in, purchase_trust_in,
+    purchase_maturity_receipt_in, purchase_trust_in, unspent_purchase_coins_in,
 };
 pub mod own_use;
 pub mod store_sinks;

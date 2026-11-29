@@ -351,7 +351,11 @@ async fn entries(
     page: u32,
     locale: Locale,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows = sqlx::query("SELECT p.id,p.amount,p.currency,p.state,p.created_at,i.id AS receipt FROM payment_intents p LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
+    let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
+        CASE WHEN o.cancelled_at IS NULL THEN p.state ELSE 'cancelled' END AS state,p.created_at,i.id AS receipt
+        FROM payment_intents p
+        LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
+        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
         .bind(account).bind(i64::from(page - 1) * 20).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {

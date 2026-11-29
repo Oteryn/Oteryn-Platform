@@ -137,7 +137,7 @@ pub(super) struct Event {
     effect: Option<Effect>,
 }
 
-fn stripe_id(value: &str, prefix: &str) -> bool {
+pub(super) fn stripe_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix)
         && value.len() > prefix.len()
         && value.len() <= 128
@@ -445,6 +445,23 @@ impl Service {
             .bind(&binding.currency)
             .execute(&mut **tx)
             .await?;
+        }
+        if event.kind == "checkout.session.expired" {
+            let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut **tx)
+                .await?;
+            if crate::order_expiry::cancel_in(
+                tx,
+                binding.id,
+                binding.intent,
+                &self.provider.environment,
+                now,
+                true,
+            )
+            .await?
+            {
+                return Ok(Some(Outcome::Applied));
+            }
         }
         if effect.won {
             sqlx::query("UPDATE stripe_events SET won_dispute=$2 WHERE event_id=$1")

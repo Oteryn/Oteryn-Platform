@@ -146,6 +146,18 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(id).bind(account_id).bind(self.provider.name()).bind(&reference)
             .bind(amount.minor_units).bind(&amount.currency).execute(&mut *tx).await?.rows_affected();
         let intent = if inserted == 1 {
+            // A checkout can finish creating its intent while expiry is running.
+            // Take the order lock after inserting the intent, as webhooks do.
+            let cancelled: Option<bool> = sqlx::query_scalar(
+                "SELECT cancelled_at IS NOT NULL FROM coin_purchase_orders
+                 WHERE payment_intent_id=$1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if cancelled == Some(true) {
+                return Err(Error::IllegalTransition);
+            }
             IntentState::Created.transition(IntentState::Pending)?;
             sqlx::query(
                 "UPDATE payment_intents SET state = 'pending', updated_at = now() WHERE id = $1",

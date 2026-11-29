@@ -69,6 +69,27 @@ pub(crate) async fn clock_if(
     Ok(Some(clock(db).await?))
 }
 
+/// Read the unallocated coins from this payer's purchase under the wallet lock.
+/// A missing lot has no provably refundable coins, including legacy credits.
+pub async fn unspent_purchase_coins_in(
+    db: &mut PgConnection,
+    payer: Uuid,
+    purchase: Uuid,
+    credit: Uuid,
+) -> Result<i64, Error> {
+    ledger::lock(db, payer).await?;
+    let remaining = sqlx::query_scalar(
+        "SELECT remaining FROM wallet_purchase_lots
+         WHERE account_id=$1 AND purchase_id=$2 AND credit_operation_id=$3",
+    )
+    .bind(payer)
+    .bind(purchase)
+    .bind(credit)
+    .fetch_optional(db)
+    .await?;
+    Ok(remaining.unwrap_or(0))
+}
+
 /// Read account trust under the caller's identity and wallet locks. The payment
 /// intent and reversal records include chargebacks even after a prior refund.
 pub async fn purchase_trust_in(
