@@ -1110,8 +1110,11 @@ struct Candidate {
     payment_deadline: Option<OffsetDateTime>,
     #[sqlx(default)]
     payment_due: Option<i64>,
+    #[sqlx(default)]
     payment_applied: Option<i64>,
+    #[sqlx(default)]
     payment_released: Option<i64>,
+    #[sqlx(default)]
     payment_failed: bool,
     #[sqlx(default)]
     annulled: bool,
