@@ -31,3 +31,5 @@ pub use maturity::{
 };
 pub mod store_sinks;
 pub mod own_use;
+
+pub mod admin_view;

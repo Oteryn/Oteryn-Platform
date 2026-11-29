@@ -53,6 +53,7 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     Router::new()
         .route("/admin/commerce", get(page::<A, E>))
         .route("/admin/commerce/{action}", post(submit::<A, E>))
+        .route("/admin/commerce/wallet", get(wallet_console::page::<A, E>))
         .route(
             "/admin/commerce/operation-status",
             get(super::operation_status::page::<A, E>),
@@ -217,6 +218,7 @@ struct Page {
     operation_status: Option<String>,
     actions: Vec<Action>,
     pending: Vec<Pending>,
+    wallet_lookup: bool,
     premium_lookup: bool,
     premium_status: Option<PremiumStatus>,
 }
@@ -343,6 +345,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
             Err(error) => return failure(locale, error),
         }
     }
+    let wallet_lookup = actions.iter().any(|action| action.key == "freeze-outgoing");
     let premium_lookup = actions.iter().any(|action| action.key == "grant");
     let premium_status = if let Some(input) = filter.premium_account {
         if !premium_lookup {
@@ -444,6 +447,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         operation_status,
         actions,
         pending,
+        wallet_lookup,
         premium_lookup,
         premium_status,
     })
@@ -456,6 +460,7 @@ struct Input {
     days: Option<u16>,
     amount: Option<i64>,
     reason_code: Option<String>,
+    wallet_account: Option<Uuid>,
 }
 async fn submit<A: rbac::AccountStateReader, E: Effects>(
     State(s): State<Arc<Commerce<A, E>>>,
@@ -482,6 +487,12 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
         ("reverse-transfer", None, None, None) => Command::ReverseTransfer,
         _ => return failure(locale, Error::Invalid),
     };
+    if let Some(account) = form.wallet_account
+        && let Err(error) =
+            wallet_console::check_target(&s, context, &command, account, form.target).await
+    {
+        return failure(locale, error);
+    }
     match s
         .submit(
             context,
@@ -494,7 +505,12 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
         )
         .await
     {
-        Ok(_) => Redirect::to("/admin/commerce").into_response(),
+        Ok(_) => match form.wallet_account {
+            Some(account) => {
+                Redirect::to(&format!("/admin/commerce/wallet?account={account}")).into_response()
+            }
+            None => Redirect::to("/admin/commerce").into_response(),
+        },
         Err(e) => failure(locale, e),
     }
 }
