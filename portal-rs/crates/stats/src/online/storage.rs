@@ -136,7 +136,7 @@ pub async fn ingest(
                 .map_or(!closed, |s| s.ended_at.is_empty())
         });
         sqlx::query("INSERT INTO stats_v2_subjects (source_authority,family,subject,epoch,revision,observed_at,content_digest,payload,expires_at,erased,open_unresolved,closed) VALUES ($1,$2,$3,$4::numeric,$5::numeric,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (source_authority,family,subject) DO UPDATE SET epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,observed_at=EXCLUDED.observed_at,content_digest=EXCLUDED.content_digest,payload=EXCLUDED.payload,expires_at=EXCLUDED.expires_at,erased=EXCLUDED.erased,open_unresolved=EXCLUDED.open_unresolved,closed=EXCLUDED.closed")
-            .bind(&p.authority).bind(p.family.name()).bind(&p.subject).bind(&p.epoch).bind(&p.revision).bind(if erased { 1 } else { p.observed }).bind(digest).bind(payload).bind(if erased && p.expires <= now { 1 } else { p.expires }).bind(erased).bind(open_unresolved).bind(closed).execute(&mut *tx).await?;
+            .bind(&p.authority).bind(p.family.name()).bind(&p.subject).bind(&p.epoch).bind(&p.revision).bind(if erased { 1 } else { p.observed }).bind(digest).bind(payload).bind(if erased { 1 } else { p.expires }).bind(erased).bind(open_unresolved).bind(closed).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(Receipt::Accepted)

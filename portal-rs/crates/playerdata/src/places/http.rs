@@ -203,17 +203,19 @@ async fn page(
     let account = owner(&session).await?;
     let participating = store.preference(account, account).await?;
     Action::PlacesRead.charge(store.pool(), account).await?;
-    let (status, rows) = match store.daily(account).await {
-        Ok(rows) => (StatusCode::OK, rows),
-        Err(Error::Disabled | Error::Unavailable | Error::Database(_)) => {
-            (StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+    let (status, available, rows) = match store.daily(account).await {
+        Ok(rows) => (StatusCode::OK, true, rows),
+        // An unresolved contribution source must still leave privacy controls usable.
+        Err(Error::Disabled) => (StatusCode::OK, false, Vec::new()),
+        Err(Error::Unavailable | Error::Database(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, false, Vec::new())
         }
         Err(error) => return Err(error.into()),
     };
     let view = Page {
         lang: locale.0,
         rows,
-        available: status == StatusCode::OK,
+        available,
         unavailable: locale.text("unavailable"),
         participating,
         csrf: session

@@ -536,7 +536,9 @@ async fn postgres_player_routes_session_csrf_bad_input_and_success() -> TestResu
         assert_eq!(response.headers()["cache-control"], "no-store");
     }
     let draft_key = Uuid::now_v7();
-    let response=app.clone().oneshot(Request::post("/en/support/tickets").header("cookie",&cookie).header("content-type","application/x-www-form-urlencoded").extension(ConnectInfo("127.0.0.1:3210".parse::<std::net::SocketAddr>()?)).body(Body::from(format!("_csrf={csrf}&request_key={draft_key}&category=account&subject=Saved+draft&body=Preserved+message")))?).await?;
+    let long_draft = "界".repeat(6000);
+    let encoded = "%E7%95%8C".repeat(6000);
+    let response=app.clone().oneshot(Request::post("/en/support/tickets").header("cookie",&cookie).header("content-type","application/x-www-form-urlencoded").extension(ConnectInfo("127.0.0.1:3210".parse::<std::net::SocketAddr>()?)).body(Body::from(format!("_csrf={csrf}&request_key={draft_key}&category=account&subject=Saved+draft&body=Preserved+message+{encoded}")))?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let response = app
         .clone()
@@ -549,6 +551,7 @@ async fn postgres_player_routes_session_csrf_bad_input_and_success() -> TestResu
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(html.contains("Saved draft"));
     assert!(html.contains("Preserved message"));
+    assert!(html.contains(&long_draft));
     assert!(html.contains(&draft_key.to_string()));
     assert!(html.contains("role=\"alert\""));
     let ticket = t.list(owner, false, 0).await?.remove(0);

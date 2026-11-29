@@ -1558,3 +1558,174 @@ async fn g4_handoff_count(db: &PgPool) -> Result<i64> {
             .await?,
     )
 }
+
+#[tokio::test]
+async fn postgres_online_tombstone_preserves_erased_timestamps() -> Result {
+    use crate::online::{self, Config, Error, Family, Receipt};
+    let Some(db) = database_schema().await? else {
+        return Ok(());
+    };
+    oteryn_db::migrate(&db).await?;
+    let config = Config {
+        enabled: true,
+        intervals_enabled: true,
+        source_authority: "game.test".into(),
+        ..Config::default()
+    };
+    let family = Some(Family::CharacterOnlineSessions);
+    let character = Uuid::now_v7();
+    let statistics = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    let settled = 1_790_000_000_i64;
+    let expired = settled + 31 * 86400;
+    let publication = |revision, observed, sessions: &str| {
+        format!(
+            r#"{{"contract_version":2,"operation":"PublishCharacterOnlineSessionV2","source_authority":"game.test","character_id":"{character}","statistics_id":"{statistics}","projection_epoch":"1","projection_revision":"{revision}","source_observed_at":"{observed}","sessions":{sessions}}}"#
+        )
+    };
+    let first = publication(
+        1,
+        settled,
+        &format!(
+            r#"[{{"world_id":"{world}","started_at":"{}","ended_at":["{settled}"]}}]"#,
+            settled - 60
+        ),
+    );
+    assert_eq!(
+        online::ingest(&db, &config, family, first.as_bytes(), settled).await,
+        Ok(Receipt::Accepted)
+    );
+    assert_eq!(online::purge(&db, expired).await, Ok(1));
+    let tombstone = publication(2, expired, "[]");
+    assert_eq!(
+        online::ingest(&db, &config, family, tombstone.as_bytes(), expired).await,
+        Ok(Receipt::Accepted)
+    );
+    assert_eq!(
+        online::ingest(&db, &config, family, tombstone.as_bytes(), expired).await,
+        Ok(Receipt::Accepted)
+    );
+    let row: (i64, i64, bool) = sqlx::query_as(
+        "SELECT observed_at,expires_at,erased AND payload IS NULL FROM stats_v2_subjects WHERE revision=2")
+        .fetch_one(&db).await?;
+    assert_eq!(row, (1, 1, true));
+    let future = publication(3, expired + 2, "[]");
+    assert_eq!(
+        online::ingest(&db, &config, family, future.as_bytes(), expired).await,
+        Err(Error::Invalid)
+    );
+    dispose(db).await
+}
+
+#[tokio::test]
+async fn postgres_poll_excludes_conflicted_profile_and_world_online_families() -> Result {
+    let Some(db) = database().await? else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=2")
+        .execute(&db)
+        .await?;
+    let world = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+        SELECT family,subject,is_watermark,2,1,extract(epoch FROM now())::bigint,payload
+        FROM (VALUES ('world_online',$1,false,$3::jsonb),('world_online','',true,'{}'),
+                     ('character_profile',$2,false,$4::jsonb),('character_profile','',true,'{}'))
+          AS rows(family,subject,is_watermark,payload)",
+    )
+    .bind(world.to_string())
+    .bind(character.to_string())
+    .bind(json!({"characters":[{}]}))
+    .bind(json!({"profile":[{"name":"Visitor","level":"10","world_id":world}]}))
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public_projection_conflicts(family,subject,epoch,revision)
+        SELECT family,subject,epoch,version FROM public_snapshots WHERE NOT is_watermark",
+    )
+    .execute(&db)
+    .await?;
+    let job = StatisticsJob {
+        pool: db.clone(),
+        enabled: true,
+    };
+    assert_eq!(job.run_configured(|_| None, None).await?, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stats_projection_cursors")
+            .fetch_one(&db)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stats_world_samples")
+            .fetch_one(&db)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stats_character_daily")
+            .fetch_one(&db)
+            .await?,
+        0
+    );
+    sqlx::query("DELETE FROM public_projection_conflicts")
+        .execute(&db)
+        .await?;
+    assert_eq!(job.run_configured(|_| None, None).await?, 2);
+    dispose(db).await
+}
+
+#[tokio::test]
+async fn postgres_poll_samples_unchanged_world_on_fresh_completeness() -> Result {
+    let Some(db) = database().await? else {
+        return Ok(());
+    };
+    let world = Uuid::now_v7();
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=2")
+        .execute(&db)
+        .await?;
+    let initial: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM now()) / 300)::bigint * 300 - 600")
+            .fetch_one(&db)
+            .await?;
+    sqlx::query(
+        "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+        VALUES('world_online',$1,false,2,1,$2,$3),('world_online','',true,2,1,$2,'{}')",
+    )
+    .bind(world.to_string())
+    .bind(initial)
+    .bind(json!({"characters":[{},{}]}))
+    .execute(&db)
+    .await?;
+    let job = StatisticsJob {
+        pool: db.clone(),
+        enabled: true,
+    };
+    assert_eq!(job.run_configured(|_| None, None).await?, 1);
+    sqlx::query(
+        "UPDATE public_snapshots SET watermark=$1+300 WHERE family='world_online' AND is_watermark",
+    )
+    .bind(initial)
+    .execute(&db)
+    .await?;
+    assert_eq!(job.run_configured(|_| None, None).await?, 0);
+    let fresh: i64 = sqlx::query_scalar(
+        "UPDATE public_snapshots
+        SET watermark=floor(extract(epoch FROM now()))::bigint, version=version+1
+        WHERE family='world_online' AND is_watermark RETURNING watermark",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(job.run_configured(|_| None, None).await?, 1);
+    assert_eq!(job.run_configured(|_| None, None).await?, 0);
+    let samples: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT extract(epoch FROM sampled_at)::bigint,players_online
+         FROM stats_world_samples WHERE world=$1 ORDER BY sampled_at",
+    )
+    .bind(world)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(samples, [(initial, 2), (fresh / 300 * 300, 2)]);
+    dispose(db).await
+}

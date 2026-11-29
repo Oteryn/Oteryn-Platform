@@ -213,24 +213,6 @@ impl Backend for StaffSupport {
             oteryn_admin::rbac::Error::Storage(_) => StaffError::Unavailable,
             _ => StaffError::Denied,
         })?;
-        // Include implicit author FK locks and RBAC's actor SHARE lock. Every
-        // domain uses the same UUID order before joining the role-writer fence.
-        if matches!(
-            command,
-            Command::Reply { .. } | Command::TicketStatus { .. }
-        ) {
-            let tickets = self.tickets.as_ref().ok_or(StaffError::NotFound)?;
-            for account in if actor < owner {
-                [actor, owner]
-            } else {
-                [owner, actor]
-            } {
-                tickets
-                    .lock_account(tx, account)
-                    .await
-                    .map_err(ticket_error)?;
-            }
-        }
         Ok(())
     }
 
