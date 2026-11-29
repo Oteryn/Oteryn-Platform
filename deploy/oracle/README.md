@@ -309,6 +309,123 @@ verified with `pg_verifybackup`, including WAL; logical archives must pass
 migration-era backups until an explicit retention decision. The timer is enabled
 and persistent; the first verified backup completed 20261015T220119Z.
 
+## Off-site backup and restore test
+
+1. Enable **R2 Object Storage** in the Cloudflare dashboard. Create the private
+   bucket `oteryn-backups`. Create an R2 API token with **Object Read & Write**
+   access limited to that bucket. Save the S3 endpoint shown in the dashboard,
+   access key ID, and secret access key.
+2. On a separate operator machine, run `age-keygen -o oteryn-restore.agekey` and
+   export the public key with `age-keygen -y oteryn-restore.agekey`. Keep the
+   private key offline with a separate recovery copy. Transfer only the public
+   key to the Oracle server.
+3. On Oracle, install Python 3, `age`, and a version of `rclone` with the
+   Cloudflare S3 provider. As root, create `/etc/oteryn/offsite/` with mode 0700.
+   Create these root-owned mode 0600 files. Each holds one value.
+
+   | File | Value |
+   | --- | --- |
+   | `endpoint` | Account S3 API HTTPS endpoint from the dashboard |
+   | `bucket` | `oteryn-backups` |
+   | `access-key-id` | Scoped token's S3 access key ID |
+   | `secret-access-key` | Scoped token's S3 secret access key |
+   | `age-recipient` | Public `age1…` recipient |
+
+   The jobs read the Docker backup volumes `oteryn-oracle_postgres_backup` and
+   `oteryn-oracle-game_game_backup` on the host. Confirm the Platform sidecar's
+   volume at `/var/lib/oteryn-postgres-backup`. If it has a different name, put
+   the name in `/etc/oteryn/offsite/platform-volume` with mode 0600. The Platform
+   spool uses `wal/`, `base/<stamp>/`, and `dump/<stamp>/`. The Game spool uses
+   `wal/` and `daily/<stamp>/`.
+
+   The Platform drill counts `public.accounts` and `public.account_characters`.
+   The default Game probe counts `admin_read.characters`. Both default to the
+   latest successful version in `public._sqlx_migrations`. If the deployed Game
+   schema uses other relations, supply one line of JSON in a root-owned
+   mode 0600 `/etc/oteryn/offsite/game-probes.json`. Set `tables` to a list of
+   schema-qualified relations to count and `migrations` to the schema-qualified
+   migration relation. For a custom migration relation, expose applied
+   migration versions in an integer `version` column.
+4. Install both scripts in `/opt/oteryn-oracle/` and both service/timer pairs
+   in `/etc/systemd/system/`. Pull the same pinned PostgreSQL 18.6 image used by
+   `game-db.compose.yml`. Allow scratch space for staged files, their tar and
+   ciphertext, and one unpacked cluster with its replay WAL. Start the initial
+   upload and restore drill, then enable both timers.
+
+   ```bash
+   systemctl daemon-reload
+   systemctl start oteryn-offsite-backup.service
+   systemctl start oteryn-restore-test.service
+   systemctl enable --now oteryn-offsite-backup.timer oteryn-restore-test.timer
+   ```
+
+### Copy, retention, and verification
+
+The hourly job writes one age-encrypted tar per completed base backup, logical
+dump, or WAL and SHA-256 pair. Platform uses the sidecar's published checksums.
+For Game, which publishes physical backups and dumps by rename, the job checks
+the SHA-256 of the staged bytes against the source and runs `pg_verifybackup`
+or reads the full dump with `pg_restore --file=/dev/null` before encryption.
+Object keys encode the cluster, artifact name, timestamps, and hashes.
+Bucket access remains private.
+
+Retention keeps every base backup and WAL in the last 35 days, one earlier base
+and the WAL needed to bridge into that window, and the newest base per UTC
+calendar month across the current and preceding eleven months. It keeps
+timeline history and retains logical dumps for 35 days. Older monthly bases
+include their streamed WAL and can be restored to the end of the base backup.
+The first run can seed only the history still available locally. Remote
+retention is independent of local spool pruning.
+
+Enable Cloudflare **Bucket Locks** for the backup prefix where available. Set
+minimum lock periods that support the retention policy. R2 measures
+age-based locks from upload, so seeding older local artifacts can delay
+scheduled deletions. A refused delete fails the job and is retried on a later
+run. Use the provider's lock controls and keep lifecycle expiration rules off
+this prefix so retention preserves the bridge and monthly bases.
+
+The weekly job runs Sunday at 04:10 UTC. It restores both databases to ten
+minutes before the run started in isolated PostgreSQL 18.6 containers using
+scratch volumes. It downloads and hashes the encrypted base and every archived
+WAL object used, comparing them with root-owned upload receipts and with
+checksums of the local artifacts used for recovery. It runs `pg_verifybackup`,
+requires promotion at the configured target, and records the table counts and
+latest migration versions before removing the scratch resources. Recovery
+needs an archived transaction past the target. If the databases are idle or
+archiving or upload is delayed, the job can fail until sufficient WAL arrives
+and is copied.
+
+Monitor both systemd units for failure and check the timestamps and `ok` in
+`/opt/oteryn-oracle/state/offsite/offsite-backup.json` and `restore-test.json`.
+Preserve a protected copy of `receipts.sqlite3` from that same state directory
+while both jobs are stopped. The receipts bind local plaintext hashes to
+uploaded ciphertext hashes and contain no R2 credentials or restore key.
+
+### Recovery from R2
+
+Use an isolated operator machine with the offline age identity and separately
+configured bucket access. List `oteryn-pg-v1/` with rclone. For each database,
+choose the latest base completed before the incident target, then download its
+object and the required WAL objects and timeline history. Compare each
+download's SHA-256 with the second hash in its object filename, preferably
+against the preserved receipts. For each download, decrypt and extract into a
+private scratch directory.
+
+```bash
+age --decrypt -i /secure/operator/oteryn-restore.agekey -o payload.tar download.tar.age
+tar -xf payload.tar -C /private/recovery/spool
+```
+
+Extract base objects into separate directories and WAL objects into a common
+WAL directory for that database. Verify the archived WAL SHA-256 pairs and
+Platform `SHA256SUMS`. Unpack `base.tar.gz`, unpack `pg_wal.tar.gz` into
+`pg_wal/`, copy in `backup_manifest`, and run PostgreSQL 18.6
+`pg_verifybackup`. Configure a network-isolated scratch instance with
+`recovery.signal`, a checksum-validating `restore_command`, and the intended
+recovery target. For a monthly base outside the WAL window, use
+`recovery_target = 'immediate'` to reach the end of that base. Confirm promotion,
+counts, and migration version before using the recovered data.
+
 
 Oracle releases use root-private component candidate/current JSON journals in
 `state/actions`, including exact source, image IDs, schema contract and durable
