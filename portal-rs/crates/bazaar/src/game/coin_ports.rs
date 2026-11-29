@@ -223,37 +223,40 @@ impl CoinReservations {
         )
     }
 }
-pub(super) async fn mature_funding(
+pub(super) async fn tracked_hold(
     db: &mut PgConnection,
-    listing: Uuid,
+    id: Uuid,
+    account: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1 AND mature_coin_funding)",
-    )
-    .bind(listing)
-    .fetch_one(db)
-    .await
-}
-
-async fn tracked_hold(db: &mut PgConnection, id: Uuid, account: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM wallet_bazaar_reserve_sources WHERE reservation=$1 AND account_id=$2)",
     ).bind(id).bind(account).fetch_one(db).await
 }
 
-async fn lot_funding(db: &mut PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
-    if mature_funding(db, id).await? {
+async fn lot_funding(db: &mut PgConnection, listing_id: Uuid) -> Result<bool, sqlx::Error> {
+    if oteryn_wallet::coin_maturity_enabled()
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1 AND mature_coin_funding)",
+        )
+        .bind(listing_id)
+        .fetch_one(&mut *db)
+        .await?
+    {
         return Ok(true);
     }
-    if !oteryn_wallet::coin_maturity_enabled() {
+    // Match Wallet's transfer allocator: disabling issuance leaves retained
+    // lots and allocations in force. An older schema may lack the tables.
+    let has_inventory: bool =
+        sqlx::query_scalar("SELECT to_regclass('wallet_purchase_lots') IS NOT NULL")
+            .fetch_one(&mut *db)
+            .await?;
+    if !has_inventory {
         return Ok(false);
     }
-    // Item offer reservations use the offer ID, sometimes before its row is
-    // written. Existing character obligations retain their enrollment mode.
     sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1 AND kind='character')",
+        "SELECT EXISTS(SELECT 1 FROM wallet_purchase_lots)
+             OR EXISTS(SELECT 1 FROM wallet_lot_allocations)",
     )
-    .bind(id)
     .fetch_one(db)
     .await
 }
@@ -297,11 +300,7 @@ impl Reservations for CoinReservations {
         if h.currency != Currency::Coins || h.amount <= 0 {
             return Err(Error::Denied);
         }
-        let tracked = tracked_hold(db, h.id, h.account).await?;
-        let mature = tracked || lot_funding(db, h.id).await?;
-        if mature {
-            self.lock_accounts(db, &[h.account]).await?;
-        }
+        self.lock_accounts(db, &[h.account]).await?;
         let old=sqlx::query("SELECT amount,settlement_id,completed FROM bazaar_coin_holds WHERE id=$1 AND account_id=$2 FOR UPDATE").bind(h.id).bind(h.account).fetch_optional(&mut *db).await?;
         let amount = if let Some(old) = old {
             if old.try_get::<Option<Uuid>, _>("settlement_id")?.is_some()
@@ -334,6 +333,8 @@ impl Reservations for CoinReservations {
         if delta > available {
             return Err(Error::InsufficientFunds);
         }
+        let tracked = tracked_hold(db, h.id, h.account).await?;
+        let allocate = delta > 0 && (tracked || lot_funding(db, h.listing_id).await?);
         let op = Self::operation(
             db,
             if delta > 0 { "reserve" } else { "release" },
@@ -343,9 +344,7 @@ impl Reservations for CoinReservations {
             None,
         )
         .await?;
-        if !mature {
-            Self::entry(db, op, h.account, -delta, delta).await?;
-        } else if delta > 0 {
+        if allocate {
             if amount > 0 && !tracked {
                 let opening = Self::operation(db, "reserve", h.account, amount, h.id, None).await?;
                 oteryn_wallet::bazaar_funding::retain_legacy_reserve_in(

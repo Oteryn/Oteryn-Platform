@@ -87,6 +87,7 @@ impl Fixture {
             TestHost,
             TestHost,
         )
+        .with_coin_wire_v2_required(false)
         .with_coin_maturity(true);
         Ok(Self {
             admin,
