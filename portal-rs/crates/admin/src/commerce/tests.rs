@@ -2917,6 +2917,10 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
         .await?;
     let transfer = Uuid::now_v7();
     wallet.transfer(transfer, h.target, recipient, 25).await?;
+    sqlx::query("INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')")
+        .bind(h.target)
+        .execute(&h.pool)
+        .await?;
 
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(h.second)
@@ -2963,50 +2967,99 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
             "&reason_code=review",
             "wallet.outgoing_frozen",
         ),
-        ("lift-outgoing", h.target, "", "wallet.outgoing_lifted"),
+        (
+            "lift-recovery-hold",
+            h.target,
+            "",
+            "wallet.recovery_hold_lifted",
+        ),
+        (
+            "unfreeze-outgoing",
+            h.target,
+            "",
+            "wallet.outgoing_unfrozen",
+        ),
         ("reverse-transfer", transfer, "", "wallet.transfer_reversed"),
     ] {
         let request = Uuid::now_v7();
+        let submit = async |router: &axum::Router,
+                            session_cookie: &str,
+                            token: &str,
+                            target: Uuid,
+                            reason: &str|
+               -> Result<StatusCode, Box<dyn std::error::Error>> {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::post(format!("/admin/commerce/{route}"))
+                        .header("host", "staff.test")
+                        .header("origin", "https://staff.test")
+                        .header("cookie", session_cookie)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "request_id={request}&target={target}&reason={reason}{argument}{token}"
+                        )))?,
+                )
+                .await?;
+            Ok(response.status())
+        };
+        let valid_token = format!("&_csrf={csrf}");
+        let limited_token = format!("&_csrf={limited_csrf}");
+        if matches!(route, "lift-recovery-hold" | "unfreeze-outgoing") {
+            assert_eq!(
+                submit(
+                    &app,
+                    &cookie,
+                    &valid_token,
+                    h.actor,
+                    "Reviewed+wallet+request"
+                )
+                .await?,
+                StatusCode::FORBIDDEN,
+                "{route} self-target"
+            );
+            assert_eq!(
+                submit(&app, &cookie, &valid_token, target, "").await?,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{route} missing reason"
+            );
+        }
         for (router, session_cookie, token, status) in [
             (
                 &limited,
                 &limited_cookie,
-                format!("&_csrf={limited_csrf}"),
+                limited_token.as_str(),
                 StatusCode::FORBIDDEN,
             ),
-            (&app, &cookie, String::new(), StatusCode::FORBIDDEN),
-            (
-                &app,
-                &cookie,
-                format!("&_csrf={csrf}"),
-                StatusCode::SEE_OTHER,
-            ),
-            (
-                &app,
-                &cookie,
-                format!("&_csrf={csrf}"),
-                StatusCode::SEE_OTHER,
-            ),
+            (&app, &cookie, "", StatusCode::FORBIDDEN),
+            (&app, &cookie, valid_token.as_str(), StatusCode::SEE_OTHER),
+            (&app, &cookie, valid_token.as_str(), StatusCode::SEE_OTHER),
         ] {
-            let response = router.clone().oneshot(HttpRequest::post(format!("/admin/commerce/{route}"))
-                .header("host","staff.test").header("origin","https://staff.test")
-                .header("cookie",session_cookie).header("content-type","application/x-www-form-urlencoded")
-                .body(Body::from(format!("request_id={request}&target={target}&reason=Reviewed+wallet+request{argument}{token}")))?)
-                .await?;
-            assert_eq!(response.status(), status, "{route}");
+            assert_eq!(
+                submit(
+                    router,
+                    session_cookie,
+                    token,
+                    target,
+                    "Reviewed+wallet+request"
+                )
+                .await?,
+                status,
+                "{route}",
+            );
         }
-        let audit: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM audit_log
-            WHERE request_id=$1 AND actor=$2 AND action=$3 AND target=$4",
+        let audit: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT COALESCE(after->>'reason',after->>'freeze_note') FROM audit_log
+             WHERE request_id=$1 AND actor=$2 AND action=$3 AND target=$4",
         )
         .bind(request)
         .bind(h.actor)
         .bind(audit_action)
         .bind(target.to_string())
-        .fetch_one(&h.pool)
+        .fetch_all(&h.pool)
         .await?;
-        assert_eq!(audit, 1, "{route}");
-        if route == "freeze-outgoing" {
+        assert_eq!(audit, [Some("Reviewed wallet request".into())], "{route}");
+        if matches!(route, "freeze-outgoing" | "lift-recovery-hold") {
             assert!(matches!(
                 wallet
                     .transfer(Uuid::now_v7(), h.target, recipient, 1)
@@ -3014,7 +3067,7 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
                 Err(wallet::Error::Refused(wallet::Refusal::OutgoingFrozen))
             ));
         }
-        if route == "lift-outgoing" {
+        if route == "unfreeze-outgoing" {
             wallet
                 .transfer(Uuid::now_v7(), h.target, recipient, 1)
                 .await?;
@@ -3152,7 +3205,7 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
             "{stage}: {result:?}"
         );
         let mut tx = h.pool.begin().await?;
-        wallet::lift_outgoing_in(
+        wallet::lift_recovery_hold_in(
             &mut tx,
             Uuid::now_v7(),
             h.target,
@@ -3189,7 +3242,7 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
         ))
     ));
     let mut tx = h.pool.begin().await?;
-    wallet::lift_outgoing_in(
+    wallet::lift_recovery_hold_in(
         &mut tx,
         Uuid::now_v7(),
         h.target,

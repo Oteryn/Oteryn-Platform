@@ -44,7 +44,10 @@ pub enum Command {
     FreezeOutgoing {
         reason_code: String,
     },
-    LiftOutgoing,
+    // Keep recorded combined actions readable for commerce authorization checks.
+    #[serde(alias = "lift_outgoing")]
+    UnfreezeOutgoing,
+    LiftRecoveryHold,
     ReverseTransfer,
     /// Review is deliberately incapable of changing payment state.
     Reconcile,
@@ -57,7 +60,8 @@ impl Command {
             Self::Grant { .. } | Self::Revoke => rbac::Permission::ManagePremiumTime,
             Self::Adjust { .. }
             | Self::FreezeOutgoing { .. }
-            | Self::LiftOutgoing
+            | Self::UnfreezeOutgoing
+            | Self::LiftRecoveryHold
             | Self::ReverseTransfer => rbac::Permission::ManageMarketplace,
             Self::Reconcile | Self::Refund => rbac::Permission::ReconcilePayments,
         }
@@ -85,9 +89,10 @@ impl Command {
                 }
                 flags.wallet
             }
-            Self::FreezeOutgoing { .. } | Self::LiftOutgoing | Self::ReverseTransfer => {
-                flags.wallet
-            }
+            Self::FreezeOutgoing { .. }
+            | Self::UnfreezeOutgoing
+            | Self::LiftRecoveryHold
+            | Self::ReverseTransfer => flags.wallet,
             Self::Reconcile => flags.payments,
             Self::Refund => flags.payments && flags.refunds,
         };

@@ -369,7 +369,7 @@ async fn outgoing_freeze_blocks_a_paid_listing_deposit() -> Result<(), Box<dyn s
     assert_eq!(character_count(&db).await, 1);
 
     let mut tx = db.pool.begin().await?;
-    oteryn_wallet::lift_outgoing_in(
+    oteryn_wallet::unfreeze_outgoing_in(
         &mut tx,
         Uuid::now_v7(),
         seller,

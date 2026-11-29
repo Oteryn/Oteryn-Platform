@@ -11,7 +11,7 @@ mod outgoing;
 pub use debt::{check_payer_in, credit_in, debit_in, outstanding_debt, unlocked_in};
 pub use domain::*;
 pub use ledger::{Ledger, read_snapshot_in, reverse_transfer_in, transfer_parties_in};
-pub use outgoing::{freeze_outgoing_in, lift_outgoing_in};
+pub use outgoing::{freeze_outgoing_in, lift_recovery_hold_in, unfreeze_outgoing_in};
 pub mod wire;
 
 pub use ledger::{incoming_capacity_in, incoming_capacity_with_topup_in, reserve_incoming_in};

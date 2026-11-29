@@ -322,7 +322,8 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 reason_code: String::new(),
             },
         ),
-        ("lift-outgoing", Command::LiftOutgoing),
+        ("unfreeze-outgoing", Command::UnfreezeOutgoing),
+        ("lift-recovery-hold", Command::LiftRecoveryHold),
         ("reverse-transfer", Command::ReverseTransfer),
         ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
@@ -476,7 +477,8 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
         ("freeze-outgoing", None, None, Some(reason_code)) => {
             Command::FreezeOutgoing { reason_code }
         }
-        ("lift-outgoing", None, None, None) => Command::LiftOutgoing,
+        ("unfreeze-outgoing", None, None, None) => Command::UnfreezeOutgoing,
+        ("lift-recovery-hold", None, None, None) => Command::LiftRecoveryHold,
         ("reverse-transfer", None, None, None) => Command::ReverseTransfer,
         _ => return failure(locale, Error::Invalid),
     };
