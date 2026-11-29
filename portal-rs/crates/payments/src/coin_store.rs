@@ -20,6 +20,7 @@ use crate::coin::{
 use crate::{
     AccountReader, AccountState, Amount, Error, Intent, IntentState, PaymentEvent, PaymentFlags,
     PaymentProvider, Payments, TestProvider, WebhookOutcome,
+    stripe::{METHOD as STRIPE_METHOD, StripeProvider},
 };
 
 const SANDBOX_METHOD: &str = "test:sandbox";
@@ -88,10 +89,10 @@ impl MaturityQuote {
         })
     }
 
-    fn sandbox_policy(&self) -> PurchasePolicy<'_> {
+    fn policy(&self, method: &str) -> PurchasePolicy<'_> {
         PurchasePolicy {
             revision: &self.revision,
-            hold_days: self.method_holds.get(SANDBOX_METHOD).copied().unwrap_or(30),
+            hold_days: self.method_holds.get(method).copied().unwrap_or(30),
             trust_age_days: self.trust_age_days,
             trust_purchases: self.trust_purchases,
             trusted_at_quote: self.trusted_at_quote,
@@ -308,14 +309,18 @@ struct OrderRow {
     sandbox_expired: bool,
     environment: String,
 }
+fn stripe_environment(environment: &str) -> bool {
+    environment.starts_with("stripe:")
+}
+
 fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
     let exponent: i16 = row.try_get("exponent")?;
     let state: String = row.try_get("state")?;
+    let environment: String = row.try_get("environment")?;
     Ok(OrderRow {
         payer: row.try_get("payer_account_id")?,
         intent: row.try_get("payment_intent_id")?,
         sandbox_expired: row.try_get("sandbox_expired")?,
-        environment: row.try_get("environment")?,
         order: CoinOrder {
             version: VERSION,
             order_id: row.try_get("id")?,
@@ -330,13 +335,14 @@ fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
                 currency: row.try_get("currency")?,
                 exponent: u8::try_from(exponent).map_err(|_| CoinError::Unavailable)?,
             },
-            sandbox: true,
+            sandbox: environment != "stripe:production",
             state: OrderState::parse(&state).ok_or(CoinError::Unavailable)?,
             checkout_url: row.try_get("checkout_url")?,
             receipt_id: row.try_get("receipt_id")?,
             review_required: row.try_get("review_required")?,
             code: row.try_get("code")?,
         },
+        environment,
     })
 }
 fn binding(package: Uuid, quote: Uuid, character: Option<Uuid>) -> Value {
@@ -347,12 +353,69 @@ enum Created {
     Existing(OrderRow),
 }
 
-/// The sandbox coin purchase service. Only `TestProvider` is accepted.
+#[derive(Clone, Debug)]
+pub(super) enum CoinProvider {
+    Sandbox(TestProvider),
+    Stripe(StripeProvider),
+}
+
+impl CoinProvider {
+    fn sandbox(&self) -> bool {
+        matches!(self, Self::Sandbox(_))
+    }
+
+    fn sign(&self, body: &[u8]) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Sandbox(provider) => provider.sign(body),
+            Self::Stripe(_) => Err(Error::Disabled),
+        }
+    }
+}
+
+impl PaymentProvider for CoinProvider {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Sandbox(provider) => provider.name(),
+            Self::Stripe(provider) => provider.name(),
+        }
+    }
+
+    async fn create_intent(&self, id: Uuid, amount: &Amount) -> Result<String, Error> {
+        match self {
+            Self::Sandbox(provider) => provider.create_intent(id, amount).await,
+            Self::Stripe(provider) => provider.create_intent(id, amount).await,
+        }
+    }
+
+    fn verify_webhook_signature(&self, body: &[u8], signature: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::Sandbox(provider) => provider.verify_webhook_signature(body, signature),
+            // Stripe deliveries are authenticated and translated by the Stripe adapter.
+            Self::Stripe(_) => Err(Error::BadSignature),
+        }
+    }
+
+    fn parse_event(&self, body: &[u8]) -> Result<PaymentEvent, Error> {
+        match self {
+            Self::Sandbox(provider) => provider.parse_event(body),
+            Self::Stripe(provider) => provider.parse_event(body),
+        }
+    }
+
+    async fn refund(&self, id: Uuid, amount: &Amount) -> Result<String, Error> {
+        match self {
+            Self::Sandbox(provider) => provider.refund(id, amount).await,
+            Self::Stripe(provider) => provider.refund(id, amount).await,
+        }
+    }
+}
+
+/// Durable local purchase state shared by the configured checkout providers.
 pub struct CoinPurchases {
     pool: PgPool,
     settings: CoinSettings,
-    provider: TestProvider,
-    payments: Payments<TestProvider, HostAccounts>,
+    provider: CoinProvider,
+    payments: Payments<CoinProvider, HostAccounts>,
     host: Arc<dyn CoinHost>,
     coin_maturity: bool,
 }
@@ -363,10 +426,20 @@ impl std::fmt::Debug for CoinPurchases {
 }
 
 impl CoinPurchases {
-    pub fn new(
+    #[cfg(test)]
+    fn new(
         pool: PgPool,
         settings: CoinSettings,
         provider: TestProvider,
+        host: Arc<dyn CoinHost>,
+    ) -> Self {
+        Self::with_provider(pool, settings, CoinProvider::Sandbox(provider), host)
+    }
+
+    pub(super) fn with_provider(
+        pool: PgPool,
+        settings: CoinSettings,
+        provider: CoinProvider,
         host: Arc<dyn CoinHost>,
     ) -> Self {
         let payments = Payments::new(
@@ -512,8 +585,8 @@ impl CoinPurchases {
         ownership_result(self.host.ownership(payer, character).await)
     }
 
-    /// Called under the payer allocation claim. Only sandbox bindings without
-    /// evidence of payment can be retired. Webhooks take the order lock before
+    /// Called under the payer allocation claim. Retire unpaid sandbox bindings
+    /// and Stripe orders whose checkout has never been started. Webhooks take the order lock before
     /// changing the intent or writing evidence. Skip in-flight settlements and
     /// leave intent rows alone to preserve their intent-before-order lock order.
     async fn reclaim_expired(&self, tx: &mut PgConnection, payer: Uuid) -> Result<(), CoinError> {
@@ -532,12 +605,13 @@ impl CoinPurchases {
                         OR i.amount<>o.minor_units OR i.currency<>o.currency
                         OR i.state NOT IN ('created','pending'))
                   )
+                  AND o.stripe_checkout_started_at IS NULL
                   AND NOT EXISTS (SELECT FROM invoices WHERE intent_id=o.payment_intent_id)
                   AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=o.id)
                 ORDER BY o.id LIMIT $4 FOR UPDATE OF o SKIP LOCKED
              )
              UPDATE coin_purchase_orders o SET state='failed', checkout_url=NULL, code=$5,
-                 sandbox_expired_at=clock_timestamp(), revision=o.revision+1, updated_at=now()
+                 sandbox_expired_at=CASE WHEN $3='test' THEN clock_timestamp() END, revision=o.revision+1, updated_at=now()
              FROM expired WHERE o.id=expired.id",
         )
         .bind(payer)
@@ -701,7 +775,7 @@ impl CoinPurchases {
         tx.commit().await?;
         Ok(CoinCatalogue {
             version: VERSION,
-            sandbox: true,
+            sandbox: self.settings.environment != "stripe:production",
             character_id: character,
             packages,
             recent_orders,
@@ -932,7 +1006,9 @@ impl CoinPurchases {
             Created::Existing(row) => return self.replay(payer, row, request).await,
         };
         // The checkout page retries a failed binding; the order is durable already.
-        self.ensure_intent(&row).await.ok();
+        if self.provider.sandbox() {
+            self.ensure_intent(&row).await.ok();
+        }
         Ok(row.order)
     }
 
@@ -1029,7 +1105,8 @@ impl CoinPurchases {
         .bind(request.character_id).bind(quote.try_get::<i64, _>("coins")?)
         .bind(quote.try_get::<i64, _>("minor_units")?).bind(quote.try_get::<String, _>("currency")?)
         .bind(quote.try_get::<i16, _>("exponent")?).bind(&self.settings.environment)
-        .bind(oteryn_core::new_id()).bind(state.as_str()).bind(self.settings.checkout_url(id))
+        .bind(if self.provider.sandbox() { oteryn_core::new_id() } else { id })
+        .bind(state.as_str()).bind(self.settings.checkout_url(id))
         .bind(state.code())
         .fetch_optional(&mut *tx)
         .await?;
@@ -1065,14 +1142,44 @@ impl CoinPurchases {
             .await
     }
 
-    /// The hosted page view. Opening it never changes payment state or credits.
+    /// Read the local status on return from Stripe.
+    pub(crate) async fn checkout_status(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+    ) -> Result<CoinOrder, CoinError> {
+        self.enabled()?;
+        Ok(self.find_order(payer, order).await?.order)
+    }
+
+    pub(crate) fn sandbox_enabled(&self) -> bool {
+        self.provider.sandbox()
+    }
+
+    /// The hosted page can start checkout. A verified event settles payment.
     pub async fn checkout(&self, payer: Uuid, order: Uuid) -> Result<CoinOrder, CoinError> {
         self.enabled()?;
-        let row = self.find_order(payer, order).await?;
+        let mut row = self.find_order(payer, order).await?;
         if row.order.state == OrderState::AwaitingPayment {
+            if stripe_environment(&row.environment) == self.provider.sandbox()
+                || (!self.provider.sandbox() && row.environment != self.settings.environment)
+            {
+                return Err(CoinError::Unavailable);
+            }
             self.payable(payer, order, "checkout").await?;
             if self.ensure_intent(&row).await.is_err() {
                 return Err(CoinError::Unavailable);
+            }
+            if let CoinProvider::Stripe(provider) = &self.provider {
+                row = self.find_order(payer, order).await?;
+                if row.order.state == OrderState::AwaitingPayment {
+                    row.order.checkout_url = Some(
+                        provider
+                            .checkout_url(order)
+                            .await
+                            .map_err(|_| CoinError::Unavailable)?,
+                    );
+                }
             }
         }
         Ok(row.order)
@@ -1090,6 +1197,9 @@ impl CoinPurchases {
         let row = self.find_order(payer, order).await?;
         if row.order.state != OrderState::AwaitingPayment {
             return Ok(row.order);
+        }
+        if stripe_environment(&row.environment) || !self.provider.sandbox() {
+            return Err(CoinError::Forbidden);
         }
         let has_policy = self.payable(payer, order, "sandbox_payment").await?;
         let intent = self
@@ -1186,7 +1296,7 @@ impl CoinPurchases {
         CoinEvent::decode(body).ok_or(Error::InvalidInput)
     }
 
-    async fn apply_in(
+    pub(super) async fn apply_in(
         &self,
         tx: &mut Transaction<'static, Postgres>,
         event: &CoinEvent,
@@ -1430,9 +1540,10 @@ impl CoinPurchases {
         }
         let (policy, purchased_at, capture_id): (Option<String>, Option<OffsetDateTime>, String) =
             sqlx::query_as(
-                "SELECT q.maturity_policy::text,o.sandbox_captured_at,i.provider_reference
+                "SELECT q.maturity_policy::text,COALESCE(o.sandbox_captured_at,s.captured_at),i.provider_reference
                  FROM coin_purchase_orders o JOIN coin_purchase_quotes q ON q.id=o.quote_id
-                 JOIN payment_intents i ON i.id=o.payment_intent_id WHERE o.id=$1",
+                 JOIN payment_intents i ON i.id=o.payment_intent_id
+                 LEFT JOIN stripe_checkouts s ON s.order_id=o.id WHERE o.id=$1",
             )
             .bind(order.order.order_id)
             .fetch_one(&mut **tx)
@@ -1445,16 +1556,21 @@ impl CoinPurchases {
         };
         let policy: MaturityQuote =
             serde_json::from_str(&policy).map_err(|_| CoinError::Unavailable)?;
+        let method = if !stripe_environment(&order.environment) {
+            SANDBOX_METHOD
+        } else {
+            STRIPE_METHOD
+        };
         let capture = PurchaseCapture {
             purchase_id: order.order.order_id,
             provider: self.provider.name(),
             capture_id: &capture_id,
-            method_code: SANDBOX_METHOD,
+            method_code: method,
             purchased_at,
-            sandbox: true,
+            sandbox: order.environment != "stripe:production",
         };
         let lot =
-            match PurchaseLot::decide_in(tx, order.payer, capture, policy.sandbox_policy()).await {
+            match PurchaseLot::decide_in(tx, order.payer, capture, policy.policy(method)).await {
                 Ok(lot) => lot,
                 Err(oteryn_wallet::Error::Refused(Refusal::PurchaseEvidenceRequired)) => {
                     return Ok(Some("purchase_capture_or_policy_invalid".to_owned()));
@@ -1784,7 +1900,7 @@ pub async fn release_purchase_hold_in(
 }
 
 #[cfg(test)]
-mod cutover_tests {
+pub(super) mod cutover_tests {
     use super::*;
     use crate::{PaymentEvent, coin::parse_packages};
     use oteryn_wallet::{
@@ -1796,7 +1912,7 @@ mod cutover_tests {
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     #[derive(Clone)]
-    struct Host(PgPool);
+    pub(crate) struct Host(pub(crate) PgPool);
 
     impl Host {
         fn ledger(&self) -> Ledger<Self, Self, Self> {

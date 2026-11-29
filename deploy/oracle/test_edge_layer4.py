@@ -108,8 +108,16 @@ class StaticContract(unittest.TestCase):
 
     def test_machine_host_serves_only_native_client_paths(self):
         text = CADDYFILE.read_text()
+        self.assertTrue(global_block(text).startswith(
+            '{\n\torder abort first\n'
+            '\t# The cloudflare_only abort must run before any handle block in a site.\n'))
+        self.assertIn('\n(cloudflare_only) {\n\timport tunnel_only\n}\n', text)
+        self.assertIn(
+            '# Machine host for native clients, served only through the Cloudflare Tunnel\n'
+            '# (no challenges on these paths).', text)
         site = text[text.index('\napi.oteryn.com {\n'):]
         site = site[:site.index('\n}\n')]
+        self.assertTrue(site.startswith('\napi.oteryn.com {\n\timport no_robots\n\timport cloudflare_only\n'))
         self.assertNotIn('tunnel_only', site)
         self.assertIn('@machine path /oauth/token /api/v1/* /v1/client/directory /v1/client/channel-probes /updates/*\n', site)
         self.assertIn('rewrite @native_ticket /api/v1/game-auth/tickets', site)

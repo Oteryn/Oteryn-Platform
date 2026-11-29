@@ -176,7 +176,7 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
         domain::translations(values, false)?;
-        if note.chars().count() > 500 || invalid_entity_key(entity) {
+        if note.chars().count() > domain::NOTE_CHARS || invalid_entity_key(entity) {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
@@ -252,7 +252,7 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
         domain::translations(input, false)?;
-        if note.chars().count() > 500 || invalid_entity_key(entity) {
+        if note.chars().count() > domain::NOTE_CHARS || invalid_entity_key(entity) {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;

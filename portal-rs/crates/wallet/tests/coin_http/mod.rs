@@ -41,16 +41,16 @@ fn map() -> IdentityMap {
     }])
     .unwrap()
 }
-fn app(ledger: TestLedger, flags: Flags) -> Router {
+pub(super) fn app(ledger: TestLedger, flags: Flags) -> Router {
     wire::router(ledger, flags, map())
 }
-fn enabled() -> Flags {
+pub(super) fn enabled() -> Flags {
     Flags {
         transfers: true,
         market: true,
     }
 }
-async fn call(
+pub(super) async fn call(
     app: Router,
     path: &str,
     body: Option<Vec<u8>>,
@@ -1182,4 +1182,90 @@ fn recovery_locator_metadata_does_not_disable_coins() {
         ])
         .is_ok()
     );
+}
+
+#[tokio::test]
+async fn postgres_legacy_market_fences_new_seller_reserves() {
+    if !op_auth::enabled() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "coin_http::postgres_legacy_market_fences_new_seller_reserves",
+            ])
+            .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}"
+        );
+        return;
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL is required");
+    let (seller, buyer, transfer, reservation) = ids();
+    let ledger = db.ledger(&[seller, buyer]).with_coin_maturity(true);
+    fund(&ledger, seller, 100).await;
+    ledger.transfer(transfer, seller, buyer, 10).await.unwrap();
+    ledger
+        .reserve_offer(reservation, seller, 30, 100)
+        .await
+        .unwrap();
+    let router = app(ledger.clone(), enabled());
+    for (path, raw) in [
+        (
+            "/internal/v1/coins/transfers",
+            fixture("transfers-request.json"),
+        ),
+        (
+            "/internal/v1/coins/market/offers",
+            fixture("offers-request.json"),
+        ),
+    ] {
+        let mut fresh = parse(&raw);
+        set(&mut fresh, "operation_id", Value::String(id().to_string()));
+        assert_eq!(
+            call(
+                router.clone(),
+                path,
+                Some(canonical::encode(&fresh).unwrap()),
+                true
+            )
+            .await,
+            (StatusCode::SERVICE_UNAVAILABLE, fixture("unavailable.json")),
+            "{path} fresh operation",
+        );
+        let (status, replay) = call(router.clone(), path, Some(raw), true).await;
+        assert_eq!(status, StatusCode::OK);
+        let lookup = format!(
+            "/internal/v1/coins/operations/{}",
+            member(parse(&replay).get("receipt").unwrap(), "operation_id")
+        );
+        let (_, first) = call(router.clone(), &lookup, None, true).await;
+        let mut expected = parse(&first);
+        set(&mut expected, "result", Value::String("replay".into()));
+        assert_eq!(replay, canonical::encode(&expected).unwrap());
+    }
+    assert_eq!(ledger.balance(seller).await.unwrap().reserved, 30);
+    for route in ["settlements", "cancellations"] {
+        let path = format!("/internal/v1/coins/market/{route}");
+        let mut request = parse(&fixture(&format!("{route}-request.json")));
+        set(
+            &mut request,
+            "operation_id",
+            Value::String(id().to_string()),
+        );
+        let raw = canonical::encode(&request).unwrap();
+        let (status, first) = call(router.clone(), &path, Some(raw.clone()), true).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        let mut expected = parse(&first);
+        set(&mut expected, "result", Value::String("replay".into()));
+        assert_eq!(
+            call(router.clone(), &path, Some(raw), true).await,
+            (StatusCode::OK, canonical::encode(&expected).unwrap()),
+        );
+    }
+    db.close().await;
 }

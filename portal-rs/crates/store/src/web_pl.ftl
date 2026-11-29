@@ -85,6 +85,8 @@ transferable-immediately = Można przekazać natychmiast
 transferable-on = Można przekazać od { $date }
 insufficient-funds = Niewystarczające środki.
 maturity-refusal = Obecnie możesz przekazać { $transferable }. Jeśli saldo i rezerwacje się nie zmienią, żądaną kwotę będzie można przekazać od { $date }.
+wallet-store-spendable = Dostępne do wydania w sklepie
+checkout-credited-transferable = Można przekazać od { $date }
 
 op-confirm-title = Potwierdź operację na monetach
 op-confirm-detail = { $amount } monet · Odbiorca { $recipient }

@@ -342,21 +342,12 @@ impl Locale {
         }
     }
     fn maturity_date(self, date: time::OffsetDateTime) -> String {
-        let date = date.to_offset(time::UtcOffset::UTC);
-        let (year, month, day) = date.to_calendar_date();
-        let (hour, minute, second) = date.to_hms();
-        let time = format!("{hour:02}:{minute:02}:{second:02} UTC");
-        if self.0 == "pl" {
-            format!("{day:02}.{:02}.{year}, {time}", u8::from(month))
-        } else {
-            let months = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            format!(
-                "{} {day}, {year}, {time}",
-                months[usize::from(u8::from(month) - 1)]
-            )
-        }
+        oteryn_wallet::view::utc_date(self.0, date)
+    }
+    fn credited_transferability(self, date: time::OffsetDateTime) -> String {
+        let mut args = FluentArgs::new();
+        args.set("date", self.maturity_date(date));
+        self.text_args("checkout-credited-transferable", Some(&args))
     }
     fn text_args(self, key: &str, args: Option<&FluentArgs<'_>>) -> String {
         let source = if self.0 == "pl" {
@@ -443,6 +434,9 @@ async fn account(
     }
 }
 fn failure(locale: Locale, error: Error) -> Response {
+    funding_failure(locale, error, false)
+}
+fn funding_failure(locale: Locale, error: Error, coin_maturity: bool) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
@@ -458,7 +452,14 @@ fn failure(locale: Locale, error: Error) -> Response {
     page.message = match error {
         Error::SensitiveHold(until) => {
             let mut args = FluentArgs::new();
-            args.set("until", until.to_string());
+            args.set(
+                "until",
+                if coin_maturity {
+                    locale.maturity_date(until)
+                } else {
+                    until.to_string()
+                },
+            );
             locale.text_args(key, Some(&args))
         }
         Error::CoinsPendingMaturity {
@@ -522,7 +523,7 @@ struct PackageView {
 <div class="op-card op-stack"><a class="op-skip" href="#main">{{ skip }}</a><nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a><a href="/{{ lang }}/shop/transfer">{{ transfer }}</a></nav></div>
 <main id="main" tabindex="-1" class="op-card op-stack"><h1>{{ title }}</h1>
 {% if !message.is_empty() %}<p class="op-alert{% if message_role == "alert" %} op-alert--danger{% endif %}" role="{{ message_role }}"{% if focus_message %} tabindex="-1" autofocus{% endif %}>{{ message }}</p>{% endif %}
-{% if let Some(b) = maturity_balance %}<section class="op-panel"><dl><dt>{{ transferable }}</dt><dd>{{ b.transferable }}</dd><dt>{{ wallet_pending }}</dt><dd>{{ b.pending }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd>{% if let Some((date, _)) = b.pending_by_maturity.first() %}<dt>{{ next_maturity }}</dt><dd>{{ date }}</dd>{% endif %}</dl>{% if !b.pending_by_maturity.is_empty() %}<dl>{% for (date, amount) in b.pending_by_maturity %}<dt>{{ date }}</dt><dd>{{ amount }}</dd>{% endfor %}</dl>{% endif %}</section>{% else if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
+{% if let Some(b) = maturity_balance %}<section class="op-panel"><dl>{% if section == "shop" %}<dt>{{ store_spendable }}</dt><dd>{{ b.transferable + b.pending }}</dd>{% endif %}<dt>{{ transferable }}</dt><dd>{{ b.transferable }}</dd><dt>{{ wallet_pending }}</dt><dd>{{ b.pending }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd>{% if let Some((date, _)) = b.pending_by_maturity.first() %}<dt>{{ next_maturity }}</dt><dd>{{ date }}</dd>{% endif %}</dl>{% if !b.pending_by_maturity.is_empty() %}<dl>{% for (date, amount) in b.pending_by_maturity %}<dt>{{ date }}</dt><dd>{{ amount }}</dd>{% endfor %}</dl>{% endif %}</section>{% else if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
 {% if section == "checkout" %}
 <p class="op-alert">{{ test_banner }}</p>
 {% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}
@@ -546,7 +547,7 @@ struct PackageView {
 <label class="op-field">{{ own_transfer_label }}<input class="op-input" value="{{ own_transfer_id }}" readonly aria-describedby="transfer-id-hint"></label><p id="transfer-id-hint">{{ transfer_hint }}</p>
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_transfer %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "coins" %}
-{% if enabled %}{% for package in packages %}<form method="post" class="op-card op-stack" action="/{{ lang }}/shop/coins"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ package.operation }}"><input type="hidden" name="package" value="{{ package.key }}"><h2>{{ package.heading }}</h2><p>{{ package.price }}</p><p>{{ top_up_hint }}</p><button class="op-button">{{ buy }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endfor %}{% else %}<p>{{ unavailable }}</p>{% endif %}
+{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}{% if enabled %}{% for package in packages %}<form method="post" class="op-card op-stack" action="/{{ lang }}/shop/coins"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ package.operation }}"><input type="hidden" name="package" value="{{ package.key }}"><h2>{{ package.heading }}</h2><p>{{ package.price }}</p><p>{{ top_up_hint }}</p><button class="op-button">{{ buy }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endfor %}{% else %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "history" %}
 {% include "store/history.html" %}
 {% endif %}
@@ -607,6 +608,7 @@ struct Page {
     section: &'static str,
     balance: Option<oteryn_wallet::Balance>,
     maturity_balance: Option<WalletView>,
+    store_spendable: String,
     transferable: String,
     wallet_pending: String,
     next_maturity: String,
@@ -660,7 +662,7 @@ impl Page {
             own_transfer_label: l.text("own-transfer-label"),
             own_transfer_id: String::new(),
             authorize_transfer: false,
-            authorize_purchase: op_auth::enabled() && oteryn_wallet::coin_maturity_enabled(),
+            authorize_purchase: op_auth::enabled(),
             transfer_hint: l.text("transfer-hint"),
             top_up_hint: l.text("top-up-hint"),
             buy: l.text("buy"),
@@ -675,6 +677,7 @@ impl Page {
             section,
             balance: None,
             maturity_balance: None,
+            store_spendable: l.text("wallet-store-spendable"),
             transferable: l.text("wallet-transferable"),
             wallet_pending: l.text("wallet-pending"),
             next_maturity: l.text("wallet-next-maturity"),
@@ -800,7 +803,28 @@ async fn coins(
         };
         if let Some(id) = status.checkout {
             match s.backend.checkout(account, id, None).await {
-                Ok(Some(checkout)) => p.message = locale.text(&checkout.status),
+                Ok(Some(checkout)) => {
+                    p.message = locale.text(&checkout.status);
+                    if s.coin_maturity && checkout.status == "checkout-credited" {
+                        // The legacy sandbox checkout credits eligible coins at posting.
+                        // Read the committed posting time only for this authenticated payer.
+                        let posted = sqlx::query_scalar(
+                            "SELECT created_at FROM wallet_operations
+                             WHERE id=$1 AND account_id=$2 AND kind='top_up'",
+                        )
+                        .bind(id)
+                        .bind(account)
+                        .fetch_optional(&s.pool)
+                        .await;
+                        match posted {
+                            Ok(Some(date)) => {
+                                p.checkout_quote = locale.credited_transferability(date);
+                            }
+                            Ok(None) => {}
+                            Err(_) => return failure(locale, Error::Unavailable),
+                        }
+                    }
+                }
                 Ok(None) => return StatusCode::NOT_FOUND.into_response(),
                 Err(e) => return failure(locale, e),
             }
@@ -967,7 +991,19 @@ async fn transfer(
     match result {
         Ok(_) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
         Err(Error::InsufficientFunds) if !s.coin_maturity => failure(l, Error::Denied),
-        Err(e) => failure(l, e),
+        Err(Error::SensitiveHold(until)) if s.coin_maturity => {
+            // The transfer guard short-circuits on recovery. Explain the balance
+            // gate too, using a fresh Wallet snapshot after the refused operation.
+            let error = match oteryn_wallet::view::read_balance(&s.pool, a).await {
+                Ok(balance) => balance
+                    .transfer_timing(amount, Some(until))
+                    .map(|refusal| Error::from(oteryn_wallet::Error::Refused(refusal)))
+                    .unwrap_or(Error::SensitiveHold(until)),
+                Err(_) => Error::SensitiveHold(until),
+            };
+            funding_failure(l, error, true)
+        }
+        Err(e) => funding_failure(l, e, s.coin_maturity),
     }
 }
 async fn confirm_operation(
@@ -1198,6 +1234,11 @@ async fn top_up(
         Err(e) => failure(l, e),
     }
 }
+tokio::task_local! {
+    // Preserve the browser origin across the byte-oriented Store purchase adapter.
+    pub(crate) static CHECKOUT_SESSION: (Uuid, Uuid, Vec<u8>);
+}
+
 async fn buy(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
@@ -1220,15 +1261,35 @@ async fn buy(
     {
         return failure(l, Error::Invalid);
     }
-    if op_auth::enabled() && s.coin_maturity {
-        let required = match s.backend.grant_authorization(a, &form).await {
-            Ok(required) => required,
-            Err(error) => return failure(l, error),
+    let checkout_session = if op_auth::enabled() {
+        let Some(hash) = session.identity_hash().await else {
+            return failure(l, Error::Denied);
+        };
+        Some(hash)
+    } else {
+        None
+    };
+    if let Some(hash) = &checkout_session
+        && (form.authorize.as_deref() == Some("yes") || form.proof.is_some())
+    {
+        let committed: Result<bool, _> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM store_purchase_requests
+                            WHERE purchase_request_id=$1 AND account_id=$2)",
+        )
+        .bind(form.operation)
+        .bind(a)
+        .fetch_one(&s.pool)
+        .await;
+        let required = match committed {
+            // The repository compares the exact bytes before returning the stored answer.
+            Ok(true) => None,
+            Ok(false) => match s.backend.grant_authorization(a, &form).await {
+                Ok(required) => required,
+                Err(error) => return failure(l, error),
+            },
+            Err(_) => return failure(l, Error::Unavailable),
         };
         if let Some((amount, context)) = required {
-            let Some(hash) = session.identity_hash().await else {
-                return failure(l, Error::Denied);
-            };
             let binding = Binding {
                 operation: form.operation,
                 effect: Effect::StoreGrant,
@@ -1237,48 +1298,43 @@ async fn buy(
                 amount,
                 context: &context,
             };
-            if form.authorize.as_deref() == Some("yes") || form.proof.is_some() {
-                let challenge = match confirm_operation(
-                    &s.pool,
-                    &binding,
-                    &hash,
-                    form.proof.as_deref(),
-                )
-                .await
-                {
+            let challenge =
+                match confirm_operation(&s.pool, &binding, hash, form.proof.as_deref()).await {
                     Ok(challenge) => challenge,
                     Err(error) => return failure(l, error),
                 };
-                if challenge != Challenge::Ready {
-                    let fields = [
-                        ("operation", form.operation.to_string()),
-                        ("character", form.character.to_string()),
-                        ("world", form.world.to_string()),
-                        ("revision", form.revision),
-                        ("offer", form.offer),
-                        ("price", form.price),
-                        ("quantity", form.quantity.to_string()),
-                    ];
-                    return operation_confirmation(
-                        l,
-                        &form.csrf,
-                        &format!("/{}/shop", l.0),
-                        &fields,
-                        &binding,
-                        challenge,
-                        form.proof.is_some(),
-                    );
-                }
-            }
-            match op_auth::approved_browser_in(&s.pool, &binding, &hash).await {
-                Ok(()) => {}
-                Err(error) => return failure(l, error.into()),
+            if challenge != Challenge::Ready {
+                let fields = [
+                    ("operation", form.operation.to_string()),
+                    ("character", form.character.to_string()),
+                    ("world", form.world.to_string()),
+                    ("revision", form.revision),
+                    ("offer", form.offer),
+                    ("price", form.price),
+                    ("quantity", form.quantity.to_string()),
+                ];
+                return operation_confirmation(
+                    l,
+                    &form.csrf,
+                    &format!("/{}/shop", l.0),
+                    &fields,
+                    &binding,
+                    challenge,
+                    form.proof.is_some(),
+                );
             }
         }
     }
-    match s.backend.purchase(a, form).await {
+    let purchase = if let Some(hash) = checkout_session {
+        CHECKOUT_SESSION
+            .scope((a, form.operation, hash), s.backend.purchase(a, form))
+            .await
+    } else {
+        s.backend.purchase(a, form).await
+    };
+    match purchase {
         Ok(()) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
-        Err(e) => failure(l, e),
+        Err(e) => funding_failure(l, e, s.coin_maturity),
     }
 }
 
@@ -1290,3 +1346,98 @@ mod tests;
 mod checkout;
 pub use checkout::{Checkout, CheckoutTransferability};
 use checkout::{CheckoutStatus, checkout_page, checkout_post};
+
+#[cfg(test)]
+mod maturity_browser_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn flag_off_store_page_bytes() -> Result<(), askama::Error> {
+        for (lang, legacy_sha256) in [
+            (
+                "en",
+                "0b28db2d20b315fe6b11b7548f36e919ebc8825617db674dd6368d1014e864a7",
+            ),
+            (
+                "pl",
+                "432f91b7dfb89342b11f5ea67f4aed8bcea182c69ec433b58fa09c3dbae9b6ac",
+            ),
+        ] {
+            let mut page = Page::new(Locale(lang), "shop");
+            page.balance = Some(oteryn_wallet::Balance {
+                available: 175,
+                reserved: 20,
+            });
+            assert_eq!(
+                format!("{:x}", Sha256::digest(page.render()?.as_bytes())),
+                legacy_sha256
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn credited_sandbox_top_up_displays_utc_posting_time() -> Result<(), askama::Error> {
+        let posting = time::macros::datetime!(2090-01-01 11:15 +01:00);
+        for (lang, expected) in [
+            ("en", "Transferable since Jan 1, 2090, 10:15:00 UTC"),
+            ("pl", "Można przekazać od 01.01.2090, 10:15:00 UTC"),
+        ] {
+            let locale = Locale(lang);
+            let mut page = Page::new(locale, "coins");
+            page.checkout_quote = locale.credited_transferability(posting);
+            let html = page.render()?.replace(['\u{2068}', '\u{2069}'], "");
+            assert!(html.contains(expected), "missing {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maturity_store_balance_displays_spendable_and_split_in_both_locales()
+    -> Result<(), askama::Error> {
+        for (lang, spendable, transferable, pending, reserved, next, near, far) in [
+            (
+                "en",
+                "Spendable in the Store",
+                "Transferable",
+                "Pending",
+                "Reserved coins",
+                "Next maturity",
+                "Jan 1, 2090, 10:15:00 UTC",
+                "Jan 2, 2090, 12:30:00 UTC",
+            ),
+            (
+                "pl",
+                "Dostępne do wydania w sklepie",
+                "Do przekazania",
+                "Oczekujące",
+                "Zarezerwowane coiny",
+                "Najbliższe odblokowanie",
+                "01.01.2090, 10:15:00 UTC",
+                "02.01.2090, 12:30:00 UTC",
+            ),
+        ] {
+            let mut page = Page::new(Locale(lang), "shop");
+            page.maturity_balance = Some(WalletView {
+                transferable: 50,
+                pending: 125,
+                reserved: 20,
+                pending_by_maturity: vec![(near.into(), 65), (far.into(), 60)],
+            });
+            let html = page.render()?;
+            for fragment in [
+                format!("{spendable}</dt><dd>175"),
+                format!("{transferable}</dt><dd>50"),
+                format!("{pending}</dt><dd>125"),
+                format!("{reserved}</dt><dd>20"),
+                format!("{next}</dt><dd>{near}"),
+                format!("{near}</dt><dd>65"),
+                format!("{far}</dt><dd>60"),
+            ] {
+                assert!(html.contains(&fragment), "missing {fragment}");
+            }
+        }
+        Ok(())
+    }
+}

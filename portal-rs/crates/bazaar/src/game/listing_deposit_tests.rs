@@ -1412,6 +1412,53 @@ async fn review_window_opened_after_deadline_returns_the_bid_reserve() {
 
 #[tokio::test]
 async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    if !oteryn_wallet::op_auth::enabled() {
+        let test = concat!(
+            module_path!(),
+            "::postgres_scoped_bid_and_email_winner_payment"
+        );
+        let test = test.split_once("::").map_or(test, |(_, suffix)| suffix);
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test])
+            .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}"
+        );
+        return Ok(());
+    }
+
+    async fn post(
+        db: &BrowserFixture,
+        path: &str,
+        token: &str,
+        form: &str,
+    ) -> Result<StatusCode, Box<dyn std::error::Error>> {
+        let mut request = Request::post(path)
+            .header(
+                "cookie",
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+            .header("origin", "https://portal.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={}&{form}", "c".repeat(64))))?;
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        Ok(db.runtime.browser_router().oneshot(request).await?.status())
+    }
+
     use oteryn_wallet::op_auth::{self, Binding, Challenge, Effect};
 
     async fn confirm(
@@ -1483,9 +1530,22 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
             .await
             .is_err()
     );
-    db.runtime
-        .bid_with_authorization(buyer, listing, 121, character, bid, true)
-        .await?;
+    let other_token = "a".repeat(64);
+    use sha2::{Digest, Sha256};
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(other_token.as_bytes()).to_vec()).bind(buyer).bind("c".repeat(64)).execute(&db.pool).await?;
+    let bid_path = format!("/en/account/bazaar/{listing}/bids");
+    let bid_form = format!("request_id={bid}&maximum=121&buyer_character_id={character}");
+    let wrong_session = post(&db, &bid_path, &other_token, &bid_form).await?;
+    let wrong_session_balance = portfolio(&db, buyer).await;
+    assert_eq!(
+        post(&db, &bid_path, BUYER_SESSION_TOKEN, &bid_form).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(&db, &bid_path, &other_token, &bid_form).await?,
+        StatusCode::SEE_OTHER
+    );
     db.runtime
         .bid_with_authorization(buyer, listing, 121, character, bid, true)
         .await?;
@@ -1507,6 +1567,18 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         .execute(&db.pool)
         .await?;
     let payment = Uuid::now_v7();
+    let status = post(
+        &db,
+        &format!("/en/account/bazaar/{listing}/control"),
+        BUYER_SESSION_TOKEN,
+        &format!("request_id={payment}&action=pay"),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "session sudo must not admit payment"
+    );
     assert!(
         db.runtime
             .pay_auction_with_authorization(buyer, hash, listing, payment, true)
@@ -1562,5 +1634,11 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     );
     assert_eq!(portfolio(&db, buyer).await, (100 - remaining, price));
     db.end().await;
+    assert_eq!(
+        wrong_session,
+        StatusCode::FORBIDDEN,
+        "fresh bid needs the posting session's proof"
+    );
+    assert_eq!(wrong_session_balance, (13, 0));
     Ok(())
 }
