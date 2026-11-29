@@ -234,7 +234,7 @@ class LivePortalDeployment(unittest.TestCase):
         return portal, state
 
     def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
-               fail_backup=False, fail_restore=False, fail_activation=False, leftover=''):
+               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False):
         calls = []
         running = True
         compose = ['docker', 'compose', '-p', 'oteryn-portal', '-f', str(portal / 'compose.yml')]
@@ -281,6 +281,7 @@ class LivePortalDeployment(unittest.TestCase):
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
              patch.object(deploy, 'inspect', side_effect=container), \
+             patch.object(deploy, 'inspect_platform', side_effect=lambda kind, name, deadline: container(name)), \
              patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
                           else {'Id': 'old-id'}), \
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
@@ -296,11 +297,22 @@ class LivePortalDeployment(unittest.TestCase):
              patch.object(deploy, 'wait_platform', side_effect=ready or (
                  lambda image_id, **kwargs: calls.append((['ready', image_id], kwargs)))):
             try:
-                deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
+                if through_main:
+                    self.run_main()
+                else:
+                    deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
             except BaseException as error:
                 error.calls = calls
                 raise
         return calls, compose
+
+    def run_main(self):
+        with patch.object(deploy.os, 'geteuid', return_value=0), \
+             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': f'deploy {self.sha} 100 1'}), \
+             patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'platform']), \
+             patch.object(deploy, 'qualify'), \
+             patch.object(deploy, 'source', return_value=Path('/archive')):
+            deploy.main()
 
     def migrate(self, compose):
         return compose + ['run', '--rm', '-T', '--no-deps', '--name', deploy.PORTAL_MIGRATION, 'portal', 'migrate']
@@ -521,8 +533,9 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
     def containers(self, *, image='new-id', worker_image=None, worker_state=None):
-        def container(name):
-            info = {'State': {'Running': True}, 'Image': image, 'RestartCount': 0,
+        def container(name, **kwargs):
+            info = {'Id': name, 'State': {'Running': True, 'StartedAt': '2026-11-29T00:00:00Z'},
+                    'Image': image, 'RestartCount': 0,
                     'NetworkSettings': {'Networks': {'oteryn-oracle_private': {'IPAddress': '172.18.0.42'}}}}
             if 'worker' in name:
                 if worker_image:
@@ -534,21 +547,19 @@ class LivePortalDeployment(unittest.TestCase):
 
     def status(self, state, *, revision=None, allow_pending=False, **containers):
         opened = []
-        class Response:
-            status = 200
-            def __init__(self, url): self.url = url
-            def geturl(self): return self.url
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-        def urlopen(url, timeout):
-            opened.append(url)
-            return Response(url)
+        def command(args, **kwargs):
+            if args[0] == 'curl':
+                opened.append(args[-1])
+                return '200'
+            self.assertEqual(args[:2], ['docker', 'exec'])
+            self.assertEqual(args[3:5], ['/app/oteryn-portal', 'check-readiness'])
         labels = {'Config': {'Labels': {'org.opencontainers.image.revision': revision or self.sha}}}
-        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect', side_effect=self.containers(**containers)), \
-             patch.object(deploy, 'inspect_image', return_value=labels), patch.object(deploy, 'run') as command, \
-             patch.object(deploy.urllib.request, 'urlopen', side_effect=urlopen):
+        def inspect_platform(kind, name, deadline):
+            return labels if kind == 'image' else self.containers(**containers)(name)
+
+        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+             patch.object(deploy, 'run', side_effect=command):
             deploy.status('platform', allow_pending=allow_pending)
-        command.assert_not_called()
         return opened
 
     def test_status_requires_the_recorded_release_in_every_role_and_a_ready_portal(self):
@@ -561,6 +572,7 @@ class LivePortalDeployment(unittest.TestCase):
                 'http://172.18.0.42:8080/readyz',
                 'http://172.18.0.42:8080/en/register',
                 'http://172.18.0.42:8080/pl/register',
+                'http://172.18.0.42:8081/health',
             ])
             for kwargs, message in [({'revision': 'b' * 40}, 'recorded release'),
                                     ({'worker_image': 'other-id'}, 'different images'),
@@ -609,24 +621,83 @@ class LivePortalDeployment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary)
             (state / 'platform-current.json').write_text(json.dumps({'sha': self.sha}))
-            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect', side_effect=self.containers()), \
-                 patch.object(deploy, 'inspect_image', return_value={'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}), \
-                 patch.object(deploy.urllib.request, 'urlopen', side_effect=ConnectionRefusedError()):
+            def inspect_platform(kind, name, deadline):
+                if kind == 'image':
+                    return {'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}
+                return self.containers()(name)
+
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+                 patch.object(deploy, 'run', side_effect=lambda args, **kw: '000' if args[0] == 'curl' else None):
                 with self.assertRaisesRegex(ValueError, 'readiness probe'):
                     deploy.status('platform')
 
     def test_readiness_needs_two_stable_samples_of_the_new_image(self):
-        samples = iter([0, 1, 1])
-        def container(name):
-            return {'Image': 'new-id', 'RestartCount': next(samples) if 'worker' in name else 0}
-        with patch.object(deploy, 'platform_status'), patch.object(deploy, 'inspect', side_effect=container), \
+        with patch.object(deploy, 'platform_status', side_effect=[[0], [1], [1]]) as status, \
              patch.object(deploy.time, 'sleep') as sleep:
             deploy.wait_platform('new-id')
         self.assertEqual(sleep.call_count, 2)
-        with patch.object(deploy, 'platform_status'), patch.object(deploy, 'inspect', return_value={'Image': 'old-id', 'RestartCount': 0}), \
-             patch.object(deploy.time, 'sleep'):
-            with self.assertRaisesRegex(ValueError, 'deadline'):
+        self.assertEqual(status.call_count, 3)
+        self.assertTrue(all(call.kwargs == {'image_id': 'new-id', 'with_worker': True} for call in status.call_args_list))
+        self.assertEqual(len({call.args[1] for call in status.call_args_list}), 1)
+
+        now = 0
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        with patch.object(deploy, 'platform_status', side_effect=ValueError('running image differs')), \
+             patch.object(deploy.time, 'monotonic', side_effect=lambda: now), \
+             patch.object(deploy.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(ValueError, 'deadline') as expired:
                 deploy.wait_platform('new-id')
+        self.assertEqual(now, deploy.RELEASE_TIMEOUT)
+        self.assertRegex(str(expired.exception.__cause__), 'running image differs')
+
+    def test_release_receipt_uses_the_bounded_platform_probe_without_another_retry_loop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with patch.object(deploy, 'status') as status:
+                calls, _ = self.deploy(portal, state, through_main=True)
+            status.assert_not_called()
+            self.assertEqual([(args, options) for args, options in calls if args[0] == 'ready'], [
+                (['ready', 'new-id'], {'with_worker': False}),
+                (['ready', 'new-id'], {}),
+            ])
+            self.assertEqual(json.loads((state / 'platform-current.json').read_text())['phase'], 'ready')
+            self.assertFalse((state / 'platform-pending.json').exists())
+
+    def test_maintenance_probes_candidate_before_worker_and_restored_predecessor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            (state / 'platform-pending.json').write_text(json.dumps({'sha': self.sha}))
+            labels = {'Config': {'Labels': {deploy.REVISION: self.sha}}}
+            inspect_container = self.containers()
+            calls = []
+            def inspect_platform(kind, name, deadline):
+                calls.append(('inspect', kind, name))
+                return labels if kind == 'image' else inspect_container(name)
+
+            def command(args, **kwargs):
+                calls.append(tuple(args))
+                if args[0] == 'curl':
+                    return '200'
+
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+                 patch.object(deploy, 'run', side_effect=command), patch.object(deploy.time, 'sleep'):
+                deploy.wait_platform('new-id', with_worker=False)
+                self.assertFalse(any(deploy.PORTAL_CONTAINERS['portal-worker'] in call for call in calls))
+                for role in ('serve', 'gateway'):
+                    self.assertEqual(sum(call[-1] == role for call in calls), 2)
+
+                calls.clear()
+                (state / 'platform-pending.json').unlink()
+                deploy.wait_platform('new-id', predecessor=True)
+                self.assertEqual(sum(call == ('inspect', 'container', deploy.PORTAL_CONTAINERS['portal-worker'])
+                                     for call in calls), 2)
+                self.assertFalse(any('check-readiness' in call for call in calls))
+                self.assertEqual([call[-1] for call in calls if call[0] == 'curl'], [
+                    'http://172.18.0.42:8080/readyz', 'http://172.18.0.42:8080/readyz',
+                ])
 
     def test_receipt_compares_every_portal_role_with_the_retained_image(self):
         with tempfile.TemporaryDirectory() as temporary:

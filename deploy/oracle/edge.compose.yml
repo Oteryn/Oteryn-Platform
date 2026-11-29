@@ -7,6 +7,7 @@ services:
     ports:
       - 0.0.0.0:80:80
       - 0.0.0.0:443:443
+      - 127.0.0.1:19080:9080
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

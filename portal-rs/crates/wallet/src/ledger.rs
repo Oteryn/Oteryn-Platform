@@ -769,6 +769,7 @@ async fn purchase_reversal_target(
          JOIN payment_intents i ON i.id=l.credit_operation_id
          WHERE l.account_id=$1 AND i.state IN ('refunded','chargeback')
            AND NOT EXISTS (SELECT FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
+           AND NOT EXISTS (SELECT FROM browser_topup_reversals r WHERE r.intent_id=i.id)
          LIMIT 2",
     )
     .bind(account)

@@ -69,6 +69,97 @@ pub(crate) async fn clock_if(
     Ok(Some(clock(db).await?))
 }
 
+/// Read the unallocated coins from this payer's purchase under the wallet lock.
+/// A missing lot has no provably refundable coins, including legacy credits.
+pub async fn unspent_purchase_coins_in(
+    db: &mut PgConnection,
+    payer: Uuid,
+    purchase: Uuid,
+    credit: Uuid,
+) -> Result<i64, Error> {
+    ledger::lock(db, payer).await?;
+    let remaining = sqlx::query_scalar(
+        "SELECT remaining FROM wallet_purchase_lots
+         WHERE account_id=$1 AND purchase_id=$2 AND credit_operation_id=$3",
+    )
+    .bind(payer)
+    .bind(purchase)
+    .bind(credit)
+    .fetch_optional(db)
+    .await?;
+    Ok(remaining.unwrap_or(0))
+}
+
+/// Debit exactly this purchase's free inventory. A refused debit must roll back
+/// with the caller's transaction.
+pub async fn debit_purchase_refund_in(
+    db: &mut PgConnection,
+    operation: Uuid,
+    payer: Uuid,
+    purchase: Uuid,
+    credit: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 || unspent_purchase_coins_in(db, payer, purchase, credit).await? < coins {
+        return Err(Refusal::InsufficientFunds.into());
+    }
+    if crate::bazaar_funding::debit_lot_in(
+        db,
+        operation,
+        payer,
+        purchase,
+        coins,
+        "coin-purchase-refund",
+    )
+    .await?
+        != coins
+    {
+        return Err(Refusal::InsufficientFunds.into());
+    }
+    ledger::reserve_incoming_in(db, operation, payer, coins).await
+}
+
+/// Settle the capacity reserved by a purchase refund. A verified refusal
+/// returns the original allocation through the ordinary Wallet debt policy.
+pub async fn finish_purchase_refund_in(
+    db: &mut PgConnection,
+    payer: Uuid,
+    source: Uuid,
+    coins: i64,
+    refused: bool,
+) -> Result<(), Error> {
+    ledger::lock(db, payer).await?;
+    let released = sqlx::query(
+        "DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2 AND amount=$3",
+    )
+    .bind(source)
+    .bind(payer)
+    .bind(coins)
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if released != 1 {
+        return Err(Refusal::TransferStateUnknown.into());
+    }
+    if refused {
+        let operation = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+             VALUES($1,'adjustment',$2,$3,$4,'coin-purchase-refund-return')",
+        )
+        .bind(operation)
+        .bind(payer)
+        .bind(coins)
+        .bind(source)
+        .execute(&mut *db)
+        .await?;
+        let as_of = clock(db).await?;
+        restore(db, payer, operation, source, coins, 0, as_of).await?;
+        snapshot(db, operation, payer, Some(as_of)).await?;
+    }
+    Ok(())
+}
+
 impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::AuditHook>
     crate::Ledger<A, B, H>
 {
@@ -85,6 +176,7 @@ impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::Audit
 
 /// Read account trust under the caller's identity and wallet locks. The payment
 /// intent and reversal records include chargebacks even after a prior refund.
+/// Verified provider revisions retain disputes even when closed without a debit.
 pub async fn purchase_trust_in(
     db: &mut PgConnection,
     account: Uuid,
@@ -108,12 +200,36 @@ pub async fn purchase_trust_in(
                    SELECT 1 FROM coin_purchase_reversals r
                    WHERE r.payer_account_id=a.id AND r.kind='chargeback'
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM stripe_events e JOIN coin_purchase_orders o ON o.id=e.pending_loss_order
+                   WHERE o.payer_account_id=a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM coin_capture_reversals r WHERE r.payer=a.id
+                     AND (r.phase='lost' OR (r.phase='open' AND NOT EXISTS (
+                         SELECT 1 FROM coin_capture_reversals closed
+                         WHERE closed.order_id=r.order_id AND closed.dispute_id=r.dispute_id
+                           AND closed.phase='won'
+                     )))
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM stripe_dispute_revisions d WHERE d.payer=a.id
+               )
                AND $4::bigint <= (SELECT count(*) FROM (
                    SELECT 1 FROM wallet_purchase_lots l
                    JOIN payment_intents i ON i.id=l.credit_operation_id AND i.account_id=l.account_id
                    WHERE l.account_id=a.id AND NOT l.sandbox AND l.matures_at <= $2
                      AND i.state='succeeded'
+                     AND (l.provider<>'stripe' OR EXISTS (
+                         SELECT FROM stripe_capture_evidence c
+                         JOIN stripe_checkout_requests q USING(order_id)
+                         WHERE c.order_id=l.purchase_id AND c.capture_id=l.capture_id
+                           AND c.environment='stripe:production' AND c.environment=q.environment
+                           AND c.merchant=q.merchant AND q.request_key=i.id
+                     ))
                      AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
+                     AND NOT EXISTS (SELECT 1 FROM coin_capture_reversals r
+                                     WHERE r.order_id=l.purchase_id AND r.phase IN ('refund','lost'))
                    LIMIT $4
                ) qualifying)
          )",
@@ -451,7 +567,7 @@ pub(crate) async fn disposition(
              RETURNING position,purchase_id,coins
          )
          SELECT d.purchase_id,d.coins,
-                (COALESCE(i.state IN ('refunded','chargeback'),false) OR r.id IS NOT NULL) AS reversed,
+                (COALESCE(i.state IN ('refunded','chargeback'),false) OR (r.id IS NOT NULL AND NOT r.partial)) AS reversed,
                 COALESCE(r.outcome IN ('debited','held'),false) AS recovery_recorded
          FROM disposition d LEFT JOIN wallet_purchase_lots l USING (purchase_id)
          LEFT JOIN payment_intents i ON i.id=l.credit_operation_id
@@ -554,7 +670,11 @@ async fn credit_return(
     let linked: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
         "SELECT a.seller_lot_id,d.reversal_id,d.owed
          FROM wallet_bazaar_sale_allocations a
-         JOIN bazaar_chargeback_allocations c ON c.sale_allocation_id=a.id
+         JOIN (
+             SELECT id,sale_allocation_id FROM bazaar_chargeback_allocations
+             UNION ALL
+             SELECT id,sale_allocation_id FROM bazaar_capture_reversal_allocations
+         ) c ON c.sale_allocation_id=a.id
          JOIN coin_outstanding_debts d ON d.reversal_id=c.id
          WHERE a.seller_lot_id=ANY($1) AND d.account_id=$2 AND d.owed>0
          ORDER BY d.created_at,d.reversal_id",

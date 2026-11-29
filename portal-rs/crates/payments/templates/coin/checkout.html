@@ -32,6 +32,15 @@
     </form>
   </div>
   {% endif %}
+  {% if refundable %}
+  <form class="op-stack" method="post">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="refund">
+    <input type="hidden" name="refund_request" value="{{ refund_request }}">
+    <label>{{ locale.text("coin-refund-coins") }} <input class="op-input" name="coins" type="number" min="1" max="{{ coins }}" required></label>
+    <button class="op-button op-button--secondary" type="submit">{{ locale.text("coin-refund-submit") }}</button>
+  </form>
+  {% endif %}
   {% if browser %}<p><a href="/{{ locale.0 }}/panel/payments/coin-checkout">{{ locale.text("sandbox-return") }}</a></p>{% endif %}
 </main>
 </body>

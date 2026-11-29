@@ -285,7 +285,7 @@ mod flag_boundary {
         ),
         (
             "identity.platform-retention",
-            "no closure disposal or tax expiry is due in this fixture",
+            "leave accounts and billing evidence intact without due records",
             &[],
             &[],
             &[],
@@ -1837,6 +1837,24 @@ mod flag_boundary {
             location: None,
             fallback: false,
         }));
+        probes.insert(Probe {
+            listener: Listener::Public,
+            method: 'G',
+            path: "/release/worker".into(),
+            status: 503,
+            location: None,
+            fallback: false,
+        });
+        probes.extend(
+            ["/release/health", "/release-protocol3/health"].map(|path| Probe {
+                listener: Listener::Admission,
+                method: 'G',
+                path: path.into(),
+                status: 404,
+                location: None,
+                fallback: false,
+            }),
+        );
         let inventory = inventory()?;
         for row in inventory_rows(&inventory) {
             let routes = row

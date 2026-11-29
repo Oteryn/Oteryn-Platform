@@ -329,6 +329,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ("reverse-transfer", Command::ReverseTransfer),
         ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
+        ("refund-coins", Command::RefundCoins { coins: 1 }),
     ] {
         if command.validate(s.flags).is_err() {
             continue;
@@ -373,7 +374,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         Err(error) => return failure(locale, error),
     };
     // Apply permission predicates in SQL before exposing any queue entries.
-    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind'='refund' AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
+    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
         .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
     let mut pending = match rows.and_then(|rows| {
         rows.into_iter()
@@ -383,14 +384,20 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .get("kind")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let label_key = if kind == "refund_coins" {
+                    "refund-coins"
+                } else {
+                    kind
+                };
                 let label = if let Some(amount) = command
                     .get("amount")
                     .or_else(|| command.get("days"))
+                    .or_else(|| command.get("coins"))
                     .and_then(Value::as_i64)
                 {
-                    format!("{}: {amount}", locale.text(kind))
+                    format!("{}: {amount}", locale.text(label_key))
                 } else {
-                    locale.text(kind)
+                    locale.text(label_key)
                 };
                 let review: Value = r.try_get("review")?;
                 let amount = review.get("amount").and_then(Value::as_i64);
@@ -403,7 +410,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
                     adjustment_amount: amount.filter(|_| kind == "adjust"),
                     refund_amount: amount
-                        .filter(|_| kind == "refund")
+                        .filter(|_| matches!(kind, "refund" | "refund_coins"))
                         .zip(currency)
                         .map(|(amount, currency)| format_refund_amount(amount, currency)),
                 })
@@ -479,6 +486,7 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
         ("adjust", None, Some(amount), None) => Command::Adjust { amount },
         ("reconcile", None, None, None) => Command::Reconcile,
         ("refund", None, None, None) => Command::Refund,
+        ("refund-coins", None, Some(coins), None) => Command::RefundCoins { coins },
         ("freeze-outgoing", None, None, Some(reason_code)) => {
             Command::FreezeOutgoing { reason_code }
         }
@@ -615,6 +623,18 @@ pub(super) fn failure(locale: Locale, error: Error) -> Response {
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
         Error::Disabled => (StatusCode::NOT_FOUND, "unavailable"),
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::ExceedsUnspent { .. }) => {
+            (StatusCode::CONFLICT, "refund-spent")
+        }
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::AlreadyRequested) => {
+            (StatusCode::CONFLICT, "refund-already-requested")
+        }
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::UnavailablePurchase) => {
+            (StatusCode::CONFLICT, "refund-unavailable")
+        }
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::BelowMinorUnit) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "refund-below-minor-unit")
+        }
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     // Only repository-owned Fluent resources are interpolated.

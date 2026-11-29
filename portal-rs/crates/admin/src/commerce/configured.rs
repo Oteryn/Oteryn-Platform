@@ -58,30 +58,87 @@ impl premium::Accounts for DomainAuthority {
         })
     }
 }
-impl PaymentActions for Option<TestPaymentAdapter> {
+#[derive(Debug)]
+pub struct ConfiguredPayments {
+    legacy: Option<TestPaymentAdapter>,
+    pub(super) coin_refunds: Option<oteryn_payments::refund_policy::Dispatch>,
+}
+
+impl ConfiguredPayments {
+    async fn coin_refund_in(
+        &self,
+        tx: &mut PgConnection,
+        request: &Request,
+    ) -> Result<Option<(&oteryn_payments::refund_policy::Dispatch, Option<i64>)>, Error> {
+        let coins =
+            match request.command {
+                Command::RefundCoins { coins } => Some(coins),
+                Command::Refund => {
+                    let coin: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM coin_purchase_orders WHERE payment_intent_id=$1)",
+                ).bind(request.target).fetch_one(tx).await?;
+                    if !coin {
+                        return Ok(None);
+                    }
+                    None
+                }
+                _ => return Ok(None),
+            };
+        Ok(Some((
+            self.coin_refunds.as_ref().ok_or(Error::Disabled)?,
+            coins,
+        )))
+    }
+}
+
+impl PaymentActions for ConfiguredPayments {
     async fn inspect(
         &self,
         connection: &mut PgConnection,
         request: &Request,
     ) -> Result<Value, Error> {
-        self.as_ref()
+        if let Some((policy, coins)) = self.coin_refund_in(connection, request).await? {
+            let quote = policy.preview_in(connection, request.target, coins).await?;
+            return Ok(
+                json!({"coins":quote.coins,"amount":quote.amount.minor_units,"currency":quote.amount.currency}),
+            );
+        }
+        self.legacy
+            .as_ref()
             .ok_or(Error::Unavailable)?
             .inspect(connection, request)
             .await
     }
+
     async fn apply(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         request: &Request,
     ) -> Result<Value, Error> {
-        self.as_ref()
+        if let Some((policy, coins)) = self.coin_refund_in(tx, request).await? {
+            let actor: Uuid =
+                sqlx::query_scalar("SELECT actor_id FROM commerce_operations WHERE id=$1")
+                    .bind(request.request_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            let refund = policy
+                .queue_in(tx, request.target, request.request_id, coins, actor, None)
+                .await?;
+            return Ok(
+                json!({"intent":refund.intent,"queued":true,"coins":refund.coins,
+                "amount":refund.amount.minor_units,"currency":refund.amount.currency}),
+            );
+        }
+        self.legacy
+            .as_ref()
             .ok_or(Error::Unavailable)?
             .apply(tx, request)
             .await
     }
 }
+
 pub type ConfiguredEffects =
-    LedgerEffects<DomainAuthority, DomainAuthority, DomainAuthority, Option<TestPaymentAdapter>>;
+    LedgerEffects<DomainAuthority, DomainAuthority, DomainAuthority, ConfiguredPayments>;
 
 /// Shared by configured HTTP composition and the binary worker. The existing test
 /// provider is available only outside production and only with explicit custody.
@@ -125,7 +182,16 @@ pub fn domain_effects(
             DomainAuthority,
             DomainAuthority,
         ),
-        premium: premium::repository::Ledger::new(pool, Arc::new(DomainAuthority), flags.premium),
-        payments,
+        premium: premium::repository::Ledger::new(
+            pool.clone(),
+            Arc::new(DomainAuthority),
+            flags.premium,
+        ),
+        payments: ConfiguredPayments {
+            legacy: payments,
+            coin_refunds: oteryn_payments::refund_policy::Dispatch::configured(pool, |key| {
+                std::env::var(key).ok()
+            }),
+        },
     }
 }

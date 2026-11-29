@@ -159,3 +159,10 @@ wallet-audit-hold-lifted = Zniesiono blokadę po odzyskaniu dostępu
 wallet-audit-reversed = Cofnięto przelew monet
 wallet-audit-adjusted = Skorygowano saldo portfela
 wallet-audit-legacy-lift = Jednocześnie zniesiono blokadę wychodzącą i blokadę po odzyskaniu dostępu (dawna operacja)
+
+refund-coins = Zwróć monety z zakupu
+refund-coin-quantity = Niewydane monety do zwrotu
+refund-spent = Zwrot przekracza liczbę niewydanych monet z tego zakupu.
+refund-already-requested = Złożono już wniosek o zwrot za ten zakup.
+refund-unavailable = Ten zakup nie kwalifikuje się do zwrotu.
+refund-below-minor-unit = Kwota zwrotu jest mniejsza niż najmniejsza jednostka waluty.

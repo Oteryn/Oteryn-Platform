@@ -52,8 +52,10 @@ pub enum Command {
     ReverseTransfer,
     /// Review is deliberately incapable of changing payment state.
     Reconcile,
-    /// Only full refunds are supported by the current payment provider contract.
     Refund,
+    RefundCoins {
+        coins: i64,
+    },
 }
 impl Command {
     pub fn permission(&self) -> rbac::Permission {
@@ -64,7 +66,9 @@ impl Command {
             | Self::UnfreezeOutgoing
             | Self::LiftRecoveryHold
             | Self::ReverseTransfer => rbac::Permission::ManageMarketplace,
-            Self::Reconcile | Self::Refund => rbac::Permission::ReconcilePayments,
+            Self::Reconcile | Self::Refund | Self::RefundCoins { .. } => {
+                rbac::Permission::ReconcilePayments
+            }
         }
     }
     fn approval(&self) -> bool {
@@ -72,7 +76,7 @@ impl Command {
         // premium grant needs four eyes. Revocation only removes value.
         matches!(
             self,
-            Self::Grant { .. } | Self::Adjust { .. } | Self::Refund
+            Self::Grant { .. } | Self::Adjust { .. } | Self::Refund | Self::RefundCoins { .. }
         )
     }
     fn validate(&self, flags: Flags) -> Result<(), Error> {
@@ -95,7 +99,8 @@ impl Command {
             | Self::LiftRecoveryHold
             | Self::ReverseTransfer => flags.wallet,
             Self::Reconcile => flags.payments,
-            Self::Refund => flags.payments && flags.refunds,
+            Self::RefundCoins { coins } if *coins <= 0 => return Err(Error::Invalid),
+            Self::Refund | Self::RefundCoins { .. } => flags.payments && flags.refunds,
         };
         if flags.enabled && enabled {
             Ok(())
@@ -129,6 +134,8 @@ pub enum Error {
     Denied,
     #[error("commerce request conflicts with existing state")]
     Conflict,
+    #[error(transparent)]
+    RefundPolicy(#[from] oteryn_payments::refund_policy::Refusal),
     #[error("commerce dependency unavailable")]
     Unavailable,
     #[error("commerce storage unavailable")]
@@ -526,7 +533,10 @@ async fn payment_owner(
     command: &Command,
     target: Uuid,
 ) -> Result<Uuid, Error> {
-    if matches!(command, Command::Reconcile | Command::Refund) {
+    if matches!(
+        command,
+        Command::Reconcile | Command::Refund | Command::RefundCoins { .. }
+    ) {
         Ok(
             sqlx::query_scalar("SELECT account_id FROM payment_intents WHERE id=$1")
                 .bind(target)

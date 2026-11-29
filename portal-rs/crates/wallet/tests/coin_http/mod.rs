@@ -34,11 +34,9 @@ fn set(v: &mut Value, key: &str, value: Value) {
     };
     m.iter_mut().find(|(k, _)| k == key).unwrap().1 = value;
 }
-pub(super) const PEER: &str = "coins.test.invalid";
-
-pub(super) fn map() -> IdentityMap {
+fn map() -> IdentityMap {
     IdentityMap::new(vec![Binding {
-        identity: Identity::san(PEER).unwrap(),
+        identity: Identity::san("coins.test.invalid").unwrap(),
         group: "game-coins".into(),
     }])
     .unwrap()
@@ -69,7 +67,7 @@ pub(super) async fn call(
     if verified {
         req.extensions_mut()
             .insert(VerifiedClient::from_verified_tls13_http11(
-                Identity::san(PEER).unwrap(),
+                Identity::san("coins.test.invalid").unwrap(),
             ));
     }
     let response = app.oneshot(req).await.unwrap();

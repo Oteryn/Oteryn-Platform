@@ -86,6 +86,8 @@ oteryn.com {
 	import tunnel_only
 	import portal_maintenance
 	import no_robots
+	@private_monitoring path /metrics /metrics/* /release/*
+	respond @private_monitoring 404
 	encode zstd gzip
 	# RFC 9116 security contact; renew Expires before it lapses.
 	handle /.well-known/security.txt {
@@ -136,6 +138,18 @@ api.oteryn.com {
 		reverse_proxy platform:8080 {
 			header_up X-Forwarded-For {client_ip}
 		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Loopback-published on Oracle and reached over the monitoring SSH forward.
+http://:9080 {
+	import no_robots
+	@monitoring path /metrics /release/worker
+	handle @monitoring {
+		reverse_proxy platform:8080
 	}
 	handle {
 		respond 404

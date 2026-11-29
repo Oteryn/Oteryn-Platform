@@ -40,6 +40,7 @@
 <p class="op-field"><label>{% if action.key == "reverse-transfer" %}{{ locale.text("transfer-operation") }}{% else %}{{account}}{% endif %} <input class="op-input" name="target" required maxlength="36" size="24"></label></p>
 <p class="op-field"><label>{{request}} <input class="op-input" name="request_id" required value="{{action.request}}" maxlength="36" size="24"></label></p>
 {% if action.days %}<p class="op-field"><label>{{days}} <input class="op-input" name="days" type="number" min="1" max="366" required></label></p>{% endif %}
+{% if action.key == "refund-coins" %}<p class="op-field"><label>{{ locale.text("refund-coin-quantity") }} <input class="op-input" name="amount" type="number" min="1" max="999999999999" required></label></p>{% endif %}
 {% if action.amount %}<p class="op-field"><label>{{amount}} <input class="op-input" name="amount" type="number" min="-1000000000" max="1000000000" required></label></p>{% endif %}
 {% if action.key == "freeze-outgoing" %}<p class="op-field"><label>{{ locale.text("freeze-reason-code") }} <input class="op-input" name="reason_code" required maxlength="64" pattern="[a-z0-9_]+"></label></p>{% endif %}
 <p class="op-field"><label>{{reason}} <textarea class="op-input" name="reason" rows="4" cols="24" minlength="10" maxlength="500" required></textarea></label></p>

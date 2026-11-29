@@ -302,7 +302,6 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    db.enqueue("gated", "key", 5).await?;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let shutdown = tokio::sync::Notify::new();
@@ -318,32 +317,41 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
     let subscriber = tracing_subscriber::registry().with(ObserveDrain(draining.clone()));
     let worker = run_until(db.pool.clone(), registry, shutdown.notified(), Duration::from_millis(50)).with_subscriber(subscriber);
     let control = async {
-        started.notified().await;
-        // Keep delivery blocked until two distinct heartbeats have committed.
+        // Observe two distinct completed cycles before starting the gated job.
         let mut previous = None;
-        loop {
+        let completed = loop {
             let seen: Option<OffsetDateTime> =
                 query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
                     .fetch_optional(&db.pool)
                     .await?;
-            if previous.is_some() && seen > previous {
-                break;
+            if let Some(seen) = seen
+                && previous.is_some_and(|previous| seen > previous)
+            {
+                break seen;
             }
             previous = seen;
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        };
+        db.enqueue("gated", "key", 5).await?;
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await.map_err(|_| "gated handler did not start")?;
+        let blocked: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
+            .fetch_one(&db.pool).await?;
+        assert!(blocked >= completed);
         shutdown.notify_one();
-        draining.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), draining.notified())
+            .await.map_err(|_| "worker did not emit drain event")?;
         assert_eq!(outbox::counts(&db.pool).await?.running, 1);
+        let draining: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
+            .fetch_one(&db.pool).await?;
+        assert_eq!(draining, blocked);
         release.notify_one();
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let (result, control_result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(worker, control)
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(worker, control)
     })
-    .await?;
-    result?;
-    control_result?;
+    .await??;
     assert_eq!(outbox::counts(&db.pool).await?.done, 1);
     db.close().await
 }
@@ -2770,5 +2778,47 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
             .await?,
         1
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_COIN_EXPIRY_WORKER";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "worker::tests::configured_worker_schedules_and_cancels_unpaid_coin_orders", "--nocapture"])
+            .env(CHILD, "true")
+            .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
+            .env("OTERYN_REFUNDS_ENABLED", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://checkout.example")
+            .env("OTERYN_ENV", "testing")
+            .output()?;
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let older = query_scalar::<_, Uuid>("WITH quote AS (
+        INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+        VALUES (uuidv7(),uuidv7(),uuidv7(),100,499,'PLN',2,'testing',now()-interval '1 hour')
+        RETURNING id,payer_account_id,package_id
+    ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,
+             currency,exponent,environment,payment_intent_id,state,code,checkout_url,created_at)
+      SELECT uuidv7(),payer_account_id,uuidv7(),id,package_id,100,499,'PLN',2,'testing',uuidv7(),
+             'awaiting_payment','COIN_ORDER_AWAITING_PAYMENT','https://checkout.example',now()-interval '24 hours'
+      FROM quote RETURNING id").fetch_one(&db.pool).await?;
+    let registry = configured(db.pool.clone()).await?;
+    assert_eq!(registry.schedules.get(oteryn_payments::order_expiry::JOB_KIND), Some(&60));
+    assert!(registry.handlers.contains_key(oteryn_payments::refund_policy::JOB_KIND));
+    registry.schedule(&db.pool).await?;
+    for _ in 0..3 {
+        registry.batch(&db.pool).await?;
+    }
+    let (code, checkout_url, audits): (String, Option<String>, i64) = outbox::query_as(
+        "SELECT code,checkout_url,(SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled')
+         FROM coin_purchase_orders WHERE id=$1",
+    ).bind(older).fetch_one(&db.pool).await?;
+    assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
     db.close().await
 }

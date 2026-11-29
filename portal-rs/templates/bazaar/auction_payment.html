@@ -1,4 +1,9 @@
-{% if let Some(reserve) = card.bid_reserve %}<dl><dt>{{ self.text("bid-reserve") }}</dt><dd>{{ reserve }} {{ card.currency }}</dd></dl>{% endif %}{% if let Some(proceeds) = card.proceeds %}
+{% if let Some(reserve) = card.bid_reserve %}<dl><dt>{{ self.text("bid-reserve") }}</dt><dd>{{ reserve }} {{ card.currency }}</dd></dl>{% endif %}
+{% if let Some(sale) = card.sale %}
+<p>{{ self.text("sale-commission") }}: {{ sale.commission }} {{ card.currency }}</p>
+<p>{{ self.text("sale-net-proceeds") }}: {{ sale.seller_net }} {{ card.currency }}</p>
+{% endif %}
+{% if let Some(proceeds) = card.proceeds %}
 <dl>
   <dt>{{ self.text("transferable-proceeds") }}</dt><dd>{{ proceeds.transferable }} {{ card.currency }}</dd>
   <dt>{{ self.text("pending-proceeds") }}</dt><dd>{{ proceeds.pending }} {{ card.currency }}</dd>

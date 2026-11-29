@@ -3111,6 +3111,31 @@ async fn expired_sandbox_order_releases_capacity_and_fences_late_events() -> Tes
         .bind(original.quote_id)
         .execute(&db.pool)
         .await?;
+    let expiry =
+        oteryn_payments::order_expiry::OrderExpiry::configured(db.pool.clone(), |key| match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+            _ => None,
+        })
+        .ok_or("expiry fixture disabled")?;
+    assert_eq!(expiry.run().await?, 0);
+    assert_eq!(
+        post(
+            db.app(&service),
+            &token,
+            order_body(Uuid::now_v7(), &spare, None)
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(service.order(payer, expired_request).await?, original);
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=now()-interval '24 hours' WHERE id=$1")
+        .bind(original.order_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(expiry.run().await?, 1);
     assert_eq!(
         post(
             db.app(&service),
@@ -3146,11 +3171,13 @@ async fn expired_sandbox_order_releases_capacity_and_fences_late_events() -> Tes
         3
     );
 
-    // Once the separate rolling issuance window elapses, the catalogue can
-    // independently reclaim the replacement checkout and issue a fresh quote.
+    // The replacement checkout expires independently of the quote issuance window.
     sqlx::query("UPDATE coin_purchase_quotes SET expires_at=now()-interval '1 second', created_at=now()-interval '2 hours'")
         .execute(&db.pool)
         .await?;
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=now()-interval '24 hours' WHERE state='awaiting_payment'")
+        .execute(&db.pool).await?;
+    assert_eq!(expiry.run().await?, 1);
     assert_ne!(quote(db.app(&service), &token).await, spare);
     assert_eq!(
         db.count("SELECT count(*) FROM coin_purchase_orders WHERE state='processing'")

@@ -1,5 +1,9 @@
 //! Stripe Checkout for the native coin purchase service.
+mod inbox;
+mod recovery;
+mod settlement;
 mod transport;
+pub use recovery::Recovery;
 pub(crate) mod webhook;
 
 use std::{io::Read, sync::Arc};
@@ -24,6 +28,7 @@ pub struct StripeProvider {
     environment: String,
     origin: String,
     live: bool,
+    merchant: Option<String>,
     key: String,
     webhook_secret: String,
     transport: Arc<dyn Transport>,
@@ -56,6 +61,9 @@ struct Session {
     id: String,
     url: String,
     livemode: bool,
+    client_reference_id: Option<String>,
+    amount_total: Option<i64>,
+    currency: Option<String>,
 }
 
 impl StripeProvider {
@@ -68,6 +76,8 @@ impl StripeProvider {
         if lookup("OTERYN_STRIPE_ENABLED").as_deref() != Some("true") {
             return None;
         }
+        let merchant = lookup("OTERYN_STRIPE_MERCHANT_ACCOUNT")
+            .filter(|value| webhook::stripe_id(value, "acct_"))?;
         let environment = lookup("OTERYN_ENV")?;
         let live = match environment.as_str() {
             "production" => true,
@@ -110,11 +120,16 @@ impl StripeProvider {
                 origin,
                 environment,
                 live,
+                merchant: Some(merchant),
                 key,
                 webhook_secret,
                 transport: Arc::new(HttpTransport::new().ok()?),
             },
         ))
+    }
+
+    pub(crate) fn merchant(&self) -> Option<&str> {
+        self.merchant.as_deref()
     }
 
     async fn create_session(
@@ -124,9 +139,14 @@ impl StripeProvider {
         amount: &Amount,
         coins: i64,
     ) -> Result<Session, Error> {
+        self.send_session(operation, self.checkout_body(purchase, amount, coins))
+            .await
+    }
+
+    fn checkout_body(&self, purchase: Uuid, amount: &Amount, coins: i64) -> String {
         let path = checkout_path(purchase);
         let purchase = purchase.to_string();
-        let body = form_urlencoded::Serializer::new(String::new())
+        form_urlencoded::Serializer::new(String::new())
             .append_pair("mode", "payment")
             .append_pair("payment_method_types[0]", "card")
             .append_pair("payment_method_types[1]", "blik")
@@ -155,7 +175,10 @@ impl StripeProvider {
                 "line_items[0][price_data][product_data][name]",
                 &format!("{coins} Oteryn coins"),
             )
-            .finish();
+            .finish()
+    }
+
+    async fn send_session(&self, operation: Uuid, body: String) -> Result<Session, Error> {
         let session: Session = self
             .post("checkout/sessions", &operation.to_string(), body)
             .await?;
@@ -177,11 +200,24 @@ impl StripeProvider {
         operation: &str,
         body: String,
     ) -> Result<T, Error> {
+        self.request("POST", resource, Some(operation), body).await
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(&self, resource: &str) -> Result<T, Error> {
+        self.request("GET", resource, None, String::new()).await
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        resource: &str,
+        operation: Option<&str>,
+        body: String,
+    ) -> Result<T, Error> {
         let mut request = axum::http::Request::builder()
-            .method("POST")
+            .method(method)
             .uri(format!("https://api.stripe.com/v1/{resource}"))
             .header("content-type", "application/x-www-form-urlencoded")
-            .header("idempotency-key", operation)
             .body(body)
             .map_err(|_| Error::InvalidInput)?;
         let mut authorization = format!("Bearer {}", self.key)
@@ -189,15 +225,65 @@ impl StripeProvider {
             .map_err(|_| Error::InvalidInput)?;
         authorization.set_sensitive(true);
         request.headers_mut().insert("authorization", authorization);
+        if let Some(operation) = operation {
+            let value = operation.parse().map_err(|_| Error::InvalidInput)?;
+            request.headers_mut().insert("idempotency-key", value);
+        }
         let result = sqlx::__rt::timeout(transport::DEADLINE, self.transport.send(request))
             .await
             .map_err(|_| Error::Unavailable)??;
         serde_json::from_slice(&result).map_err(|_| Error::Unavailable)
     }
 
+    /// A completed Checkout can still settle asynchronously. An expired,
+    /// unpaid session is the only provider response that authorizes cancellation.
+    pub(crate) async fn expire_session(&self, session: &str) -> Result<bool, Error> {
+        if !webhook::stripe_id(session, "cs_") {
+            return Err(Error::InvalidInput);
+        }
+        if let Some(merchant) = &self.merchant {
+            self.verify_merchant(merchant).await?;
+        }
+        #[derive(Deserialize)]
+        struct Expiry {
+            id: String,
+            livemode: bool,
+            status: String,
+            payment_status: String,
+        }
+        let resource = format!("checkout/sessions/{session}");
+        let expiry: Expiry = match self
+            .post(
+                &format!("{resource}/expire"),
+                &format!("expire:{session}"),
+                String::new(),
+            )
+            .await
+        {
+            Ok(expiry) => expiry,
+            // Stripe rejects expire on a session that has already closed.
+            // Retrieve its authoritative state after a rejection or timeout.
+            Err(_) => self.get(&resource).await?,
+        };
+        match (
+            expiry.id == session && expiry.livemode == self.live,
+            expiry.status.as_str(),
+            expiry.payment_status.as_str(),
+        ) {
+            (true, "expired", "unpaid") => Ok(true),
+            (true, "complete", _) => Ok(false),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
     pub(crate) async fn checkout_url(&self, order: Uuid) -> Result<String, Error> {
-        sqlx::query_scalar("SELECT checkout_url FROM stripe_checkouts WHERE order_id=$1 AND checkout_url IS NOT NULL")
-            .bind(order)
+        sqlx::query_scalar(
+            "SELECT s.checkout_url FROM stripe_checkouts s WHERE order_id=$1 AND checkout_url IS NOT NULL
+             AND ($2::text IS NULL OR EXISTS (
+                 SELECT 1 FROM stripe_checkout_requests r WHERE r.order_id=s.order_id AND
+                     r.environment=$3 AND r.merchant=$2 AND r.status='bound'
+             ))",
+        ).bind(order).bind(&self.merchant).bind(&self.environment)
             .fetch_optional(&self.pool)
             .await?
             .ok_or(Error::Unavailable)
@@ -211,6 +297,9 @@ impl PaymentProvider for StripeProvider {
 
     async fn create_intent(&self, operation: Uuid, amount: &Amount) -> Result<String, Error> {
         amount.validate()?;
+        if let Some(merchant) = &self.merchant {
+            return self.ensure_checkout(merchant, operation, amount).await;
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let (purchase, coins, retryable): (Uuid, i64, bool) = sqlx::query_as(
@@ -275,21 +364,52 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
+        match self.refund_outcome(intent_id, amount).await? {
+            RefundOutcome::Paid(reference) => Ok(reference),
+            RefundOutcome::Refused(_) => Err(Error::IllegalTransition),
+        }
+    }
+}
+
+pub(crate) enum RefundOutcome {
+    Paid(String),
+    Refused(String),
+}
+
+impl StripeProvider {
+    pub(crate) async fn refund_outcome(
+        &self,
+        intent_id: Uuid,
+        amount: &Amount,
+    ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
             "SELECT s.payment_intent FROM stripe_checkouts s
              JOIN coin_purchase_orders o ON s.order_id=o.id
              JOIN payment_intents i ON i.id=o.payment_intent_id
-             WHERE i.id=$1 AND i.provider='stripe' AND i.amount=$2 AND i.currency=$3
-               AND o.environment=$4 AND s.captured_at IS NOT NULL",
+             JOIN wallet_lot_allocations a ON a.purchase_id=o.id
+             JOIN wallet_operations w ON w.id=a.operation_id AND w.reference_id=o.id
+                AND w.account_id=o.payer_account_id AND w.reason='coin-purchase-refund'
+             WHERE i.id=$1 AND i.provider='stripe' AND i.currency=$3
+               AND floor(i.amount::numeric * (-w.amount) / o.coins)=$2
+               AND o.environment=$4 AND s.captured_at IS NOT NULL
+               AND ($5::text IS NULL OR EXISTS (
+                   SELECT 1 FROM stripe_capture_evidence c WHERE c.order_id=o.id
+                       AND c.environment=$4 AND c.merchant=$5 AND c.payment_intent=s.payment_intent
+                       AND c.minor_units=i.amount AND c.currency=i.currency
+               ))",
         )
         .bind(intent_id)
         .bind(amount.minor_units)
         .bind(&amount.currency)
         .bind(&self.environment)
+        .bind(&self.merchant)
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::NotFound)?;
+        if let Some(merchant) = &self.merchant {
+            self.verify_merchant(merchant).await?;
+        }
         let body = form_urlencoded::Serializer::new(String::new())
             .append_pair("payment_intent", &intent)
             .append_pair("amount", &amount.minor_units.to_string())
@@ -298,15 +418,34 @@ impl PaymentProvider for StripeProvider {
         struct Refund {
             id: String,
             status: String,
+            amount: i64,
+            currency: String,
+            payment_intent: String,
         }
         let refund: Refund = self
             .post("refunds", &format!("refund:{intent_id}"), body)
             .await?;
-        identifier(&refund.id)?;
-        if refund.status != "succeeded" || !refund.id.starts_with("re_") {
+        if !webhook::stripe_id(&refund.id, "re_") {
             return Err(Error::Unavailable);
         }
-        Ok(refund.id)
+        let id = refund.id.clone();
+        let refund = if matches!(refund.status.as_str(), "pending" | "requires_action") {
+            self.get(&format!("refunds/{id}")).await?
+        } else {
+            refund
+        };
+        if refund.id != id
+            || refund.amount != amount.minor_units
+            || !refund.currency.eq_ignore_ascii_case(&amount.currency)
+            || refund.payment_intent != intent
+        {
+            return Err(Error::Unavailable);
+        }
+        match refund.status.as_str() {
+            "succeeded" => Ok(RefundOutcome::Paid(refund.id)),
+            "failed" | "canceled" => Ok(RefundOutcome::Refused(refund.id)),
+            _ => Err(Error::Unavailable),
+        }
     }
 }
 

@@ -8,14 +8,14 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::StripeProvider;
 use crate::{
     Amount, Error, IntentState, PaymentEvent, PaymentProvider,
     coin::{CoinEvent, EventState, canonical_id},
-    coin_store::CoinPurchases,
+    coin_store::{CapturePhase, CoinPurchases},
     provider_webhook::{Delivery, Outcome, TOLERANCE_SECONDS, single, unhex},
 };
 
@@ -101,6 +101,7 @@ struct CheckoutMetadata {
 
 #[derive(Deserialize)]
 struct Charge {
+    id: Option<String>,
     payment_intent: Option<String>,
     amount: i64,
     amount_refunded: i64,
@@ -109,35 +110,72 @@ struct Charge {
 
 #[derive(Deserialize)]
 struct Dispute {
+    charge: Option<String>,
     id: String,
     payment_intent: Option<String>,
     amount: i64,
     currency: String,
     status: String,
+    #[serde(default)]
+    balance_transactions: Vec<BalanceTransaction>,
 }
 
-enum Target {
+#[derive(Deserialize)]
+pub(super) struct BalanceTransaction {
+    id: Option<String>,
+    amount: i64,
+    currency: Option<String>,
+    reporting_category: Option<String>,
+}
+
+pub(super) fn dispute_debit_proven(
+    transactions: &[BalanceTransaction],
+    currency: &str,
+    amount: i64,
+) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut principal = 0i128;
+    for entry in transactions {
+        let Some(id) = entry.id.as_deref().filter(|id| stripe_id(id, "txn_")) else {
+            return false;
+        };
+        if entry.currency.as_deref() != Some(currency) || !seen.insert(id) {
+            return false;
+        }
+        match (entry.reporting_category.as_deref(), entry.amount) {
+            (Some("dispute"), ..=-1) | (Some("dispute_reversal"), 1..) => {
+                principal += i128::from(entry.amount);
+            }
+            _ => return false,
+        }
+    }
+    principal == -i128::from(amount)
+}
+
+pub(super) enum Target {
     Session { order: Uuid, session: String },
     PaymentIntent,
 }
 
-struct Effect {
-    target: Target,
-    payment_intent: Option<String>,
-    amount: Amount,
-    state: EventState,
+pub(super) struct Effect {
+    pub(super) target: Target,
+    pub(super) payment_intent: Option<String>,
+    pub(super) amount: Amount,
+    pub(super) state: EventState,
     won: bool,
+    dispute_debit_proven: bool,
     dispute: Option<String>,
     charge_amount: Option<i64>,
+    charge_id: Option<String>,
 }
 
 pub(super) struct Event {
     id: String,
     kind: String,
-    effect: Option<Effect>,
+    pub(super) effect: Option<Effect>,
 }
 
-fn stripe_id(value: &str, prefix: &str) -> bool {
+pub(super) fn stripe_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix)
         && value.len() > prefix.len()
         && value.len() <= 128
@@ -192,8 +230,10 @@ pub(super) fn parse(body: &[u8], live: bool) -> Result<Event, Error> {
                 },
                 state,
                 won: false,
+                dispute_debit_proven: false,
                 dispute: None,
                 charge_amount: None,
+                charge_id: None,
             })
         }
         "charge.refunded" => {
@@ -207,8 +247,10 @@ pub(super) fn parse(body: &[u8], live: bool) -> Result<Event, Error> {
                 },
                 state: EventState::Refunded,
                 won: false,
+                dispute_debit_proven: false,
                 dispute: None,
                 charge_amount: Some(charge.amount),
+                charge_id: charge.id,
             })
         }
         "charge.dispute.created" | "charge.dispute.closed" => {
@@ -229,6 +271,11 @@ pub(super) fn parse(body: &[u8], live: bool) -> Result<Event, Error> {
                 }
                 _ => return Err(Error::InvalidInput),
             };
+            let dispute_debit_proven = dispute_debit_proven(
+                &dispute.balance_transactions,
+                &dispute.currency,
+                dispute.amount,
+            );
             dispute.payment_intent.map(|payment_intent| Effect {
                 target: Target::PaymentIntent,
                 payment_intent: Some(payment_intent),
@@ -238,8 +285,10 @@ pub(super) fn parse(body: &[u8], live: bool) -> Result<Event, Error> {
                 },
                 state: EventState::Chargeback,
                 won,
+                dispute_debit_proven,
                 dispute: Some(dispute.id),
                 charge_amount: None,
+                charge_id: dispute.charge,
             })
         }
         _ => None,
@@ -286,6 +335,7 @@ impl Event {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Service {
     pub(crate) provider: StripeProvider,
     pub(crate) coins: Arc<CoinPurchases>,
@@ -299,6 +349,9 @@ struct Binding {
     session: Option<String>,
     payment_intent: Option<String>,
     reference: Option<String>,
+    charge_id: Option<String>,
+    captured: bool,
+    delivered: bool,
     minor_units: i64,
     currency: String,
 }
@@ -317,6 +370,9 @@ impl Service {
             .is_err()
         {
             return Delivery::Unauthenticated;
+        }
+        if let Some(merchant) = self.provider.merchant() {
+            return self.deliver_qualified(merchant, body).await;
         }
         let Ok(event) = parse(body, self.provider.live) else {
             return Delivery::Invalid;
@@ -359,11 +415,13 @@ impl Service {
             tx.commit().await?;
             return Ok(Delivery::Unavailable);
         };
-        sqlx::query("UPDATE stripe_events SET outcome=$2 WHERE event_id=$1")
-            .bind(&event.id)
-            .bind(outcome.as_str())
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE stripe_events SET outcome=$2,pending_loss_order=NULL,pending_loss_dispute=NULL,pending_loss_amount=NULL WHERE event_id=$1",
+        )
+        .bind(&event.id)
+        .bind(outcome.as_str())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         let event_id = event.id.clone();
         Ok(match outcome {
@@ -384,7 +442,8 @@ impl Service {
         };
         let binding: Option<Binding> = sqlx::query_as(
             "SELECT o.id,o.payment_intent_id AS intent,o.payer_account_id AS payer,s.session_id AS session,
-                    s.payment_intent,i.provider_reference AS reference,o.minor_units,o.currency
+                    s.payment_intent,i.provider_reference AS reference,s.charge_id,
+                    s.captured_at IS NOT NULL AS captured,o.receipt_id IS NOT NULL AS delivered,o.minor_units,o.currency
              FROM stripe_checkouts s JOIN coin_purchase_orders o ON o.id=s.order_id
              LEFT JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
              WHERE o.environment=$1 AND (o.id=$2 OR ($2 IS NULL AND s.payment_intent=$3))
@@ -408,7 +467,16 @@ impl Service {
             .as_deref()
             .or(session)
             .ok_or(Error::Unavailable)?;
-        if binding.minor_units != effect.amount.minor_units
+        let refund = effect.state == EventState::Refunded;
+        let dispute = effect.state == EventState::Chargeback;
+        let reversal = refund || dispute;
+        let incremental = reversal && !self.provider.live && self.coins.capture_reversals_enabled();
+        let amount_matches = if reversal {
+            (1..=binding.minor_units).contains(&effect.amount.minor_units)
+        } else {
+            binding.minor_units == effect.amount.minor_units
+        };
+        if !amount_matches
             || binding.currency != effect.amount.currency
             || effect
                 .charge_amount
@@ -423,6 +491,78 @@ impl Service {
             audit(tx, event, Some(binding.id), "binding_or_amount_mismatch").await?;
             return Ok(Some(Outcome::Rejected));
         }
+        let whole_before_delivery = incremental
+            && !binding.delivered
+            && !effect.won
+            && event.kind != "charge.dispute.created"
+            && effect.amount.minor_units == binding.minor_units;
+        if whole_before_delivery
+            && binding
+                .charge_id
+                .as_ref()
+                .is_some_and(|id| Some(id) != effect.charge_id.as_ref())
+        {
+            return Ok(Some(Outcome::Rejected));
+        }
+        if incremental && !whole_before_delivery {
+            if !binding.captured {
+                return Ok(None);
+            }
+            let Some(charge) = effect
+                .charge_id
+                .as_deref()
+                .filter(|id| stripe_id(id, "ch_"))
+            else {
+                return Ok(Some(Outcome::Rejected));
+            };
+            if binding
+                .charge_id
+                .as_deref()
+                .is_some_and(|stored| stored != charge)
+            {
+                return Ok(Some(Outcome::Rejected));
+            }
+            let phase = match effect.dispute.as_deref() {
+                Some(id) if effect.won => CapturePhase::Won(id),
+                Some(id) if event.kind == "charge.dispute.created" => CapturePhase::Open(id),
+                Some(id) => CapturePhase::Lost(id, effect.dispute_debit_proven),
+                None => CapturePhase::Refund,
+            };
+            let coin_event = CoinEvent {
+                event_id: event.id.clone(),
+                intent_id: binding.intent,
+                provider_reference: reference.to_owned(),
+                amount: effect.amount.clone(),
+                state: effect.state,
+            };
+            let mut attempt = tx.begin().await?;
+            let bound = sqlx::query("UPDATE stripe_checkouts SET charge_id=$2 WHERE order_id=$1")
+                .bind(binding.id)
+                .bind(charge)
+                .execute(&mut *attempt)
+                .await;
+            if matches!(&bound, Err(sqlx::Error::Database(error)) if error.is_unique_violation()) {
+                attempt.rollback().await?;
+                return Ok(Some(Outcome::Rejected));
+            }
+            bound?;
+            return match self
+                .coins
+                .capture_reversal_in(&mut attempt, &coin_event, phase)
+                .await
+            {
+                Ok(outcome) => {
+                    attempt.commit().await?;
+                    Ok(outcome)
+                }
+                Err(Error::InvalidInput | Error::IllegalTransition) => {
+                    attempt.rollback().await?;
+                    Ok(Some(Outcome::Rejected))
+                }
+                Err(error) => Err(error),
+            };
+        }
+
         if binding.reference.is_none() {
             // A signed session can arrive after Stripe accepted a timed-out
             // request. The attempt, purchase metadata and price bind it to the
@@ -445,6 +585,41 @@ impl Service {
             .bind(&binding.currency)
             .execute(&mut **tx)
             .await?;
+        }
+        if reversal {
+            let returned =
+                crate::refund_policy::stripe_refunded_minor_in(tx, binding.id, binding.intent)
+                    .await?;
+            if refund && returned == effect.amount.minor_units {
+                return Ok(Some(Outcome::Ignored));
+            }
+            if !incremental && binding.charge_id.is_some() {
+                // Disabling incremental recovery cannot reapply the legacy whole debit.
+                return Err(Error::Disabled);
+            }
+            if effect.amount.minor_units != binding.minor_units
+                && (!dispute || effect.amount.minor_units != binding.minor_units - returned)
+            {
+                audit(tx, event, Some(binding.id), "unbound_partial_reversal").await?;
+                return Ok(Some(Outcome::Rejected));
+            }
+        }
+        if event.kind == "checkout.session.expired" {
+            let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut **tx)
+                .await?;
+            if crate::order_expiry::cancel_in(
+                tx,
+                binding.id,
+                binding.intent,
+                &self.provider.environment,
+                now,
+                true,
+            )
+            .await?
+            {
+                return Ok(Some(Outcome::Applied));
+            }
         }
         if effect.won {
             sqlx::query("UPDATE stripe_events SET won_dispute=$2 WHERE event_id=$1")
@@ -486,7 +661,12 @@ impl Service {
             event_id: event.id.clone(),
             intent_id: binding.intent,
             provider_reference: reference.to_owned(),
-            amount: effect.amount.clone(),
+            // The legacy reversal service binds to the original capture and
+            // subtracts the already returned coins when it books the recovery.
+            amount: Amount {
+                minor_units: binding.minor_units,
+                currency: binding.currency,
+            },
             state: effect.state,
         };
         match self.coins.verified_webhook_in(tx, &coin_event).await {

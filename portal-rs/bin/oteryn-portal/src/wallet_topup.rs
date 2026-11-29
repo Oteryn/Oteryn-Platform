@@ -120,12 +120,9 @@ impl Delivery {
         .map_err(|_| "top-up intent unavailable")?
         .ok_or("top-up intent missing")?;
         // Check after acquiring the intent lock so a concurrent approval is visible.
-        let refund_approved: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id WHERE r.intent_id=$1 AND (r.provider_reference IS NOT NULL OR o.result->>'refund_outcome' IS DISTINCT FROM 'refused'))")
-                .bind(payload.intent_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| "top-up refund lookup unavailable")?;
+        let refund_approved = oteryn_payments::approved_refund_in(&mut tx, payload.intent_id)
+            .await
+            .map_err(|_| "top-up refund lookup unavailable")?;
         if refund_approved {
             return Err("top-up refund approved");
         }
@@ -226,5 +223,334 @@ impl wallet::AuditHook for Policy {
             .bind(json!({"available":event.before.available,"reserved":event.before.reserved}))
             .bind(json!({"available":event.after.available,"reserved":event.after.reserved,"coins":event.amount}))
             .bind(event.operation_id).execute(conn).await.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oteryn_admin::commerce::{Command, PaymentActions, Request, TestPaymentAdapter};
+    use oteryn_payments::{
+        AccountReader, AccountState, Amount, Error, IntentState, PaymentEvent, PaymentFlags,
+        Payments, TestProvider, WebhookOutcome,
+    };
+    use sqlx::postgres::PgPoolOptions;
+
+    struct Active;
+    impl AccountReader for Active {
+        async fn state(&self, _: Uuid) -> Result<AccountState, Error> {
+            Ok(AccountState::Active)
+        }
+
+        async fn state_in(&self, _: &mut PgConnection, _: Uuid) -> Result<AccountState, Error> {
+            Ok(AccountState::Active)
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_topup_delivery_serializes_with_staff_refund()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Isolate the real environment configuration from concurrent tests.
+        const CHILD: &str = "OTERYN_TEST_TOPUP_REFUND_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "wallet_topup::tests::postgres_topup_delivery_serializes_with_staff_refund",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_COIN_MATURITY_ENABLED", "true")
+                .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+                .env("OTERYN_WALLET_ENABLED", "true")
+                .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
+                .env("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED", "true")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let admin = PgPool::connect(&url).await?;
+        let schema = format!("staff_topup_{}", Uuid::now_v7().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await?;
+        let pool = PgPoolOptions::new()
+            .after_connect({
+                let schema = schema.clone();
+                move |db, _| {
+                    let schema = schema.clone();
+                    Box::pin(async move {
+                        sqlx::query("SELECT set_config('search_path',$1,false)")
+                            .bind(schema)
+                            .execute(db)
+                            .await?;
+                        Ok(())
+                    })
+                }
+            })
+            .connect(&url)
+            .await?;
+        oteryn_db::migrate(&pool).await?;
+        let provider = TestProvider::new(&[42; 32])?;
+        let flags = PaymentFlags { enabled: true };
+        let payments = Payments::new(pool.clone(), provider.clone(), Active, flags);
+        let staff = TestPaymentAdapter::new(pool.clone(), provider.clone(), flags);
+        let delivery = Delivery {
+            pool: pool.clone(),
+            payments_enabled: true,
+            wallet_enabled: true,
+        };
+
+        for credit_first in [false, true] {
+            let payer = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,$2,now(),'unused','active','en')",
+            )
+            .bind(payer)
+            .bind(format!("{payer}@example.invalid"))
+            .execute(&pool)
+            .await?;
+            let intent = payments
+                .create_intent(
+                    payer,
+                    Amount {
+                        minor_units: 149,
+                        currency: "EUR".to_owned(),
+                    },
+                )
+                .await?;
+            sqlx::query(
+                "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
+                     minor_units,currency,payment_intent_id) VALUES($1,$2,'fixture',25,$3,$4,$1)",
+            )
+            .bind(intent.id)
+            .bind(payer)
+            .bind(intent.amount.minor_units)
+            .bind(&intent.amount.currency)
+            .execute(&pool)
+            .await?;
+            let mut event = PaymentEvent {
+                event_id: Uuid::now_v7().to_string(),
+                intent_id: intent.id,
+                provider_reference: intent.provider_reference.clone(),
+                amount: intent.amount.clone(),
+                state: IntentState::Succeeded,
+            };
+            let body = serde_json::to_vec(&event)?;
+            payments.webhook(&body, &provider.sign(&body)?).await?;
+            let (id, kind, payload, attempts) = sqlx::query_as(
+                "SELECT id,kind,payload::text,attempts FROM outbox
+                 WHERE kind='wallet.top_up' AND idempotency_key=$1",
+            )
+            .bind(intent.id.to_string())
+            .fetch_one(&pool)
+            .await?;
+            let job = Job {
+                id,
+                kind,
+                payload,
+                attempts,
+            };
+            if credit_first {
+                assert!(matches!(
+                    delivery.credit(&job).await?,
+                    DeliveryOutcome::Complete
+                ));
+            }
+            let operation = approve(&pool, &staff, intent.id).await?;
+            if !credit_first {
+                assert!(matches!(
+                    delivery.credit(&job).await,
+                    Err("top-up refund approved")
+                ));
+            }
+            assert!(matches!(
+                staff.deliver_refund(&pool, Uuid::now_v7()).await,
+                Err(oteryn_admin::commerce::Error::Denied)
+            ));
+            staff.deliver_refund(&pool, operation).await?;
+            staff.deliver_refund(&pool, operation).await?;
+            assert_eq!(
+                payments.intent(intent.id).await?.state,
+                IntentState::Succeeded
+            );
+            let submitted: (String, String) = sqlx::query_as(
+                "SELECT state,provider_reference FROM commerce_refunds WHERE operation_id=$1",
+            )
+            .bind(operation)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                submitted,
+                ("done".to_owned(), format!("refund:{}", intent.id))
+            );
+
+            event.event_id = Uuid::now_v7().to_string();
+            event.state = IntentState::Refunded;
+            let refund = serde_json::to_vec(&event)?;
+            let signature = provider.sign(&refund)?;
+            assert_eq!(
+                payments.webhook(&refund, &signature).await?,
+                WebhookOutcome::Applied
+            );
+            assert_eq!(
+                payments.webhook(&refund, &signature).await?,
+                WebhookOutcome::Replay
+            );
+            assert_eq!(
+                payments.intent(intent.id).await?.state,
+                IntentState::Refunded
+            );
+            let reversal: Option<i64> = sqlx::query_scalar(
+                "SELECT debited FROM browser_topup_reversals WHERE intent_id=$1",
+            )
+            .bind(intent.id)
+            .fetch_optional(&pool)
+            .await?;
+            assert_eq!(reversal, credit_first.then_some(25));
+        }
+        native_staff_refund(&pool, &staff, provider).await?;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
+
+    async fn approve(
+        pool: &PgPool,
+        staff: &TestPaymentAdapter,
+        intent: Uuid,
+    ) -> Result<Uuid, Box<dyn std::error::Error>> {
+        let request = Request {
+            request_id: Uuid::now_v7(),
+            target: intent,
+            reason: "Reviewed test refund".into(),
+            command: Command::Refund,
+        };
+        let mut tx = pool.begin().await?;
+        staff.inspect(&mut tx, &request).await?;
+        sqlx::query(
+            "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,
+                     requires_approval,approved_by)
+                 VALUES($1,$2,$3,$4,repeat('a',64),true,$5)",
+        )
+        .bind(request.request_id)
+        .bind(Uuid::now_v7())
+        .bind(intent)
+        .bind(json!(&request.command))
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await?;
+        let result = staff.apply(&mut tx, &request).await?;
+        assert_eq!(result["queued"], true);
+        sqlx::query("UPDATE commerce_operations SET result=$2 WHERE id=$1")
+            .bind(request.request_id)
+            .bind(result)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(request.request_id)
+    }
+
+    async fn native_staff_refund(
+        pool: &PgPool,
+        staff: &TestPaymentAdapter,
+        provider: TestProvider,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use oteryn_payments::{
+            coin::{CoinOrderRequest, CoinSettings, OrderState, parse_packages},
+            coin_store::CoinPurchases,
+        };
+
+        let payer = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+             VALUES($1,$2,now(),'unused','active','en')",
+        )
+        .bind(payer)
+        .bind(format!("{payer}@example.invalid"))
+        .execute(pool)
+        .await?;
+        use oteryn_characters::lcfa;
+        let host = crate::coin_purchases::Host {
+            pool: pool.clone(),
+            oauth: oteryn_gameauth::oauth::Config::from_env(),
+            projection: lcfa::Projection::new(
+                pool.clone(),
+                lcfa::Settings::default(),
+                Arc::new(lcfa::DenyAccounts),
+            ),
+        };
+        let packages = parse_packages(
+            r#"[{"id":"01934f10-7c02-7001-805b-3b1122334402","title":"25 coins","coins":25,
+                "price":{"minor_units":149,"currency":"EUR","exponent":2},"valid_for_seconds":120}]"#,
+        ).ok_or("test package invalid")?;
+        let coins = CoinPurchases::new(
+            pool.clone(),
+            CoinSettings {
+                enabled: true,
+                packages,
+                origin: "https://portal.example".into(),
+                environment: "testing".into(),
+            },
+            provider.clone(),
+            Arc::new(host),
+        );
+        let catalogue = coins.catalogue(payer, None).await?;
+        let package = catalogue.packages.first().ok_or("missing test package")?;
+        let order = coins
+            .create_order(
+                payer,
+                &CoinOrderRequest {
+                    request_id: Uuid::now_v7(),
+                    package_id: package.id,
+                    quote_id: package.quote_id,
+                    character_id: None,
+                },
+            )
+            .await?;
+        let paid = coins.sandbox_complete(payer, order.order_id, true).await?;
+        assert_eq!(paid.state, OrderState::Paid);
+        let (intent, reference): (Uuid, String) = sqlx::query_as(
+            "SELECT i.id,i.provider_reference FROM payment_intents i
+             JOIN coin_purchase_orders o ON o.payment_intent_id=i.id WHERE o.id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(pool)
+        .await?;
+        let operation = approve(pool, staff, intent).await?;
+        staff.deliver_refund(pool, operation).await?;
+        assert_eq!(
+            coins.order(payer, order.request_id).await?.state,
+            OrderState::Paid
+        );
+        let body = serde_json::to_vec(&PaymentEvent {
+            event_id: Uuid::now_v7().to_string(),
+            intent_id: intent,
+            provider_reference: reference,
+            amount: Amount {
+                minor_units: paid.price.minor_units,
+                currency: paid.price.currency.clone(),
+            },
+            state: IntentState::Refunded,
+        })?;
+        let signature = provider.sign(&body)?;
+        assert_eq!(
+            coins.webhook(&body, &signature).await?,
+            WebhookOutcome::Applied
+        );
+        assert_eq!(
+            coins.webhook(&body, &signature).await?,
+            WebhookOutcome::Replay
+        );
+        let refunded = coins.order(payer, order.request_id).await?;
+        assert_eq!(refunded.state, OrderState::Refunded);
+        assert_eq!(refunded.receipt_id, paid.receipt_id);
+        assert_eq!(coins.balance(payer).await?.total_coins, 0);
+        Ok(())
     }
 }
