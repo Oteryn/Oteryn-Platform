@@ -50,7 +50,19 @@ where
 fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     service: Arc<Commerce<A, E>>,
 ) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    if service.flags.payments {
+        router = router
+            .route(
+                "/admin/commerce/reconciliation",
+                get(payment_reconciliation::page::<A, E>),
+            )
+            .route(
+                "/admin/commerce/reconciliation/{id}/resolve",
+                post(payment_reconciliation::resolve::<A, E>),
+            );
+    }
+    router
         .route("/admin/commerce", get(page::<A, E>))
         .route("/admin/commerce/{action}", post(submit::<A, E>))
         .route("/admin/commerce/wallet", get(wallet_console::page::<A, E>))
@@ -197,6 +209,7 @@ struct Pending {
 struct Page {
     locale: Locale,
     qualification: Option<qualification::Qualification>,
+    reconciliation: bool,
     lang: &'static str,
     title: String,
     note: String,
@@ -432,6 +445,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     oteryn_web::render(&Page {
         locale,
+        reconciliation: s.flags.payments && qualification.is_some(),
         qualification,
         lang: locale.0,
         title: locale.text("title"),

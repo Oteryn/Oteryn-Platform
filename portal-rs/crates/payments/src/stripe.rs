@@ -1,8 +1,10 @@
 //! Stripe Checkout for the native coin purchase service.
 mod inbox;
+mod reconciliation;
 mod recovery;
 mod settlement;
 mod transport;
+pub use reconciliation::Reconciliation;
 pub use recovery::Recovery;
 pub(crate) mod webhook;
 
@@ -208,6 +210,21 @@ impl StripeProvider {
     }
 
     async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        resource: &str,
+        operation: Option<&str>,
+        body: String,
+    ) -> Result<T, Error> {
+        self.request_with_status(method, resource, operation, body)
+            .await
+            .map_err(|error| match error {
+                Error::NotFound => Error::Unavailable,
+                other => other,
+            })
+    }
+
+    async fn request_with_status<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         resource: &str,

@@ -261,6 +261,12 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
     assert_eq!(settings.environment, "stripe:production");
     assert!(!format!("{stripe:?}").contains(SECRET));
     assert!(!format!("{stripe:?}").contains(KEY));
+    assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
+    vars.insert("OTERYN_PAYMENTS_ENABLED", "true".into());
+    assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_some());
+    vars.insert("OTERYN_STRIPE_ENABLED", "false".into());
+    assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
+    vars.insert("OTERYN_STRIPE_ENABLED", "true".into());
     std::fs::write(&key, "sk_test_wrong_mode_for_production_123")?;
     assert!(StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
     std::fs::write(&key, KEY)?;

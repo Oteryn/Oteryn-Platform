@@ -3574,3 +3574,194 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
     h.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolution() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PORTAL_TEST_DATABASE_URL");
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(h.second)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(h.second)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    let id: Uuid = sqlx::query_scalar(
+        "WITH run AS (
+            INSERT INTO payment_reconciliation_runs(environment,merchant,window_start,window_end)
+            VALUES ('stripe:testing','acct_fixture', now() - interval '1 day', now()) RETURNING id
+         ) INSERT INTO payment_reconciliation_discrepancies
+            (first_run_id,environment,merchant,kind,reference,reason,provider_evidence,evidence_sha256)
+         SELECT id,'stripe:testing','acct_fixture','charge','ch_fixture','missing_local',
+             '{\"fact\":{\"amount\":499,\"currency\":\"PLN\"}}'::jsonb,repeat('a',64)
+         FROM run RETURNING id",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+
+    let make_app = |actor, flags| {
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            h.effects(),
+            flags,
+        )
+    };
+    let url = "/admin/commerce/reconciliation";
+    let get = || {
+        HttpRequest::get(url)
+            .header("host", "staff.test")
+            .header("accept-language", "en")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let staff = make_app(h.actor, flags());
+    assert_eq!(
+        make_app(
+            h.actor,
+            Flags {
+                payments: false,
+                ..flags()
+            }
+        )
+        .oneshot(get())
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let moderator = make_app(h.second, flags());
+    assert_eq!(
+        moderator.clone().oneshot(get()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = staff.clone().oneshot(get()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("ch_fixture"));
+    assert!(html.contains("Missing local record"));
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let post = |cookie: &str, csrf: &str, note: &str| {
+        HttpRequest::post(format!("{url}/{id}/resolve"))
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={csrf}&note={note}")))
+            .unwrap()
+    };
+
+    // Use a valid session and CSRF from another Commerce page, then check that
+    // the route still requires payments.reconcile.
+    let response = moderator
+        .clone()
+        .oneshot(
+            HttpRequest::get("/admin/commerce")
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mod_cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let mod_html = String::from_utf8(
+        to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let mod_csrf = mod_html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let note = "Confirmed+outside+the+portal";
+    assert_eq!(
+        moderator
+            .oneshot(post(&mod_cookie, mod_csrf, note))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for (token, note, status) in [
+        ("wrong", note, StatusCode::FORBIDDEN),
+        (csrf, "short", StatusCode::UNPROCESSABLE_ENTITY),
+        (csrf, note, StatusCode::SEE_OTHER),
+        (csrf, note, StatusCode::SEE_OTHER),
+        (csrf, "Edited+resolution+note", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            staff
+                .clone()
+                .oneshot(post(&cookie, token, note))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+
+    let (actor, stored, audit_count): (Uuid, String, i64) = sqlx::query_as(
+        "SELECT resolved_by,resolution_note,
+         (SELECT count(*) FROM audit_log WHERE action='commerce.payment_reconciliation.resolved'
+          AND actor=d.resolved_by AND target=d.id::text
+          AND length(after->>'note_sha256')=64)
+         FROM payment_reconciliation_discrepancies d WHERE id=$1 AND resolved_at IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (actor, stored.as_str(), audit_count),
+        (h.actor, "Confirmed outside the portal", 1)
+    );
+    let page = staff.oneshot(get()).await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html =
+        String::from_utf8(to_bytes(page.into_body(), 100_000).await.unwrap().to_vec()).unwrap();
+    assert!(html.contains("No open discrepancies."));
+    assert!(!html.contains("ch_fixture"));
+    h.close().await;
+}

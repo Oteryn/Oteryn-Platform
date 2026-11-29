@@ -109,6 +109,17 @@ struct Effect {
     action: Action,
 }
 
+pub(super) fn dispute_status(status: &str) -> Option<&'static str> {
+    Some(match status {
+        "needs_response" | "under_review" => "open",
+        "warning_needs_response" | "warning_under_review" => "inquiry",
+        "won" => "won",
+        "lost" => "lost",
+        "warning_closed" | "withdrawn" => "withdrawn",
+        _ => return None,
+    })
+}
+
 fn object<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|_| Error::InvalidInput)
 }
@@ -198,14 +209,7 @@ fn normalize(body: &[u8], env: Envelope) -> Result<Option<Effect>, Error> {
             {
                 return Err(Error::InvalidInput);
             }
-            let status = match dispute.status.as_str() {
-                "needs_response" | "under_review" => "open",
-                "warning_needs_response" | "warning_under_review" => "inquiry",
-                "won" => "won",
-                "lost" => "lost",
-                "warning_closed" | "withdrawn" => "withdrawn",
-                _ => return Err(Error::InvalidInput),
-            };
+            let status = dispute_status(&dispute.status).ok_or(Error::InvalidInput)?;
             let debit_proven = dispute_debit_proven(
                 &dispute.balance_transactions,
                 &dispute.currency,
