@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ locale.text("sandbox-title") }} · Oteryn</title>
+  <title>{% if sandbox %}{{ locale.text("sandbox-title") }}{% else %}Stripe Checkout{% endif %} · Oteryn</title>
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="stylesheet" href="/static/css/components.css">
 </head>
 <body class="op-theme">
 <main class="op-panel op-stack">
-  <h1>{{ locale.text("sandbox-title") }}</h1>
-  <p>{{ locale.text("sandbox-note") }}</p>
+  <h1>{% if sandbox %}{{ locale.text("sandbox-title") }}{% else %}Stripe Checkout{% endif %}</h1>
+  {% if sandbox %}<p>{{ locale.text("sandbox-note") }}</p>{% endif %}
   <dl>
     <dt>{{ locale.text("sandbox-reference") }}</dt><dd><small>{{ order_id }}</small></dd>
     <dt>{{ locale.text("sandbox-coins") }}</dt><dd>{{ coins }}</dd>

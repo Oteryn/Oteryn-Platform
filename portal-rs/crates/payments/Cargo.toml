@@ -44,3 +44,19 @@ version = "0.9"
 [dev-dependencies.tower]
 version = "0.5.3"
 features = ["util"]
+
+[dependencies.form_urlencoded]
+version = "1"
+[dependencies.http-body-util]
+version = "0.1"
+[dependencies.hyper-rustls]
+version = "0.27.9"
+default-features = false
+features = ["http1", "ring", "webpki-tokio"]
+[dependencies.hyper-util]
+version = "0.1.21"
+features = ["client-legacy", "http1"]
+[dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["ring"]
