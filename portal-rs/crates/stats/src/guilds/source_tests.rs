@@ -31,11 +31,9 @@ async fn postgres_g4_guild_disclosure_without_g8() -> TestResult {
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&db)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET search_path TO {schema}, public"
-    )))
-    .execute(&db)
-    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+        .execute(&db)
+        .await?;
     let result = exercise(&db).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&db)

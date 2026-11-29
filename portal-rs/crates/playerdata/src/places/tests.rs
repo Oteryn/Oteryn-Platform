@@ -77,11 +77,9 @@ async fn database() -> Option<PgPool> {
         .after_connect(move |conn, _| {
             let schema = schema.clone();
             Box::pin(async move {
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SET search_path TO {schema},public"
-                )))
-                .execute(conn)
-                .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+                    .execute(conn)
+                    .await?;
                 Ok(())
             })
         })
