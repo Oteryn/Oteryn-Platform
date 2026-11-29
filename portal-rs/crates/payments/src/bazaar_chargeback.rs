@@ -2,7 +2,11 @@
 #[path = "coin_store.rs"]
 mod native;
 
+#[cfg(test)]
+pub(crate) use native::cutover_tests::Host as TestCoinHost;
 pub use native::*;
+
+use native::CoinProvider;
 
 use crate::{
     Error, PaymentProvider, TestProvider, WebhookOutcome,
@@ -18,7 +22,7 @@ use uuid::Uuid;
 pub struct CoinPurchases {
     native: native::CoinPurchases,
     pool: PgPool,
-    provider: TestProvider,
+    provider: CoinProvider,
     enabled: bool,
     bazaar_reversals: bool,
 }
@@ -54,13 +58,31 @@ impl CoinPurchases {
         provider: TestProvider,
         host: Arc<dyn CoinHost>,
     ) -> Self {
+        Self::with_provider(pool, settings, CoinProvider::Sandbox(provider), host)
+    }
+
+    pub fn with_stripe(
+        pool: PgPool,
+        settings: CoinSettings,
+        provider: crate::stripe::StripeProvider,
+        host: Arc<dyn CoinHost>,
+    ) -> Self {
+        Self::with_provider(pool, settings, CoinProvider::Stripe(provider), host)
+    }
+
+    fn with_provider(
+        pool: PgPool,
+        settings: CoinSettings,
+        provider: CoinProvider,
+        host: Arc<dyn CoinHost>,
+    ) -> Self {
         Self {
             pool: pool.clone(),
             provider: provider.clone(),
             enabled: settings.enabled,
             bazaar_reversals: oteryn_wallet::coin_maturity_enabled()
                 && std::env::var("OTERYN_BAZAAR_TIBIA_FUNDING").as_deref() == Ok("true"),
-            native: native::CoinPurchases::new(pool, settings, provider, host),
+            native: native::CoinPurchases::with_provider(pool, settings, provider, host),
         }
     }
 
@@ -70,7 +92,7 @@ impl CoinPurchases {
         self
     }
 
-    fn reversal(&self, body: &[u8], signature: &[u8]) -> Result<Option<CoinEvent>, Error> {
+    fn verified(&self, body: &[u8], signature: &[u8]) -> Result<CoinEvent, Error> {
         if !self.enabled {
             return Err(Error::Disabled);
         }
@@ -78,16 +100,13 @@ impl CoinPurchases {
             return Err(Error::InvalidInput);
         }
         self.provider.verify_webhook_signature(body, signature)?;
-        Ok(CoinEvent::decode(body)
-            .filter(|event| matches!(event.state, EventState::Refunded | EventState::Chargeback)))
+        CoinEvent::decode(body).ok_or(Error::InvalidInput)
     }
 
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
-        let Some(event) = self.reversal(body, signature)? else {
-            return self.native.webhook(body, signature).await;
-        };
+        let event = self.verified(body, signature)?;
         let mut tx = self.pool.begin().await?;
-        let outcome = self.apply_in(&mut tx, body, signature, &event).await;
+        let outcome = self.verified_webhook_in(&mut tx, &event).await;
         if matches!(outcome, Ok(_) | Err(Error::InvalidInput)) {
             tx.commit().await?;
         }
@@ -101,40 +120,38 @@ impl CoinPurchases {
         body: &[u8],
         signature: &[u8],
     ) -> Result<Option<WebhookOutcome>, Error> {
-        let Some(event) = self.reversal(body, signature)? else {
-            return self.native.webhook_in(tx, body, signature).await.map(Some);
-        };
-        self.apply_in(tx, body, signature, &event).await
+        let event = self.verified(body, signature)?;
+        self.verified_webhook_in(tx, &event).await
     }
 
-    async fn apply_in(
+    /// The authenticated adapter has resolved this event to the local intent.
+    pub(crate) async fn verified_webhook_in(
         &self,
         tx: &mut Transaction<'static, Postgres>,
-        body: &[u8],
-        signature: &[u8],
         event: &CoinEvent,
     ) -> Result<Option<WebhookOutcome>, Error> {
-        let mut attempt = tx.begin().await?;
-        match self.apply(&mut attempt, event).await {
-            Ok(Disposition::Native) => {
-                // Retain the routing locks across the native reversal, including
-                // the order lock for a purchase that has yet to be credited.
-                attempt.commit().await?;
-                self.native.webhook_in(tx, body, signature).await.map(Some)
-            }
-            Err(Error::InvalidInput) => {
-                attempt.rollback().await?;
-                self.native.webhook_in(tx, body, signature).await.map(Some)
-            }
-            Ok(Disposition::Done(outcome)) => {
-                attempt.commit().await?;
-                Ok(outcome)
-            }
-            Err(error) => {
-                attempt.rollback().await?;
-                Err(error)
+        if !self.enabled {
+            return Err(Error::Disabled);
+        }
+        if matches!(event.state, EventState::Refunded | EventState::Chargeback) {
+            let mut attempt = tx.begin().await?;
+            match self.apply(&mut attempt, event).await {
+                Ok(Disposition::Native) => {
+                    // Retain routing locks through the native reversal.
+                    attempt.commit().await?;
+                }
+                Err(Error::InvalidInput) => attempt.rollback().await?,
+                Ok(Disposition::Done(outcome)) => {
+                    attempt.commit().await?;
+                    return Ok(outcome);
+                }
+                Err(error) => {
+                    attempt.rollback().await?;
+                    return Err(error);
+                }
             }
         }
+        self.native.apply_in(tx, event, None).await.map(Some)
     }
 
     async fn apply(&self, db: &mut PgConnection, event: &CoinEvent) -> Result<Disposition, Error> {

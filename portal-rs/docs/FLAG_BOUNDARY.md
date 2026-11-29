@@ -132,6 +132,7 @@ Browser and API 503 entries cover explicitly unavailable feature surfaces.
 | `PORTAL_OAUTH_CONFIG` | `GP:/oauth/authorize` `P:/oauth/token` | — | oauth_authorization_codes, oauth_security_events, oauth_token_families, oauth_tokens, web_sessions |
 | `PORTAL_ONLINE_ENABLED`, `PORTAL_WORLDS_ENABLED` | `G:/{prefix}/online` `G:/{prefix}/worlds` `G:/api/v1/worlds` | — | Read-only world and online views |
 | `PORTAL_PARTY_ENABLED` | `GP:/{lang}/party` `P:/{lang}/party/{id}/report` `P:/{lang}/party/{id}/remove` `G:/admin/{lang}/party` `P:/admin/{lang}/party/{id}/moderate` | — | pd_party_posts, pd_party_reports |
+| `OTERYN_STRIPE_ENABLED` | `G503:/api/v1/native-account/coin-purchases/catalogue` `G503:/api/v1/native-account/coin-purchases/balance` `P503:/api/v1/native-account/coin-purchases/orders` `G503:/api/v1/native-account/coin-purchases/requests/{id}` `P503:/api/v1/native-account/coin-purchases/requests/{id}/reconcile` `GPS503:/native-account/coin-checkout/{id}` `P503:/api/v1/payments/provider-webhook` | — | stripe_checkouts, stripe_events, coin_purchase_orders, coin_purchase_quotes, coin_purchase_holds, coin_purchase_reversals, payment_intents, payment_events, invoices, wallet_accounts, wallet_purchase_lots, audit_log |
 | `PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED` | `P503:/api/v1/payments/provider-webhook` | — | payment_provider_webhook_events, payment_events, payment_intents, invoices, wallet_accounts, audit_log, outbox |
 | `PORTAL_PLAYERDATA_G10_INGEST_ENABLED`, `PORTAL_PLAYERDATA_G9_INGEST_ENABLED`, `PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED`, `PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED` | `P503@internal:/internal/v1/playerdata/journal/records` `P503@internal:/internal/v1/playerdata/journal/cursor` `P503@internal:/internal/v1/playerdata/progress/record` `P503@internal:/internal/v1/playerdata/progress/watermark` `P503@internal:/internal/v1/playerdata/journal/commands/{character_op}` | cleanup.journal-payloads stays on | pd_records, pd_streams, pd_conflicts, pd_g9_*, pd_t76_*, pd_t78_*, pd_bank_continuations, pd_item_heads, audit_log |
 | `PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED` | — | — | Read-only details on existing public profiles, subject to the projection and privacy gates. |
@@ -206,3 +207,9 @@ continuous recorded coverage and 12 months of inactivity.
   that writes stay within the documented exception.
 - Record the reviewed commit, the flag and its prerequisites, the evidence
   from the round, and the resolution of every finding before enabling it.
+
+Stripe is off unless `OTERYN_STRIPE_ENABLED=true` and both secret files, the
+HTTPS origin, and the PLN package catalogue are valid. An enabled native
+sandbox keeps precedence in testing and preprod. The Stripe webhook uses
+`Stripe-Signature` on the same path as the sandbox webhook and has its own
+flag and file-based signing secret. See [Stripe setup](payments-stripe.md).

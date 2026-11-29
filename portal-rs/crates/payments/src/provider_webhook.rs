@@ -2,9 +2,8 @@
 //! (`docs/contracts/OTERYN_PAYMENT_PROVIDER_WEBHOOK_V1.md`). A verified event
 //! is recorded once by its event ID and drives the existing coin purchase
 //! reversal through `CoinPurchases::webhook_in`, in the transaction that
-//! records the event. No real provider is wired yet:
-//! the route exists only when `PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED=true`,
-//! a signing secret is configured and the sandbox coin purchases run.
+//! records the event. Stripe deliveries use their own authenticated adapter
+//! at the same route when Stripe coin purchases are selected.
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -99,7 +98,7 @@ pub enum Outcome {
     IllegalTransition,
 }
 impl Outcome {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
             Self::Ignored => "ignored",
@@ -108,7 +107,7 @@ impl Outcome {
             Self::IllegalTransition => "illegal_transition",
         }
     }
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "applied" => Self::Applied,
             "ignored" => Self::Ignored,
@@ -195,7 +194,7 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
-fn unhex(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(value: &str) -> Option<Vec<u8>> {
     let digit = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -226,7 +225,7 @@ fn now() -> Option<i64> {
 }
 
 /// Exactly one value of `name`, as ASCII.
-fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     if values.next().is_some() {
@@ -471,27 +470,37 @@ fn respond(delivery: Delivery) -> Response {
     status.into_response()
 }
 
-async fn receive(
-    State(service): State<Option<Arc<ProviderWebhook>>>,
-    request: Request,
-) -> Response {
+#[derive(Clone)]
+enum Receiver {
+    Sandbox(Arc<ProviderWebhook>),
+    Stripe(Arc<crate::stripe::webhook::Service>),
+}
+
+async fn receive(State(service): State<Option<Receiver>>, request: Request) -> Response {
     // Off or unconfigured: 503 before the body is read.
     let Some(service) = service else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let limit = match service {
+        Receiver::Sandbox(_) => MAX_BODY_BYTES,
+        Receiver::Stripe(_) => crate::stripe::webhook::MAX_BODY_BYTES,
     };
     let declared = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > MAX_BODY_BYTES) {
+    if declared.is_some_and(|length| length > limit) {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let (parts, body) = request.into_parts();
     // Include body collection, pool acquisition and the decision in one deadline.
     let delivery = sqlx::__rt::timeout(HANDLER_DEADLINE, async {
-        let body = to_bytes(body, MAX_BODY_BYTES).await.ok()?;
-        Some(service.deliver(&parts.headers, &body).await)
+        let body = to_bytes(body, limit).await.ok()?;
+        Some(match service {
+            Receiver::Sandbox(service) => service.deliver(&parts.headers, &body).await,
+            Receiver::Stripe(service) => service.deliver(&parts.headers, &body).await,
+        })
     })
     .await;
     let delivery = match delivery {
@@ -509,7 +518,16 @@ async fn receive(
 
 /// The route; without a service (the default) it answers 503.
 pub fn router(service: Option<Arc<ProviderWebhook>>) -> Router {
-    Router::new().route(PATH, post(receive)).with_state(service)
+    Router::new()
+        .route(PATH, post(receive))
+        .with_state(service.map(Receiver::Sandbox))
+}
+
+pub fn stripe_router(coins: Arc<CoinPurchases>, provider: crate::stripe::StripeProvider) -> Router {
+    let service = crate::stripe::webhook::Service { coins, provider };
+    Router::new()
+        .route(PATH, post(receive))
+        .with_state(Some(Receiver::Stripe(Arc::new(service))))
 }
 
 /// Composition from the environment: the coin purchase service and the
