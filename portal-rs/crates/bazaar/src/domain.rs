@@ -83,6 +83,7 @@ pub enum State {
     Completed,
     Cancelled,
     Expired,
+    Annulled,
 }
 
 impl State {

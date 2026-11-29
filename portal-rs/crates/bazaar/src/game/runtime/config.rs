@@ -44,6 +44,8 @@ pub struct Config {
     /// Zero disables the character listing deposit.
     pub listing_deposit_tc: i64,
     pub free_first_listing: bool,
+    pub tibia_funding: bool,
+    pub payment_window_hours: u32,
 }
 fn env(key: &str) -> Result<String, Error> {
     std::env::var(key)
@@ -226,6 +228,11 @@ impl Config {
                 .map_or(Ok(DEFAULT_FREE_FIRST_LISTING), |v| {
                     v.parse().map_err(|_| Error::Invalid)
                 })?,
+            tibia_funding: std::env::var("OTERYN_BAZAAR_TIBIA_FUNDING").as_deref() == Ok("true"),
+            payment_window_hours: std::env::var("OTERYN_BAZAAR_PAYMENT_WINDOW_HOURS")
+                .map_or(Ok(72), |v| {
+                    decimal(&v, false, u32::MAX.into()).map(|n| n as u32)
+                })?,
             financial_retention_days: std::env::var("OTERYN_BAZAAR_FINANCIAL_RETENTION_DAYS")
                 .map_or(Ok(3650), |v| decimal(&v, false, 36500))?,
         }))
@@ -296,6 +303,8 @@ impl Config {
             financial_retention_days: 3650,
             listing_deposit_tc: DEFAULT_LISTING_DEPOSIT_TC,
             free_first_listing: DEFAULT_FREE_FIRST_LISTING,
+            tibia_funding: false,
+            payment_window_hours: 72,
         }
     }
 }

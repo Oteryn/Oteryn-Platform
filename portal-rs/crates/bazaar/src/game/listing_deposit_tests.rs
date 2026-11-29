@@ -384,3 +384,548 @@ async fn outgoing_freeze_blocks_a_paid_listing_deposit() -> Result<(), Box<dyn s
     db.end().await;
     Ok(())
 }
+
+async fn tibia_fixture(enabled: bool, charged: bool) -> (BrowserFixture, Uuid, String) {
+    let mut db = fixture(100).await;
+    std::sync::Arc::make_mut(&mut db.runtime.config).tibia_funding = enabled;
+    if charged {
+        create(&db, auction(uid("61"))).await.unwrap();
+    }
+    let listing = create(&db, auction(uid("31"))).await.unwrap();
+    let hash = activate(&db, listing).await;
+    (db, listing, hash)
+}
+
+async fn portfolio(db: &BrowserFixture, account: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT COALESCE(sum(available_delta),0)::bigint,COALESCE(sum(reserved_delta),0)::bigint
+         FROM wallet_entries WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn coin_bid(
+    db: &BrowserFixture,
+    listing: Uuid,
+    buyer: Uuid,
+    maximum: i64,
+) -> Result<(), Error> {
+    db.runtime
+        .bid(buyer, listing, maximum, uid("14"), Uuid::now_v7())
+        .await
+}
+
+async fn close(db: &BrowserFixture, listing: Uuid, seconds_ago: i64) -> time::OffsetDateTime {
+    let end = sqlx::query_scalar(
+        "UPDATE bazaar_listings SET ends_at=clock_timestamp()-$2*interval '1 second'
+         WHERE id=$1 RETURNING ends_at",
+    )
+    .bind(listing)
+    .bind(seconds_ago as f64)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    db.runtime.advance(listing).await.unwrap();
+    end
+}
+
+async fn awaiting_payment(db: &BrowserFixture, listing: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM bazaar_auction_payment_windows p
+         JOIN bazaar_listings l ON l.id=p.listing_id
+         WHERE p.listing_id=$1 AND l.state='active'
+           AND NOT EXISTS (SELECT 1 FROM bazaar_auction_annulments a WHERE a.listing_id=$1))",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+const BUYER_SESSION_TOKEN: &str =
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+fn buyer_session_hash() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(BUYER_SESSION_TOKEN).into()
+}
+
+async fn authorize_buyer(db: &BrowserFixture) {
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+        .bind(uid("13"))
+        .bind([0u8; 32].as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '15 minutes')",
+    )
+    .bind(buyer_session_hash().as_slice()).bind(uid("13")).bind("c".repeat(64)).execute(&db.pool).await.unwrap();
+}
+
+async fn pay(db: &BrowserFixture, listing: Uuid) -> Result<(), Error> {
+    db.runtime
+        .control(
+            uid("13"),
+            buyer_session_hash(),
+            listing,
+            Uuid::now_v7(),
+            "pay",
+        )
+        .await
+}
+
+#[tokio::test]
+async fn tibia_bid_reserves_ten_percent_rounded_up() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 13).await;
+    let result = coin_bid(&db, listing, uid("13"), 121).await;
+    let balance = portfolio(&db, uid("13")).await;
+    db.end().await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(balance, (0, 13));
+}
+
+#[tokio::test]
+async fn tibia_proxy_increase_only_draws_the_difference_and_releases_the_loser() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 14).await;
+    coin_bid(&db, listing, uid("13"), 120).await.unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (2, 12));
+    coin_bid(&db, listing, uid("13"), 131).await.unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (0, 14));
+    let debits: Vec<i64> = sqlx::query_scalar(
+        "SELECT amount FROM wallet_operations WHERE reference_id=$1 AND kind='reserve' ORDER BY id",
+    )
+    .bind(listing)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(debits, [12, 2]);
+    assert!(matches!(
+        db.runtime
+            .control(uid("11"), [1; 32], listing, Uuid::now_v7(), "cancel")
+            .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(listing_state(&db, listing).await, crate::State::Active);
+
+    let challenger = uid("15");
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                  VALUES($1,'challenger@invalid.test',now(),'synthetic','active','en')",
+    )
+    .bind(challenger)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    fund(&db, challenger, 20).await;
+    coin_bid(&db, listing, challenger, 121).await.unwrap();
+    assert_eq!(portfolio(&db, challenger).await, (20, 0));
+    assert_eq!(portfolio(&db, uid("13")).await, (0, 14));
+    coin_bid(&db, listing, challenger, 141).await.unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (14, 0));
+    assert_eq!(portfolio(&db, challenger).await, (5, 15));
+    let (leader, price): (Uuid, i64) =
+        sqlx::query_as("SELECT leader,price FROM bazaar_listings WHERE id=$1")
+            .bind(listing)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!((leader, price), (challenger, 133));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_automatic_close_funds_full_price_and_returns_excess_reserve() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, hash) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 150).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let end = close(&db, listing, 1).await;
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, uid("13")).await, (50, 100));
+    let sale: (i64, i64) =
+        sqlx::query_as("SELECT amount,commission FROM bazaar_settlements WHERE listing_id=$1")
+            .bind(listing)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(sale, (100, 10));
+    let (deadline, reserved): (time::OffsetDateTime, i64) = sqlx::query_as(
+        "SELECT deadline,original_reserve FROM bazaar_auction_payment_windows WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(deadline, end + time::Duration::hours(72));
+    assert_eq!(reserved, 13);
+    character_handoff(
+        &db,
+        listing,
+        &hash,
+        (uid("40"), uid("13")),
+        "DELIVERED",
+        "3",
+    )
+    .await;
+    assert_eq!(available(&db).await, 190);
+    assert_eq!(portfolio(&db, uid("13")).await, (50, 0));
+    db.end().await;
+
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 150).await;
+    coin_bid(&db, listing, uid("13"), 1200).await.unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (30, 120));
+    close(&db, listing, 1).await;
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, uid("13")).await, (50, 100));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_manual_payment_requires_step_up_and_uses_persisted_deadline() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 13).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let end = close(&db, listing, 3601).await;
+    assert!(awaiting_payment(&db, listing).await);
+    assert_eq!(portfolio(&db, uid("13")).await, (0, 13));
+    let config = std::sync::Arc::make_mut(&mut db.runtime.config);
+    config.payment_window_hours = 1;
+    config.tibia_funding = false;
+    let stored: time::OffsetDateTime = sqlx::query_scalar(
+        "SELECT deadline FROM bazaar_auction_payment_windows WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, end + time::Duration::hours(72));
+    fund(&db, uid("13"), 87).await;
+    db.runtime.advance(listing).await.unwrap();
+    assert!(awaiting_payment(&db, listing).await);
+    assert!(matches!(pay(&db, listing).await, Err(Error::Denied)));
+    assert_eq!(portfolio(&db, uid("13")).await, (87, 13));
+    authorize_buyer(&db).await;
+    assert_buyer_payment_page(&db, listing, stored).await;
+    pay(&db, listing).await.unwrap();
+    pay(&db, listing).await.unwrap();
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, uid("13")).await, (0, 100));
+    db.end().await;
+}
+
+async fn assert_buyer_payment_page(
+    db: &BrowserFixture,
+    listing: Uuid,
+    deadline: time::OffsetDateTime,
+) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let request = Request::builder()
+        .uri(format!("/en/bazaar/{listing}"))
+        .header(
+            header::COOKIE,
+            format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = db.runtime.browser_router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    let deadline = deadline
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    assert!(html.contains("<dd>87 Coins</dd>"));
+    assert!(html.contains(&format!(r#"<time datetime="{deadline}">{deadline}</time>"#)));
+    assert!(html.contains(r#"name="action" value="pay""#));
+}
+
+#[tokio::test]
+async fn tibia_automatic_payment_respects_outgoing_freeze() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 150).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    oteryn_wallet::freeze_outgoing_in(
+        &mut tx,
+        Uuid::now_v7(),
+        uid("13"),
+        uid("11"),
+        "review",
+        "Fixture freeze",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    assert_eq!(portfolio(&db, uid("13")).await, (137, 13));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_suspended_winner_receives_excess_reserve_at_close() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 150).await;
+    coin_bid(&db, listing, uid("13"), 1200).await.unwrap();
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(uid("13"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    assert_eq!(portfolio(&db, uid("13")).await, (50, 100));
+    db.end().await;
+}
+
+async fn annulment(charged: bool) {
+    let (db, listing, hash) = tibia_fixture(true, charged).await;
+    fund(&db, uid("13"), 13).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let end = close(&db, listing, 72 * 3600 + 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    authorize_buyer(&db).await;
+    fund(&db, uid("13"), 87).await;
+    let (manual, expiry) = tokio::join!(pay(&db, listing), db.runtime.advance(listing));
+    assert!(matches!(manual, Err(Error::Denied)), "{manual:?}");
+    expiry.unwrap();
+    assert_eq!(listing_state(&db, listing).await, crate::State::Active);
+    assert!(!awaiting_payment(&db, listing).await);
+    assert_eq!(portfolio(&db, uid("13")).await, (87, 0));
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (13, 0));
+    assert_eq!(available(&db).await, 100);
+    let (buyer, deadline, reserve, forfeited, disposition, refund, reason, operation):
+        (Uuid, time::OffsetDateTime, i64, i64, String, Option<Uuid>, Option<String>, Uuid) =
+        sqlx::query_as(
+            "SELECT p.buyer,p.deadline,p.original_reserve,a.forfeited,a.disposition,
+                    a.refund_operation,a.no_refund_reason,a.return_operation
+             FROM bazaar_auction_annulments a JOIN bazaar_auction_payment_windows p USING(listing_id)
+             WHERE a.listing_id=$1",
+        ).bind(listing).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(
+        (buyer, deadline, reserve, forfeited, disposition.as_str()),
+        (
+            uid("13"),
+            end + time::Duration::hours(72),
+            13,
+            13,
+            "ANNULLED"
+        )
+    );
+    assert_eq!(refund.is_some(), charged);
+    assert_eq!(
+        reason.as_deref(),
+        (!charged).then_some("zero_listing_deposit")
+    );
+    db.runtime.advance(listing).await.unwrap();
+    let bind = newest_intent(&db, listing, Command::Bind).await;
+    assert_eq!(
+        text(&bind.value, "purpose").unwrap(),
+        "BAZAAR_ESCROW_RETURN"
+    );
+    assert_eq!(
+        id(text(&bind.value, "transfer_operation_id").unwrap()).unwrap(),
+        operation
+    );
+    let unlocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM bazaar_game_outbox WHERE listing_id=$1 AND command='UnlockBazaarCharacter')",
+    ).bind(listing).fetch_one(&db.pool).await.unwrap();
+    assert!(!unlocked);
+    character_handoff(&db, listing, &hash, (uid("40"), uid("11")), "RETURNED", "3").await;
+    assert_eq!(listing_state(&db, listing).await, crate::State::Annulled);
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (13, 0));
+    let credits: Vec<i64> = sqlx::query_scalar(
+        "SELECT amount FROM wallet_operations WHERE reference_id=$1 AND reason='bazaar-listing-deposit-refund'",
+    ).bind(listing).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(credits, if charged { vec![50] } else { vec![] });
+    let sales: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM bazaar_settlements WHERE listing_id=$1")
+            .bind(listing)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(sales, 0);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_annulment_forfeits_and_refunds_paid_deposit_once() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    annulment(true).await;
+}
+
+#[tokio::test]
+async fn tibia_annulment_forfeits_and_records_zero_deposit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    annulment(false).await;
+}
+
+#[tokio::test]
+async fn tibia_payment_wins_racing_early_expiry() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 13).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    close(&db, listing, 1).await;
+    authorize_buyer(&db).await;
+    fund(&db, uid("13"), 87).await;
+    let (manual, expiry) = tokio::join!(pay(&db, listing), db.runtime.advance(listing));
+    manual.unwrap();
+    match expiry {
+        Ok(()) => {}
+        // When payment acquires the lock first, the worker moves on to
+        // handoff. Delivery is denied until a matching Game receipt exists.
+        Err(Error::Denied) => {
+            let bind = newest_intent(&db, listing, Command::Bind).await;
+            assert_eq!(text(&bind.value, "purpose").unwrap(), "BAZAAR_SETTLEMENT");
+        }
+        Err(error) => panic!("{error:?}"),
+    }
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
+    assert_eq!(portfolio(&db, uid("13")).await, (0, 100));
+    let (sales, annulments): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM bazaar_settlements WHERE listing_id=$1),
+                (SELECT count(*) FROM bazaar_auction_annulments WHERE listing_id=$1)",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((sales, annulments), (1, 0));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_expiry_wins_when_wallet_lock_delays_manual_payment_past_deadline() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    authorize_buyer(&db).await;
+    fund(&db, uid("13"), 13).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    let end = close(&db, listing, 72 * 3600 - 2).await;
+    fund(&db, uid("13"), 87).await;
+
+    let mut blocker = db.pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM wallet_accounts WHERE account_id=$1 FOR UPDATE",
+    )
+    .bind(uid("13"))
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let runtime = db.runtime.clone();
+    let manual = tokio::spawn(async move {
+        runtime
+            .control(
+                uid("13"),
+                buyer_session_hash(),
+                listing,
+                Uuid::now_v7(),
+                "pay",
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let runtime = db.runtime.clone();
+    let expiry = tokio::spawn(async move { runtime.advance(listing).await });
+    sqlx::query("SELECT pg_sleep_until($1)")
+        .bind(end + time::Duration::hours(72))
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+
+    assert!(matches!(manual.await.unwrap(), Err(Error::Denied)));
+    expiry.await.unwrap().unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (87, 0));
+    let outcomes: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM bazaar_settlements WHERE listing_id=$1),
+                (SELECT count(*) FROM bazaar_auction_annulments WHERE listing_id=$1)",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcomes, (0, 1));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_flag_off_keeps_full_maximum_for_existing_listing() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, _) = tibia_fixture(false, false).await;
+    std::sync::Arc::make_mut(&mut db.runtime.config).tibia_funding = true;
+    fund(&db, uid("13"), 13).await;
+    assert!(matches!(
+        coin_bid(&db, listing, uid("13"), 121).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(portfolio(&db, uid("13")).await, (13, 0));
+    fund(&db, uid("13"), 108).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    assert_eq!(portfolio(&db, uid("13")).await, (0, 121));
+    close(&db, listing, 1).await;
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    let windows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bazaar_auction_payment_windows WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(windows, 0);
+    db.end().await;
+}

@@ -207,7 +207,6 @@ impl Reservations for CoinReservations {
         if h.currency != Currency::Coins || h.amount <= 0 {
             return Err(Error::Denied);
         }
-        Self::account(db, h.account, false).await?;
         let old=sqlx::query("SELECT amount,settlement_id,completed FROM bazaar_coin_holds WHERE id=$1 AND account_id=$2 FOR UPDATE").bind(h.id).bind(h.account).fetch_optional(&mut *db).await?;
         let amount = if let Some(old) = old {
             if old.try_get::<Option<Uuid>, _>("settlement_id")?.is_some()
@@ -219,6 +218,9 @@ impl Reservations for CoinReservations {
         } else {
             0
         };
+        // Lowering a hold returns existing coins and stays available to a
+        // suspended bidder. An equal or larger hold keeps the bid admission rule.
+        Self::account(db, h.account, h.amount < amount).await?;
         if amount == h.amount {
             return Ok(());
         }

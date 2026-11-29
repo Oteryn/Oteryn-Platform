@@ -3,6 +3,7 @@
 mod browser;
 pub(crate) mod characters;
 mod config;
+mod funding;
 pub(crate) mod gold;
 mod gold_worker;
 mod invalidation;
@@ -323,7 +324,14 @@ impl Runtime {
         if !world {
             return Err(Error::Denied);
         }
-        let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_authority_assets a JOIN bazaar_listings l ON l.id=a.listing_id WHERE a.asset_id=$1 AND l.state NOT IN ('completed','cancelled','expired') AND a.refusal_code IS NULL)").bind(input.asset_id).fetch_one(&mut *tx).await?;
+        let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_authority_assets a JOIN bazaar_listings l ON l.id=a.listing_id WHERE a.asset_id=$1 AND l.state NOT IN ('completed','cancelled','expired') AND NOT (l.state='annulled' AND EXISTS (
+                 SELECT 1 FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
+                 JOIN bazaar_authority_decisions d ON d.operation_id=r.operation_id AND d.recovery_generation=r.recovery_generation
+                 WHERE o.listing_id=l.id AND o.command='UnlockBazaarCharacter'
+                   AND r.outcome='COMMITTED'
+                   AND r.recovery_generation=(SELECT recovery_generation FROM bazaar_game_issuer WHERE singleton)
+                   AND NOT EXISTS (SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+               )) AND a.refusal_code IS NULL)").bind(input.asset_id).fetch_one(&mut *tx).await?;
         if duplicate {
             return Err(Error::Conflict);
         }
@@ -375,6 +383,12 @@ impl Runtime {
             .map_err(core_error)?;
         sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,definition_key,definition_revision,quantity,publication_consent,input_binding) VALUES($1,$2,$3,$4,$5,$6::text::numeric,$7,$8,$9,$10,true,$11)")
             .bind(listing_id).bind(input.request_id).bind(input.world_id).bind(input.seller_character_id).bind(input.asset_id).bind(&input.expected_revision).bind(session_hash.to_vec()).bind(&input.definition_key).bind(&input.definition_revision).bind(i64::from(input.quantity)).bind(binding).execute(&mut *tx).await?;
+        if self.config.tibia_funding && kind == Kind::Character && currency == Currency::Coins {
+            sqlx::query("UPDATE bazaar_listings SET tibia_funding=true WHERE id=$1")
+                .bind(listing_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         if kind == Kind::Item {
             sqlx::query("INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity,requested_price) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(listing_id).bind(&input.definition_key).bind(&input.definition_revision).bind(input.world_id).bind(input.seller_character_id).bind(input.asset_id).bind(i64::from(input.quantity)).bind(input.starting_bid).execute(&mut *tx).await?;
         }
@@ -394,7 +408,7 @@ impl Runtime {
         self.config.current()?;
         id(&key.to_string())?;
         id(&buyer_character.to_string())?;
-        // Destination request, full funding, bid and replay fence share one SQL transaction.
+        // Destination, bid reserve and replay fence share one SQL transaction.
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
         let replay =
@@ -554,7 +568,14 @@ pub(super) fn string(v: impl ToString) -> Value {
     Value::String(v.to_string())
 }
 pub(super) async fn listing_count(db: &mut PgConnection, actor: Uuid) -> Result<i64, Error> {
-    Ok(sqlx::query_scalar("SELECT count(*) FROM bazaar_listings l WHERE owner=$1 AND state NOT IN ('completed','cancelled','expired') AND NOT (state='draft' AND EXISTS(SELECT 1 FROM bazaar_authority_assets a WHERE a.listing_id=l.id AND a.refusal_code IS NOT NULL))").bind(actor).fetch_one(db).await?)
+    Ok(sqlx::query_scalar("SELECT count(*) FROM bazaar_listings l WHERE owner=$1 AND state NOT IN ('completed','cancelled','expired') AND NOT (l.state='annulled' AND EXISTS (
+                 SELECT 1 FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
+                 JOIN bazaar_authority_decisions d ON d.operation_id=r.operation_id AND d.recovery_generation=r.recovery_generation
+                 WHERE o.listing_id=l.id AND o.command='UnlockBazaarCharacter'
+                   AND r.outcome='COMMITTED'
+                   AND r.recovery_generation=(SELECT recovery_generation FROM bazaar_game_issuer WHERE singleton)
+                   AND NOT EXISTS (SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+               )) AND NOT (state='draft' AND EXISTS(SELECT 1 FROM bazaar_authority_assets a WHERE a.listing_id=l.id AND a.refusal_code IS NOT NULL))").bind(actor).fetch_one(db).await?)
 }
 
 pub(super) fn core_error(e: crate::Error) -> Error {
@@ -591,6 +612,9 @@ impl Runtime {
     ) -> Result<(), Error> {
         self.config.current()?;
         id(&request.to_string())?;
+        if action == "pay" {
+            return self.pay_auction(actor, hash, listing).await;
+        }
         if !matches!(action, "resume" | "cancel") {
             return Err(Error::Invalid);
         }

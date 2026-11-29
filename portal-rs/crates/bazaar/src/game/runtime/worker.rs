@@ -213,6 +213,36 @@ impl Runtime {
         {
             return Err(Error::CustodyDrift);
         }
+        if l.state == State::Annulled {
+            if self
+                .latest(&mut tx, id, Command::Unlock)
+                .await?
+                .is_some_and(|(_, receipt)| receipt.committed)
+            {
+                return Ok(());
+            }
+            if self
+                .authority()
+                .cancellation_ready(&mut tx, &l)
+                .await
+                .map_err(core_error)?
+            {
+                self.unlock(&mut tx, &l).await?;
+            } else {
+                self.stage_return(&mut tx, &l).await?;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+        if l.state == State::Active
+            && crate::repository::tibia_funding(&mut tx, &l)
+                .await
+                .map_err(core_error)?
+            && self.advance_payment_window(&mut tx, &l).await?
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
         let row = sqlx::query(
             "SELECT session_hash,cancel_requested,refusal_code FROM bazaar_authority_assets WHERE listing_id=$1",
         )
@@ -440,11 +470,18 @@ impl Runtime {
                     return Ok(());
                 }
                 let mut settlement = tx.begin().await?;
-                match self
-                    .core(None)
-                    .settle_locked(&mut settlement, &l, &format!("close:{id}"))
+                let result = if crate::repository::tibia_funding(&mut settlement, &l)
                     .await
+                    .map_err(core_error)?
                 {
+                    self.close_tibia_auction(&mut settlement, &l).await
+                } else {
+                    self.core(None)
+                        .settle_locked(&mut settlement, &l, &format!("close:{id}"))
+                        .await
+                        .map(|_| ())
+                };
+                match result {
                     Ok(_) => settlement.commit().await?,
                     Err(crate::Error::Overflow) => {
                         settlement.rollback().await?;
@@ -712,7 +749,17 @@ impl Runtime {
                 return Err(Error::Unavailable);
             }
             let issued = now(tx).await?;
-            let operation = oteryn_core::new_id();
+            let initial_return: Option<Uuid> = if purpose == "BAZAAR_ESCROW_RETURN" {
+                sqlx::query_scalar(
+                    "SELECT a.return_operation FROM bazaar_auction_annulments a
+                     WHERE a.listing_id=$1 AND NOT EXISTS (
+                         SELECT 1 FROM bazaar_all_transfers t WHERE t.operation_id=a.return_operation
+                     )",
+                ).bind(l.id).fetch_optional(&mut **tx).await?
+            } else {
+                None
+            };
+            let operation = initial_return.unwrap_or_else(oteryn_core::new_id);
             let decision = oteryn_core::new_id();
             let binding = Value::Object(vec![
                 (
@@ -1116,6 +1163,14 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT l.id FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
          WHERE l.state='awaiting_delivery'
+            OR (l.state='annulled' AND NOT EXISTS (
+                  SELECT 1 FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
+                  WHERE o.listing_id=l.id AND o.command='UnlockBazaarCharacter'
+                    AND r.outcome='COMMITTED' AND r.recovery_generation=$1::text::numeric
+                    AND NOT EXISTS(SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+                    AND EXISTS(SELECT 1 FROM bazaar_authority_decisions d
+                        WHERE d.operation_id=o.operation_id AND d.recovery_generation=r.recovery_generation)
+                ))
             OR (l.state='draft' AND (a.refusal_code IS NULL OR (l.kind='character' AND EXISTS(
                 SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                  AND o.command IN ('LockBazaarCharacter','BindBazaarCharacterTransfer')
@@ -1124,6 +1179,8 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
                  AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
             )))
             OR (l.state='active' AND (l.ends_at<=now() OR a.cancel_requested)
+                AND NOT EXISTS (SELECT 1 FROM bazaar_auction_payment_windows p
+                                WHERE p.listing_id=l.id AND p.deadline>now())
                 AND (a.refusal_code IS NULL OR a.cancel_requested OR EXISTS(
                     SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                      AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')

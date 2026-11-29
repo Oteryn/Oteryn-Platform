@@ -14,7 +14,10 @@ pub use ledger::{Ledger, read_snapshot_in, reverse_transfer_in, transfer_parties
 pub use outgoing::{freeze_outgoing_in, lift_recovery_hold_in, unfreeze_outgoing_in};
 pub mod wire;
 
-pub use ledger::{incoming_capacity_in, incoming_capacity_with_topup_in, reserve_incoming_in};
+pub use ledger::{
+    forfeit_reservation_to_house_in, incoming_capacity_in, incoming_capacity_with_topup_in,
+    refund_listing_deposit_in, reserve_incoming_in,
+};
 
 #[cfg(test)]
 mod payer_guard_tests;

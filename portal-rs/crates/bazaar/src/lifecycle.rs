@@ -84,14 +84,16 @@ pub(crate) fn transition(
 ) -> Result<Outcome, Refusal> {
     use Current::{Custody, Intent};
     use Event::{Compensated, ResyncCustody, ResyncIntent};
-    use State::{Active, AwaitingDelivery, Cancelled, Completed, Draft, Expired, Matched};
+    use State::{
+        Active, Annulled, AwaitingDelivery, Cancelled, Completed, Draft, Expired, Matched,
+    };
 
     match (current, event) {
         (Current::Listing(Draft | Active), Event::Advance) if context.held => {
             Err(Refusal::ModerationHold)
         }
         (
-            Current::Listing(Draft | Active | AwaitingDelivery | Completed | Cancelled),
+            Current::Listing(Draft | Active | AwaitingDelivery | Completed | Cancelled | Annulled),
             Event::Advance,
         ) => Ok(Outcome::Continue),
         (
@@ -110,7 +112,7 @@ pub(crate) fn transition(
         (Current::Listing(Draft), Event::Listing(next @ (Active | Cancelled)))
         | (
             Current::Listing(Active),
-            Event::Listing(next @ (Matched | AwaitingDelivery | Cancelled | Expired)),
+            Event::Listing(next @ (Matched | AwaitingDelivery | Cancelled | Expired | Annulled)),
         )
         | (Current::Listing(Matched), Event::Listing(next @ AwaitingDelivery))
         | (Current::Listing(AwaitingDelivery), Event::Listing(next @ Completed)) => {

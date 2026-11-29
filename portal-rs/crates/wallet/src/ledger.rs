@@ -1405,3 +1405,336 @@ pub async fn reverse_transfer_in(
         receipt(tx, key, replayed).await
     }
 }
+
+/// Consume one Bazaar bid hold (reservation ID, buyer) into the internal house
+/// sink. The caller owns the auction transaction and locks the trading parties
+/// before calling. A house credit has no player account or spending path.
+pub async fn forfeit_reservation_to_house_in(
+    db: &mut PgConnection,
+    op_key: Uuid,
+    reservation: (Uuid, Uuid),
+    reason: &str,
+) -> Result<i64, Error> {
+    use sqlx::Acquire;
+
+    let (hold, buyer) = reservation;
+    valid_id(op_key)?;
+    valid_id(hold)?;
+    valid_id(buyer)?;
+    if !(1..=1000).contains(&reason.trim().chars().count()) {
+        return Err(Refusal::InvalidReason.into());
+    }
+    let mut tx = db.begin().await?;
+    lock(&mut tx, buyer).await?;
+    let (held, settlement, completed): (i64, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT amount,settlement_id,completed FROM bazaar_coin_holds
+         WHERE id=$1 AND account_id=$2 FOR UPDATE",
+    )
+    .bind(hold)
+    .bind(buyer)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Refusal::ReservationMissing)?;
+    let house = Uuid::nil();
+    let replay_amount: Option<i64> =
+        sqlx::query_scalar("SELECT amount FROM wallet_operations WHERE id=$1")
+            .bind(op_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let operation = Operation {
+        key: op_key,
+        kind: "capture",
+        account: buyer,
+        counterparty: Some(house),
+        amount: if completed && held == 0 {
+            replay_amount.unwrap_or(0)
+        } else {
+            held
+        },
+        reference: Some(hold),
+        reason: Some(reason),
+    };
+    if replay_claim(&mut tx, &operation).await? {
+        tx.commit().await?;
+        return Ok(operation.amount);
+    }
+    if completed || settlement.is_some() || held == 0 {
+        return Err(Refusal::ReservationSettled.into());
+    }
+    // No other Wallet operation locks the house. Serialize credits to it
+    // after locking the buyer. The house is outside the player balance cap.
+    lock(&mut tx, house).await?;
+    if !claim(&mut tx, &operation).await? {
+        entry(&mut tx, op_key, buyer, 0, -held).await?;
+        insert_entry(&mut tx, op_key, house, held, 0).await?;
+        sqlx::query(
+            "UPDATE bazaar_coin_holds SET amount=0,completed=true WHERE id=$1 AND account_id=$2",
+        )
+        .bind(hold)
+        .bind(buyer)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             VALUES (NULL,'wallet.reservation_forfeited',$1::uuid::text,'null',
+                     jsonb_build_object('buyer',$2::uuid,'house',$3::uuid,
+                                        'amount',$4::bigint,'reason',$5::text),$6)",
+        )
+        .bind(hold)
+        .bind(buyer)
+        .bind(house)
+        .bind(held)
+        .bind(reason)
+        .bind(op_key)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(held)
+}
+
+/// Credit the original listing deposit and consume its incoming capacity in
+/// the caller's transaction. The debit identifies the seller on both the first
+/// request and an exact replay, even after the capacity row is gone.
+pub async fn refund_listing_deposit_in(
+    db: &mut PgConnection,
+    op_key: Uuid,
+    capacity_reservation: Uuid,
+    amount: i64,
+) -> Result<(), Error> {
+    use sqlx::Acquire;
+
+    valid_id(op_key)?;
+    valid_id(capacity_reservation)?;
+    positive(amount)?;
+    let mut tx = db.begin().await?;
+    let (seller, debit): (Uuid, i64) = sqlx::query_as(
+        "SELECT account_id,amount FROM wallet_operations
+         WHERE id=$1 AND reference_id=$1 AND kind='adjustment' AND reason='bazaar-listing-deposit'",
+    )
+    .bind(capacity_reservation)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Refusal::ReservationMissing)?;
+    lock(&mut tx, seller).await?;
+    let operation = Operation {
+        key: op_key,
+        kind: "adjustment",
+        account: seller,
+        counterparty: None,
+        amount,
+        reference: Some(capacity_reservation),
+        reason: Some("bazaar-listing-deposit-refund"),
+    };
+    if !claim(&mut tx, &operation).await? {
+        if debit != -amount {
+            return Err(Refusal::InvalidAmount.into());
+        }
+        let consumed = sqlx::query(
+            "DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2 AND amount=$3",
+        )
+        .bind(capacity_reservation)
+        .bind(seller)
+        .bind(amount)
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() != 1 {
+            return Err(Refusal::ReservationMissing.into());
+        }
+        credit(&mut tx, op_key, seller, amount).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod bazaar_disposition_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+
+    async fn database() -> Option<(PgPool, PgPool, String)> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            eprintln!("SKIP PostgreSQL Wallet Bazaar dispositions: PORTAL_TEST_DATABASE_URL unset");
+            return None;
+        };
+        let admin = PgPool::connect(&url).await.unwrap();
+        let schema = format!("wallet_bazaar_{}", Uuid::now_v7().simple());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let path = schema.clone();
+        let pool = PgPoolOptions::new()
+            .after_connect(move |db, _| {
+                let path = path.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1,false)")
+                        .bind(path)
+                        .execute(db)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        oteryn_db::migrate(&pool).await.unwrap();
+        Some((pool, admin, schema))
+    }
+
+    async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+
+    async fn seed(db: &mut PgConnection, account: Uuid, amount: i64) {
+        lock(db, account).await.unwrap();
+        let operation = Uuid::now_v7();
+        sqlx::query("INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'adjustment',$2,$3)")
+            .bind(operation).bind(account).bind(amount).execute(&mut *db).await.unwrap();
+        entry(db, operation, account, amount, 0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bazaar_house_forfeit_replay_binding_and_conservation() {
+        let Some((pool, admin, schema)) = database().await else {
+            return;
+        };
+        let (buyer, hold, key) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut tx = pool.begin().await.unwrap();
+        seed(&mut tx, buyer, 20).await;
+        let reserve = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id)
+             VALUES($1,'reserve',$2,13,$3)",
+        )
+        .bind(reserve)
+        .bind(buyer)
+        .bind(hold)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        entry(&mut tx, reserve, buyer, -13, 13).await.unwrap();
+        sqlx::query("INSERT INTO bazaar_coin_holds(id,account_id,amount) VALUES($1,$2,13)")
+            .bind(hold)
+            .bind(buyer)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        for _ in 0..2 {
+            let mut tx = pool.begin().await.unwrap();
+            assert_eq!(
+                forfeit_reservation_to_house_in(&mut tx, key, (hold, buyer), "fixture nonpayment")
+                    .await
+                    .unwrap(),
+                13
+            );
+            tx.commit().await.unwrap();
+        }
+        let mut tx = pool.begin().await.unwrap();
+        assert!(matches!(
+            forfeit_reservation_to_house_in(&mut tx, key, (hold, buyer), "other reason").await,
+            Err(Error::Refused(Refusal::IdempotencyConflict))
+        ));
+        assert!(matches!(
+            forfeit_reservation_to_house_in(
+                &mut tx,
+                Uuid::now_v7(),
+                (hold, buyer),
+                "fixture nonpayment"
+            )
+            .await,
+            Err(Error::Refused(Refusal::ReservationSettled))
+        ));
+        tx.rollback().await.unwrap();
+        let entries: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+            "SELECT account_id,available_delta,reserved_delta FROM wallet_entries
+             WHERE operation_id=$1 ORDER BY account_id",
+        )
+        .bind(key)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(entries, [(Uuid::nil(), 13, 0), (buyer, 0, -13)]);
+        let binding: (Uuid, String, i64) = sqlx::query_as(
+            "SELECT counterparty_id,reason,amount FROM wallet_operations WHERE id=$1",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(binding, (Uuid::nil(), "fixture nonpayment".into(), 13));
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='wallet.reservation_forfeited'",
+        ).bind(key).fetch_one(&pool).await.unwrap();
+        assert_eq!(audit, 1);
+        cleanup(pool, admin, schema).await;
+    }
+
+    #[tokio::test]
+    async fn bazaar_listing_deposit_refund_replay_binding_and_conservation() {
+        let Some((pool, admin, schema)) = database().await else {
+            return;
+        };
+        let (seller, capacity, key) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut tx = pool.begin().await.unwrap();
+        seed(&mut tx, seller, 100).await;
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+             VALUES($1,'adjustment',$2,-50,$1,'bazaar-listing-deposit')",
+        )
+        .bind(capacity)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        entry(&mut tx, capacity, seller, -50, 0).await.unwrap();
+        reserve_incoming_in(&mut tx, capacity, seller, 50)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        for _ in 0..2 {
+            let mut tx = pool.begin().await.unwrap();
+            refund_listing_deposit_in(&mut tx, key, capacity, 50)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let mut tx = pool.begin().await.unwrap();
+        assert!(matches!(
+            refund_listing_deposit_in(&mut tx, key, capacity, 49).await,
+            Err(Error::Refused(Refusal::IdempotencyConflict))
+        ));
+        assert!(matches!(
+            refund_listing_deposit_in(&mut tx, Uuid::now_v7(), capacity, 50).await,
+            Err(Error::Refused(Refusal::ReservationMissing))
+        ));
+        assert_eq!(
+            balance(&mut tx, seller).await.unwrap(),
+            Balance {
+                available: 100,
+                reserved: 0
+            }
+        );
+        assert_eq!(incoming_capacity_in(&mut tx, seller).await.unwrap(), 0);
+        tx.rollback().await.unwrap();
+        let refund_entries: Vec<i64> = sqlx::query_scalar(
+            "SELECT available_delta FROM wallet_entries WHERE operation_id=$1 AND account_id=$2",
+        )
+        .bind(key)
+        .bind(seller)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(refund_entries, [50]);
+        cleanup(pool, admin, schema).await;
+    }
+}
