@@ -160,7 +160,18 @@ pub async fn debit_in(
         return Err(Refusal::InvalidAmount.into());
     }
     check_payer_in(connection, account).await?;
-    crate::ledger::entry(connection, operation, account, -coins, 0).await
+    let as_of = crate::maturity::clock_if(connection, crate::coin_maturity_enabled()).await?;
+    crate::maturity::allocate(
+        connection,
+        operation,
+        account,
+        coins,
+        crate::maturity::Spend::Eligible,
+        as_of,
+    )
+    .await?;
+    crate::ledger::entry(connection, operation, account, -coins, 0).await?;
+    crate::maturity::snapshot(connection, operation, account, as_of).await
 }
 
 /// For a module that moves coins inside its own transaction (bazaar): enter a
@@ -177,5 +188,24 @@ pub async fn credit_in(
     if coins <= 0 {
         return Err(Refusal::InvalidAmount.into());
     }
-    crate::ledger::credit(connection, operation, account, coins).await
+    let as_of = crate::maturity::clock_if(connection, crate::coin_maturity_enabled()).await?;
+    let deposit = if as_of.is_some() {
+        sqlx::query_scalar(
+            "SELECT reference_id FROM wallet_operations
+             WHERE id=$1 AND account_id=$2 AND amount=$3 AND reason='bazaar-listing-deposit-refund'",
+        )
+        .bind(operation)
+        .bind(account)
+        .bind(coins)
+        .fetch_optional(&mut *connection)
+        .await?
+    } else {
+        None
+    };
+    if let (Some(as_of), Some(deposit)) = (as_of, deposit) {
+        crate::maturity::restore(connection, account, operation, deposit, coins, 0, as_of).await?;
+    } else {
+        crate::ledger::credit(connection, operation, account, coins).await?;
+    }
+    crate::maturity::snapshot(connection, operation, account, as_of).await
 }

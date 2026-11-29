@@ -161,9 +161,11 @@ fn failure(code: &str) -> Response {
 }
 fn error(err: Error) -> Response {
     let code = match err {
-        Error::Refused(Refusal::InsufficientFunds | Refusal::ReservationSettled) => {
-            "insufficient_transferable"
-        }
+        Error::Refused(
+            Refusal::InsufficientFunds
+            | Refusal::ReservationSettled
+            | Refusal::CoinsPendingMaturity { .. },
+        ) => "insufficient_transferable",
         Error::Refused(Refusal::AccountDenied) => "account_inactive",
         Error::Refused(Refusal::UnknownAccount) => "unknown_account",
         // coin-wire-v1 has no debt code: outstanding debt blocks the transfer.

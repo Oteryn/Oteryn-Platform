@@ -1,4 +1,7 @@
-use crate::*;
+use crate::{
+    maturity::{self, Spend},
+    *,
+};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -15,6 +18,7 @@ pub struct Ledger<A, B, H> {
     blocks: B,
     audit: H,
     adjustment_kind: AdjustmentKind,
+    coin_maturity: bool,
 }
 #[derive(Debug)]
 struct Operation<'a> {
@@ -35,8 +39,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             blocks,
             audit,
             adjustment_kind: AdjustmentKind::Operator,
+            coin_maturity: coin_maturity_enabled(),
         }
     }
+    /// Set the deployment's maturity flag explicitly when configuration is injected.
+    pub fn with_coin_maturity(mut self, enabled: bool) -> Self {
+        self.coin_maturity = enabled;
+        self
+    }
+
     fn enabled(&self) -> Result<(), Error> {
         if !self.flags.enabled {
             return Err(Refusal::Disabled.into());
@@ -82,6 +93,20 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         lock(connection, account).await?;
         balance(connection, account).await
     }
+    /// Read maturity under the account lock, with the database clock sampled
+    /// after any competing wallet writer has finished.
+    pub async fn maturity_balance(&self, account: Uuid) -> Result<MaturityBalance, Error> {
+        self.enabled()?;
+        valid_id(account)?;
+        let mut tx = self.pool.begin().await?;
+        self.active(&mut tx, account).await?;
+        lock(&mut tx, account).await?;
+        let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
+        let result = maturity::balance_at(&mut tx, account, as_of).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
     pub async fn transfer(
         &self,
         key: Uuid,
@@ -166,10 +191,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             tx.commit().await?;
             return Ok(result);
         }
+        let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
+        maturity::allocate(&mut tx, key, sender, amount, Spend::Eligible, as_of).await?;
         entry(&mut tx, key, sender, -amount, 0).await?;
         credit(&mut tx, key, recipient, amount).await?;
         sqlx::query("INSERT INTO wallet_transfers (id, sender_id, recipient_id, amount) VALUES ($1,$2,$3,$4)")
             .bind(key).bind(sender).bind(recipient).bind(amount).execute(&mut *tx).await?;
+        maturity::snapshot(&mut tx, key, sender, as_of).await?;
+        maturity::snapshot(&mut tx, key, recipient, as_of).await?;
         let result = receipt(&mut tx, key, false).await?;
         tx.commit().await?;
         Ok(result)
@@ -212,6 +241,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             return Ok(result);
         }
         let before = balance(&mut tx, account).await?;
+        let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
+        if amount < 0 {
+            maturity::allocate(&mut tx, key, account, -amount, Spend::OwnUse, as_of).await?;
+        }
         credit(&mut tx, key, account, amount).await?;
         let after = balance(&mut tx, account).await?;
         let event = AdjustmentAudit {
@@ -228,6 +261,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         sqlx::query("INSERT INTO wallet_adjustments (id, account_id, actor_id, amount, reason) VALUES ($1,$2,$3,$4,$5)")
             .bind(key).bind(account).bind(actor).bind(amount).bind(reason).execute(&mut *tx).await?;
+        maturity::snapshot(&mut tx, key, account, as_of).await?;
         let result = receipt(&mut tx, key, false).await?;
         tx.commit().await?;
         Ok(result)
@@ -287,6 +321,29 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             crate::debt::check_spendable_balance_in(tx, account).await?;
         }
         let before = balance(tx, account).await?;
+        // The paid-credit caller records its lot and snapshot with its own
+        // credit decision timestamp after the existing audited credit returns.
+        let as_of = maturity::clock_if(
+            tx,
+            self.coin_maturity && self.adjustment_kind != AdjustmentKind::TopUp,
+        )
+        .await?;
+        if amount < 0 && as_of.is_some() {
+            let spend = if self.adjustment_kind == AdjustmentKind::StorePurchase {
+                Spend::Eligible
+            } else if actor == account && reason == format!("coin-purchase-reversal:{key}") {
+                Spend::PurchaseReversal
+            } else {
+                Spend::OwnUse
+            };
+            match maturity::allocate(tx, key, account, -amount, spend, as_of).await {
+                // The existing Store adapter speaks only the legacy refusal.
+                Err(Error::Refused(Refusal::CoinsPendingMaturity { .. })) => {
+                    return Err(Refusal::InsufficientFunds.into());
+                }
+                result => result?,
+            }
+        }
         credit(tx, key, account, amount).await?;
         let after = balance(tx, account).await?;
         let event = AdjustmentAudit {
@@ -303,10 +360,74 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         sqlx::query("INSERT INTO wallet_adjustments (id, account_id, actor_id, amount, reason) VALUES ($1,$2,$3,$4,$5)")
             .bind(key).bind(account).bind(actor).bind(amount).bind(reason).execute(&mut **tx).await?;
+        maturity::snapshot(tx, key, account, as_of).await?;
         receipt(tx, key, false).await
     }
+
+    /// Return a previously debited purchase or captured service fee to its
+    /// original payer. The caller authorizes the refund and owns the transaction.
+    pub async fn refund_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        key: Uuid,
+        account: Uuid,
+        source: Uuid,
+        amount: i64,
+    ) -> Result<MaturityBalance, Error> {
+        self.enabled()?;
+        if !self.coin_maturity {
+            return Err(Refusal::Disabled.into());
+        }
+        valid_key(key)?;
+        valid_key(source)?;
+        valid_id(account)?;
+        positive(amount)?;
+        Self::active_state(self.accounts.safe_return(tx, account).await)?;
+        lock(tx, account).await?;
+        let operation = Operation {
+            key,
+            kind: "adjustment",
+            account,
+            counterparty: None,
+            amount,
+            reference: Some(source),
+            reason: Some("allocation-refund"),
+        };
+        if claim(tx, &operation).await? {
+            return purchase_maturity_receipt_in(tx, key, account)
+                .await?
+                .ok_or_else(|| Refusal::TransferStateUnknown.into());
+        }
+        let refundable: Option<i64> = sqlx::query_scalar(
+            "SELECT abs(o.amount) - COALESCE((
+                 SELECT sum(r.amount)::bigint FROM wallet_operations r
+                 WHERE r.kind='adjustment' AND r.reason='allocation-refund'
+                   AND r.reference_id=o.id AND r.id<>$3
+             ),0) FROM wallet_operations o
+             WHERE o.id=$1 AND o.account_id=$2
+               AND o.kind IN ('store_purchase','pass_purchase','card_set_purchase','capture')",
+        )
+        .bind(source)
+        .bind(account)
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if refundable.is_none_or(|left| left < amount) {
+            return Err(Refusal::InsufficientFunds.into());
+        }
+        let as_of = maturity::clock(tx).await?;
+        maturity::restore(tx, account, key, source, amount, 0, as_of).await?;
+        maturity::snapshot(tx, key, account, Some(as_of)).await?;
+        purchase_maturity_receipt_in(tx, key, account)
+            .await?
+            .ok_or_else(|| Refusal::TransferStateUnknown.into())
+    }
+
     /// The operation key is also the reservation ID.
     pub async fn reserve(&self, key: Uuid, account: Uuid, amount: i64) -> Result<Receipt, Error> {
+        if self.coin_maturity {
+            return self.reserve_offer(key, account, amount, None).await;
+        }
         self.validate_reservation(key, account, amount)?;
         let mut tx = self.pool.begin().await?;
         let result = self.reserve_in(&mut tx, key, account, amount).await?;
@@ -344,51 +465,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         valid_id(account)?;
         valid_key(reservation)?;
         let mut tx = self.pool.begin().await?;
-        if capture {
-            self.active(&mut tx, account).await?;
-        } else {
-            Self::active_state(self.accounts.safe_return(&mut tx, account).await)?;
-        }
-        lock(&mut tx, account).await?;
-        let row = sqlx::query("SELECT amount-COALESCE((to_jsonb(wallet_reservations)->>'consumed')::bigint,0) AS amount, status FROM wallet_reservations WHERE id=$1 AND account_id=$2 FOR UPDATE")
-            .bind(reservation).bind(account).fetch_optional(&mut *tx).await?.ok_or(Refusal::ReservationMissing)?;
-        let amount: i64 = row.try_get("amount")?;
-        let status: String = row.try_get("status")?;
-        let kind = if capture { "capture" } else { "release" };
-        let operation = Operation {
-            key,
-            kind,
-            account,
-            counterparty: None,
-            amount,
-            reference: Some(reservation),
-            reason: None,
-        };
-        if claim(&mut tx, &operation).await? {
-            let result = receipt(&mut tx, key, true).await?;
-            tx.commit().await?;
-            return Ok(result);
-        }
-        if status != "active" {
-            return Err(Refusal::ReservationSettled.into());
-        }
-        if capture {
-            crate::debt::check_reserved_payer_in(&mut tx, account).await?;
-        }
-        entry(
-            &mut tx,
-            key,
-            account,
-            if capture { 0 } else { amount },
-            -amount,
-        )
-        .await?;
-        sqlx::query("UPDATE wallet_reservations SET status=$2, updated_at=now() WHERE id=$1")
-            .bind(reservation)
-            .bind(if capture { "captured" } else { "released" })
-            .execute(&mut *tx)
+        let result = self
+            .settle_existing_in::<false>(&mut tx, key, account, reservation, capture)
             .await?;
-        let result = receipt(&mut tx, key, false).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -496,6 +575,43 @@ async fn receipt(
         occurred_at: row.try_get("created_at")?,
     })
 }
+async fn receipt_with_maturity(
+    tx: &mut Transaction<'_, Postgres>,
+    key: Uuid,
+    account: Uuid,
+    replayed: bool,
+) -> Result<Receipt, Error> {
+    let Some(snapshot) = purchase_maturity_receipt_in(tx, key, account).await? else {
+        return receipt(tx, key, replayed).await;
+    };
+    let row = sqlx::query(
+        "SELECT kind,counterparty_id,amount,created_at FROM wallet_operations WHERE id=$1",
+    )
+    .bind(key)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Receipt {
+        operation_id: key,
+        replayed,
+        kind: row.try_get("kind")?,
+        account_id: account,
+        counterparty_account_id: row.try_get("counterparty_id")?,
+        amount: row.try_get("amount")?,
+        available_after: snapshot.available,
+        reserved_after: snapshot.reserved,
+        occurred_at: row.try_get("created_at")?,
+    })
+}
+
+async fn same_account_reservation(db: &mut PgConnection, reservation: Uuid) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(reason='same-account-service',false) FROM wallet_operations WHERE id=$1",
+    )
+    .bind(reservation)
+    .fetch_one(db)
+    .await?)
+}
+
 fn valid_id(id: Uuid) -> Result<(), Error> {
     if id.is_nil() {
         return Err(Refusal::InvalidIdentifier.into());
@@ -527,7 +643,7 @@ pub(crate) async fn lock(tx: &mut PgConnection, account: Uuid) -> Result<(), Err
         .await?;
     Ok(())
 }
-async fn balance(tx: &mut PgConnection, account: Uuid) -> Result<Balance, Error> {
+pub(crate) async fn balance(tx: &mut PgConnection, account: Uuid) -> Result<Balance, Error> {
     // One coin class: entries of either historical coin_class count.
     let (available, reserved): (i64, i64) = sqlx::query_as("SELECT COALESCE(SUM(available_delta),0)::bigint, COALESCE(SUM(reserved_delta),0)::bigint FROM wallet_entries WHERE account_id=$1")
         .bind(account).fetch_one(&mut *tx).await?;
@@ -543,18 +659,35 @@ pub(crate) async fn credit(
     account: Uuid,
     amount: i64,
 ) -> Result<(), Error> {
-    let before = balance(tx, account).await?;
     if amount <= 0 {
         return entry(tx, key, account, amount, 0).await;
     }
-    // Gross credit and debt debit are immutable history in one transaction.
-    // Validate only their net effect; even a historical bigint balance may repay debt.
-    insert_entry(tx, key, account, amount, 0).await?;
-    let repaid = crate::debt::settle(tx, key, account, amount).await?;
-    let after = before.apply(amount - repaid, 0)?;
+    credit_deltas(tx, key, account, amount, 0).await?;
+    Ok(())
+}
+
+pub(crate) async fn credit_deltas(
+    tx: &mut PgConnection,
+    key: Uuid,
+    account: Uuid,
+    amount: i64,
+    reserved: i64,
+) -> Result<i64, Error> {
+    let before = balance(tx, account).await?;
+    if amount == 0 && reserved == 0 {
+        return Ok(0);
+    }
+    // Gross credit and debt debit commit together. Validate their net effect.
+    insert_entry(tx, key, account, amount, reserved).await?;
+    let repaid = if amount > 0 {
+        crate::debt::settle(tx, key, account, amount).await?
+    } else {
+        0
+    };
+    let after = before.apply(amount - repaid, reserved)?;
     let incoming = incoming_capacity_in(tx, account).await?;
     after.apply(incoming, 0)?;
-    Ok(())
+    Ok(repaid)
 }
 pub(crate) async fn entry(
     tx: &mut PgConnection,
@@ -711,6 +844,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
     }
 
     /// Reserve in the caller transaction. Roll back the entire transaction on error.
+    /// Reserve a same-account character service fee in the caller transaction.
     pub async fn reserve_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -718,6 +852,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         account: Uuid,
         amount: i64,
     ) -> Result<Receipt, Error> {
+        let own_use = self.coin_maturity;
         self.validate_reservation(key, account, amount)?;
         self.active(tx, account).await?;
         lock(tx, account).await?;
@@ -728,12 +863,20 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             counterparty: None,
             amount,
             reference: None,
-            reason: None,
+            reason: own_use.then_some("same-account-service"),
         };
         if claim(tx, &operation).await? {
             return receipt(tx, key, true).await;
         }
-        crate::debt::check_payer_in(tx, account).await?;
+        let spend = if own_use {
+            crate::debt::check_spendable_balance_in(tx, account).await?;
+            Spend::OwnUse
+        } else {
+            crate::debt::check_payer_in(tx, account).await?;
+            Spend::Eligible
+        };
+        let as_of = maturity::clock_if(tx, self.coin_maturity).await?;
+        maturity::allocate(tx, key, account, amount, spend, as_of).await?;
         entry(tx, key, account, -amount, amount).await?;
         sqlx::query("INSERT INTO wallet_reservations (id, account_id, amount) VALUES ($1,$2,$3)")
             .bind(key)
@@ -741,6 +884,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             .bind(amount)
             .execute(&mut **tx)
             .await?;
+        maturity::snapshot(tx, key, account, as_of).await?;
         receipt(tx, key, false).await
     }
     /// Settle once in the caller transaction; capture and release are mutually exclusive.
@@ -814,15 +958,29 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if status != "active" {
             return Err(Refusal::ReservationSettled.into());
         }
-        if capture && !RECONCILE {
+        let as_of = maturity::clock_if(tx, self.coin_maturity).await?;
+        if capture
+            && !RECONCILE
+            && !(self.coin_maturity && same_account_reservation(tx, reservation).await?)
+        {
             crate::debt::check_reserved_payer_in(tx, account).await?;
         }
-        entry(tx, key, account, if capture { 0 } else { amount }, -amount).await?;
+        if let Some(as_of) = as_of {
+            if capture {
+                maturity::disposition(tx, reservation, key, amount, as_of).await?;
+                entry(tx, key, account, 0, -amount).await?;
+            } else {
+                maturity::restore(tx, account, key, reservation, amount, -amount, as_of).await?;
+            }
+        } else {
+            entry(tx, key, account, if capture { 0 } else { amount }, -amount).await?;
+        }
         sqlx::query("UPDATE wallet_reservations SET status=$2, updated_at=now() WHERE id=$1")
             .bind(reservation)
             .bind(if capture { "captured" } else { "released" })
             .execute(&mut **tx)
             .await?;
+        maturity::snapshot(tx, key, account, as_of).await?;
         receipt(tx, key, false).await
     }
 }
@@ -846,7 +1004,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         } else {
             self.active(&mut tx, account).await?;
         }
-        let result = receipt(&mut tx, key, false).await?;
+        let result = if self.coin_maturity {
+            receipt_with_maturity(&mut tx, key, account, false).await?
+        } else {
+            receipt(&mut tx, key, false).await?
+        };
         tx.commit().await?;
         Ok(Some(result))
     }
@@ -885,6 +1047,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         };
         let replayed = claim(&mut tx, &op).await?;
         if !replayed {
+            let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
             let before = balance(&mut tx, account).await?;
             credit(&mut tx, key, account, amount).await?;
             let after = balance(&mut tx, account).await?;
@@ -906,25 +1069,30 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             {
                 return Err(Refusal::AuditDenied.into());
             }
+            maturity::snapshot(&mut tx, key, account, as_of).await?;
         }
         let result = receipt(&mut tx, key, replayed).await?;
         tx.commit().await?;
         Ok(result)
     }
     /// SELL price is part of the operation binding; gold remains Game-owned.
+    /// A reservation without a price uses the same eligible funding order.
     pub async fn reserve_offer(
         &self,
         key: Uuid,
         account: Uuid,
         amount: i64,
-        gold_price: i64,
+        gold_price: impl Into<Option<i64>>,
     ) -> Result<Receipt, Error> {
         self.enabled()?;
         valid_key(key)?;
         valid_id(account)?;
         positive(amount)?;
-        positive(gold_price)?;
-        let reason = format!("gold-price:{gold_price}");
+        let gold_price = gold_price.into();
+        if let Some(price) = gold_price {
+            positive(price)?;
+        }
+        let reason = gold_price.map(|price| format!("gold-price:{price}"));
         let mut tx = self.pool.begin().await?;
         self.active(&mut tx, account).await?;
         lock(&mut tx, account).await?;
@@ -937,14 +1105,19 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 counterparty: None,
                 amount,
                 reference: None,
-                reason: Some(&reason),
+                reason: reason.as_deref(),
             },
         )
         .await?;
-        self.allowed(&mut tx, account).await?;
+        if gold_price.is_some() {
+            self.allowed(&mut tx, account).await?;
+        }
         if !replayed {
             crate::debt::check_payer_in(&mut tx, account).await?;
+            let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
+            maturity::allocate(&mut tx, key, account, amount, Spend::Eligible, as_of).await?;
             entry(&mut tx, key, account, -amount, amount).await?;
+            maturity::snapshot(&mut tx, key, account, as_of).await?;
             sqlx::query("INSERT INTO wallet_reservations (id,account_id,amount) VALUES ($1,$2,$3)")
                 .bind(key)
                 .bind(account)
@@ -1018,9 +1191,18 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             if status != "active" || amount > remaining {
                 return Err(Refusal::InsufficientFunds.into());
             }
+            if self.coin_maturity && same_account_reservation(&mut tx, reservation).await? {
+                return Err(Refusal::ReservationMissing.into());
+            }
+            let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
+            if let Some(as_of) = as_of {
+                maturity::disposition(&mut tx, reservation, trade, amount, as_of).await?;
+            }
             entry(&mut tx, trade, seller, 0, -amount).await?;
             credit(&mut tx, trade, buyer, amount).await?;
             sqlx::query("UPDATE wallet_reservations SET consumed=consumed+$2,status=CASE WHEN consumed+$2=amount THEN 'captured' ELSE 'active' END,updated_at=now() WHERE id=$1").bind(reservation).bind(amount).execute(&mut *tx).await?;
+            maturity::snapshot(&mut tx, trade, seller, as_of).await?;
+            maturity::snapshot(&mut tx, trade, buyer, as_of).await?;
         }
         let result = receipt(&mut tx, trade, replayed).await?;
         tx.commit().await?;
@@ -1185,11 +1367,19 @@ pub async fn reverse_transfer_in(
     )
     .await?;
     if !replayed {
+        let as_of = maturity::clock_if(tx, coin_maturity_enabled()).await?;
         let debited = balance(tx, recipient).await?.available.min(amount);
         if debited > 0 {
+            maturity::allocate(tx, key, recipient, debited, Spend::OwnUse, as_of).await?;
             entry(tx, key, recipient, -debited, 0).await?;
         }
-        credit(tx, key, sender, amount).await?;
+        if let Some(as_of) = as_of {
+            maturity::restore(tx, sender, key, transfer, amount, 0, as_of).await?;
+        } else {
+            credit(tx, key, sender, amount).await?;
+        }
+        maturity::snapshot(tx, key, sender, as_of).await?;
+        maturity::snapshot(tx, key, recipient, as_of).await?;
         sqlx::query("INSERT INTO wallet_transfer_reversals(id,transfer_id,actor_id,debited) VALUES ($1,$2,$3,$4)")
             .bind(key).bind(transfer).bind(actor).bind(debited).execute(&mut **tx).await?;
         sqlx::query(
@@ -1209,5 +1399,9 @@ pub async fn reverse_transfer_in(
         .execute(&mut **tx)
         .await?;
     }
-    receipt(tx, key, replayed).await
+    if coin_maturity_enabled() {
+        receipt_with_maturity(tx, key, sender, replayed).await
+    } else {
+        receipt(tx, key, replayed).await
+    }
 }
