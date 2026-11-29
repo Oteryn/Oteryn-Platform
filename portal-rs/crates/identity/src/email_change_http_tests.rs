@@ -324,3 +324,96 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
     assert_eq!(email, "new@example.invalid");
     db.close().await
 }
+
+#[tokio::test]
+async fn backup_confirmation_and_removal_preserve_authenticated_settings_flow() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id = Uuid::now_v7();
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'old@example.invalid',$2,'active','en',now())")
+        .bind(id).bind(oteryn_identity::password::hash("test-password")?).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+        .bind(raw.as_bytes()).bind(id).bind(&csrf).execute(&db.pool).await?;
+    let cookie = format!("{}={raw}", session::COOKIE_NAME);
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(Authority),
+    };
+    assert_eq!(
+        service
+            .request(
+                id,
+                Request {
+                    email: "backup@example.invalid".into(),
+                    email_confirmation: "backup@example.invalid".into(),
+                    current_password: "test-password".into(),
+                    proof: "verified-test-proof".into(),
+                    backup: true,
+                    ..Request::default()
+                }
+            )
+            .await?,
+        Outcome::Requested
+    );
+    let app = router(service, SessionLayer::new(db.pool.clone()));
+    let settings = "/en/account/security/email";
+    let mut results = Vec::new();
+    for (recipient, action, expected_backup, notice) in [
+        (
+            "backup@example.invalid",
+            "confirm",
+            true,
+            "Backup email confirmed.",
+        ),
+        (
+            "old@example.invalid",
+            "revert",
+            false,
+            "Backup email removed.",
+        ),
+    ] {
+        let mail: String =
+            sqlx::query_scalar("SELECT body FROM account_email_change_mail WHERE recipient=$1")
+                .bind(recipient)
+                .fetch_one(&db.pool)
+                .await?;
+        let token = mail.rsplit('/').next().ok_or("missing token")?;
+        let path = format!("/en/email-change/{action}/{token}");
+        let form = format!("_csrf={csrf}");
+        let response = app
+            .clone()
+            .oneshot(req("POST", &path, &cookie, &form)?)
+            .await?;
+        let location = response.headers()[header::LOCATION].to_str()?;
+        let page = app
+            .clone()
+            .oneshot(req("GET", location, &cookie, "")?)
+            .await?;
+        let stored: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM account_backup_emails WHERE account_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(stored, expected_backup);
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let status = page.status();
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        results.push((location.to_owned(), status, html.contains(notice)));
+        let response = app
+            .clone()
+            .oneshot(req("POST", &path, &cookie, &form)?)
+            .await?;
+        assert_eq!(response.headers()[header::LOCATION], path);
+    }
+    assert_eq!(
+        results,
+        vec![(settings.to_owned(), StatusCode::OK, true); 2]
+    );
+    db.close().await
+}

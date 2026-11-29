@@ -168,7 +168,7 @@ async fn backup_confirmation_and_swap() -> TestResult {
     };
     assert_eq!(s.request(id, input(false, true)).await?, Outcome::Requested);
     let (confirm, _) = tokens(&db.pool).await?;
-    assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
+    assert_eq!(s.confirm(&confirm).await?, Outcome::BackupConfirmed);
     let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
         .bind(id)
         .fetch_one(&db.pool)
@@ -1052,7 +1052,7 @@ async fn delayed_primary_revert_removes_backup_confirmed_during_wait() -> TestRe
         request.email_confirmation = backup.into();
         assert_eq!(s.request(id, request).await?, Outcome::Requested);
         let (confirm, _) = tokens(&db.pool).await?;
-        assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
+        assert_eq!(s.confirm(&confirm).await?, Outcome::BackupConfirmed);
         assert_eq!(s.apply_due().await?, 0);
         sqlx::query("UPDATE account_email_changes SET apply_after=now()-interval '1 second' WHERE account_id=$1 AND kind='primary'")
             .bind(id)
@@ -1073,4 +1073,65 @@ async fn delayed_primary_revert_removes_backup_confirmed_during_wait() -> TestRe
         db.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn primary_revert_removes_backup_confirmed_after_waiting_for_address_claim() -> TestResult {
+    let (db, service, id) = setup().await?.ok_or("PostgreSQL required")?;
+    let mut backup = input(false, true);
+    let address = "backup-race@example.invalid";
+    backup.email = address.into();
+    backup.email_confirmation = address.into();
+    assert_eq!(service.request(id, backup).await?, Outcome::Requested);
+    let (confirmation, _) = tokens(&db.pool).await?;
+    sqlx::query("DELETE FROM account_email_change_mail")
+        .execute(&db.pool)
+        .await?;
+
+    let mut claim = db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *claim)
+        .await?;
+    crate::accounts::claim_lock(&mut claim, address).await?;
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move { service.confirm(&confirmation).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        service.request(id, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, revert) = tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Confirmed);
+    claim.commit().await?;
+    assert_eq!(task.await??, Outcome::BackupConfirmed);
+    sqlx::query("UPDATE account_email_changes SET apply_after=clock_timestamp() WHERE account_id=$1 AND kind='primary'")
+        .bind(id).execute(&db.pool).await?;
+    assert_eq!(service.apply_due().await?, 1);
+    assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
+    let remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM account_backup_emails WHERE account_id=$1)")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(
+        !remains,
+        "the backup was verified after the primary change was requested"
+    );
+    db.close().await
 }

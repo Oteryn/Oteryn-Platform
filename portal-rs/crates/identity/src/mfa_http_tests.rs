@@ -15,6 +15,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             csrf: String::new(),
             mode: "challenge",
             failed: true,
+            recovery_notice: String::new(),
             passkeys_enabled: false,
             recovery_enabled: false,
             secret: String::new(),
@@ -1075,4 +1076,121 @@ async fn mfa_login_native_challenge_child() -> Result<(), Box<dyn std::error::Er
     );
     db.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn enrollment_renders_recovery_codes_after_transactional_session_revocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('enrollment@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let cookie = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+        .bind(cookie.as_bytes()).bind(id).bind(&csrf).execute(&db.pool).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_redundant_session_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF current_query() LIKE 'DELETE FROM web_sessions WHERE session_id=%' THEN
+                 RAISE EXCEPTION 'session already revoked in enrollment';
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER refuse_redundant_session_delete BEFORE DELETE ON web_sessions
+         FOR EACH STATEMENT EXECUTE FUNCTION refuse_redundant_session_delete()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa.clone(),
+        SessionLayer::new(db.pool.clone()),
+    );
+    let attempt = |password: &str, code: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let mut request = axum::http::Request::post("/en/mfa/confirm")
+            .header(header::COOKIE, format!("{}={cookie}", session::COOKIE_NAME))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&password={password}&code={code}"
+            )))?;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("192.0.2.81:1234".parse::<SocketAddr>()?));
+        Ok(request)
+    };
+    for (password, code) in [("wrong", code.as_str()), ("test+password", "bad")] {
+        assert_eq!(
+            app.clone()
+                .oneshot(attempt(password, code)?)
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        assert!(!mfa.enrolled(id).await?);
+    }
+    let response = app.oneshot(attempt("test+password", &code)?).await?;
+    assert!(mfa.enrolled(id).await?);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("Max-Age=0")
+    );
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 100_000)
+            .await?
+            .to_vec(),
+    )?;
+    assert_eq!(html.matches("<textarea").count(), 8);
+    db.close().await
+}
+
+#[tokio::test]
+async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa,
+        SessionLayer::new(db.pool.clone()),
+    );
+    let cookie = "a".repeat(64);
+    sqlx::query(r#"INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+        VALUES(sha256($1::bytea),repeat('b',64),'test',now()+interval '1 hour',now()+interval '2 hours','{"identity.recovery_key_flash":"recovered"}')"#)
+        .bind(cookie.as_bytes()).execute(&db.pool).await?;
+    for expected in [true, false] {
+        let page = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/pl/login")
+                    .header(header::COOKIE, format!("{}={cookie}", session::COOKIE_NAME))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        assert_eq!(html.contains("Konto zostało odzyskane."), expected);
+        assert!(html.contains("name=\"password\""));
+    }
+    db.close().await
 }

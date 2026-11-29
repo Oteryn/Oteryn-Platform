@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 
-const FLASH: SessionKey<bool> = SessionKey::new("sessions_inactive");
+const FLASH_KEY: &str = "sessions_inactive";
+const FLASH: SessionKey<bool> = SessionKey::new(FLASH_KEY);
 pub fn configured(app: Router, pool: PgPool) -> Router {
     if !std::env::var("OTERYN_ACCOUNT_SESSIONS").is_ok_and(|v| v == "true") {
         return app;
@@ -190,17 +191,30 @@ async fn show(
         .list(&actor)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let message = session
-        .get(FLASH)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map(|inactive| {
-            if inactive {
-                "sessions-inactive"
-            } else {
-                "sessions-done"
-            }
-        });
+    let message = sqlx::query_scalar::<_, sqlx::types::Json<bool>>(
+        "WITH notice AS (
+            SELECT data->$3 AS value FROM web_sessions
+            WHERE id_hash=$1 AND account_id=$2 AND jsonb_exists(data,$3)
+              AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+            FOR UPDATE
+         )
+         UPDATE web_sessions SET data=data-$3,updated_at=clock_timestamp()
+         FROM notice WHERE id_hash=$1 RETURNING notice.value",
+    )
+    .bind(&actor.hash)
+    .bind(actor.account)
+    .bind(FLASH_KEY)
+    .fetch_optional(&sessions.pool)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map(|sqlx::types::Json(inactive)| inactive)
+    .map(|inactive| {
+        if inactive {
+            "sessions-inactive"
+        } else {
+            "sessions-done"
+        }
+    });
     let mut page = Page {
         lang: language.code(),
         language,
@@ -253,9 +267,18 @@ async fn mutate(
     session: BrowserSession,
     limiter: RateLimiter,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    request: Request,
     selection: Revocation,
 ) -> Result<Response, StatusCode> {
+    let (parts, _) = request.into_parts();
+    let headers = parts.headers;
+    let redirect = |path: &str| {
+        if parts.method == Method::DELETE {
+            Redirect::to(path).into_response()
+        } else {
+            redirect(path)
+        }
+    };
     let actor = actor(&session, &headers).await?;
     let Some(Extension(ConnectInfo(peer))) = peer else {
         return Ok(Denial::Unavailable.response(language, false));
@@ -296,9 +319,9 @@ macro_rules! bulk_handler {
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            headers: HeaderMap,
+            request: Request,
         ) -> Result<Response, StatusCode> {
-            mutate(pool, language, session, limiter, peer, headers, $selection).await
+            mutate(pool, language, session, limiter, peer, request, $selection).await
         }
     };
 }
@@ -310,8 +333,8 @@ async fn revoke_one(
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
+    request: Request,
 ) -> Result<Response, StatusCode> {
     let id = uuid::Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
     mutate(
@@ -320,7 +343,7 @@ async fn revoke_one(
         session,
         limiter,
         peer,
-        headers,
+        request,
         Revocation::One(id),
     )
     .await

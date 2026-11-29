@@ -122,7 +122,22 @@ pub async fn request(pool: &PgPool, email: &str, key: &DeliveryKey) -> Result<()
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
                 SELECT id,$2,clock_timestamp()+interval '60 minutes',$3,verified_at FROM eligible
-                WHERE NOT EXISTS(SELECT FROM account_password_resets WHERE account_id=$1 AND created_at>now()-interval '60 seconds')
+                WHERE NOT EXISTS(
+                    SELECT FROM account_password_resets r
+                    WHERE r.account_id=$1 AND (
+                        r.created_at>clock_timestamp()-interval '60 seconds'
+                        OR (r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
+                            r.recovery_email IS NULL
+                            OR (r.backup_verified_at IS NULL AND EXISTS(
+                                SELECT FROM accounts a WHERE a.id=$1 AND lower(a.email)=r.recovery_email
+                            ))
+                            OR EXISTS(
+                                SELECT FROM account_backup_emails b WHERE b.account_id=$1
+                                  AND lower(b.email)=r.recovery_email AND b.verified_at=r.backup_verified_at
+                            )
+                        ))
+                    )
+                )
                 ON CONFLICT(account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,
                     recovery_email=EXCLUDED.recovery_email,backup_verified_at=EXCLUDED.backup_verified_at,
                     key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
