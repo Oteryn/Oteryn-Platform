@@ -72,9 +72,12 @@ impl Report {
 
 async fn reconcile(pool: &PgPool, account: Option<Uuid>) -> Result<Report, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::raw_sql(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+         SET LOCAL statement_timeout = '3s'",
+    )
+    .execute(&mut *tx)
+    .await?;
     let mut report = Report::default();
     let mut after: Option<Uuid> = None;
     loop {
