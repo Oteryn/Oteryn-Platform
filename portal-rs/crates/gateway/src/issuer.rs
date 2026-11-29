@@ -1,7 +1,7 @@
 //! One HTTP/1 exchange per admission. No redirects, retries, cookies or ambient proxy credentials.
 use crate::{
     config::{Config, ISSUER_CA_FILE, validate_issuer_url},
-    errors::{Code, Refusal, parse_issuer_error, retry_after},
+    errors::{Code, Refusal, issuer_protocol2_unsupported, parse_issuer_error, retry_after},
     recover::{self, RecoverCode, RecoverRefusal},
     v3::{self, Refusal3},
     wire::{MAX_RESPONSE_BYTES, Request, Success, encode_request, parse_success},
@@ -328,6 +328,9 @@ impl IssuerClient {
             return v3::parse_success(&payload, request)
                 .ok_or_else(|| Code::ReconciliationRequired.into());
         }
+        if issuer_protocol2_unsupported(status, &payload, Some(&request.attempt_ref)) {
+            return Err(Code::UnsupportedVersion.into());
+        }
         let mut refused = v3::parse_issuer_error(status, &payload, &request.attempt_ref)
             .ok_or_else(|| Refusal3::from(Code::Unavailable))?;
         if refused.refusal.code == Code::RateLimited {
@@ -349,6 +352,9 @@ impl IssuerClient {
             return recover::parse_success(&payload, request)
                 .ok_or_else(|| RecoverCode::ReconciliationRequired.into());
         }
+        if issuer_protocol2_unsupported(status, &payload, Some(&request.attempt_ref)) {
+            return Err(RecoverCode::UnsupportedVersion.into());
+        }
         let code = recover::parse_issuer_error(status, &payload, Some(&request.attempt_ref))
             .ok_or(RecoverCode::Unavailable)?;
         Err(RecoverRefusal {
@@ -368,6 +374,9 @@ impl IssuerClient {
             return recover::revoked(&payload)
                 .then_some(())
                 .ok_or_else(|| RecoverCode::Unavailable.into());
+        }
+        if issuer_protocol2_unsupported(status, &payload, None) {
+            return Err(RecoverCode::UnsupportedVersion.into());
         }
         let code =
             recover::parse_issuer_error(status, &payload, None).ok_or(RecoverCode::Unavailable)?;

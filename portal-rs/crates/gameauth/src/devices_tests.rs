@@ -19,6 +19,8 @@ enum TicketMode {
     AfterSecond,
     /// Issues with a lifetime beyond the 60-second bound.
     TooLong,
+    /// The database clock reaches the original family deadline during native use.
+    FamilyExpires(i64),
 }
 impl NativeAuthority for Authority {
     fn enroll<'a>(
@@ -39,11 +41,15 @@ impl NativeAuthority for Authority {
     }
     fn verify<'a>(
         &'a self,
-        _: &'a mut PgConnection,
+        db: &'a mut PgConnection,
         auth: &'a Authorization,
     ) -> NativeFuture<'a, ()> {
         Box::pin(async move {
             if auth == &self.auth {
+                if let TicketMode::FamilyExpires(at) = self.ticket {
+                    sqlx::query("SELECT set_config('search_path',quote_ident(current_schema()) || ', pg_catalog',true),set_config('gameauth.test_now',$1,true)")
+                        .bind((at - 1).to_string()).execute(db).await.map_err(unavailable)?;
+                }
                 Ok(())
             } else {
                 Err(Failure::Denied)
@@ -61,6 +67,13 @@ impl NativeAuthority for Authority {
             if self.fail {
                 return Err(Failure::Unavailable);
             }
+            if let TicketMode::FamilyExpires(at) = self.ticket {
+                sqlx::query("SELECT set_config('gameauth.test_now',$1,true)")
+                    .bind(at.to_string())
+                    .execute(&mut *db)
+                    .await
+                    .map_err(unavailable)?;
+            }
             Ok(match purpose {
                 Purpose::Characters => NativeResult::Characters(vec![Character {
                     character_id: Uuid::now_v7(),
@@ -69,7 +82,7 @@ impl NativeAuthority for Authority {
                     availability: "AVAILABLE".into(),
                 }]),
                 Purpose::Ticket => match self.ticket {
-                    TicketMode::Normal => NativeResult::Ticket {
+                    TicketMode::Normal | TicketMode::FamilyExpires(_) => NativeResult::Ticket {
                         ticket: "test-native-ticket".into(),
                         expires_in: 30,
                         expires_at: clock(db).await? + 30,
@@ -1483,5 +1496,58 @@ async fn database_ended_suspension_invalidates_preexisting_device()
             .await
             .is_ok()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_rotation_rolls_back_when_original_family_deadline_elapses()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some((mut sessions, auth)) = setup().await? else {
+        return Ok(());
+    };
+    sqlx::query("CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT to_timestamp(current_setting(''gameauth.test_now'')::double precision)'")
+        .execute(&sessions.pool).await?;
+    let credential = sessions
+        .enroll_test("valid", true)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    for (idle_first, purpose) in [(false, Purpose::Characters), (true, Purpose::Ticket)] {
+        let (absolute, idle) = if idle_first {
+            (credential.absolute_expires_at, credential.idle_expires_at)
+        } else {
+            (
+                credential.absolute_expires_at,
+                credential.absolute_expires_at,
+            )
+        };
+        sqlx::query("UPDATE device_sessions SET idle_expires_at=$2 WHERE id=$1")
+            .bind(credential.family_id)
+            .bind(idle)
+            .execute(&sessions.pool)
+            .await?;
+        sessions.authority = Arc::new(Authority {
+            auth: auth.clone(),
+            token: Uuid::now_v7().to_string(),
+            fail: false,
+            ticket: TicketMode::FamilyExpires(absolute.min(idle)),
+        });
+        let result = sessions
+            .rotate(credential.secret(), auth.client_id, purpose)
+            .await;
+        assert!(
+            matches!(result, Err(Failure::Denied)),
+            "idle_first={idle_first}"
+        );
+        let state: (i64, i64, bool) = sqlx::query_as("SELECT sequence,idle_expires_at,(SELECT count(*)=1 AND bool_and(consumed_at IS NULL) FROM device_session_credentials c WHERE c.family_id=f.id) FROM device_sessions f WHERE id=$1")
+            .bind(credential.family_id).fetch_one(&sessions.pool).await?;
+        assert_eq!(state, (0, idle, true));
+    }
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&sessions.pool)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&sessions.pool)
+        .await?;
+    sessions.pool.close().await;
     Ok(())
 }

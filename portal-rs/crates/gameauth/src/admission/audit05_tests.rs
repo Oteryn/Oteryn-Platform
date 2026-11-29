@@ -745,6 +745,104 @@ async fn recovery_fixture(
 }
 
 #[tokio::test]
+async fn admission_with_missing_character_watermark_refuses_as_route_unavailable() -> TestResult {
+    let f = Fixture::new().await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='2',watermark_epoch=NULL,source_authority=NULL,complete_through=NULL,observed_at=NULL")
+        .execute(&f.db.pool).await?;
+    let result = store::admit(
+        &f.db.pool,
+        &f.request,
+        &Accounts,
+        &f.authority,
+        Some(f.signer.as_ref()),
+        None,
+    )
+    .await;
+    assert_eq!(result.err().map(|r| r.error), Some(Error::RouteUnavailable));
+    let used: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM game_login_tickets WHERE ticket_hash=$1",
+    )
+    .bind(f.request.ticket_hash())
+    .fetch_one(&f.db.pool)
+    .await?;
+    assert!(!used);
+    f.close().await
+}
+
+#[derive(Debug)]
+struct FeedAgingSigner {
+    inner: Arc<dyn GrantSigner>,
+    pool: sqlx::PgPool,
+}
+
+impl GrantSigner for FeedAgingSigner {
+    fn prepare(&self) -> Future<'_, ()> {
+        self.inner.prepare()
+    }
+
+    fn prepare_on<'a>(&'a self, db: &'a mut PgConnection) -> Future<'a, ()> {
+        self.inner.prepare_on(db)
+    }
+
+    fn sign(&self, payload: &[u8], expires: u64, now: u64) -> Result<String, Error> {
+        self.inner.sign(payload, expires, now)
+    }
+
+    fn sign_async<'a>(&'a self, payload: &'a [u8], expires: u64, now: u64) -> Future<'a, String> {
+        Box::pin(async move {
+            let token = self.inner.sign_async(payload, expires, now).await?;
+            sqlx::query("UPDATE test_recovery_clock SET at=at+interval '2 seconds'")
+                .execute(&self.pool)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            Ok(token)
+        })
+    }
+
+    fn resign(&self, input: &str, expires: u64, now: u64) -> Result<String, Error> {
+        self.inner.resign(input, expires, now)
+    }
+}
+
+#[tokio::test]
+async fn recovery_refuses_when_character_watermark_ages_during_signing() -> TestResult {
+    let f = Fixture::new().await?;
+    let (request, mut issuer) = recovery_fixture(&f).await?;
+    // In this isolated schema, freeze the database clock until signing advances it.
+    sqlx::raw_sql(
+        "CREATE TABLE test_recovery_clock AS SELECT clock_timestamp() AS at;
+         CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+           SET search_path FROM CURRENT AS 'SELECT at FROM test_recovery_clock';
+         UPDATE account_character_feed
+           SET complete_through=floor(extract(epoch FROM (SELECT at FROM test_recovery_clock)))-28;",
+    ).execute(&f.db.pool).await?;
+    issuer.signer = Some(Arc::new(FeedAgingSigner {
+        inner: issuer.signer.take().ok_or("signer")?,
+        pool: f.db.pool.clone(),
+    }));
+    let runtime = runtime::Settings {
+        freshness_seconds: 60,
+        ..f.authority.issuance.runtime.clone()
+    };
+    let result = recovery::recover(&f.db.pool, &request, &Accounts, &issuer, &runtime).await;
+    let aged: bool = sqlx::query_scalar("SELECT extract(epoch FROM at)-complete_through > 29 FROM test_recovery_clock, account_character_feed")
+        .fetch_one(&f.db.pool).await?;
+    assert!(
+        aged,
+        "the watermark must age after the signer produces the grant: {result:?}"
+    );
+    assert_eq!(
+        result.err().map(|r| r.error),
+        Some(recovery::RecoveryError::RouteUnavailable)
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_recoveries")
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    f.close().await
+}
+
+#[tokio::test]
 async fn wave2_01_unrelated_account_lock_does_not_block_recovery() -> TestResult {
     let started = std::time::Instant::now();
     let f = Fixture::new().await?;

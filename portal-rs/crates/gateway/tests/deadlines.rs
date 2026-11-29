@@ -34,14 +34,14 @@ async fn incomplete_socket_bodies_expire_and_shutdown_drains_within_bound() -> T
         let mut client = TcpStream::connect(address).await?;
         client
             .write_all(
-                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200\r\n\r\n{{")
+                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{{\"protocol_version\":2")
                     .as_bytes(),
             )
             .await?;
-        clients.push(client);
+        clients.push((path, client));
     }
     let started = std::time::Instant::now();
-    for mut client in clients {
+    for (path, mut client) in clients {
         let mut response = vec![];
         tokio::time::timeout(
             BODY_DEADLINE + Duration::from_secs(2),
@@ -53,9 +53,22 @@ async fn incomplete_socket_bodies_expire_and_shutdown_drains_within_bound() -> T
             .split_once("\r\n\r\n")
             .ok_or("missing HTTP response header terminator")?;
         let mut headers = headers.split("\r\n");
-        assert_eq!(headers.next(), Some("HTTP/1.1 408 Request Timeout"));
-        assert!(headers.any(|line| line == "connection: close"));
-        assert_eq!(body, "");
+        if path == "/v1/login" {
+            assert_eq!(headers.next(), Some("HTTP/1.1 503 Service Unavailable"));
+            assert_eq!(
+                body,
+                concat!(
+                    r#"{"protocol_version":2,"error":{"code":"NATIVE_LOGIN_UNAVAILABLE","public_class":"TEMPORARILY_UNAVAILABLE"},"attempt_ref":null}"#,
+                    "\n",
+                )
+            );
+        } else {
+            assert_eq!(headers.next(), Some("HTTP/1.1 408 Request Timeout"));
+            assert_eq!(body, "");
+        }
+        let headers: Vec<_> = headers.collect();
+        assert!(headers.contains(&"connection: close"));
+        assert!(headers.contains(&"cache-control: no-store, no-cache, must-revalidate, private"));
     }
     assert!(started.elapsed() < BODY_DEADLINE + Duration::from_secs(2));
     // An incomplete header never reaches router middleware; it must not hold shutdown.
@@ -122,12 +135,77 @@ async fn full_request_deadline_bounds_a_stalled_upstream() -> TestResult {
         oteryn_gateway::REQUEST_DEADLINE + Duration::from_secs(1),
         app.oneshot(
             axum::http::Request::builder()
-                .uri("/ready")
-                .body(axum::body::Body::empty())?,
+                .method("POST")
+                .uri("/v1/login")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(include_str!(
+                    "fixtures/game_client_native_login/request.json"
+                )))?,
         ),
     )
     .await;
     upstream.abort();
     assert_eq!(result??.status(), axum::http::StatusCode::REQUEST_TIMEOUT);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_uses_its_configured_probe_budget() -> TestResult {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+        routing::get,
+    };
+    use tower::ServiceExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let upstream = Router::new().route(
+        "/health",
+        get({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || async move {
+                entered.notify_one();
+                release.notified().await;
+                StatusCode::OK
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await });
+    let issuer = IssuerClient::new(
+        &format!("http://{address}"),
+        "synthetic-test-service-token".into(),
+        Duration::from_secs(5),
+        Duration::from_secs(20),
+    )?;
+    let app = oteryn_gateway::router(issuer, true, "test".into());
+    for (elapsed, expected, body) in [
+        (15, StatusCode::OK, b"{\"status\":\"ready\"}\n".as_slice()),
+        (
+            21,
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"{\"status\":\"not_ready\"}\n".as_slice(),
+        ),
+    ] {
+        let request = app
+            .clone()
+            .oneshot(Request::builder().uri("/ready").body(Body::empty())?);
+        let probe = tokio::spawn(request);
+        entered.notified().await;
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        // Let the deadline fire before the upstream is released or asserted.
+        tokio::task::yield_now().await;
+        if elapsed == 15 {
+            release.notify_one();
+        }
+        let response = probe.await??;
+        assert_eq!(response.status(), expected);
+        assert_eq!(to_bytes(response.into_body(), 128).await?.as_ref(), body);
+    }
+    server.abort();
     Ok(())
 }
