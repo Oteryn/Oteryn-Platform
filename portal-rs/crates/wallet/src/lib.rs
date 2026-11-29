@@ -29,8 +29,8 @@ pub use maturity::{
     MaturityBalance, PurchaseCapture, PurchaseLot, PurchasePolicy, coin_maturity_enabled,
     purchase_maturity_receipt_in, purchase_trust_in,
 };
-pub mod store_sinks;
 pub mod own_use;
+pub mod store_sinks;
 
 pub mod admin_view;
 
