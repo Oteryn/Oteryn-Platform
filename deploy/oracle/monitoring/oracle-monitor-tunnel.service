@@ -1,0 +1,13 @@
+[Unit]
+Description=Oteryn monitoring forward to the private Oracle scrape listener
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=oteryn-monitor
+ExecStart=/usr/bin/ssh -NT -F /etc/oteryn/monitoring/oracle-ssh.conf oracle-monitor
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

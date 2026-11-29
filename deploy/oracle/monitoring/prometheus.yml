@@ -1,0 +1,54 @@
+global:
+  scrape_interval: 30s
+  scrape_timeout: 8s
+  evaluation_interval: 30s
+
+rule_files: [alerts.yml]
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['127.0.0.1:19093']
+
+scrape_configs:
+  - job_name: portal
+    authorization:
+      credentials_file: /run/monitoring/metrics-token
+    follow_redirects: false
+    static_configs:
+      - targets: ['127.0.0.1:19080']
+
+  - job_name: probe_http
+    metrics_path: /probe
+    params:
+      module: [http_200]
+    static_configs:
+      - targets: ['https://oteryn.com/healthz']
+        labels:
+          service: portal
+      - targets: ['http://127.0.0.1:19080/release/worker']
+        labels:
+          service: worker
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: '127.0.0.1:19115'
+
+  - job_name: probe_smtp
+    metrics_path: /probe
+    file_sd_configs:
+      - files: [/run/monitoring/targets/*.json]
+    relabel_configs:
+      - source_labels: [module]
+        regex: 'smtp_starttls|smtp_implicit'
+        action: keep
+      - source_labels: [module]
+        target_label: __param_module
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: '127.0.0.1:19115'
