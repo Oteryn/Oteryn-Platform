@@ -1,0 +1,360 @@
+use super::*;
+use crate::game::{
+    Authority, AuthorityConfig, CoinReservations, PINNED_CONTRACT_SHA256, RecoveryFence,
+};
+use axum::{
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Request, StatusCode},
+};
+use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+use oteryn_wallet::{
+    Ledger, PurchaseCapture, PurchaseLot, PurchasePolicy, WalletFlags, coin_maturity_enabled,
+    wire::{self, DatabasePolicy},
+};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+type Wallet = Ledger<DatabasePolicy, DatabasePolicy, DatabasePolicy>;
+
+async fn account(pool: &PgPool) -> Result<Uuid> {
+    let account = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+         VALUES($1,$1::text||'@example.invalid','test','active',now(),'en')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    Ok(account)
+}
+
+fn wallet(pool: &PgPool) -> Wallet {
+    Ledger::new(
+        pool.clone(),
+        WalletFlags { enabled: true },
+        DatabasePolicy,
+        DatabasePolicy,
+        DatabasePolicy,
+    )
+}
+
+async fn credit_purchase(
+    pool: &PgPool,
+    payer: Uuid,
+    amount: i64,
+    purchased_at: Option<OffsetDateTime>,
+) -> Result {
+    let mut tx = pool.begin().await?;
+    let operation = Uuid::now_v7();
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(payer)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(payer)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,account_id,kind,amount) VALUES($1,$2,'top_up',$3)",
+    )
+    .bind(operation)
+    .bind(payer)
+    .bind(amount)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+         VALUES(uuidv7(),$1,$2,$3,0)",
+    )
+    .bind(operation)
+    .bind(payer)
+    .bind(amount)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(purchased_at) = purchased_at {
+        PurchaseLot::decide_in(
+            &mut tx,
+            payer,
+            PurchaseCapture {
+                purchase_id: Uuid::now_v7(),
+                provider: "fixture",
+                capture_id: &operation.to_string(),
+                method_code: "fixture:card",
+                purchased_at,
+                sandbox: true,
+            },
+            PurchasePolicy {
+                revision: "fixture",
+                hold_days: 30,
+                trust_age_days: 90,
+                trust_purchases: 3,
+                trusted_at_quote: false,
+                method_allows_trust: false,
+            },
+        )
+        .await?
+        .record_in(&mut tx, operation)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() -> Result {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((admin, pool, schema)) = open_schema().await? else {
+        return Ok(());
+    };
+    oteryn_db::migrate(&pool).await?;
+    let seller = account(&pool).await?;
+    let buyer = account(&pool).await?;
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT date_trunc('second',clock_timestamp())")
+        .fetch_one(&pool)
+        .await?;
+    credit_purchase(&pool, seller, 100, Some(now)).await?;
+    let ledger = wallet(&pool).with_coin_maturity(true);
+    let san = Identity::san("coins.test.invalid")?;
+    let app = wire::router(
+        ledger.clone(),
+        wire::Flags {
+            transfers: false,
+            market: true,
+        },
+        IdentityMap::new(vec![Binding {
+            identity: san.clone(),
+            group: "game-coins".into(),
+        }])?,
+    );
+    let offer = Uuid::now_v7();
+    let reserve = |amount| {
+        let body = format!(
+            r#"{{"operation_id":"{offer}","seller_account_id":"{seller}","amount":"{amount}","gold_price":"10"}}"#
+        );
+        let san = san.clone();
+        let app = app.clone();
+        async move {
+            let mut req = Request::post("/internal/v1/coins/market/offers")
+                .header("content-type", "application/json")
+                .body(Body::from(body))?;
+            req.extensions_mut()
+                .insert(VerifiedClient::from_verified_tls13_http11(san));
+            let response = app.oneshot(req).await?;
+            let status = response.status();
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = to_bytes(response.into_body(), 8192).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, body))
+        }
+    };
+    let (status, body) = reserve(40).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let date = (now + Duration::days(30)).format(&time::format_description::well_known::Rfc3339)?;
+    let date = date.trim_end_matches('Z');
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"result":"coins_pending_maturity","transferable":"0","eligible_at":"{date}.000000000Z"}}"#
+        )
+    );
+    assert!(ledger.operation(offer).await?.is_none());
+
+    credit_purchase(&pool, seller, 40, Some(now - Duration::days(31))).await?;
+    let (status, body) = reserve(41).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"result":"coins_pending_maturity","transferable":"40","eligible_at":"{date}.000000000Z"}}"#
+        )
+    );
+    assert_eq!(reserve(40).await?.0, StatusCode::OK);
+    let split = ledger.maturity_balance(seller).await?;
+    assert_eq!(
+        (split.pending, split.transferable, split.reserved),
+        (100, 0, 40)
+    );
+
+    ledger.settle(Uuid::now_v7(), offer, buyer, 15).await?;
+    let split = ledger.maturity_balance(seller).await?;
+    assert_eq!(
+        (split.pending, split.transferable, split.reserved),
+        (100, 0, 25)
+    );
+    let split = ledger.maturity_balance(buyer).await?;
+    assert_eq!((split.pending, split.transferable), (0, 15));
+    ledger.release(Uuid::now_v7(), seller, offer).await?;
+    let split = ledger.maturity_balance(seller).await?;
+    assert_eq!(
+        (split.pending, split.transferable, split.reserved),
+        (100, 25, 0)
+    );
+    close_schema(admin, pool, schema).await
+}
+
+#[tokio::test]
+async fn pg_item_offer_requires_mature_coins() -> Result {
+    item_funding(Mode::Offers).await
+}
+
+#[tokio::test]
+async fn pg_item_fixed_price_requires_mature_coins() -> Result {
+    item_funding(Mode::Fixed).await
+}
+
+#[tokio::test]
+async fn pg_item_buy_order_requires_mature_coins() -> Result {
+    item_funding(Mode::Buy).await
+}
+
+#[tokio::test]
+async fn pg_item_hold_increase_requires_mature_coins() -> Result {
+    item_funding(Mode::Auction).await
+}
+
+fn item_reservations() -> CoinReservations {
+    CoinReservations {
+        authority: Authority {
+            config: AuthorityConfig {
+                enabled: true,
+                contract_sha256: Some(PINNED_CONTRACT_SHA256),
+                v2_receipts_accepted: true,
+                eligibility_and_escrow_accepted: true,
+                inbox_and_item_classes_accepted: true,
+                common_recovery_scope_qualified: true,
+                signing_and_retention_accepted: true,
+                receipt_authority: "fixture:receipts".into(),
+                projection_authority: "fixture:projection".into(),
+                snapshot_keys: vec![(
+                    "fixture".into(),
+                    ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key(),
+                )],
+                ..AuthorityConfig::default()
+            },
+            fence: RecoveryFence {
+                projection_epoch: 1,
+                recovery_generation: 1,
+            },
+        },
+    }
+}
+
+async fn item_funding(mode: Mode) -> Result {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((admin, pool, schema)) = open_schema().await? else {
+        return Ok(());
+    };
+    oteryn_db::migrate(&pool).await?;
+    sqlx::query("UPDATE bazaar_game_issuer SET projection_epoch=1,recovery_generation=1")
+        .execute(&pool)
+        .await?;
+    let owner = account(&pool).await?;
+    let other = account(&pool).await?;
+    let payer = if mode == Mode::Buy { owner } else { other };
+    let authority = TestAuthority::default();
+    authority.0.store(true, Ordering::SeqCst);
+    let items = Items::new(
+        pool.clone(),
+        TestAccounts,
+        item_reservations(),
+        authority,
+        ItemFlags { enabled: true },
+    );
+    let listing = items.create(owner, input(mode)).await?;
+    items.publish(listing, owner).await?;
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    if mode == Mode::Auction {
+        credit_purchase(&pool, payer, 200, None).await?;
+        items.bid(listing, payer, 100, Uuid::now_v7()).await?;
+    }
+    let request = Uuid::now_v7();
+    let (action, form) = match mode {
+        Mode::Auction => ("bid", format!("request_id={request}&amount=200")),
+        Mode::Buy => {
+            let response = items.offer(listing, other, 100, Uuid::now_v7()).await?;
+            (
+                "accept",
+                format!("request_id={request}&offer_id={}", response.id),
+            )
+        }
+        _ => ("offer", format!("request_id={request}&amount=100")),
+    };
+    let token = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3)",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(payer)
+    .bind(&csrf)
+    .execute(&pool)
+    .await?;
+    let app = web::router(
+        items,
+        pool.clone(),
+        oteryn_web::csrf::CsrfConfig {
+            trusted_origins: vec!["https://example.test".into()],
+            ..Default::default()
+        },
+    );
+    let post = |lang| {
+        let app = app.clone();
+        let req = item_form(lang, listing, action, &form, &token, &csrf);
+        async move { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.oneshot(req?).await?) }
+    };
+
+    if coin_maturity_enabled() {
+        credit_purchase(&pool, payer, 200, Some(now - Duration::days(29))).await?;
+        for (lang, message) in [
+            ("en", "This item purchase requires mature coins."),
+            (
+                "pl",
+                "Do zakupu tego przedmiotu potrzebujesz monet, które można już przenosić.",
+            ),
+        ] {
+            let response = post(lang).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let html = to_bytes(response.into_body(), 8192).await?;
+            assert!(std::str::from_utf8(&html)?.contains(message));
+        }
+        let split = wallet(&pool).maturity_balance(payer).await?;
+        assert_eq!((split.pending, split.transferable), (200, 0));
+        assert_eq!(split.reserved, if mode == Mode::Auction { 200 } else { 0 });
+    }
+    let mature = coin_maturity_enabled().then_some(now - Duration::days(31));
+    credit_purchase(&pool, payer, 200, mature).await?;
+    assert_eq!(post("en").await?.status(), StatusCode::SEE_OTHER);
+    let held = wallet(&pool).balance(payer).await?;
+    assert_eq!(held.reserved, if mode == Mode::Auction { 400 } else { 200 });
+    if coin_maturity_enabled() {
+        let split = wallet(&pool).maturity_balance(payer).await?;
+        assert_eq!((split.pending, split.transferable), (200, 0));
+    }
+    close_schema(admin, pool, schema).await
+}
+
+fn item_form(
+    lang: &str,
+    listing: Uuid,
+    action: &str,
+    form: &str,
+    token: &str,
+    csrf: &str,
+) -> Result<Request<Body>> {
+    Ok(
+        Request::post(format!("/{lang}/bazaar/items/{listing}/{action}"))
+            .header(
+                "cookie",
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+            .header("origin", "https://example.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(
+                "127.0.0.1:44000".parse::<std::net::SocketAddr>()?,
+            ))
+            .body(Body::from(format!("_csrf={csrf}&{form}")))?,
+    )
+}
