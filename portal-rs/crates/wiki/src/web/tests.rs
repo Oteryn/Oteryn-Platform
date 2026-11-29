@@ -173,6 +173,153 @@ async fn post(app: Router, path: &str, cookie: &str, token: &str, form: &str) ->
     .unwrap()
 }
 
+async fn editor_session(app: &Router) -> (String, String) {
+    let response = get(app.clone(), "/admin/wiki/articles/create").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = body(response).await;
+    let (_, field) = html.split_once("name=\"_csrf\" value=\"").unwrap();
+    let (token, _) = field.split_once('"').unwrap();
+    (cookie, token.to_owned())
+}
+
+fn maximal_article_form(token: &str) -> String {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.append_pair("_csrf", token)
+        .append_pair("note", &"📝".repeat(500))
+        .append_pair("lock_version", "1");
+    for (lang, character) in [("pl", "🗺"), ("en", "🐉")] {
+        form.append_pair(&format!("{lang}_title"), &character.repeat(200))
+            .append_pair(&format!("{lang}_slug"), &"a".repeat(160))
+            .append_pair(&format!("{lang}_summary"), &character.repeat(1_000))
+            .append_pair(&format!("{lang}_markdown"), &character.repeat(100_000));
+    }
+    form.finish()
+}
+
+async fn submit_editor_form(app: &Router, path: &str, cookie: &str, form: String) -> Response {
+    app.clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::HOST, "staff.test")
+                .header(header::ORIGIN, "https://staff.test")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn database_editor_saves_maximal_bilingual_article() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL test database");
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let form = maximal_article_form(&token);
+    let response = submit_editor_form(&app, "/admin/wiki/articles", &cookie, form.clone()).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION].to_str().unwrap();
+    let path = location.strip_suffix("/edit").unwrap();
+    let id = path.rsplit('/').next().unwrap().parse().unwrap();
+    let response = submit_editor_form(&app, path, &cookie, form).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+    let (guide, translations) = db.repo().get(db.context(), id).await.unwrap();
+    assert_eq!(guide.version, 2);
+    assert_eq!(translations.len(), 2);
+    for translation in translations {
+        let character = if translation.locale == "pl" {
+            "🗺"
+        } else {
+            "🐉"
+        };
+        assert_eq!(translation.markdown, character.repeat(100_000));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn database_editor_rejects_one_byte_over_wire_limit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL test database");
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let mut form = maximal_article_form(&token);
+    form.push_str("&padding=");
+    // Allow the full editor form, including worst-case encoding and field overhead.
+    let limit = 2_436_905;
+    form.push_str(&"x".repeat(limit - form.len()));
+    let mut oversize = form.clone();
+    oversize.push('x');
+    let path = "/admin/wiki/articles";
+    assert_eq!(
+        submit_editor_form(&app, path, &cookie, oversize)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        submit_editor_form(&app, path, &cookie, form.clone())
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let transition = format!("/admin/wiki/articles/{}/submit-review", Uuid::nil());
+    assert_eq!(
+        submit_editor_form(&app, &transition, &cookie, form)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn database_editor_rejects_invalid_csrf_on_maximal_form() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL test database");
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let mut invalid_token = token.clone();
+    invalid_token.replace_range(
+        ..1,
+        if invalid_token.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    let response = submit_editor_form(
+        &app,
+        "/admin/wiki/articles",
+        &cookie,
+        maximal_article_form(&invalid_token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut duplicate_token = maximal_article_form(&token);
+    duplicate_token.push_str(&format!("&_csrf={token}"));
+    let response = submit_editor_form(&app, "/admin/wiki/articles", &cookie, duplicate_token).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wiki_guides")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    db.close().await;
+}
+
 #[test]
 fn rules_rendering_and_localized_forms() {
     for lang in ["pl", "en"] {
