@@ -30,6 +30,8 @@
   --op-canvas: #07090d;
   --op-surface: #0f1420;
   --op-raised: #171e2d;
+  --op-tile-hi: #121826;
+  --op-tile-lo: #0c1019;
   --op-text: #eef0f4;
   --op-muted: #aeb7c5;
   --op-accent: #ffcf7a;
@@ -96,6 +98,8 @@
     --op-canvas: #f1e2bd;
     --op-surface: #f9eed2;
     --op-raised: #e8d3a2;
+    --op-tile-hi: var(--op-raised);
+    --op-tile-lo: var(--op-surface);
     --op-text: #2e2010;
     --op-muted: #5c4424;
     --op-accent: #7d470c;
@@ -119,6 +123,8 @@
   --op-canvas: #07090d;
   --op-surface: #0f1420;
   --op-raised: #171e2d;
+  --op-tile-hi: #121826;
+  --op-tile-lo: #0c1019;
   --op-text: #eef0f4;
   --op-muted: #aeb7c5;
   --op-accent: #ffcf7a;
@@ -141,6 +147,8 @@
   --op-canvas: #f1e2bd;
   --op-surface: #f9eed2;
   --op-raised: #e8d3a2;
+  --op-tile-hi: var(--op-raised);
+  --op-tile-lo: var(--op-surface);
   --op-text: #2e2010;
   --op-muted: #5c4424;
   --op-accent: #7d470c;
@@ -180,8 +188,6 @@
   --op-night-1: #1b2244;
   --op-night-2: #2a1f3d;
   --op-night-3: #07090d;
-  --op-tile-hi: #121826;
-  --op-tile-lo: #0c1019;
   --op-hairline: #ffffff17;
   --op-hairline-strong: #ffffff29;
   --op-glass: #0d111b9e;

@@ -600,17 +600,35 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ],
                 admission_listener,
             );
+            let shutdown = shutdown_signal()?;
             supervise_private_listeners(private_listeners, async move {
                 axum::serve(listener, app)
-                    .with_graceful_shutdown(async {
-                        let _ = tokio::signal::ctrl_c().await;
-                    })
+                    .with_graceful_shutdown(shutdown)
                     .await
             })
             .await?;
         }
     }
     Ok(())
+}
+
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => {},
+                _ = interrupt.recv() => {},
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 #[cfg(test)]
@@ -664,6 +682,67 @@ fn listener_stopped(result: Option<Result<ListenerCompletion, tokio::task::JoinE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_theme_tiles_use_contrast_tested_surfaces() -> Result<(), Box<dyn std::error::Error>> {
+        let css = include_str!("../../../static/css/tokens.css");
+        for scope in [
+            ":root:not([data-theme=\"dark\"]) {",
+            "[data-theme=\"light\"] {",
+        ] {
+            let (_, declarations) = css.split_once(scope).ok_or(scope)?;
+            let (declarations, _) = declarations.split_once('}').ok_or(scope)?;
+            for pair in [
+                "--op-tile-hi: var(--op-raised);",
+                "--op-tile-lo: var(--op-surface);",
+            ] {
+                assert!(declarations.contains(pair), "{scope} is missing {pair}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_graceful_shutdown_handles_container_signals() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const SIGNAL: &str = "PORTAL_TEST_SERVE_SHUTDOWN_SIGNAL";
+        if let Ok(signal) = std::env::var(SIGNAL) {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async move {
+                    let shutdown = shutdown_signal()?;
+                    tokio::pin!(shutdown);
+                    // Poll the listener before sending a process-wide signal.
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => return Err("shutdown resolved before a signal".into()),
+                        () = std::future::ready(()) => {}
+                    }
+                    let status = std::process::Command::new("kill")
+                        .args(["-s", &signal, &std::process::id().to_string()])
+                        .status()?;
+                    assert!(status.success());
+                    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown).await?;
+                    Ok(())
+                });
+        }
+        for signal in ["TERM", "INT"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::serve_graceful_shutdown_handles_container_signals",
+                ])
+                .env(SIGNAL, signal)
+                .status()?;
+            assert!(
+                status.success(),
+                "serve did not handle SIG{signal}: {status}"
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn all_private_listener_completions_are_supervised()

@@ -5,6 +5,7 @@ use oteryn_store::catalog::{
 };
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
+use std::io::Read;
 use std::process::ExitCode;
 use uuid::Uuid;
 
@@ -95,7 +96,7 @@ pub async fn execute(pool: &PgPool, command: &Command) -> Result<String, &'stati
     let store = CatalogStore::new(pool.clone(), CatalogFlags { enabled: true }).with_audit_log();
     let revision = match command.action {
         Action::Import => {
-            let raw = std::fs::read(&command.value).map_err(|_| "ReadFile")?;
+            let raw = read_catalog(std::fs::File::open(&command.value).map_err(|_| "ReadFile")?)?;
             store
                 .import(&raw, command.actor, &Access)
                 .await
@@ -110,6 +111,20 @@ pub async fn execute(pool: &PgPool, command: &Command) -> Result<String, &'stati
         }
     };
     Ok(revision)
+}
+
+fn read_catalog(input: impl Read) -> Result<Vec<u8>, &'static str> {
+    // Match the store catalog parser's document limit before buffering the file.
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "ReadFile")?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("InvalidDocument");
+    }
+    Ok(bytes)
 }
 
 async fn run(args: &[String]) -> Result<String, &'static str> {
@@ -138,3 +153,21 @@ pub async fn main() -> ExitCode {
 #[cfg(test)]
 #[path = "catalog_cli_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn catalog_import_reads_at_most_one_byte_past_limit() -> Result<(), &'static str> {
+    let limit = 16 * 1024 * 1024;
+    let mut oversized = std::io::repeat(b' ').take(limit + 1024);
+    let result = read_catalog(&mut oversized);
+    assert_eq!(
+        (result.err(), oversized.limit()),
+        (Some("InvalidDocument"), 1023)
+    );
+    assert_eq!(
+        read_catalog(std::io::repeat(b' ').take(limit))?.len() as u64,
+        limit
+    );
+    assert_eq!(read_catalog(&b"{}"[..])?, b"{}");
+    Ok(())
+}
