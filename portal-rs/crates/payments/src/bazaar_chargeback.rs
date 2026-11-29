@@ -608,12 +608,21 @@ mod tests {
     use crate::{
         Amount, IntentState, PaymentEvent,
         coin::{CoinOrderRequest, parse_packages},
+        provider_webhook::{
+            PATH, ProviderWebhook, SIGNATURE_HEADER, TIMESTAMP_HEADER, WebhookSettings, router,
+            sign,
+        },
+    };
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
     };
     use oteryn_wallet::{
         self as wallet, AdjustmentAudit, AdjustmentKind, AuditHook, Ledger, TransferBlockCheck,
         TransferPermission, WalletFlags,
     };
     use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     const PACKAGE: &str = r#"[{"id":"01934f10-7c02-7001-805b-3b1122334402","title":"500 coins","coins":500,"price":{"minor_units":499,"currency":"EUR","exponent":2},"valid_for_seconds":120}]"#;
@@ -735,9 +744,19 @@ mod tests {
         oteryn_db::migrate(&pool).await?;
         Ok((admin, pool, schema))
     }
-    async fn seller_reversal(spent: i64, first_state: IntentState) -> TestResult {
-        let _guard = oteryn_db::test_support::global_lock_guard().await?;
-        let (admin, pool, schema) = payment_test_pool().await?;
+    struct SellerSale {
+        service: CoinPurchases,
+        provider: TestProvider,
+        payer: Uuid,
+        seller: Uuid,
+        order: crate::coin::CoinOrder,
+        intent_id: Uuid,
+        provider_reference: String,
+        listing: Uuid,
+        sale: Uuid,
+    }
+
+    async fn seller_sale(pool: &PgPool, gross: i64, payer_balance: i64) -> TestResult<SellerSale> {
         let payer = Uuid::now_v7();
         let seller = Uuid::now_v7();
         for account in [payer, seller] {
@@ -747,7 +766,7 @@ mod tests {
             )
             .bind(account)
             .bind(format!("{account}@example.invalid"))
-            .execute(&pool)
+            .execute(pool)
             .await?;
         }
         let provider = TestProvider::new(&[9; 32])?;
@@ -783,14 +802,14 @@ mod tests {
          WHERE id=(SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1)",
         )
         .bind(order.order_id)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await?;
 
         sqlx::query(
         "UPDATE coin_purchase_orders SET sandbox_captured_at=now()-interval '181 days' WHERE id=$1",
     )
     .bind(order.order_id)
-    .execute(&pool)
+    .execute(pool)
     .await?;
         let paid = serde_json::to_vec(&PaymentEvent {
             event_id: "historical-credit".into(),
@@ -815,8 +834,9 @@ mod tests {
         let sale = Uuid::now_v7();
         let capture = Uuid::now_v7();
         let mut tx = pool.begin().await?;
-        sqlx::query("UPDATE wallet_purchase_lots SET remaining=0 WHERE purchase_id=$1")
+        sqlx::query("UPDATE wallet_purchase_lots SET remaining=$2 WHERE purchase_id=$1")
             .bind(order.order_id)
+            .bind(payer_balance)
             .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
@@ -826,41 +846,71 @@ mod tests {
         sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id IN ($1,$2) ORDER BY account_id FOR UPDATE")
         .bind(payer).bind(seller).fetch_all(&mut *tx).await?;
         sqlx::query("INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at,leader,leader_max,reservation,tibia_funding,mature_coin_funding)
-                 VALUES($1,$2,'character','auction','coins',499,false,'completed',now(),$3,499,$1,true,true)")
-        .bind(listing).bind(seller).bind(payer).execute(&mut *tx).await?;
+                 VALUES($1,$2,'character','auction','coins',$4,false,'completed',now(),$3,$4,$1,true,true)")
+        .bind(listing).bind(seller).bind(payer).bind(gross).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
-                 VALUES($1,$2,$3,$4,'coins',499,49,450,$2,'fixture',now())")
-        .bind(sale).bind(listing).bind(payer).bind(seller).execute(&mut *tx).await?;
+                 VALUES($1,$2,$3,$4,'coins',$5,$5-450,450,$2,'fixture',now())")
+        .bind(sale).bind(listing).bind(payer).bind(seller).bind(gross).execute(&mut *tx).await?;
         sqlx::query(
             "INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount,reference_id)
-                 VALUES($1,'capture',$2,$3,499,$4)",
+                 VALUES($1,'capture',$2,$3,$4,$5)",
         )
         .bind(capture)
         .bind(payer)
         .bind(seller)
+        .bind(gross)
         .bind(sale)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
-                 VALUES($1,$2,$3,-500,0)",
+                 VALUES($1,$2,$3,$4,0)",
         )
         .bind(Uuid::now_v7())
         .bind(capture)
         .bind(payer)
+        .bind(payer_balance - order.coins)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
         "INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
-                 VALUES($1,1,$2,499,false)",
+                 VALUES($1,1,$2,$3,false)",
     )
     .bind(capture)
     .bind(order.order_id)
+    .bind(gross)
     .execute(&mut *tx)
     .await?;
-        wallet::bazaar_funding::credit_sale_in(&mut tx, capture, sale, seller, 499, 450).await?;
+        wallet::bazaar_funding::credit_sale_in(&mut tx, capture, sale, seller, gross, 450).await?;
         tx.commit().await?;
+        Ok(SellerSale {
+            service,
+            provider,
+            payer,
+            seller,
+            order,
+            intent_id,
+            provider_reference,
+            listing,
+            sale,
+        })
+    }
 
+    async fn seller_reversal(spent: i64, first_state: IntentState) -> TestResult {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let (admin, pool, schema) = payment_test_pool().await?;
+        let SellerSale {
+            service,
+            provider,
+            payer,
+            seller,
+            order,
+            intent_id,
+            provider_reference,
+            listing,
+            sale,
+        } = seller_sale(&pool, 499, 0).await?;
+        let host = Host(pool.clone());
         if spent > 0 {
             let mut tx = pool.begin().await?;
             host.ledger()
@@ -956,5 +1006,116 @@ mod tests {
     #[tokio::test]
     async fn bazaar_chargeback_records_seller_shortfall_once() -> TestResult {
         seller_reversal(225, IntentState::Refunded).await
+    }
+
+    async fn provider_full_recovery(payer_debit: i64, bazaar_gross: i64) -> TestResult {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let (admin, pool, schema) = payment_test_pool().await?;
+        let SellerSale {
+            service,
+            provider,
+            payer,
+            seller,
+            order,
+            provider_reference,
+            ..
+        } = seller_sale(&pool, bazaar_gross, payer_debit).await?;
+        let ledger = Host(pool.clone()).ledger();
+        assert_eq!(ledger.balance(payer).await?.available, payer_debit);
+        assert_eq!(ledger.balance(seller).await?.available, 450);
+        let paid = service.order(payer, order.request_id).await?;
+        assert!(paid.receipt_id.is_some());
+        let service = Arc::new(service);
+        let secret = "provider-full-recovery-secret-0123456789abcdef";
+        let settings = WebhookSettings::from_lookup(|key| match key {
+            "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED" => Some("true".into()),
+            "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET" => Some(secret.into()),
+            _ => None,
+        })
+        .ok_or("invalid provider webhook settings")?;
+        let app = router(Some(Arc::new(ProviderWebhook::new(
+            pool.clone(),
+            service.clone(),
+            provider,
+            settings,
+        ))));
+        let body = serde_json::to_vec(&json!({
+            "version": 1,
+            "event_id": "full-recovery",
+            "type": "chargeback",
+            "order_reference": provider_reference,
+            "amount": {"minor_units": order.price.minor_units, "currency": order.price.currency},
+        }))?;
+        let timestamp = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        )?;
+        let signature =
+            sign(secret.as_bytes(), timestamp, &body).ok_or("cannot sign provider event")?;
+        for replay in [false, true] {
+            let request = Request::post(PATH)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(TIMESTAMP_HEADER, timestamp)
+                .header(SIGNATURE_HEADER, &signature)
+                .body(Body::from(body.clone()))?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "provider replay={replay}"
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 1024).await?)?,
+                json!({"version": 1, "event_id": "full-recovery", "outcome": "applied", "replay": replay})
+            );
+        }
+        let reversal: (String, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT r.outcome,r.coins,r.debited,r.bazaar_allocated,a.debited
+             FROM coin_purchase_reversals r
+             JOIN bazaar_chargeback_allocations a ON a.reversal_id=r.id
+             WHERE r.order_id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            reversal,
+            (
+                "debited".into(),
+                order.coins,
+                payer_debit,
+                bazaar_gross,
+                450
+            )
+        );
+        assert_eq!(ledger.balance(payer).await?.available, 0);
+        assert_eq!(ledger.balance(seller).await?.available, 0);
+        let reversed = service.order(payer, order.request_id).await?;
+        assert_eq!(reversed.state, OrderState::Chargeback);
+        assert!(!reversed.review_required);
+        assert_eq!(reversed.receipt_id, paid.receipt_id);
+        let journal: String = sqlx::query_scalar(
+            "SELECT outcome FROM payment_provider_webhook_events WHERE event_id='full-recovery'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(journal, "applied");
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_chargeback_fully_recovers_with_zero_payer_debit() -> TestResult {
+        provider_full_recovery(0, 500).await
+    }
+
+    #[tokio::test]
+    async fn provider_chargeback_fully_recovers_with_nonzero_payer_debit() -> TestResult {
+        provider_full_recovery(1, 499).await
     }
 }
