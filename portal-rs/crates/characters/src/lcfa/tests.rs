@@ -589,6 +589,55 @@ async fn db_epoch_raise_from_either_publication_invalidates_other_accounts() -> 
 }
 
 #[tokio::test]
+async fn db_reads_refuse_watermark_that_expires_waiting_for_feed_lock() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let p = db.projection();
+    let account = AccountId::parse(ACCOUNT)?;
+    p.snapshot(Snapshot::decode(SNAPSHOT.as_bytes())?, NOW)
+        .await?;
+    p.watermark(Watermark::decode(WATERMARK.as_bytes())?, NOW)
+        .await?;
+    assert_eq!(
+        p.list_characters(account, NOW + 23).await?.state,
+        ReadState::Ready
+    );
+
+    let mut writer = db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *writer)
+        .await?;
+    let reading = tokio::spawn(async move { p.list_characters(account, NOW + 24).await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&db.admin).await?;
+            if blocked {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await??;
+    // The watermark had one whole second of freshness left when the read started.
+    tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_secs(1)).await;
+    writer.commit().await?;
+
+    let view = reading.await??;
+    assert_eq!(view.state, ReadState::Stale);
+    assert!(view.characters.is_empty());
+    db.close().await
+}
+
+#[tokio::test]
 async fn db_watermark_freshness_boundaries_missing_and_unknown_accounts() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::open().await? else {
@@ -874,11 +923,7 @@ async fn db_transport_validation_after_admission() -> TestResult {
             StatusCode::BAD_REQUEST,
         ),
         (header::CONTENT_ENCODING, "gzip", StatusCode::BAD_REQUEST),
-        (
-            header::CONTENT_LENGTH,
-            "16385",
-            StatusCode::PAYLOAD_TOO_LARGE,
-        ),
+        (header::CONTENT_LENGTH, "16385", StatusCode::BAD_REQUEST),
     ] {
         let mut request = request(SNAPSHOT_PATH, SNAPSHOT, Some("character-projection"))?;
         request.headers_mut().insert(key, value.parse()?);
@@ -886,13 +931,20 @@ async fn db_transport_validation_after_admission() -> TestResult {
         assert_eq!(response.status(), status);
         assert!(body(response).await?.is_empty());
     }
-    let response = admitted
-        .oneshot(request(
-            WATERMARK_PATH,
-            "x".repeat(513),
-            Some("character-projection"),
-        )?)
-        .await?;
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for (path, max, raw) in [
+        (SNAPSHOT_PATH, 16384, SNAPSHOT),
+        (WATERMARK_PATH, 512, WATERMARK),
+    ] {
+        let oversized = request(path, "x".repeat(max + 1), Some("character-projection"))?;
+        let mut declared = request(path, raw, Some("character-projection"))?;
+        declared
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, (max + 1).into());
+        for request in [oversized, declared] {
+            let response = admitted.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert!(body(response).await?.is_empty());
+        }
+    }
     db.close().await
 }

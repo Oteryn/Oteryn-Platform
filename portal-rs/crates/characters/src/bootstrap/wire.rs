@@ -47,7 +47,7 @@ pub(super) fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> 
         _ => Err(Error::Unavailable),
     }
 }
-pub(super) fn uuid(raw: &str) -> Result<(), Error> {
+pub(super) fn uuid(raw: &str) -> Result<Uuid, Error> {
     let value = Uuid::parse_str(raw).map_err(|_| Error::Unavailable)?;
     if value.to_string() != raw
         || !(1..=8).contains(&value.get_version_num())
@@ -55,7 +55,14 @@ pub(super) fn uuid(raw: &str) -> Result<(), Error> {
     {
         return Err(Error::Unavailable);
     }
-    Ok(())
+    Ok(value)
+}
+pub(super) fn operation_id(raw: &str) -> Result<Uuid, Error> {
+    let id = uuid(raw)?;
+    if id.get_version_num() != 7 {
+        return Err(Error::Unavailable);
+    }
+    Ok(id)
 }
 pub(super) fn decimal(raw: &str, min: i64) -> Result<i64, Error> {
     let value = raw.parse::<i64>().map_err(|_| Error::Unavailable)?;
@@ -89,7 +96,7 @@ pub(super) fn request(value: &Value) -> Result<&str, Error> {
             return Err(Error::Unavailable);
         }
         let operation = string(value, "operation_id")?;
-        uuid(operation)?;
+        operation_id(operation)?;
         Ok(operation)
     };
     parse().map_err(|_| Error::BadInput)
@@ -153,7 +160,8 @@ pub(super) fn intent(raw: &[u8]) -> Result<Value, Error> {
             return Err(Error::Unavailable);
         }
     }
-    for key in ["operation_id", "issuer_decision_id", "target_world_id"] {
+    operation_id(string(&value, "operation_id")?)?;
+    for key in ["issuer_decision_id", "target_world_id"] {
         uuid(string(&value, key)?)?;
     }
     crate::lcfa::AccountId::parse(string(&value, "account_id")?).map_err(|_| Error::Unavailable)?;

@@ -392,7 +392,7 @@ async fn db_caller_transaction_controls_pending_account_creation_and_replay() ->
                 }
             )
             .await,
-        Err(Error::Invalid)
+        Err(Error::SubmissionConflict)
     ));
     tx.commit().await?;
 
@@ -478,7 +478,7 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
     for changed in [changed, vocation, sex] {
         assert!(matches!(
             service.submit(account, changed).await,
-            Err(Error::Invalid)
+            Err(Error::SubmissionConflict)
         ));
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM character_commands")
@@ -622,6 +622,55 @@ async fn db_browser_actor_to_command_flash_and_owner_only_status() -> TestResult
         .ok_or("missing suggestion")?;
     assert!(canonicalize(suggestion).is_ok());
     assert!(session.0.lock().await.flash.is_none());
+    db.close().await
+}
+#[tokio::test]
+async fn db_browser_changed_submission_renders_retryable_form() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account("active").await?;
+    let world = db.world().await?;
+    let (app, _) = app(db.pool.clone(), settings(), Some(account));
+    let submission = Uuid::now_v7();
+    let first = app
+        .clone()
+        .oneshot(post("Aldric", world, submission, CSRF))
+        .await?;
+    let original = first.headers()["location"].to_str()?;
+    assert!(original.starts_with("/en/account/characters/requests/"));
+    let replay = app
+        .clone()
+        .oneshot(post("Aldric", world, submission, CSRF))
+        .await?;
+    assert_eq!(replay.headers()["location"], original);
+
+    let conflict = app
+        .clone()
+        .oneshot(post("Belric", world, submission, CSRF))
+        .await?;
+    assert_eq!(conflict.status(), StatusCode::FOUND);
+    assert_eq!(conflict.headers()["location"], "/en/account/characters/new");
+    let form = app
+        .clone()
+        .oneshot(Request::get("/en/account/characters/new").body(Body::empty())?)
+        .await?;
+    let form = html(form).await?;
+    assert!(form.contains(r#"value="Belric""#));
+    let (_, rendered) = form
+        .split_once(r#"name="submission" value=""#)
+        .ok_or("missing submission field")?;
+    let (rendered, _) = rendered.split_once('"').ok_or("missing submission value")?;
+    let fresh = Uuid::parse_str(rendered)?;
+    assert_ne!(fresh, submission);
+    assert_eq!(fresh.get_version_num(), 7);
+
+    let retry = app.oneshot(post("Belric", world, fresh, CSRF)).await?;
+    assert_eq!(retry.status(), StatusCode::FOUND);
+    let retry_location = retry.headers()["location"].to_str()?;
+    assert!(retry_location.starts_with("/en/account/characters/requests/"));
+    assert_ne!(retry_location, original);
     db.close().await
 }
 #[tokio::test]

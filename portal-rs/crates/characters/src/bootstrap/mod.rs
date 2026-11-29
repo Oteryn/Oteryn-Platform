@@ -53,7 +53,7 @@ impl Reader {
         if !self.settings.enabled || now < 0 {
             return Err(Error::Unavailable);
         }
-        wire::uuid(operation).map_err(|_| Error::BadInput)?;
+        wire::operation_id(operation).map_err(|_| Error::BadInput)?;
         // One statement observes both the immutable row and its authority consistently.
         let row = sqlx::query("SELECT i.*, a.last_source_revision, a.last_issuer_decision_id,
             top.source_revision AS top_revision, top.issuer_decision_id AS top_decision

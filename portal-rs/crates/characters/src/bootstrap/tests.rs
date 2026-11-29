@@ -105,6 +105,27 @@ fn request_vectors_and_bad_input() -> TestResult {
     Ok(())
 }
 #[test]
+fn v4_operation_id_must_be_rfc_uuidv7() -> TestResult {
+    assert!(wire::intent(GOLDEN.as_bytes()).is_ok());
+    for bad_id in [
+        OP.replace("-7000-", "-4000-"),
+        OP.replace("-8000-", "-c000-"),
+        OP.to_uppercase(),
+    ] {
+        let request = REQUEST.replace(OP, &bad_id);
+        let value = canonical::decode(request.as_bytes(), 256, 2)?;
+        let intent = GOLDEN.replace(OP, &bad_id);
+        assert_eq!(wire::request(&value), Err(Error::BadInput), "{bad_id}");
+        assert_eq!(
+            wire::intent(intent.as_bytes()),
+            Err(Error::Unavailable),
+            "{bad_id}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn v3_read_request_is_rejected() -> TestResult {
     for version in [1, 2, 3, 5] {
         let raw = REQUEST.replace(

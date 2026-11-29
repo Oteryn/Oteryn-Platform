@@ -39,6 +39,8 @@ impl Settings {
 pub enum Error {
     #[error("invalid creation input")]
     Invalid,
+    #[error("submission already used with different input")]
+    SubmissionConflict,
     #[error("reserved name")]
     Reserved,
     #[error("duplicate character name")]
@@ -60,7 +62,8 @@ impl From<sqlx::Error> for Error {
 impl From<commands::Error> for Error {
     fn from(error: commands::Error) -> Self {
         match error {
-            commands::Error::BadInput | commands::Error::Conflict => Self::Invalid,
+            commands::Error::BadInput => Self::Invalid,
+            commands::Error::Conflict => Self::SubmissionConflict,
             commands::Error::Denied => Self::Denied,
             commands::Error::NotFound => Self::NotFound,
             _ => Self::Unavailable,
