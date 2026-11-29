@@ -53,3 +53,21 @@ They read `PORTAL_TEST_DATABASE_URL`, and print a skip notice if it is absent. T
 cover rollback, default and explicit preferences, security mail, optional delivery,
 read/unread ownership, inactive/unknown state, malformed payloads, token tampering and
 expiry, and shared retry/dead transitions. No game or money features are introduced.
+
+## Money events
+
+`money_events::Worker` implements the periodic outbox worker's `Cleanup`
+interface as `notify.money-events`. The portal worker registry must schedule it
+for periodic scans, and the shared `notify.email` consumer delivers its mail.
+Set `OTERYN_NOTIFY_MONEY_EVENTS=true` in the scanning worker to queue new
+notices. The default is off. Mail already queued follows the shared consumer's
+delivery policy.
+
+The scan reads the committed Bazaar payment windows, annulments and Wallet
+credential and staff audit evidence. It uses the database clock. A payment
+reminder is eligible when the stored deadline is at most 24 hours away and
+still in the future. Recovery hold timing follows
+`OTERYN_WALLET_SENSITIVE_HOLD_HOURS` (default 24).
+The security category delivers both channels and uses the effective recipient
+locale (`mail_locale` with `locale` as fallback). Each event and recipient has
+one deterministic mail ID, which commits with its portal notice and email job.
