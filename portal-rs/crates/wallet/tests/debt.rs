@@ -88,6 +88,7 @@ impl Database {
             Open,
             Open,
         )
+        .with_coin_wire_v2_required(false)
     }
     /// A held reversal of `coins`, `age` seconds old: the debt payments records
     /// when the balance no longer covers a refund or chargeback.

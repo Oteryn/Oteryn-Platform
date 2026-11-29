@@ -59,6 +59,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         self
     }
 
+    /// Set the wire cutover policy explicitly when configuration is injected.
+    pub fn with_coin_wire_v2_required(mut self, required: bool) -> Self {
+        self.legacy_coin_wire = required;
+        self
+    }
+
     fn enabled(&self) -> Result<(), Error> {
         if !self.flags.enabled {
             return Err(Refusal::Disabled.into());
@@ -2055,7 +2061,8 @@ mod coin_wire_tests {
                 DatabasePolicy,
                 DatabasePolicy,
             )
-            .with_coin_maturity(maturity);
+            .with_coin_maturity(maturity)
+            .with_coin_wire_v2_required(v2);
             Ok(wire::router(
                 ledger.clone(),
                 wire::Flags {
@@ -2172,8 +2179,27 @@ mod coin_wire_tests {
         let db = Fixture::open().await?;
         let path = "/internal/v2/coins/transfers";
         let disabled = call(&db.router(true, false)?, path, Some("{"), false).await?;
-        let missing_peer = call(&db.router(true, true)?, path, Some("{"), false).await?;
+        let router = db.router(true, true)?;
+        let missing_peer = call(&router, path, Some("{"), false).await?;
+        let legacy_key = Uuid::now_v7();
+        let legacy = call(
+            &router,
+            "/internal/v1/coins/transfers",
+            Some(&db.transfer(legacy_key, 10)),
+            true,
+        )
+        .await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1)")
+                .bind(legacy_key)
+                .fetch_one(&db.pool)
+                .await?;
         db.close().await?;
+        assert_eq!(
+            legacy,
+            (StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE.to_vec())
+        );
+        assert!(!exists);
         assert_eq!(
             disabled,
             (StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE.to_vec())

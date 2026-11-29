@@ -868,6 +868,7 @@ async fn item_wallet_scenario(compensate: bool, suspended: bool, scenario: ItemS
     sqlx::query("INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta) VALUES($1,$2,$3,20000,0)").bind(Uuid::now_v7()).bind(seed).bind(uid("13")).execute(&mut *tx).await.unwrap();
     let hold = Reservation {
         id: uid("25"),
+        listing_id: uid("20"),
         account: uid("13"),
         currency: Currency::Coins,
         amount: 12000,
@@ -1213,11 +1214,13 @@ async fn item_wallet_scenario(compensate: bool, suspended: bool, scenario: ItemS
             .await
             .unwrap();
     }
-    // The seller's proceeds repay the seller's debt first. A buyer debt that
-    // arose after the reservation does not stop the fill from completing.
+    // Debts arising after the reservation cannot stop completion. The
+    // seller's proceeds and any tracked excess returned to the buyer repay
+    // their respective debts first.
     savepoint(&mut tx, "SAVEPOINT seller_debt").await;
     let seller_debt = owe(&mut tx, sale.seller, 4000).await;
-    owe(&mut tx, sale.buyer, 500).await;
+    let buyer_debt = owe(&mut tx, sale.buyer, 500).await;
+    assert_eq!(owed(&mut tx, sale.buyer).await, 500);
     funds.complete(&mut tx, &sale).await.unwrap();
     funds.complete(&mut tx, &sale).await.unwrap();
     assert_eq!(
@@ -1235,9 +1238,22 @@ async fn item_wallet_scenario(compensate: bool, suspended: bool, scenario: ItemS
     .unwrap();
     assert_eq!(seller, 5000);
     assert_eq!(owed(&mut tx, sale.seller).await, 0);
-    assert_eq!(owed(&mut tx, sale.buyer).await, 500);
+    let (buyer_owed, buyer_available, buyer_repaid) = if oteryn_wallet::coin_maturity_enabled() {
+        (0, 9500, 500)
+    } else {
+        (500, 10000, 0)
+    };
+    assert_eq!(owed(&mut tx, sale.buyer).await, buyer_owed);
     let buyer:(i64,i64)=sqlx::query_as("SELECT sum(available_delta)::bigint,sum(reserved_delta)::bigint FROM wallet_entries WHERE account_id=$1").bind(sale.buyer).fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(buyer, (10000, 0));
+    assert_eq!(buyer, (buyer_available, 0));
+    let repaid: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(coins),0)::bigint FROM coin_debt_settlements WHERE reversal_id=$1",
+    )
+    .bind(buyer_debt)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(repaid, buyer_repaid);
     let (paid, credit): (i64, Uuid) = sqlx::query_as(
         "SELECT coins,credit_operation_id FROM coin_debt_settlements WHERE reversal_id=$1",
     )
@@ -2476,6 +2492,14 @@ impl BrowserFixture {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
     async fn bid(&self, maximum: i64) -> axum::http::StatusCode {
+        self.bid_on(uid("20"), maximum, Uuid::now_v7()).await
+    }
+    async fn bid_on(
+        &self,
+        listing: Uuid,
+        maximum: i64,
+        request_id: Uuid,
+    ) -> axum::http::StatusCode {
         use tower::ServiceExt;
         let token = "b".repeat(64);
         let csrf = "c".repeat(64);
@@ -2483,7 +2507,7 @@ impl BrowserFixture {
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(uid("13")).bind(&csrf).execute(&self.pool).await.unwrap();
         let mut request = axum::http::Request::builder()
             .method("POST")
-            .uri(format!("/en/account/bazaar/{}/bids", uid("20")))
+            .uri(format!("/en/account/bazaar/{listing}/bids"))
             .header(
                 "cookie",
                 format!("{}={token}", oteryn_web::session::COOKIE_NAME),
@@ -2492,7 +2516,7 @@ impl BrowserFixture {
             .header("content-type", "application/x-www-form-urlencoded")
             .body(axum::body::Body::from(format!(
                 "_csrf={csrf}&request_id={}&maximum={maximum}&buyer_character_id={}",
-                Uuid::now_v7(),
+                request_id,
                 uid("14")
             )))
             .unwrap();
@@ -3817,6 +3841,7 @@ async fn settling_character_fixture(currency: &str) -> BrowserFixture {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: uid("13"),
                     currency: Currency::Coins,
                     amount: 100,
@@ -4818,6 +4843,7 @@ async fn a3_l6_01_coin_payout_capacity_precedes_item_and_character_handoff() {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: buyer,
                     currency: Currency::Coins,
                     amount: 100,

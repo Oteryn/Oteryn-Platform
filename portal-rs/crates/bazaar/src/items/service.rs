@@ -208,6 +208,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: actor,
                     currency: Currency::Coins,
                     amount,
@@ -298,7 +299,13 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
             return Err(Error::Denied);
         }
         crate::bounded::admit_offer(&mut tx, listing).await?;
-        let offer = request;
+        // Wanted notices bind the seller's deposit to the request ID.
+        // A sell offer owns a separate, server-generated coin hold key.
+        let offer = if row.form == Form::WantToBuy {
+            request
+        } else {
+            oteryn_core::new_id()
+        };
         if row.form == Form::WantToBuy {
             if !self
                 .authority
@@ -314,6 +321,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                     &mut tx,
                     Reservation {
                         id: offer,
+                        listing_id: listing,
                         account: actor,
                         currency: Currency::Coins,
                         amount,
@@ -389,6 +397,16 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
             }
 
             let buyer = if row.form == Form::WantToBuy {
+                if !resumed
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1)",
+                    )
+                    .bind(selected)
+                    .fetch_one(&mut *tx)
+                    .await?
+                {
+                    return Err(Error::IdempotencyConflict);
+                }
                 actor
             } else {
                 chosen.account
@@ -404,6 +422,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                         &mut tx,
                         Reservation {
                             id: selected,
+                            listing_id: listing,
                             account: buyer,
                             currency: Currency::Coins,
                             amount: chosen.amount,
@@ -527,6 +546,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: actor,
                     currency: Currency::Coins,
                     amount,
@@ -570,6 +590,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: winner,
                     currency: Currency::Coins,
                     amount: row.leader_max.ok_or(Error::Denied)?,

@@ -114,7 +114,9 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
         .fetch_one(&pool)
         .await?;
     credit_purchase(&pool, seller, 100, Some(now)).await?;
-    let ledger = wallet(&pool).with_coin_maturity(true);
+    let ledger = wallet(&pool)
+        .with_coin_maturity(true)
+        .with_coin_wire_v2_required(false);
     let san = Identity::san("coins.test.invalid")?;
     let app = wire::router(
         ledger.clone(),
@@ -168,7 +170,12 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
             r#"{{"result":"coins_pending_maturity","transferable":"40","eligible_at":"{date}.000000000Z"}}"#
         )
     );
-    assert_eq!(reserve(40).await?.0, StatusCode::OK);
+    // The transitional v1 route commits the eligible reserve but cannot
+    // represent the pending balance in its receipt.
+    let (status, body) = reserve(40).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, r#"{"result":"unavailable"}"#);
+    assert!(ledger.operation(offer).await?.is_some());
     let split = ledger.maturity_balance(seller).await?;
     assert_eq!(
         (split.pending, split.transferable, split.reserved),
@@ -212,6 +219,22 @@ async fn pg_item_hold_increase_requires_mature_coins() -> Result {
     item_funding(Mode::Auction).await
 }
 
+#[tokio::test]
+async fn pg_fresh_item_offer_respects_retained_lots() -> Result {
+    item_funding_case(Mode::Offers, FundingCase::Retained).await
+}
+
+#[tokio::test]
+async fn pg_item_offer_request_matching_character_listing_respects_retained_lots() -> Result {
+    item_funding_case(Mode::Offers, FundingCase::CharacterListingRequest).await
+}
+
+enum FundingCase {
+    Configured,
+    Retained,
+    CharacterListingRequest,
+}
+
 fn item_reservations() -> CoinReservations {
     CoinReservations {
         authority: Authority {
@@ -240,6 +263,10 @@ fn item_reservations() -> CoinReservations {
 }
 
 async fn item_funding(mode: Mode) -> Result {
+    item_funding_case(mode, FundingCase::Configured).await
+}
+
+async fn item_funding_case(mode: Mode, case: FundingCase) -> Result {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some((admin, pool, schema)) = open_schema().await? else {
         return Ok(());
@@ -270,6 +297,16 @@ async fn item_funding(mode: Mode) -> Result {
         items.bid(listing, payer, 100, Uuid::now_v7()).await?;
     }
     let request = Uuid::now_v7();
+    if matches!(case, FundingCase::CharacterListingRequest) {
+        sqlx::query(
+            "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at)
+             VALUES($1,$2,'character','auction','coins',100,false,now()+interval '1 day')",
+        )
+        .bind(request)
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    }
     let (action, form) = match mode {
         Mode::Auction => ("bid", format!("request_id={request}&amount=200")),
         Mode::Buy => {
@@ -306,7 +343,8 @@ async fn item_funding(mode: Mode) -> Result {
         async move { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.oneshot(req?).await?) }
     };
 
-    if coin_maturity_enabled() {
+    let check_lots = coin_maturity_enabled() || !matches!(case, FundingCase::Configured);
+    if check_lots {
         credit_purchase(&pool, payer, 200, Some(now - Duration::days(29))).await?;
         for (lang, message) in [
             ("en", "This item purchase requires mature coins."),
@@ -324,12 +362,29 @@ async fn item_funding(mode: Mode) -> Result {
         assert_eq!((split.pending, split.transferable), (200, 0));
         assert_eq!(split.reserved, if mode == Mode::Auction { 200 } else { 0 });
     }
-    let mature = coin_maturity_enabled().then_some(now - Duration::days(31));
+    let mature = check_lots.then_some(now - Duration::days(31));
     credit_purchase(&pool, payer, 200, mature).await?;
     assert_eq!(post("en").await?.status(), StatusCode::SEE_OTHER);
+    if matches!(
+        case,
+        FundingCase::Retained | FundingCase::CharacterListingRequest
+    ) {
+        assert_eq!(post("en").await?.status(), StatusCode::SEE_OTHER);
+        let hold: (Uuid, i64) = sqlx::query_as(
+            "SELECT o.id,h.amount FROM bazaar_offers o
+             JOIN bazaar_coin_holds h ON h.id=o.id AND h.account_id=o.account
+             WHERE o.listing_id=$1 AND o.idempotency_key=$2",
+        )
+        .bind(listing)
+        .bind(request.to_string())
+        .fetch_one(&pool)
+        .await?;
+        assert_ne!(hold.0, request);
+        assert_eq!(hold.1, 200);
+    }
     let held = wallet(&pool).balance(payer).await?;
     assert_eq!(held.reserved, if mode == Mode::Auction { 400 } else { 200 });
-    if coin_maturity_enabled() {
+    if check_lots {
         let split = wallet(&pool).maturity_balance(payer).await?;
         assert_eq!((split.pending, split.transferable), (200, 0));
     }

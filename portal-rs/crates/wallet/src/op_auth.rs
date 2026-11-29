@@ -584,6 +584,8 @@ mod tests {
             ..transfer
         };
         ledger
+            .clone()
+            .with_coin_wire_v2_required(false)
             .transfer(legacy.operation, sender, recipient, legacy.amount)
             .await?;
         let mut tx = pool.begin().await?;
