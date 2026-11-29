@@ -476,6 +476,9 @@ impl Sessions {
         // The ticket lifetime is bounded from its issuance, which may fall in a later
         // second than the rotation clock read above.
         let issued = clock(&mut tx).await?;
+        if issued >= absolute || issued >= idle {
+            return Err(Failure::Denied);
+        }
         let credential = credential.payload();
         let payload = match (purpose, native) {
             (Purpose::Characters, NativeResult::Characters(characters))

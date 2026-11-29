@@ -98,17 +98,17 @@ pub fn router_with_proxies(
         recovery: RecoveryLimits::default(),
     });
     Router::new()
+        .route("/v1/login", post(login))
+        .route("/v1/recover", post(recover_route))
+        .route("/v1/recover/revoke", post(revoke_route))
+        .route_layer(middleware::from_fn(request_deadline))
         .route(
             "/health",
             get(|| async { json(200, &serde_json::json!({"status":"ok"})) }),
         )
         .route("/ready", get(ready))
         .route("/version", get(version_info))
-        .route("/v1/login", post(login))
-        .route("/v1/recover", post(recover_route))
-        .route("/v1/recover/revoke", post(revoke_route))
         .layer(middleware::from_fn(request_log))
-        .layer(middleware::from_fn(request_deadline))
         .with_state(state)
 }
 pub const BODY_DEADLINE: Duration = Duration::from_secs(5);
@@ -124,7 +124,9 @@ async fn request_deadline(req: Request, next: Next) -> Response {
     }
 }
 fn request_timeout() -> Response {
-    let mut response = StatusCode::REQUEST_TIMEOUT.into_response();
+    close_after_timeout(StatusCode::REQUEST_TIMEOUT.into_response())
+}
+fn close_after_timeout(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert("connection", HeaderValue::from_static("close"));
@@ -246,6 +248,10 @@ async fn login(State(s): State<Arc<StateData>>, req: Request) -> Response {
         let body =
             match tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), 16 * 1024)).await {
                 Ok(body) => body,
+                Err(_) if s.enabled => {
+                    // The partial body cannot establish a version or attempt reference.
+                    return close_after_timeout(refuse(Code::Unavailable.into(), None));
+                }
                 Err(_) => return request_timeout(),
             };
         match body {
@@ -293,19 +299,30 @@ fn no_store(response: &mut Response) {
 async fn recovery_front(
     s: &StateData,
     req: Request,
+    sources: &Mutex<WindowLimiter>,
     echo_of: fn(&[u8]) -> Option<String>,
-) -> Result<(String, Vec<u8>), Box<Response>> {
+    now: Duration,
+) -> Result<Vec<u8>, Box<Response>> {
     if !s.enabled {
         return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
     }
     let Ok(source) = source_of(&req, &s.trusted_proxies) else {
         return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
     };
+    let source_budget = if s.protocol3 {
+        allow(sources, source.as_bytes(), now).map_err(recover_limit)
+    } else {
+        Ok(())
+    };
+    // Keep the bounded body read so a rate-limit refusal can echo the attempt.
     let query = req.uri().query().is_some_and(|q| !q.is_empty());
     let malformed_media_type = !json_content_type(req.headers());
     let body = tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), 16 * 1024))
         .await
-        .map_err(|_| request_timeout())?
+        .map_err(|_| match source_budget {
+            Err(refused) => close_after_timeout(refuse_recovery(refused, None)),
+            _ => request_timeout(),
+        })?
         .map(|b| b.to_vec())
         .unwrap_or_default();
     let echo = echo_of(&body);
@@ -315,28 +332,36 @@ async fn recovery_front(
             echo.as_deref(),
         )));
     }
+    if let Err(refused) = source_budget {
+        return Err(Box::new(refuse_recovery(refused, echo.as_deref())));
+    }
     if query || malformed_media_type {
         return Err(Box::new(refuse_recovery(
             RecoverCode::Malformed.into(),
             echo.as_deref(),
         )));
     }
-    Ok((source, body))
+    Ok(body)
 }
 async fn recover_route(State(s): State<Arc<StateData>>, req: Request) -> Response {
-    let mut response = match recovery_front(&s, req, wire::attempt_echo).await {
-        Ok((source, body)) => recovery(&s, &source, &body).await,
+    let mut response = match recovery_front(
+        &s,
+        req,
+        &s.recovery.sources,
+        wire::attempt_echo,
+        s.start.elapsed(),
+    )
+    .await
+    {
+        Ok(body) => recovery_at(&s, &body, s.start.elapsed()).await,
         Err(refused) => *refused,
     };
     no_store(&mut response);
     response
 }
-async fn recovery(s: &StateData, source: &str, body: &[u8]) -> Response {
-    recovery_at(s, source, body, s.start.elapsed()).await
-}
-async fn recovery_at(s: &StateData, source: &str, body: &[u8], now: Duration) -> Response {
+async fn recovery_at(s: &StateData, body: &[u8], now: Duration) -> Response {
     let echo = wire::attempt_echo(body);
-    let result = match prepare_recovery(s, source, body, now) {
+    let result = match prepare_recovery(s, body, now) {
         Ok((request, mut reservation)) => {
             let result = s.issuer.recover(&request).await;
             if let Ok(mut limits) = s.recovery.attempts.lock() {
@@ -366,15 +391,13 @@ async fn recovery_at(s: &StateData, source: &str, body: &[u8], now: Duration) ->
         Err(refused) => refuse_recovery(refused, echo.as_deref()),
     }
 }
-/// §19.9 order as on login: the source budget, the parse, then the
+/// After the source budget is charged, parse and reserve the
 /// (`attempt_ref`, handle hash) budget. Only the handle's hash is kept.
 fn prepare_recovery(
     s: &StateData,
-    source: &str,
     body: &[u8],
     now: Duration,
 ) -> Result<(recover::RecoverRequest, Reservation), RecoverRefusal> {
-    allow(&s.recovery.sources, source.as_bytes(), now).map_err(recover_limit)?;
     let request = recover::parse_request(body)?;
     let key = attempt_key(
         &request.attempt_ref,
@@ -390,24 +413,25 @@ fn recover_limit(r: Refusal) -> RecoverRefusal {
     }
 }
 async fn revoke_route(State(s): State<Arc<StateData>>, req: Request) -> Response {
-    let mut response = match recovery_front(&s, req, |_| None).await {
-        Ok((source, body)) => revocation(&s, &source, &body).await,
+    let mut response = match recovery_front(
+        &s,
+        req,
+        &s.recovery.revoke_sources,
+        |_| None,
+        s.start.elapsed(),
+    )
+    .await
+    {
+        Ok(body) => revocation(&s, &body).await,
         Err(refused) => *refused,
     };
     no_store(&mut response);
     response
 }
-async fn revocation(s: &StateData, source: &str, body: &[u8]) -> Response {
-    let result = match allow(
-        &s.recovery.revoke_sources,
-        source.as_bytes(),
-        s.start.elapsed(),
-    ) {
-        Ok(()) => match recover::parse_revoke(body) {
-            Ok(request) => s.issuer.revoke(&request).await,
-            Err(code) => Err(code.into()),
-        },
-        Err(r) => Err(recover_limit(r)),
+async fn revocation(s: &StateData, body: &[u8]) -> Response {
+    let result = match recover::parse_revoke(body) {
+        Ok(request) => s.issuer.revoke(&request).await,
+        Err(code) => Err(code.into()),
     };
     match result {
         Ok(()) => {
@@ -912,7 +936,7 @@ mod attempt_budget_tests {
         let mut issuer_dispatches = 0;
         let mut reservation = None;
         for _ in 0..6 {
-            if let Ok((_, admitted)) = prepare_recovery(&state, "127.0.0.1", body, Duration::ZERO) {
+            if let Ok((_, admitted)) = prepare_recovery(&state, body, Duration::ZERO) {
                 issuer_dispatches += 1;
                 reservation = Some(admitted);
             }
@@ -926,7 +950,7 @@ mod attempt_budget_tests {
                 &mut reservation.ok_or("recovery admission")?,
                 AttemptOutcome::Counted,
             );
-        let result = prepare_recovery(&state, "127.0.0.1", body, Duration::from_secs(121));
+        let result = prepare_recovery(&state, body, Duration::from_secs(121));
         assert!(result.is_err());
         let refusal = result.err().ok_or("exhausted total budget")?;
         assert_eq!(
@@ -970,7 +994,7 @@ mod attempt_budget_tests {
                 &mut reservation,
                 Some(Code::ReconciliationRequired),
             );
-            let (_, mut reservation) = prepare_recovery(&state, "client", recovery, Duration::ZERO)
+            let (_, mut reservation) = prepare_recovery(&state, recovery, Duration::ZERO)
                 .map_err(|_| "recovery admission")?;
             dispatches[1] += 1;
             state
@@ -984,7 +1008,7 @@ mod attempt_budget_tests {
             .err()
             .ok_or("seventh dispatched")?;
         assert_eq!(login.code, Code::RateLimited);
-        let recovery = prepare_recovery(&state, "client", recovery, Duration::from_secs(61))
+        let recovery = prepare_recovery(&state, recovery, Duration::from_secs(61))
             .err()
             .ok_or("seventh dispatched")?;
         assert_eq!(recovery.code, RecoverCode::RateLimited);
@@ -1120,6 +1144,35 @@ mod capacity_tests {
         let recovery: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../docs/contracts/fixtures/native-gateway-protocol3-v1/recover-request.json"
         ))?;
+        async fn recovery_with_source(
+            state: &StateData,
+            source: &str,
+            body: &[u8],
+            now: Duration,
+        ) -> Result<Response, Box<dyn std::error::Error>> {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/v1/recover")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_vec()))?;
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(source.parse()?, 40000)));
+            Ok(
+                match recovery_front(
+                    state,
+                    request,
+                    &state.recovery.sources,
+                    wire::attempt_echo,
+                    now,
+                )
+                .await
+                {
+                    Ok(body) => recovery_at(state, &body, now).await,
+                    Err(response) => *response,
+                },
+            )
+        }
         // Each surface gets the entire 100,000-key attack within five sources'
         // 30/minute budgets, using an injected clock over less than 12 hours.
         for (surface, template) in [login2, login3, recovery].into_iter().enumerate() {
@@ -1158,7 +1211,7 @@ mod capacity_tests {
                 let response = match surface {
                     0 => native_at(&state, &source, &body, now).await,
                     1 => native3_at(&state, &source, &body, now).await,
-                    _ => recovery_at(&state, &source, &body, now).await,
+                    _ => recovery_with_source(&state, &source, &body, now).await?,
                 };
                 assert_eq!(
                     response.status(),
@@ -1173,7 +1226,7 @@ mod capacity_tests {
                 let response = match surface {
                     0 => native_at(&state, "198.51.100.1", &body, now).await,
                     1 => native3_at(&state, "198.51.100.1", &body, now).await,
-                    _ => recovery_at(&state, "198.51.100.1", &body, now).await,
+                    _ => recovery_with_source(&state, "198.51.100.1", &body, now).await?,
                 };
                 assert_eq!(
                     response.status(),

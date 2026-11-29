@@ -749,3 +749,80 @@ async fn revoke_requires_one_json_media_type_after_version_check() {
         }
     }
 }
+
+#[tokio::test]
+async fn recovery_relay_preserves_issuer_version_refusal() {
+    let v2 = UNSUPPORTED.replace("\"protocol_version\":3", "\"protocol_version\":2");
+    let upstream = issuer(400, &v2).await;
+    let answer = post_from(app(&upstream.url), "/v1/recover", REQUEST, [192, 0, 2, 1]).await;
+    assert_eq!(
+        (answer.status, answer.body),
+        (StatusCode::BAD_REQUEST, line(UNSUPPORTED))
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    let upstream = revoke_issuer(400, REVOKE_PROTOCOL3_OFF).await;
+    let answer = post_from(
+        app(&upstream.url),
+        "/v1/recover/revoke",
+        REVOKE_REQUEST,
+        [192, 0, 2, 1],
+    )
+    .await;
+    assert_eq!(
+        (answer.status, answer.body),
+        (
+            StatusCode::BAD_REQUEST,
+            line(&REVOKE_PROTOCOL3_OFF.replace("\"protocol_version\":2", "\"protocol_version\":3"))
+        )
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn recovery_transport_refusals_charge_each_route_source_budget() {
+    for (path, request, malformed, limited) in [
+        (
+            "/v1/recover",
+            REQUEST,
+            MALFORMED.to_owned(),
+            RATE_LIMITED.to_owned(),
+        ),
+        (
+            "/v1/recover/revoke",
+            REVOKE_REQUEST,
+            REVOKE_MALFORMED.to_owned(),
+            RATE_LIMITED.replace(&format!("\"{ATTEMPT}\""), "null"),
+        ),
+    ] {
+        let upstream = issuer(503, UNAVAILABLE).await;
+        let app = app(&upstream.url);
+        for index in 0..=30 {
+            let query = format!("{path}?unexpected=1");
+            let (path, media_type) = if index % 2 == 0 {
+                (query.as_str(), "application/json")
+            } else {
+                (path, "text/plain")
+            };
+            let a = post_typed(app.clone(), path, request, [192, 0, 2, 1], &[media_type]).await;
+            if index < 30 {
+                assert_eq!(
+                    (a.status, a.body),
+                    (StatusCode::BAD_REQUEST, line(&malformed))
+                );
+            } else {
+                assert_eq!(
+                    (a.status, a.body),
+                    (StatusCode::TOO_MANY_REQUESTS, line(&limited))
+                );
+                assert!(a.retry_after.is_some());
+            }
+        }
+        let a = post_typed(app, path, request, [192, 0, 2, 2], &["text/plain"]).await;
+        assert_eq!(
+            (a.status, a.body),
+            (StatusCode::BAD_REQUEST, line(&malformed))
+        );
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    }
+}

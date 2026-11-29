@@ -244,7 +244,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
                     .registry
                     .snapshot()
                     .await
-                    .map_err(|_| Error::Unavailable)?;
+                    .map_err(|error| signing_refusal(error, Error::Unavailable))?;
                 *self.trust.lock().map_err(|_| Error::Unavailable)? =
                     Some((Instant::now(), snapshot));
             }
@@ -265,7 +265,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
                     .registry
                     .snapshot_in(db)
                     .await
-                    .map_err(|_| Error::Unavailable)?;
+                    .map_err(|error| signing_refusal(error, Error::Unavailable))?;
                 *self.trust.lock().map_err(|_| Error::Unavailable)? =
                     Some((Instant::now(), snapshot));
             }
@@ -278,7 +278,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
             let input = signing_input(&typed_header(&kid, self.header_type)?, payload)?;
             let signed = ring
                 .sign(input.as_bytes(), expires_at, now, trust)
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| signing_refusal(error, Error::Unavailable))?;
             if signed.key_id() != kid {
                 return Err(Error::Unavailable);
             }
@@ -293,10 +293,15 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
         self.with_trust(Error::ReconciliationRequired, |ring, trust| {
             let signature = ring
                 .resign(&kid, input.as_bytes(), expires_at, now, trust)
-                .map_err(|_| Error::ReconciliationRequired)?;
+                .map_err(|error| signing_refusal(error, Error::ReconciliationRequired))?;
             Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
         })
     }
+}
+
+fn signing_refusal(error: keys::KeyError, response: Error) -> Error {
+    tracing::warn!(%error, "native admission signing refused");
+    response
 }
 
 /// Opens existing custody (never provisions keys) only when `issuance` permits

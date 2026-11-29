@@ -842,6 +842,8 @@ pub(super) async fn prepare_recovery(
         (expires_ms - at) / 1000,
     )?;
     let retires_ms = expires_ms + (5 + i64::from(issuer.clock_uncertainty_seconds)) * 1000;
+    // The feed row is share-locked, but its watermark can age while signing.
+    tickets::require_live_feed(&mut tx, &issuer.projection_authority).await?;
     sqlx::query("INSERT INTO native_recoveries (attempt_ref, handle_hash, request_digest, account_id, response_body, expires_at_ms, retires_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(request.attempt_ref).bind(&request.handle_hash[..]).bind(&request.digest[..])
         .bind(bound.account).bind(&record).bind(expires_ms).bind(retires_ms)
