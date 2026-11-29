@@ -1063,3 +1063,54 @@ async fn postgres_calendar_visibility_preferences_and_exports() {
     assert!(!public_html(&app, month).await.contains("month-meeting"));
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_admin_events_list_localizes_titles_with_english_fallback() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let (actor, auth, identity) = db.author().await;
+    let events = Events::new(db.pool.clone());
+    let mut bilingual = draft("bilingual-event");
+    bilingual.en.title = "Autumn Tournament".into();
+    bilingual.pl = Some(Translation {
+        title: "Jesienny Turniej".into(),
+        slug: "jesienny-turniej".into(),
+        summary: "Zapowiedź".into(),
+        body: "Program turnieju".into(),
+    });
+    let id = events
+        .save(&auth, context(actor), None, bilingual)
+        .await
+        .unwrap();
+    let fallback = events
+        .save(&auth, context(actor), None, draft("english-only-event"))
+        .await
+        .unwrap();
+    let app = staff(db.pool.clone(), identity);
+    let mut pages = Vec::new();
+    for (locale, title) in [("en", "Autumn Tournament"), ("pl", "Jesienny Turniej")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/events")
+                    .header(header::HOST, "staff.test")
+                    .header(header::ACCEPT_LANGUAGE, locale)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 100_000).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        pages.push((title, html));
+    }
+    db.close().await;
+    for (title, html) in pages {
+        assert!(html.contains(&format!("href=\"/admin/events/{id}/edit\">{title}")));
+        assert!(html.contains(&format!(
+            "href=\"/admin/events/{fallback}/edit\">&#60;script&#62;unsafe&#60;/script&#62;"
+        )));
+        assert!(!html.contains("<script>"));
+    }
+}

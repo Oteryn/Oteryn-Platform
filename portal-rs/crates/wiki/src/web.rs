@@ -528,6 +528,8 @@ struct History<'a> {
     rows: Vec<Revision>,
     older: i64,
     csrf: String,
+    editable: bool,
+    has_restore_permission: bool,
 }
 impl History<'_> {
     fn t(&self, key: &str) -> String {
@@ -567,17 +569,20 @@ async fn history<A: AccountStateReader>(
             0
         };
         let csrf = session.csrf_token().await?;
-        Ok::<_, Error>((guide, rows, csrf, older))
+        let has_restore_permission = s.repository.has_restore_permission(context).await;
+        Ok::<_, Error>((guide, rows, csrf, older, has_restore_permission))
     }
     .await;
     match result {
-        Ok((guide, rows, csrf, older)) => page(History {
+        Ok((guide, rows, csrf, older, has_restore_permission)) => page(History {
             lang,
             id,
             version: guide.version,
             older,
             rows,
             csrf,
+            editable: guide.is_editable(),
+            has_restore_permission,
         }),
         Err(e) => failure(e, lang),
     }

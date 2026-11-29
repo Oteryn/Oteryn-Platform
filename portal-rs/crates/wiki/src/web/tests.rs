@@ -676,6 +676,8 @@ fn revision_source_scroll_region_is_keyboard_reachable() -> Result<(), askama::E
                 source_version: None,
             }],
             csrf: "test-csrf".into(),
+            editable: true,
+            has_restore_permission: true,
         }
         .render()?;
         assert!(html.contains("<pre class=\"op-table-wrap\" tabindex=\"0\">"));
@@ -1196,4 +1198,77 @@ async fn game_evidence_status_uses_the_wiki_staff_guard() {
     db.identity.actor = Uuid::now_v7();
     assert_eq!(get(db.app(), path).await.status(), StatusCode::FORBIDDEN);
     db.close().await;
+}
+
+#[tokio::test]
+async fn database_revision_list_only_offers_restore_for_eligible_staff_and_articles() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let repo = db.repo();
+    let context = db.context();
+    let editor = Uuid::now_v7();
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('wiki_history_editor') RETURNING id")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+         VALUES($1,'admin.access'),($1,'wiki.access'),($1,'wiki.articles.manage')",
+    )
+    .bind(role)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(editor)
+        .bind(role)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let config = PanelConfig {
+        admin_panel: true,
+        host: "staff.test".into(),
+    };
+    let editor = Identity {
+        actor: editor,
+        ..db.identity.clone()
+    };
+    let editor = staff_router(db.pool.clone(), config, editor.clone(), editor);
+    let publisher = db.app();
+    let id = repo.create(context, &input(), None, "").await.unwrap();
+    let path = format!("/admin/wiki/articles/{id}/revisions");
+    let mut visibility = Vec::new();
+    for (index, action) in [Action::Submit, Action::Publish, Action::Archive]
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        .enumerate()
+    {
+        let mut visible = Vec::new();
+        for app in [&publisher, &editor] {
+            let response = get(app.clone(), &path).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await;
+            assert!(html.contains("Guide en"));
+            visible.push(html.contains(&format!("{path}/1/restore")));
+        }
+        visibility.push(visible);
+        if let Some(action) = action {
+            repo.transition(context, id, index as i64 + 1, action)
+                .await
+                .unwrap();
+        }
+    }
+    db.close().await;
+    assert_eq!(
+        visibility,
+        [
+            vec![true, false],
+            vec![true, false],
+            vec![false, false],
+            vec![false, false],
+        ]
+    );
 }

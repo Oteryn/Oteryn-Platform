@@ -2,7 +2,10 @@
 mod calendar;
 mod ical;
 
-use super::{repository::ZonedEvent, *};
+use super::{
+    repository::{AdminEvent, ZonedEvent},
+    *,
+};
 use crate::preview;
 use askama::Template;
 use axum::{
@@ -413,7 +416,7 @@ struct AdminList {
     lang: &'static str,
     title: String,
     create: String,
-    rows: Vec<(Uuid, String, i64)>,
+    rows: Vec<AdminEvent>,
 }
 async fn admin_index<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
@@ -421,18 +424,20 @@ async fn admin_index<A: AccountStateReader>(
     axum::extract::Query(q): axum::extract::Query<crate::Pagination>,
 ) -> Response {
     let lang = lang(&h);
-    match s.events.list_page(q.offset(200)).await {
-        Ok(rows) => oteryn_web::render(&AdminList {
-            next: q.next(),
-            more: rows.len() == 200,
-            lang,
-            title: text(lang, "events"),
-            create: text(lang, "create"),
-            rows: rows
-                .into_iter()
-                .map(|e| (e.id, text(lang, &e.status), e.lock_version))
-                .collect(),
-        }),
+    match s.events.list_page(q.offset(200), lang).await {
+        Ok(mut rows) => {
+            for row in &mut rows {
+                row.status = text(lang, &row.status);
+            }
+            oteryn_web::render(&AdminList {
+                next: q.next(),
+                more: rows.len() == 200,
+                lang,
+                title: text(lang, "events"),
+                create: text(lang, "create"),
+                rows,
+            })
+        }
         Err(e) => response(e),
     }
 }
