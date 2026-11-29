@@ -19,8 +19,15 @@ fn grant_args(args: &[String]) -> Option<(&str, &str)> {
 
 pub async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(2).collect();
+    if let [area, command, tail @ ..] = args.as_slice()
+        && area == "wallet"
+        && command == "reconcile-lots"
+    {
+        return oteryn_admin::console::wallet_reconcile::run(tail).await;
+    }
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
+        println!("{}", oteryn_admin::console::wallet_reconcile::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some((email, role)) = grant_args(&args) else {
