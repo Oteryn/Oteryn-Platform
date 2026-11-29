@@ -586,6 +586,45 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
             .to_vec(),
     )
     .unwrap();
+    assert!(
+        !body.contains("<li>Example ·"),
+        "non-owner saw the character name"
+    );
+    assert!(body.contains("<h2>Characters</h2><p>This information is currently unavailable.</p>"));
+    let owner_app = http::router(
+        db.pool.clone(),
+        Flags {
+            players: true,
+            characters: true,
+            ..Flags::default()
+        },
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Browser(db.support),
+        Staff,
+        Backend { id: db.support },
+    );
+    let response = owner_app
+        .oneshot(
+            Request::get(format!("/admin/players/{}", db.support))
+                .header("host", "staff.test")
+                .header("accept-language", "en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let own = String::from_utf8(
+        to_bytes(response.into_body(), 100000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(own.contains("<li>Example ·"));
     let csrf = body
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -2565,5 +2604,116 @@ async fn postgres_targeted_search_and_account_field_edits() {
             .await,
         Err(Error::RateLimited)
     ));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn backlog_pg_attestation_rechecks_ticket_after_waiting_for_account() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'ticket-owner@local.test','unused','active','en',now())")
+        .bind(db.target).execute(&db.pool).await.unwrap();
+    let ticket: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,uuidv7(),'account','Account recovery') RETURNING id")
+        .bind(db.target).fetch_one(&db.pool).await.unwrap();
+    let service = db.service();
+    let actor = context(db.support);
+    assert!(matches!(
+        service.attest_reset_evidence(actor, Uuid::nil()).await,
+        Err(Error::BadInput)
+    ));
+    assert!(matches!(
+        service
+            .attest_reset_evidence_for(actor, ticket, db.approver)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(
+        service
+            .attest_reset_evidence_for(actor, ticket, db.target)
+            .await
+            .is_ok()
+    );
+    let mut lock = db.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(db.target)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let target = db.target;
+    let pending = tokio::spawn(async move {
+        service
+            .attest_reset_evidence_for(actor, ticket, target)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(blocker)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM tickets WHERE id=$1")
+        .bind(ticket)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+    let result = pending.await.unwrap();
+    let evidence: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM support_mfa_reset_evidence WHERE ticket_id=$1")
+            .bind(ticket)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    db.close().await;
+    assert!(matches!(result, Err(Error::NotFound)));
+    assert_eq!(evidence, 1);
+}
+
+#[tokio::test]
+async fn backlog_pg_mfa_approval_rolls_back_when_evidence_expires_during_audit() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    let service = db.service();
+    sqlx::query("INSERT INTO support_mfa_reset_evidence(id,ticket_id,account_id,verified_by) VALUES($1,uuidv7(),$2,$3)")
+        .bind(db.evidence).bind(db.target).bind(db.support).execute(&db.pool).await.unwrap();
+    let request = service
+        .request_reset(context(db.support), db.target, db.evidence, "Verified")
+        .await
+        .unwrap();
+    sqlx::query("CREATE FUNCTION wait_for_reset_evidence_deadline() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN IF NEW.action='players.mfa_reset.completed' THEN PERFORM pg_sleep_until(e.expires_at) FROM support_mfa_reset_evidence e JOIN player_mfa_reset_requests r ON r.evidence=e.id WHERE r.id=(NEW.after->>'request')::uuid; END IF; RETURN NEW; END $fn$")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER wait_for_reset_evidence_deadline BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION wait_for_reset_evidence_deadline()")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE support_mfa_reset_evidence SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1")
+        .bind(db.evidence).execute(&db.pool).await.unwrap();
+    let result = service
+        .approve_reset(context(db.approver), db.target, request)
+        .await;
+    let (approved, reset): (Option<Uuid>, bool) = sqlx::query_as("SELECT r.approved_by,s.reset FROM player_mfa_reset_requests r JOIN test_security s ON s.account_id=r.account_id WHERE r.id=$1")
+        .bind(request).fetch_one(&db.pool).await.unwrap();
+    assert!(matches!(result, Err(Error::Denied)));
+    assert_eq!((approved, reset), (None, false));
+    sqlx::query("DROP TRIGGER wait_for_reset_evidence_deadline ON audit_log")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE support_mfa_reset_evidence SET expires_at=clock_timestamp()+interval '1 hour' WHERE id=$1")
+        .bind(db.evidence).execute(&db.pool).await.unwrap();
+    service
+        .approve_reset(context(db.approver), db.target, request)
+        .await
+        .unwrap();
     db.close().await;
 }

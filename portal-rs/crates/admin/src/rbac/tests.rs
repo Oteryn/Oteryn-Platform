@@ -114,7 +114,6 @@ async fn account_and_mfa_fail_closed_without_database_access() {
         Ok(AccountState::Unknown),
         Ok(AccountState::Ambiguous),
         Ok(AccountState::Disabled),
-        Err(AccountStateUnavailable),
     ] {
         let auth = Authorizer::new(pool.clone(), Accounts(state));
         assert!(matches!(
@@ -122,6 +121,11 @@ async fn account_and_mfa_fail_closed_without_database_access() {
             Err(Error::Denied)
         ));
     }
+    let unavailable = Authorizer::new(pool.clone(), Accounts(Err(AccountStateUnavailable)));
+    assert!(matches!(
+        unavailable.check(verified(id), Permission::Access).await,
+        Err(Error::Storage(_))
+    ));
     let auth = Authorizer::new(pool, Accounts(Ok(AccountState::Active)));
     assert!(matches!(
         auth.check(CheckContext::new(id), Permission::Access).await,

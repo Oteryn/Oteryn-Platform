@@ -106,7 +106,7 @@ pub(crate) fn valid_receipt(
         .as_deref()
         .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok());
     if result.completed_at.is_some()
-        && completed.is_none_or(|at| at < request.issued_at || at > now)
+        && completed.is_none_or(|at| !completed_after_issuance(request, at) || at > now)
     {
         return false;
     }
@@ -141,6 +141,17 @@ pub(crate) fn valid_receipt(
                 && (matches!(result.status, Expired | Cancelled) || result.error.is_some())
         }
     }
+}
+
+// Game reports completion in whole seconds. Legacy Platform queries could
+// store fractional issuance times within that same second.
+pub(super) fn completed_after_issuance(
+    request: &store::Request,
+    completed: OffsetDateTime,
+) -> bool {
+    completed >= request.issued_at
+        || (completed.nanosecond() == 0
+            && completed.unix_timestamp() == request.issued_at.unix_timestamp())
 }
 
 pub(crate) fn matches_detail_target(

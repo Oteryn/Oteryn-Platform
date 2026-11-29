@@ -614,7 +614,14 @@ async fn stored_console_browser_query_verified_result_and_ownership(
         audit_event_ids: vec![],
         effective_revision: Some("revision-1".into()),
         progress: None,
-        completed_at: Some(OffsetDateTime::now_utc().format(&Rfc3339)?),
+        completed_at: Some(
+            if check_lifecycle {
+                OffsetDateTime::parse(&request.issued_at, &Rfc3339)?.replace_nanosecond(0)?
+            } else {
+                OffsetDateTime::now_utc()
+            }
+            .format(&Rfc3339)?,
+        ),
         agent_id: "agent-a".into(),
         agent_build: "test-build".into(),
         signature: String::new(),
@@ -896,6 +903,38 @@ async fn stored_console_browser_query_verified_result_and_ownership(
     assert_eq!(
         moved.result.ok_or_else(missing)?.request_id,
         handoff.request_id
+    );
+    let post_worlds = || {
+        Request::post("/console/worlds")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&agent=agent-b&operation=world.list&lang=en"
+            )))
+    };
+    let before = app.clone().oneshot(post_worlds()?).await?;
+    assert_eq!(before.status(), StatusCode::SEE_OTHER);
+    let in_flight = channel.store.claim_pending("agent-b", 3, 32).await?;
+    assert_eq!(in_flight.len(), 1);
+    let still_current = app.clone().oneshot(post_worlds()?).await?;
+    assert_eq!(
+        before.headers()["location"],
+        still_current.headers()["location"]
+    );
+    sqlx::query("UPDATE admin_control_agents SET owner_epoch=4 WHERE agent_id='agent-b'")
+        .execute(&pool)
+        .await?;
+    let replacement = app.clone().oneshot(post_worlds()?).await?;
+    assert_eq!(replacement.status(), StatusCode::SEE_OTHER);
+    assert_ne!(
+        replacement.headers()["location"],
+        before.headers()["location"]
+    );
+    assert_eq!(
+        channel.store.claim_pending("agent-b", 4, 32).await?.len(),
+        1
     );
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

@@ -200,7 +200,9 @@ impl StoredChannel {
         }
         let (ring, key_id) = self.signer.as_ref().ok_or(Error::Unavailable)?;
         let session_hash = session.identity_hash().await.ok_or(Error::Denied)?;
-        let now = OffsetDateTime::now_utc();
+        let now = OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .map_err(|_| Error::Unavailable)?;
         let expires = now + time::Duration::seconds(60);
         let request_id = Uuid::now_v7();
         let stamp = now.format(&Rfc3339).map_err(|_| Error::Unavailable)?;
@@ -260,9 +262,33 @@ impl StoredChannel {
         let evidence: Option<(OffsetDateTime, String)> = sqlx::query_as("SELECT t.created_at,COALESCE(s.ip::text,'') FROM account_mfa_tokens t JOIN web_sessions s ON s.account_id=t.account_id WHERE t.token_hash=$1 AND t.account_id=$2 AND t.purpose='grant' AND t.created_at<=clock_timestamp() AND t.expires_at>clock_timestamp() AND s.id_hash=$3 AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() FOR SHARE OF t,s")
             .bind(Sha256::digest(grant.as_bytes()).to_vec()).bind(actor.account).bind(&session_hash).fetch_optional(&mut *tx).await?;
         let (mfa_at, ip) = evidence.ok_or(Error::Denied)?;
-        let pending: Option<Uuid> = sqlx::query_scalar("SELECT request_id FROM admin_control_requests WHERE actor=$1 AND operation=$2 AND target=$3 AND params=$4 AND kind='query' AND expires_at>clock_timestamp() AND status IN ('queued','delivered','accepted','in_progress') ORDER BY request_id LIMIT 1")
-            .bind(actor.account).bind(operation).bind(sqlx::types::Json(&target)).bind(&params)
-            .fetch_optional(&mut *tx).await?;
+        let pending: Option<Uuid> = sqlx::query_scalar(
+            "SELECT r.request_id FROM admin_control_requests r
+             JOIN audit_log admitted ON admitted.request_id=r.request_id AND admitted.actor=r.actor
+                 AND admitted.action='console.query.admitted'
+             WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
+                 AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
+                 AND r.issued_at<=clock_timestamp() AND r.expires_at>clock_timestamp()
+                 AND (
+                     (r.status='queued' AND (NOT $7::bool OR admitted.target=$5))
+                     OR (r.status IN ('delivered','accepted','in_progress') AND r.agent_id=$5
+                         AND EXISTS (SELECT 1 FROM audit_log delivery
+                             WHERE delivery.request_id=r.request_id
+                                 AND delivery.action='admin.control.transition'
+                                 AND delivery.after->>'status'='delivered'
+                                 AND delivery.after->>'owner_epoch'=$6::bigint::text))
+                 )
+             ORDER BY r.request_id LIMIT 1",
+        )
+        .bind(actor.account)
+        .bind(operation)
+        .bind(sqlx::types::Json(&target))
+        .bind(&params)
+        .bind(&agent.agent_id)
+        .bind(agent.owner_epoch)
+        .bind(control::catalog::GLOBAL_READS.contains(&operation))
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(id) = pending {
             tx.commit().await?;
             return Ok(id);
@@ -539,9 +565,7 @@ impl StoredChannel {
                 result.result.0,
             )));
         }
-        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_requests WHERE actor=$1 AND operation=$2 AND target=$3 AND params=$4 AND expires_at>clock_timestamp() AND status IN ('queued','delivered','accepted','in_progress'))")
-            .bind(actor.account).bind(operation).bind(sqlx::types::Json(&target)).bind(&params).fetch_one(&self.pool).await?;
-        if !pending && let Some(session) = session {
+        if let Some(session) = session {
             self.submit_query(
                 actor,
                 session,

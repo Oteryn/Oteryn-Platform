@@ -376,12 +376,17 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         Err(Error::Unavailable) => page.sessions_unavailable = true,
         Err(e) => return Err(e),
     }
-    match s.characters(context, id).await {
-        Ok(rows) => page.characters = rows,
-        Err(Error::Unavailable | Error::NotFound | Error::Denied) => {
-            page.characters_unavailable = true;
+    // The account-to-character projection is an owner-only read.
+    if context.account == id {
+        match s.characters(context, id).await {
+            Ok(rows) => page.characters = rows,
+            Err(Error::Unavailable | Error::NotFound | Error::Denied) => {
+                page.characters_unavailable = true;
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
+    } else {
+        page.characters_unavailable = true;
     }
     match s.coin_hold(context, id).await {
         Ok(hold) => {

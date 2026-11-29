@@ -259,8 +259,16 @@ pub enum Error {
     InvalidInput,
     #[error("role not found")]
     RoleNotFound,
+    #[error("role change conflicts with existing state")]
+    Conflict,
     #[error("authorization storage unavailable")]
     Storage(#[from] sqlx::Error),
+}
+
+impl From<AccountStateUnavailable> for Error {
+    fn from(_: AccountStateUnavailable) -> Self {
+        Self::Storage(sqlx::Error::Protocol("account state unavailable".into()))
+    }
 }
 
 /// Game permissions and deployment each require explicit application enablement.
@@ -296,10 +304,7 @@ impl<A: AccountStateReader> Authorizer<A> {
     async fn validate_account(&self, context: CheckContext) -> Result<(), Error> {
         if context.account.is_nil()
             || (context.require_staff_mfa && !context.mfa_verified)
-            || !matches!(
-                self.accounts.state(context.account).await,
-                Ok(AccountState::Active)
-            )
+            || self.accounts.state(context.account).await? != AccountState::Active
         {
             return Err(Error::Denied);
         }
@@ -389,12 +394,8 @@ impl<A: AccountStateReader> Authorizer<A> {
             || !self
                 .accounts
                 .authenticated_in(&mut *connection, context)
-                .await
-                .unwrap_or(false)
-            || !matches!(
-                self.accounts.state_in(connection, context.account).await,
-                Ok(AccountState::Active)
-            )
+                .await?
+            || self.accounts.state_in(connection, context.account).await? != AccountState::Active
         {
             return Err(Error::Denied);
         }

@@ -66,7 +66,8 @@ struct Cell {
 struct Page {
     lang: &'static str,
     title: &'static str,
-    unavailable: &'static str,
+    state: &'static str,
+    empty_message: &'static str,
     cut: &'static str,
     range: &'static str,
     freshness: &'static str,
@@ -416,7 +417,8 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
     let page = Page {
         lang: if english { "en" } else { "pl" },
         title,
-        unavailable: if expired {
+        state,
+        empty_message: if expired {
             if english { "Expired" } else { "Wygasłe" }
         } else if available {
             if english {

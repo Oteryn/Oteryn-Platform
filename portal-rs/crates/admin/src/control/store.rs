@@ -709,7 +709,10 @@ impl Store {
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
-        let mut reconcile = completed_before_expiry(&request, input, now);
+        let mut reconcile = (request.status == Status::Expired
+            && request.delivered_at.is_some()
+            && input.status == Status::Expired)
+            || completed_before_expiry(&request, input, now);
         if reconcile && request.status == Status::Expired {
             // An agent's terminal expiry is authoritative. Only a local timeout,
             // with no prior terminal agent result, is ambiguous.
@@ -992,7 +995,9 @@ fn completed_before_expiry(request: &Request, input: &NewResult, now: OffsetDate
         && envelope.game_ledger_id == input.game_ledger_id
         && envelope.error.as_ref().map(|error| &error.code) == input.error_code.as_ref()
         && !envelope.signature.is_empty()
-        && completed >= request.issued_at
+        && (completed >= request.issued_at
+            || (super::result_schema::qualified_read(request)
+                && super::result_schema::completed_after_issuance(request, completed)))
         && completed < request.expires_at
         && completed <= now
 }
