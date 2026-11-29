@@ -558,6 +558,130 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
 }
 
 #[tokio::test]
+async fn stale_logout_response_after_sudo_preserves_browser_session() -> TestResult {
+    stale_logout_response_order(false).await
+}
+
+#[tokio::test]
+async fn stale_logout_response_before_sudo_preserves_browser_session() -> TestResult {
+    stale_logout_response_order(true).await
+}
+
+async fn stale_logout_response_order(logout_first: bool) -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::oneshot;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let password = oteryn_identity::password::hash("test password")?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('logout-race@example.test',$1,'active',now(),'en') RETURNING id",
+    )
+    .bind(password)
+    .fetch_one(pool)
+    .await?;
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'logout race',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(Sha256::digest(raw.as_bytes()).to_vec())
+    .bind(account)
+    .bind(&csrf)
+    .execute(pool)
+    .await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone())).merge(
+        crate::credentials_http::router(oteryn_identity::credentials::Credentials {
+            pool: pool.clone(),
+            enabled: true,
+            revoker: Arc::new(oteryn_identity::credentials::TransactionalRevoker),
+            notifications: Arc::new(
+                oteryn_identity::sessions::security_notifications(pool.clone())
+                    .map_err(|error| error.to_string())?,
+            ),
+        }),
+    );
+    let old_cookie = format!("{}={raw}", session::COOKIE_NAME);
+    let mut logout_request = request("POST", "/en/logout", &old_cookie, "")?;
+    let (resolved, resolution) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    let form = format!("_csrf={csrf}");
+    // CSRF verification reads the form only after the old session is loaded.
+    *logout_request.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+        resolved
+            .send(())
+            .map_err(|()| std::io::Error::other("logout test stopped"))?;
+        resumed.await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(form)
+    }));
+    let logout = tokio::spawn(app.clone().oneshot(logout_request));
+    tokio::time::timeout(Duration::from_secs(5), resolution).await??;
+    let sudo = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/en/account/sudo",
+            &old_cookie,
+            &format!("_csrf={csrf}&current_password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(sudo.status(), StatusCode::FOUND);
+    assert!(cookie(&sudo)? != old_cookie, "sudo must replace the token");
+    resume
+        .send(())
+        .map_err(|()| "logout stopped before sudo committed")?;
+    let logout = tokio::time::timeout(Duration::from_secs(5), logout).await???;
+    assert_eq!(logout.status(), StatusCode::FOUND);
+    assert_eq!(logout.headers()[header::LOCATION], "/en/");
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1 AND sudo_until>now())",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?,
+        "the rotated session must survive in storage"
+    );
+
+    // A committed sudo response may be delivered before or after logout.
+    let responses = if logout_first {
+        [&logout, &sudo]
+    } else {
+        [&sudo, &logout]
+    };
+    let mut browser_cookie = old_cookie;
+    for response in responses {
+        if let Some(value) = response.headers().get(header::SET_COOKIE) {
+            browser_cookie = if value.to_str()?.contains("Max-Age=0") {
+                String::new()
+            } else {
+                cookie(response)?
+            };
+        }
+    }
+    let login = app
+        .oneshot(request("GET", "/en/login", &browser_cookie, "")?)
+        .await?;
+    db.close().await?;
+    assert_eq!(
+        login.status(),
+        StatusCode::FOUND,
+        "browser lost its session"
+    );
+    assert_eq!(login.headers()[header::LOCATION], "/en/");
+    assert!(
+        !logout.headers().contains_key(header::SET_COOKIE),
+        "a stale logout must leave the browser cookie alone"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() -> TestResult {
     use sha2::{Digest, Sha256};
     let started = std::time::Instant::now();
