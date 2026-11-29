@@ -133,6 +133,43 @@ impl<
                     })?;
                 Ok(json!({"operation":result.operation_id}))
             }
+            Command::FreezeOutgoing { ref reason_code } => {
+                wallet::freeze_outgoing_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    reason_code,
+                    &request.reason,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"frozen":true}))
+            }
+            Command::LiftOutgoing => {
+                wallet::lift_outgoing_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    &request.reason,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"frozen":false}))
+            }
+            Command::ReverseTransfer => {
+                let receipt = wallet::reverse_transfer_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    &request.reason,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"operation":receipt.operation_id}))
+            }
             Command::Reconcile | Command::Refund => self.payments.apply(tx, request).await,
         }
     }

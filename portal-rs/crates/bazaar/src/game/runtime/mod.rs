@@ -563,6 +563,7 @@ pub(super) fn core_error(e: crate::Error) -> Error {
         crate::Error::Disabled => Error::Unavailable,
         crate::Error::IdempotencyConflict => Error::Conflict,
         crate::Error::NotFound => Error::NotFound,
+        crate::Error::OutgoingGuard(reason) => Error::OutgoingGuard(reason),
         crate::Error::InvalidInput | crate::Error::Overflow => Error::Invalid,
         _ => Error::Denied,
     }

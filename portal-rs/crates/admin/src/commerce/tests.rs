@@ -2891,3 +2891,341 @@ async fn postgres_coin_operation_lookup_permissions_and_input() {
     }
     h.close().await;
 }
+
+#[tokio::test]
+async fn wallet_actions_require_permission_and_csrf_and_write_audit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let wallet = wallet::Ledger::new(
+        h.pool.clone(),
+        wallet::WalletFlags { enabled: true },
+        wallet::wire::DatabasePolicy,
+        wallet::wire::DatabasePolicy,
+        Authority(h.pool.clone()),
+    );
+    let recipient = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+        VALUES ($1,'recipient@example.test','fixture','active',now(),'en')",
+    )
+    .bind(recipient)
+    .execute(&h.pool)
+    .await?;
+    wallet
+        .adjust(Uuid::now_v7(), h.target, 100, h.actor, "Fixture funds")
+        .await?;
+    let transfer = Uuid::now_v7();
+    wallet.transfer(transfer, h.target, recipient, 25).await?;
+
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(h.second)
+        .execute(&h.pool)
+        .await?;
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES ('commerce_view_fixture') RETURNING id")
+            .fetch_one(&h.pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+        VALUES ($1,'admin.access'),($1,'products.premium.manage')",
+    )
+    .bind(role)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(h.second)
+        .bind(role)
+        .execute(&h.pool)
+        .await?;
+
+    let app_for = |actor| {
+        crate::web::guarded(
+            http::configured_routes(h.pool.clone(), flags(), None),
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::Access,
+        )
+    };
+    let app = app_for(h.actor);
+    let limited = app_for(h.second);
+    let (cookie, csrf) = login(app.clone()).await;
+    let (limited_cookie, limited_csrf) = login(limited.clone()).await;
+    for (route, target, argument, audit_action) in [
+        (
+            "freeze-outgoing",
+            h.target,
+            "&reason_code=review",
+            "wallet.outgoing_frozen",
+        ),
+        ("lift-outgoing", h.target, "", "wallet.outgoing_lifted"),
+        ("reverse-transfer", transfer, "", "wallet.transfer_reversed"),
+    ] {
+        let request = Uuid::now_v7();
+        for (router, session_cookie, token, status) in [
+            (
+                &limited,
+                &limited_cookie,
+                format!("&_csrf={limited_csrf}"),
+                StatusCode::FORBIDDEN,
+            ),
+            (&app, &cookie, String::new(), StatusCode::FORBIDDEN),
+            (
+                &app,
+                &cookie,
+                format!("&_csrf={csrf}"),
+                StatusCode::SEE_OTHER,
+            ),
+            (
+                &app,
+                &cookie,
+                format!("&_csrf={csrf}"),
+                StatusCode::SEE_OTHER,
+            ),
+        ] {
+            let response = router.clone().oneshot(HttpRequest::post(format!("/admin/commerce/{route}"))
+                .header("host","staff.test").header("origin","https://staff.test")
+                .header("cookie",session_cookie).header("content-type","application/x-www-form-urlencoded")
+                .body(Body::from(format!("request_id={request}&target={target}&reason=Reviewed+wallet+request{argument}{token}")))?)
+                .await?;
+            assert_eq!(response.status(), status, "{route}");
+        }
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log
+            WHERE request_id=$1 AND actor=$2 AND action=$3 AND target=$4",
+        )
+        .bind(request)
+        .bind(h.actor)
+        .bind(audit_action)
+        .bind(target.to_string())
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(audit, 1, "{route}");
+        if route == "freeze-outgoing" {
+            assert!(matches!(
+                wallet
+                    .transfer(Uuid::now_v7(), h.target, recipient, 1)
+                    .await,
+                Err(wallet::Error::Refused(wallet::Refusal::OutgoingFrozen))
+            ));
+        }
+        if route == "lift-outgoing" {
+            wallet
+                .transfer(Uuid::now_v7(), h.target, recipient, 1)
+                .await?;
+        }
+    }
+    assert_eq!(wallet.balance(h.target).await?.available, 99);
+    assert_eq!(wallet.balance(recipient).await?.available, 1);
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn std::error::Error>>
+{
+    use oteryn_identity::{breach, mfa::Mfa, password, recovery_key, reset};
+    use totp_rs::{Algorithm, TOTP};
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let ledger = wallet::Ledger::new(
+        h.pool.clone(),
+        wallet::WalletFlags { enabled: true },
+        wallet::wire::DatabasePolicy,
+        wallet::wire::DatabasePolicy,
+        Authority(h.pool.clone()),
+    );
+    let original_password = "local original passphrase";
+    let reset_password = "local reset passphrase";
+    let restored_password = "local restored passphrase";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(h.target)
+        .bind(password::hash(original_password)?)
+        .execute(&h.pool)
+        .await?;
+    for candidate in [reset_password, restored_password] {
+        let digest = breach::sha1_hex(candidate);
+        sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact)
+            VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+            .bind(&digest[..5]).execute(&h.pool).await?;
+    }
+    ledger
+        .adjust(Uuid::now_v7(), h.target, 50, h.actor, "Fixture funds")
+        .await?;
+
+    let mfa = Mfa::new(h.pool.clone(), [7; 32]);
+    let secret = [8; 20];
+    assert!(
+        mfa.enroll_with_secret(h.target, original_password, secret)
+            .await?
+            .is_some()
+    );
+    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret.to_vec())?;
+    assert!(
+        mfa.confirm(h.target, original_password, &totp.generate_current()?)
+            .await?
+            .is_some()
+    );
+    ledger
+        .transfer(Uuid::now_v7(), h.target, h.second, 1)
+        .await?;
+
+    let mut keys = recovery_key::RecoveryKeys::new(h.pool.clone());
+    keys.enabled = recovery_key::Enabled(true);
+    let key = keys.generate(h.target, original_password).await?;
+    keys.confirm(h.target, original_password, &key).await?;
+    ledger
+        .transfer(Uuid::now_v7(), h.target, h.second, 1)
+        .await?;
+
+    let ticket: Uuid = sqlx::query_scalar(
+        "INSERT INTO tickets(account_id,request_key,category,subject)
+        VALUES($1,uuidv7(),'account','Account review') RETURNING id",
+    )
+    .bind(h.target)
+    .fetch_one(&h.pool)
+    .await?;
+    let evidence: Uuid = sqlx::query_scalar(
+        "INSERT INTO support_mfa_reset_evidence(ticket_id,account_id,verified_by)
+        VALUES($1,$2,$3) RETURNING id",
+    )
+    .bind(ticket)
+    .bind(h.target)
+    .bind(h.actor)
+    .fetch_one(&h.pool)
+    .await?;
+    let mut tx = h.pool.begin().await?;
+    assert!(oteryn_identity::mfa::staff_reset(&mut tx, h.target, evidence).await?);
+    tx.commit().await?;
+
+    for stage in ["staff MFA reset", "email password reset", "recovery key"] {
+        if stage == "email password reset" {
+            let token = "ab".repeat(32);
+            sqlx::query(
+                "INSERT INTO account_password_resets(account_id,token_hash,expires_at)
+                VALUES($1,$2,now()+interval '1 hour')",
+            )
+            .bind(h.target)
+            .bind(oteryn_identity::verify::token_hash(&token))
+            .execute(&h.pool)
+            .await?;
+            assert_eq!(
+                reset::complete(
+                    &h.pool,
+                    reset::Input {
+                        email: "player@example.test".into(),
+                        token,
+                        password: reset_password.into(),
+                        password_confirmation: reset_password.into(),
+                    }
+                )
+                .await?,
+                reset::Completion::Completed
+            );
+        }
+        if stage == "recovery key" {
+            assert_eq!(
+                keys.recover(
+                    "player@example.test",
+                    &key,
+                    restored_password,
+                    restored_password
+                )
+                .await?,
+                h.target
+            );
+        }
+        let result = ledger.transfer(Uuid::now_v7(), h.target, h.second, 1).await;
+        assert!(
+            matches!(
+                result,
+                Err(wallet::Error::Refused(
+                    wallet::Refusal::SensitiveHold { .. }
+                ))
+            ),
+            "{stage}: {result:?}"
+        );
+        let mut tx = h.pool.begin().await?;
+        wallet::lift_outgoing_in(
+            &mut tx,
+            Uuid::now_v7(),
+            h.target,
+            h.actor,
+            "Account review completed",
+        )
+        .await?;
+        tx.commit().await?;
+        ledger
+            .transfer(Uuid::now_v7(), h.target, h.second, 1)
+            .await?;
+    }
+    assert!(
+        mfa.enroll_with_secret(h.target, restored_password, secret)
+            .await?
+            .is_some()
+    );
+    assert!(
+        mfa.confirm(h.target, restored_password, &totp.generate_current()?)
+            .await?
+            .is_some()
+    );
+    let key = keys.generate(h.target, restored_password).await?;
+    keys.confirm(h.target, restored_password, &key).await?;
+    assert!(
+        mfa.disable_with_recovery_key("player@example.test", &key)
+            .await?
+    );
+    let result = ledger.transfer(Uuid::now_v7(), h.target, h.second, 1).await;
+    assert!(matches!(
+        result,
+        Err(wallet::Error::Refused(
+            wallet::Refusal::SensitiveHold { .. }
+        ))
+    ));
+    let mut tx = h.pool.begin().await?;
+    wallet::lift_outgoing_in(
+        &mut tx,
+        Uuid::now_v7(),
+        h.target,
+        h.actor,
+        "Account review completed",
+    )
+    .await?;
+    tx.commit().await?;
+
+    // The confirmed request is due. Identity applies the address and records
+    // the timestamp in the same transaction.
+    sqlx::query(
+        "INSERT INTO account_email_changes
+        (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
+         confirmed_at,apply_after,expires_at,revert_until)
+         VALUES ($1,'primary','player@example.test','updated@example.test',
+                 sha256(uuid_send(uuidv7())),sha256(uuid_send(uuidv7())),false,
+                 now(),now(),now()+interval '1 day',now()+interval '2 days')",
+    )
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+    let email = oteryn_identity::email_change::Service {
+        pool: h.pool.clone(),
+        enabled: true,
+        security: Arc::new(oteryn_identity::email_change::TransactionalSecurity(mfa)),
+        origin: "https://example.test".into(),
+    };
+    assert_eq!(email.apply_due().await?, 1);
+    let result = ledger.transfer(Uuid::now_v7(), h.target, h.second, 1).await;
+    assert!(matches!(
+        result,
+        Err(wallet::Error::Refused(
+            wallet::Refusal::SensitiveHold { .. }
+        ))
+    ));
+    h.close().await;
+    Ok(())
+}

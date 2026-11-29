@@ -71,3 +71,6 @@ delivery-reclaimed = Delivery reclaimed
 delivery-review = Delivery requires support review
 delivery-partial = Delivery partially reversed
 game-gold = Game gold settlement
+
+outgoing-frozen = Outgoing coins are frozen on this account. Contact support for help.
+outgoing-held = Outgoing coins are on hold until { $until }.

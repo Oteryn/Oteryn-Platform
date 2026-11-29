@@ -146,6 +146,12 @@ pub enum Refusal {
     /// until credits have paid it (owner decision 2026-11-14).
     #[error("outstanding coin debt locks outgoing coins")]
     DebtOutstanding,
+    #[error("Outgoing coins are frozen on this account. Contact support for help.")]
+    OutgoingFrozen,
+    #[error("Outgoing coins are on hold until {until}.")]
+    SensitiveHold { until: OffsetDateTime },
+    #[error("completed transfer was not found")]
+    TransferMissing,
 }
 impl Refusal {
     /// Stable machine code of the debt lock refusal.

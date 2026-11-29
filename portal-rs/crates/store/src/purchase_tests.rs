@@ -2258,3 +2258,62 @@ async fn rejected_delivery_allows_next_purchase() {
     assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
     db.finish().await;
 }
+
+#[tokio::test]
+async fn outgoing_guard_allows_store_self_purchases() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await.ok_or("PostgreSQL required")?;
+    let account = uuid(ACCOUNT)?;
+    let staff = Uuid::now_v7();
+    for id in [account, staff] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,locale,status,email_verified_at) VALUES ($1,$2,'fixture','en','active',now())",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.test"))
+        .execute(&db.pool)
+        .await?;
+    }
+    db.fund(ACCOUNT, 1000).await;
+    let service = super::accounts::database(db.pool.clone(), settings(), false);
+    let raw = request(&db.revision);
+
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+        VALUES ($1,'identity.password_reset_completed','password-reset','{}','{}',uuidv7())",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(matches!(
+        oteryn_wallet::check_payer_in(&mut tx, account).await,
+        Err(oteryn_wallet::Error::Refused(
+            oteryn_wallet::Refusal::SensitiveHold { .. }
+        ))
+    ));
+    tx.rollback().await?;
+    let answer = service.purchase(&raw).await?;
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+
+    let mut tx = db.pool.begin().await?;
+    oteryn_wallet::freeze_outgoing_in(
+        &mut tx,
+        Uuid::now_v7(),
+        account,
+        staff,
+        "review",
+        "Account review requested",
+    )
+    .await?;
+    tx.commit().await?;
+    let answer = service.purchase(&unique(&raw)).await?;
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(db.count("store_orders").await, 2);
+    db.finish().await;
+    Ok(())
+}

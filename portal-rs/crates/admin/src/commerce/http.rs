@@ -316,6 +316,14 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ("grant", Command::Grant { days: 1 }),
         ("revoke", Command::Revoke),
         ("adjust", Command::Adjust { amount: 1 }),
+        (
+            "freeze-outgoing",
+            Command::FreezeOutgoing {
+                reason_code: String::new(),
+            },
+        ),
+        ("lift-outgoing", Command::LiftOutgoing),
+        ("reverse-transfer", Command::ReverseTransfer),
         ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
     ] {
@@ -446,6 +454,7 @@ struct Input {
     reason: String,
     days: Option<u16>,
     amount: Option<i64>,
+    reason_code: Option<String>,
 }
 async fn submit<A: rbac::AccountStateReader, E: Effects>(
     State(s): State<Arc<Commerce<A, E>>>,
@@ -458,12 +467,17 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
     let Ok(Form(form)) = form else {
         return failure(locale, Error::Invalid);
     };
-    let command = match (action.as_str(), form.days, form.amount) {
-        ("grant", Some(days), None) => Command::Grant { days },
-        ("revoke", None, None) => Command::Revoke,
-        ("adjust", None, Some(amount)) => Command::Adjust { amount },
-        ("reconcile", None, None) => Command::Reconcile,
-        ("refund", None, None) => Command::Refund,
+    let command = match (action.as_str(), form.days, form.amount, form.reason_code) {
+        ("grant", Some(days), None, None) => Command::Grant { days },
+        ("revoke", None, None, None) => Command::Revoke,
+        ("adjust", None, Some(amount), None) => Command::Adjust { amount },
+        ("reconcile", None, None, None) => Command::Reconcile,
+        ("refund", None, None, None) => Command::Refund,
+        ("freeze-outgoing", None, None, Some(reason_code)) => {
+            Command::FreezeOutgoing { reason_code }
+        }
+        ("lift-outgoing", None, None, None) => Command::LiftOutgoing,
+        ("reverse-transfer", None, None, None) => Command::ReverseTransfer,
         _ => return failure(locale, Error::Invalid),
     };
     match s

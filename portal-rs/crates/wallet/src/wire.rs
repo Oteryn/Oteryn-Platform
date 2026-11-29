@@ -167,7 +167,12 @@ fn error(err: Error) -> Response {
         Error::Refused(Refusal::AccountDenied) => "account_inactive",
         Error::Refused(Refusal::UnknownAccount) => "unknown_account",
         // coin-wire-v1 has no debt code: outstanding debt blocks the transfer.
-        Error::Refused(Refusal::TransferBlocked | Refusal::DebtOutstanding) => "transfer_blocked",
+        Error::Refused(
+            Refusal::TransferBlocked
+            | Refusal::DebtOutstanding
+            | Refusal::OutgoingFrozen
+            | Refusal::SensitiveHold { .. },
+        ) => "transfer_blocked",
         Error::Refused(Refusal::IdempotencyConflict) => "idempotency_conflict",
         Error::Refused(
             Refusal::Disabled | Refusal::TransferStateUnknown | Refusal::AuditDenied,

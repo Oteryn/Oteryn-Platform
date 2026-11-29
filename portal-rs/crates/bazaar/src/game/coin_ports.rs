@@ -386,6 +386,9 @@ impl Reservations for CoinReservations {
         {
             return Err(Error::Denied);
         }
+        oteryn_wallet::check_payer_in(db, s.buyer)
+            .await
+            .map_err(wallet_error)?;
         oteryn_wallet::reserve_incoming_in(db, s.id, s.seller, s.seller_net)
             .await
             .map_err(wallet_error)?;
@@ -490,6 +493,9 @@ pub(super) fn wallet_error(e: oteryn_wallet::Error) -> Error {
         oteryn_wallet::Error::Refused(Refusal::DebtOutstanding | Refusal::InsufficientFunds) => {
             Error::InsufficientFunds
         }
+        oteryn_wallet::Error::Refused(
+            refusal @ (Refusal::OutgoingFrozen | Refusal::SensitiveHold { .. }),
+        ) => Error::OutgoingGuard(refusal),
         oteryn_wallet::Error::Refused(Refusal::Overflow) => Error::Overflow,
         oteryn_wallet::Error::Refused(_) => Error::Denied,
     }

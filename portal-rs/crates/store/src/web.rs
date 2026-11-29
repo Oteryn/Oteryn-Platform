@@ -31,6 +31,8 @@ pub enum Error {
     Conflict,
     Unavailable,
     Limited(u32),
+    OutgoingFrozen,
+    SensitiveHold(time::OffsetDateTime),
 }
 impl From<crate::purchase::Error> for Error {
     fn from(error: crate::purchase::Error) -> Self {
@@ -52,6 +54,8 @@ impl From<oteryn_wallet::Error> for Error {
                 R::InvalidAmount | R::InvalidIdentifier | R::SameAccount | R::InvalidPage,
             ) => Self::Invalid,
             E::Refused(R::IdempotencyConflict) => Self::Conflict,
+            E::Refused(R::OutgoingFrozen) => Self::OutgoingFrozen,
+            E::Refused(R::SensitiveHold { until }) => Self::SensitiveHold(until),
             E::Storage(_) | E::Refused(R::Disabled | R::TransferStateUnknown) => Self::Unavailable,
             E::Refused(_) => Self::Denied,
         }
@@ -382,9 +386,17 @@ fn failure(locale: Locale, error: Error) -> Response {
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
         Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         Error::Limited(_) => (StatusCode::TOO_MANY_REQUESTS, "limited"),
+        Error::OutgoingFrozen => (StatusCode::FORBIDDEN, "outgoing-frozen"),
+        Error::SensitiveHold(_) => (StatusCode::FORBIDDEN, "outgoing-held"),
     };
     let mut page = Page::new(locale, "shop");
-    page.message = locale.text(key);
+    page.message = if let Error::SensitiveHold(until) = error {
+        let mut args = FluentArgs::new();
+        args.set("until", until.to_string());
+        locale.text_args(key, Some(&args))
+    } else {
+        locale.text(key)
+    };
     let mut response = (status, oteryn_web::render(&page)).into_response();
     if let Error::Limited(seconds) = error
         && let Ok(value) = seconds.max(1).to_string().parse()
