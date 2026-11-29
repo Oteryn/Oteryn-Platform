@@ -831,6 +831,28 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     assert_eq!(notes.len(), 2);
     assert!(notes.iter().all(|note| note["body"] == "journal-note"));
 
+    for (encoded, expected) in [
+        ("first%0D%0Asecond", StatusCode::NO_CONTENT),
+        ("first%0Dsecond", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let multiline = format!("_csrf={}&body={encoded}", "c".repeat(64));
+        assert_eq!(
+            journal_request(&app, &session_note, "a", Some(&multiline))
+                .await?
+                .0,
+            expected
+        );
+    }
+    let (_, notes) = journal_request(&app, export, "a", None).await?;
+    let notes: Vec<serde_json::Value> = serde_json::from_str(&notes)?;
+    assert!(notes.iter().any(|note| note["body"] == "first\nsecond"));
+    assert_eq!(
+        journal_request(&app, &session_note, "a", Some(&form))
+            .await?
+            .0,
+        StatusCode::NO_CONTENT
+    );
+
     let refuse = || async {
         for note in [&session_note, &character_note] {
             assert_ne!(

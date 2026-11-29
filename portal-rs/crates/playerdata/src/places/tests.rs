@@ -474,6 +474,30 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .await
         .unwrap();
     assert_eq!(filtered.status(), StatusCode::BAD_REQUEST);
+    let unresolved = PlacesStore::new(
+        pool.clone(),
+        Flags {
+            aggregate: true,
+            ingest: false,
+        },
+        Arc::new(UnresolvedSource),
+    );
+    let unresolved = router(unresolved)
+        .oneshot(
+            Request::builder()
+                .uri("/en/atlas/places")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unresolved.status(), StatusCode::OK);
+    let bytes = to_bytes(unresolved.into_body(), 65536).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(html.contains("name=\"participating\""));
+    assert!(html.contains("Hunting-place data is unavailable."));
+    assert!(!html.contains("place:cave"));
     source.revoked.store(true, Ordering::SeqCst);
     let unavailable = app
         .oneshot(
@@ -535,4 +559,47 @@ async fn r9_places_retention_batch() {
             "bounded participation cleanup"
         );
     }
+}
+
+#[tokio::test]
+async fn postgres_replay_fences_start_at_contribution_removal() {
+    let Some(pool) = database().await else { return };
+    let store = store(&pool, Arc::new(Source::default()));
+    for cleanup in [false, true] {
+        let owner = account(&pool).await;
+        opt_in(&store, owner).await;
+        sqlx::query("UPDATE pd_places_preferences SET updated_at=now()-interval '89 days' WHERE account_id=$1")
+            .bind(owner).execute(&pool).await.unwrap();
+        let session = session(owner, now(&pool).await - 75 * 86400);
+        store.ingest(&session).await.unwrap();
+        let before = now(&pool).await;
+        if cleanup {
+            sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            PlacesRetention { pool: pool.clone() }
+                .purge()
+                .await
+                .unwrap();
+        } else {
+            store.set_preference(owner, owner, false).await.unwrap();
+        }
+        let deadline: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM expires_at)::bigint
+            FROM pd_places_replay_fences WHERE source_authority=$1 AND session_id=$2",
+        )
+        .bind(&session.source_authority)
+        .bind(session.session_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let after = now(&pool).await;
+        assert!(
+            (before + 120 * 86400..=after + 120 * 86400).contains(&deadline),
+            "deadline for cleanup={cleanup}: {deadline}"
+        );
+    }
+    pool.close().await;
 }

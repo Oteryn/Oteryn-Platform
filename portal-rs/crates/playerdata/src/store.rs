@@ -69,10 +69,11 @@ pub enum Admission {
     /// The record's character scope carries a deletion tombstone of its account;
     /// the store answers it (revision 4: a lease is not refused for deletion).
     Deleted,
-    /// The record's character was transferred away from its account by a
-    /// committed receipt: a fence. A replay gets the fence's 409; a first G-11
-    /// delivery is the `CHARACTER_SCOPE_DELETED` terminal refusal (transfer cut).
+    /// A committed receipt transferred the character away. G-11 can replay a
+    /// retained acknowledgement; a first delivery is terminally refused.
     Transferred,
+    /// A tombstone fences a closed ownership period, including after buyback.
+    ClosedOwnershipPeriod,
 }
 impl Admission {
     fn is_owner(self) -> bool {
@@ -496,16 +497,19 @@ impl Store {
         // A G-11 stream is account-wide, so a record of a deleted character is a
         // terminal refusal that consumes its revision. A deleted account closes
         // the stream, and a G-10 stream with a character closes with it: both
-        // fail closed without advance. A transfer cut is a fence first: G-10
-        // and prior acceptances conflict; G-11 terminal refusals replay.
+        // fail closed without advance. A transfer fences G-10 and new G-11
+        // effects. Exact retained G-11 bindings still replay their receipts.
         let terminal = match deleted(&mut tx, &r.scope).await? {
             Deleted::No if admission == Admission::Deleted => return Err(Error::Conflict),
             Deleted::No => None,
             Deleted::Character if r.progress => Some(CHARACTER_SCOPE_DELETED),
             Deleted::Character | Deleted::Account => return Err(Error::Conflict),
         };
-        let transferred = admission == Admission::Transferred;
-        if transferred && (!r.progress || r.scope.character.is_none()) {
+        let transfer_fenced = matches!(
+            admission,
+            Admission::Transferred | Admission::ClosedOwnershipPeriod
+        );
+        if transfer_fenced && (!r.progress || r.scope.character.is_none()) {
             return Err(Error::Conflict);
         }
         let key = stream_key(&r.scope);
@@ -554,7 +558,7 @@ impl Store {
                 return Err(Error::Conflict);
             };
             let kind = existing[0].try_get::<String, _>("kind")?;
-            if (transferred && kind != CHARACTER_SCOPE_DELETED)
+            if (admission == Admission::ClosedOwnershipPeriod && kind != CHARACTER_SCOPE_DELETED)
                 || (!r.progress && existing[0].try_get::<bool, _>("expired")?)
             {
                 return Err(Error::Conflict);
@@ -573,7 +577,7 @@ impl Store {
         if c.stored.checked_add(1) != Some(r.revision) {
             return Err(Error::Conflict);
         };
-        let terminal = if transferred {
+        let terminal = if transfer_fenced {
             // The committed receipt's lifecycle job owns the closed-cut
             // tombstone. Never derive its cut from a former owner's record.
             Some(CHARACTER_SCOPE_DELETED)

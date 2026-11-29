@@ -623,8 +623,9 @@ async fn show(
     }
     page.response()
 }
+const DRAFT_KEY: &str = "support.ticket.draft";
 const DRAFT: oteryn_web::session::SessionKey<Option<Create>> =
-    oteryn_web::session::SessionKey::new("support.ticket.draft");
+    oteryn_web::session::SessionKey::new(DRAFT_KEY);
 #[derive(Deserialize, Serialize)]
 struct Create {
     request_key: Uuid,
@@ -677,7 +678,10 @@ async fn create(
                 // not replay the key already bound to the original ticket.
                 form.request_key = Uuid::now_v7();
             }
-            if session.set(DRAFT, &Some(form)).await.is_err() {
+            if crate::form_draft::save(&t.pool, &session, account, DRAFT_KEY, form)
+                .await
+                .is_err()
+            {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             (

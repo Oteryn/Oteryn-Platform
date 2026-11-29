@@ -456,7 +456,7 @@ pub async fn admit(tx: &mut PgConnection, scope: &Scope) -> Result<Admission> {
             .fetch_one(&mut *tx)
             .await?;
             return if closed {
-                Ok(Admission::Transferred)
+                Ok(Admission::ClosedOwnershipPeriod)
             } else {
                 Err(Error::Unavailable)
             };
@@ -482,7 +482,7 @@ pub async fn admit(tx: &mut PgConnection, scope: &Scope) -> Result<Admission> {
     {
         // A closed ownership period remains transferred after reacquisition.
         // First deliveries consume their revision; previously accepted replays conflict.
-        return Ok(Admission::Transferred);
+        return Ok(Admission::ClosedOwnershipPeriod);
     }
     if opt_uuid(scope.world.as_deref())? != cut.world {
         return Err(Error::Conflict);

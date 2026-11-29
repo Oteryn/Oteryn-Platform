@@ -186,7 +186,7 @@ async fn save_note(
     let (account, token) = actor(&service, &headers).await?;
     csrf(&token, &form.csrf)?;
     service
-        .save_note(account, target, &form.body)
+        .save_note(account, target, &form.body.replace("\r\n", "\n"))
         .await
         .map_err(status)?;
     Ok(StatusCode::NO_CONTENT)

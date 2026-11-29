@@ -242,7 +242,7 @@ pub async fn schedule_with_deadline(
              SELECT floor(extract(epoch FROM statement_timestamp()) / $2)::bigint AS current_slot
          ), expired AS (
              SELECT ctid FROM outbox
-             WHERE kind = $1 AND state = 'done' AND (schedule_slot IS NOT NULL OR payload = '{}'::jsonb)
+             WHERE kind = $1 AND state IN ('done', 'dead') AND (schedule_slot IS NOT NULL OR payload = '{}'::jsonb)
                  AND coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
                      < (SELECT current_slot FROM slot)
              ORDER BY coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
@@ -302,5 +302,65 @@ impl Drop for StageConnection {
         if let Some(connection) = self.0.take() {
             drop(connection.detach());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn postgres_prunes_old_dead_scheduler_slots_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let root = PgPool::connect(&url).await?;
+        let schema = format!("outbox_retention_{}", Uuid::now_v7().simple());
+        query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&root)
+            .await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
+        query("SELECT set_config('search_path',$1,false)")
+            .bind(&schema)
+            .execute(&pool)
+            .await?;
+        crate::migrate(&pool).await?;
+        query(
+            r#"INSERT INTO outbox(kind,payload,idempotency_key,state,schedule_slot) VALUES
+            ('recurring','{}','schedule:1','dead',1),
+            ('recurring','{}','schedule:2','dead',NULL),
+            ('recurring','{}','schedule:3','pending',3),
+            ('recurring','{}','domain-key','dead',NULL),
+            ('recurring','{"domain":true}','schedule:4','dead',NULL),
+            ('recurring','{}','schedule:9223372036854775807','dead',9223372036854775807),
+            ('other','{}','schedule:1','dead',1)"#,
+        )
+        .execute(&pool)
+        .await?;
+        schedule(&pool, "recurring", 60).await?;
+        let retained: Vec<String> = query_scalar(
+            "SELECT kind||':'||idempotency_key FROM outbox
+            WHERE state='dead' OR idempotency_key='schedule:3' ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            retained,
+            [
+                "other:schedule:1",
+                "recurring:domain-key",
+                "recurring:schedule:3",
+                "recurring:schedule:4",
+                "recurring:schedule:9223372036854775807"
+            ]
+        );
+        assert!(schedule(&pool, "recurring", 0).await.is_err());
+        pool.close().await;
+        query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        Ok(())
     }
 }

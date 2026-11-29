@@ -855,6 +855,22 @@ async fn results_refuse_revision_and_fencing_conflicts_on_postgres() -> TestResu
     );
     assert_eq!(status(&app, post(unknown)).await?, StatusCode::NOT_FOUND);
 
+    for (from, to) in [
+        (
+            r#""accepted_decision_revision":1"#,
+            r#""accepted_decision_revision":0"#,
+        ),
+        (
+            r#""stream_state":"ACTIVE","effective_until_ms":1700003600000"#,
+            r#""stream_state":"NONE","effective_until_ms":null"#,
+        ),
+    ] {
+        let invalid =
+            result_with(from, to).replacen(r#""receipt_revision":1"#, r#""receipt_revision":3"#, 1);
+        assert!(invalid.contains(to));
+        assert_eq!(status(&app, post(invalid)).await?, StatusCode::BAD_REQUEST);
+    }
+
     // Terminal at receipt 3.
     let terminal = result_with(r#""receipt_revision":1"#, r#""receipt_revision":3"#);
     assert_eq!(status(&app, post(terminal.clone())).await?, StatusCode::OK);

@@ -504,7 +504,7 @@ impl Notifications {
         let (account, category) = self
             .unsubscribe
             .verify(token, OffsetDateTime::now_utc().unix_timestamp())?;
-        if category.email_only() {
+        if category.email_only() || category == Category::Support {
             // The signed link can withdraw existing consent even when sign-in is
             // disabled. Creating a new preference requires an active account.
             outbox::query(
@@ -962,8 +962,7 @@ mod reminder_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn reminder_consent_deduplication_and_delivery() -> Result<()> {
+    async fn with_database(test: impl AsyncFnOnce(PgPool) -> Result<()>) -> Result<()> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(());
@@ -989,7 +988,7 @@ mod reminder_tests {
             .await?;
         let result = async {
             oteryn_db::migrate(&pool).await?;
-            exercise(pool.clone()).await
+            test(pool.clone()).await
         }
         .await;
         pool.close().await;
@@ -999,5 +998,45 @@ mod reminder_tests {
         .execute(&admin)
         .await?;
         result
+    }
+
+    #[tokio::test]
+    async fn reminder_consent_deduplication_and_delivery() -> Result<()> {
+        with_database(exercise).await
+    }
+
+    #[tokio::test]
+    async fn suspended_account_can_withdraw_signed_support_email_consent() -> Result<()> {
+        with_database(async |pool| {
+            let account = Uuid::now_v7();
+            outbox::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                VALUES($1,'support-test@example.invalid','fixture','suspended','en',now())")
+                .bind(account).execute(&pool).await?;
+            outbox::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled)
+                VALUES($1,'support',true,true),($1,'news',true,false)")
+                .bind(account).execute(&pool).await?;
+            let service = Notifications {
+                pool,
+                accounts: Arc::new(DenyAccounts),
+                unsubscribe: Unsubscribe::new(vec![42; 32], "https://portal.example.invalid/unsubscribe".into())?,
+            };
+            let token = service.unsubscribe.token(account, Category::Support, i64::MAX)?;
+            let news = service.unsubscribe.token(account, Category::News, i64::MAX)?;
+            let mut tx = service.pool.begin().await?;
+            assert!(service.unsubscribe(&mut tx, &format!("{token}0")).await.is_err());
+            assert!(service.unsubscribe(&mut tx, &news).await.is_err());
+            let before: bool = outbox::query_scalar("SELECT email_enabled FROM account_notification_prefs
+                WHERE account_id=$1 AND category='support'").bind(account).fetch_one(&mut *tx).await?;
+            assert!(before);
+            service.unsubscribe(&mut tx, &token).await?;
+            service.unsubscribe(&mut tx, &token).await?;
+            tx.commit().await?;
+            let prefs: Vec<(String, bool, bool)> = outbox::query_as(
+                "SELECT category,email_enabled,portal_enabled FROM account_notification_prefs
+                 WHERE account_id=$1 ORDER BY category")
+                .bind(account).fetch_all(&service.pool).await?;
+            assert_eq!(prefs, [("news".into(), true, false), ("support".into(), false, true)]);
+            Ok(())
+        }).await
     }
 }

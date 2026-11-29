@@ -73,16 +73,19 @@ pub fn categories(report_type: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+const MAX_TARGET_CHARS: usize = 160;
+const MAX_EVIDENCE_CHARS: usize = 4000;
+
 impl Submission {
     fn validate(&self) -> Result<(), Error> {
         if self.request_key.is_nil()
             || !categories(&self.report_type).contains(&self.category.as_str())
             || self.target_reference.trim().is_empty()
-            || self.target_reference.chars().count() > 160
+            || self.target_reference.chars().count() > MAX_TARGET_CHARS
             || self
                 .evidence_summary
                 .as_ref()
-                .is_some_and(|v| v.chars().count() > 4000)
+                .is_some_and(|v| v.chars().count() > MAX_EVIDENCE_CHARS)
             || self.target_reference.contains('\0')
             || self
                 .evidence_summary

@@ -17,6 +17,10 @@ pub fn router(pool: PgPool, policy: Policy) -> Router {
     router_with_origin(pool, policy, std::env::var("OTERYN_PUBLIC_ORIGIN").ok())
 }
 
+// A Unicode scalar can require four UTF-8 bytes, each percent-encoded as three bytes.
+// The remaining allowance covers the other fields and the CSRF token.
+const FORM_LIMIT: usize = (MAX_TARGET_CHARS + MAX_EVIDENCE_CHARS) * 12 + 1024;
+
 pub(super) fn router_with_origin(pool: PgPool, policy: Policy, origin: Option<String>) -> Router {
     if !policy.enabled || !policy.valid() {
         return Router::new();
@@ -31,7 +35,7 @@ pub(super) fn router_with_origin(pool: PgPool, policy: Policy, origin: Option<St
             sessions,
             oteryn_web::session::middleware,
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(FORM_LIMIT))
         .layer(middleware::from_fn(private_headers))
         .with_state(Reports::new(pool, policy))
 }
@@ -108,7 +112,8 @@ struct Flash {
     input: Input,
     error: String,
 }
-const FLASH: SessionKey<Option<Flash>> = SessionKey::new("support.reports.flash");
+const FLASH_KEY: &str = "support.reports.flash";
+const FLASH: SessionKey<Option<Flash>> = SessionKey::new(FLASH_KEY);
 
 #[derive(Template)]
 #[template(
@@ -277,7 +282,7 @@ async fn store(
 ) -> Result<Response, Rejection> {
     let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
-    let input = input.map(|Form(input)| input).unwrap_or_default();
+    let Form(input) = input.map_err(Rejection::new)?;
     let request_key = input.request_key.parse().unwrap_or(Uuid::nil());
     let result = {
         service
@@ -319,28 +324,32 @@ async fn store(
             };
             // Invalid oversized input must never become unbounded session data.
             let mut input = input;
-            input.target_reference = input.target_reference.chars().take(160).collect();
+            let bounded =
+                |text: &str, limit| text.chars().filter(|&ch| ch != '\0').take(limit).collect();
+            input.target_reference = bounded(&input.target_reference, MAX_TARGET_CHARS);
             input.evidence_summary = input
                 .evidence_summary
-                .map(|s| s.chars().take(2000).collect());
-            input.report_type = input.report_type.chars().take(16).collect();
-            input.category = input.category.chars().take(32).collect();
+                .map(|s| bounded(&s, MAX_EVIDENCE_CHARS));
+            input.report_type = bounded(&input.report_type, 16);
+            input.category = bounded(&input.category, 32);
             // The hidden key must remain usable when the owner retries the saved form.
             input.request_key = if request_key.is_nil() {
                 oteryn_core::new_id().to_string()
             } else {
                 request_key.to_string()
             };
-            session
-                .set(
-                    FLASH,
-                    &Some(Flash {
-                        input,
-                        error: key.to_owned(),
-                    }),
-                )
-                .await
-                .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?;
+            crate::form_draft::save(
+                &service.pool,
+                &session,
+                owner,
+                FLASH_KEY,
+                Flash {
+                    input,
+                    error: key.to_owned(),
+                },
+            )
+            .await
+            .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?;
             Ok(redirect(&format!("/{}/support/reports/create", locale.0)))
         }
         Err(e) => Err(Rejection::new(status(e))),

@@ -651,8 +651,12 @@ impl Receipt {
         if !code_allowed {
             return Err(Error::Invalid);
         }
-        integer(value.get("accepted_decision_revision"), 0, i64::MAX)?;
-        let open = match string(value.get("stream_state"))? {
+        let accepted_revision = integer(value.get("accepted_decision_revision"), 0, i64::MAX)?;
+        let stream_state = string(value.get("stream_state"))?;
+        if (accepted_revision == 0) != (stream_state == "NONE") {
+            return Err(Error::Invalid);
+        }
+        let open = match stream_state {
             "PENDING" | "ACTIVE" => true,
             "NONE" | "REVOKED" | "EXPIRED" => false,
             _ => return Err(Error::Invalid),

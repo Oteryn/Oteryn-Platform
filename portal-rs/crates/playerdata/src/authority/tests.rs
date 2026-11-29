@@ -417,7 +417,8 @@ async fn postgres_pending_transfer_then_committed_transfer_moves_every_read() {
     seller(&db).await;
     let app = app(&db, Arc::new(FixedClock(PROGRESS_NOW)), true);
     let stamina = progress("record-stamina.valid.json");
-    assert_eq!(record(&app, &stamina).await.0, StatusCode::OK);
+    let accepted = record(&app, &stamina).await;
+    assert_eq!(accepted.0, StatusCode::OK);
     let transfer = db.pending_transfer(CHARACTER).await;
     // Pending: ambiguous, denied for everyone, nothing stored.
     assert_eq!(
@@ -446,9 +447,12 @@ async fn postgres_pending_transfer_then_committed_transfer_moves_every_read() {
     tx.rollback().await.unwrap();
 
     db.commit_transfer(transfer, CHARACTER).await;
-    // The seller's replay meets the transfer fence; a new seller record is the
-    // terminal refusal of the closed character scope.
-    assert_eq!(record(&app, &stamina).await.0, StatusCode::CONFLICT);
+    // An exact retained receipt replays after the cut. Changed bytes still conflict
+    // and a fresh record receives the terminal refusal for the closed scope.
+    assert_eq!(record(&app, &stamina).await, accepted);
+    let changed = stamina.replace("805b-3b1122334403", "805b-3b11223344b3");
+    assert_ne!(changed, stamina);
+    assert_eq!(record(&app, &changed).await.0, StatusCode::CONFLICT);
     let (status, body) = record(&app, &stamina_at("2", "b3")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -3513,4 +3517,65 @@ fn quest_record_requires_an_accepted_definition_mapping() {
     let bytes = format!(r#"{prefix}"payload":{payload}}}"#);
     let record = oteryn_internal_api::playerdata::progress(bytes.as_bytes()).unwrap();
     assert!(matches!(DbLease.validate(&record), Err(Error::Unavailable)));
+}
+
+#[tokio::test]
+async fn postgres_g9_purged_segment_does_not_resolve_missing_drop() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let (app, segment) = session_fixture(&db, 9).await;
+    let decoded: serde_json::Value = serde_json::from_str(&segment).unwrap();
+    let end: i64 = decoded["record"]["ended_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let first = segment
+        .replace(&(end - 60).to_string(), &(end - 120).to_string())
+        .replace(&end.to_string(), &(end - 60).to_string())
+        .replace("SESSION_END", "CONTEXT_CHANGE")
+        .replace(r#""final_segment":true"#, r#""final_segment":false"#);
+    assert_eq!(publish_segment(&app, &first).await, StatusCode::OK);
+    assert_eq!(
+        db.count("SELECT applied_through::bigint FROM pd_g9_streams")
+            .await,
+        0
+    );
+    db.exec("UPDATE pd_g9_records SET expires_at=0", &[]).await;
+    crate::retention::Retention(db.pool.clone())
+        .expire_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_g9_records WHERE record IS NULL")
+            .await,
+        1
+    );
+
+    let final_segment = segment
+        .replace(r#""source_revision":"1""#, r#""source_revision":"2""#)
+        .replace(r#""rare_drop_count":1"#, r#""rare_drop_count":0"#)
+        .replace(
+            "019a5000-0000-7000-8000-000000000004",
+            &Uuid::now_v7().to_string(),
+        )
+        .replace(r#""segment_index":0"#, r#""segment_index":1"#);
+    assert_eq!(publish_segment(&app, &final_segment).await, StatusCode::OK);
+    assert_eq!(
+        db.count("SELECT stored_through::bigint FROM pd_g9_streams")
+            .await,
+        2
+    );
+    assert_eq!(
+        db.count("SELECT applied_through::bigint FROM pd_g9_streams")
+            .await,
+        0
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_g9_records WHERE resolved")
+            .await,
+        0
+    );
+    db.close().await;
 }

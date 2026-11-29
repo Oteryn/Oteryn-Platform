@@ -234,7 +234,7 @@ impl PlacesStore {
             .bind(owner).execute(&mut *tx).await?;
         // Every preference change starts a fresh contribution era. Re-enabling never
         // resurrects previous sessions, even when the ingest backlog is replayed.
-        sqlx::query("INSERT INTO pd_places_replay_fences SELECT source_authority,session_id,ended_at+interval '120 days' FROM pd_places_sessions WHERE account_id=$1 ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO pd_places_replay_fences SELECT source_authority,session_id,statement_timestamp()+interval '120 days' FROM pd_places_sessions WHERE account_id=$1 ON CONFLICT DO NOTHING")
             .bind(owner).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM pd_places_sessions WHERE account_id=$1")
             .bind(owner)

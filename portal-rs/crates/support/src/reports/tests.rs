@@ -689,3 +689,87 @@ async fn postgres_conflicting_replays_consume_submission_budget() -> TestResult 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_report_browser_accepts_maximum_encoded_form() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let owner = db.account("active").await?;
+    let (cookie, csrf) = session(&db, owner, 'a').await?;
+    let app = router(db.pool.clone(), policy());
+    let mut fields = values();
+    fields[3].1 = "🦉".repeat(160);
+    fields[4].1 = "🦉".repeat(4000);
+    let response = app
+        .clone()
+        .oneshot(post("/en/support/reports", &cookie, &csrf, &fields))
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let location = response.headers()[header::LOCATION].to_str()?;
+    assert_ne!(
+        location, "/en/support/reports/create",
+        "valid form was rejected"
+    );
+    let id = Uuid::parse_str(
+        location
+            .rsplit('/')
+            .next()
+            .ok_or("missing report location")?,
+    )?;
+    let evidence: String =
+        sqlx::query_scalar("SELECT evidence_summary FROM player_reports WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(evidence, fields[4].1);
+
+    fields[4].1 = "x".repeat(64 * 1024);
+    let response = app
+        .oneshot(post("/en/support/reports", &cookie, &csrf, &fields))
+        .await?;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_report_limit_retry_preserves_unicode_evidence() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let owner = db.account("active").await?;
+    let (cookie, csrf) = session(&db, owner, 'a').await?;
+    let policy = Policy {
+        pending_limit: 1,
+        ..policy()
+    };
+    Reports::new(db.pool.clone(), policy)
+        .submit(owner, input())
+        .await?;
+    let app = router(db.pool.clone(), policy);
+    for evidence in ["x".repeat(3000), "🦉".repeat(4000)] {
+        let mut fields = values();
+        fields[4].1 = evidence;
+        let response = app
+            .clone()
+            .oneshot(post("/en/support/reports", &cookie, &csrf, &fields))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/en/support/reports/create"
+        );
+        let response = app
+            .clone()
+            .oneshot(get("/en/support/reports/create", &cookie))
+            .await?;
+        assert!(
+            body(response)
+                .await?
+                .contains(&format!(">{}</textarea>", fields[4].1))
+        );
+    }
+    db.close().await
+}

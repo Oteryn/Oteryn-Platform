@@ -529,6 +529,22 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .bind(owner)
         .execute(&pool)
         .await?;
+    assert_eq!(
+        post(
+            "support/tickets",
+            ticket,
+            "lock_version=4&action=ticket_status&status=closed".into()
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tickets WHERE id=$1")
+            .bind(ticket)
+            .fetch_one(&pool)
+            .await?,
+        "closed"
+    );
     assert_eq!(post("moderation/enforcement",created,format!("lock_version=1&action=sanction&status=revoked&target={owner}&category=warning&public_reason=Revoked&moderator_notes=&effective_at=1794000000&expires_at=1894000000")).await?,StatusCode::SEE_OTHER);
     assert_eq!(
         post(
