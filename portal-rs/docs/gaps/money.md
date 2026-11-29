@@ -41,7 +41,7 @@
 | [MONEY-39](#money-39-browser-held-payment-recovery) | Browser held payment recovery | important | M | No | No |
 | [MONEY-40](#money-40-premium-grant-product-validation) | Premium grant product validation | important | S | For catalogue qualification | No |
 | [MONEY-41](#money-41-premium-renewal-and-provider-managed-subscriptions) | Premium renewal and provider-managed subscriptions | nice-to-have | L | No | Yes, subscription model |
-| [MONEY-42](#money-42-store-maturity-rollback-classification-and-regression) | Store maturity rollback classification and regression | blocker-for-launch | M | No | No |
+| [MONEY-42](#money-42-store-maturity-rollback-classification-and-regression) | Store maturity rollback classification and regression · DONE 1d77ce2be7f348999ad5cf7ab46d78b79f3b1a1e (`crates/store/src/purchase_repository.rs:350`, `crates/store/src/web.rs:711`, `crates/payments/src/coin_store.rs:852`, `crates/store/src/purchase_tests.rs:2446`) | blocker-for-launch | M | No | No |
 
 The audit covers Platform commit `c55771ec0968cb8965cdd9b7716745838993a65f`. Evidence paths and line numbers refer to that commit. Launch severity applies to the affected money feature. S is a localized change, M spans a flow, and L spans a ledger, provider or cross-repository boundary. Game dependencies come from Platform-side code, contracts and fixtures.
 
