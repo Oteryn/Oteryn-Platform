@@ -153,12 +153,17 @@ async fn composed_modules_share_one_postgres_connection_budget()
             "Monster collection",
         ),
         ("/en/wiki", "wiki_guides", "200", "Wiki"),
-        ("/en/rules", "pages", "200", "not been published"),
+        (
+            "/en/rules",
+            "pages",
+            "200",
+            "Treat other players with respect",
+        ),
         (
             "/en/server-information",
             "pages",
             "200",
-            "not been published",
+            "check which worlds are listed",
         ),
     ] {
         let mut blocker = pool.begin().await?;
