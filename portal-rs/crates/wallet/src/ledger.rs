@@ -320,19 +320,27 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if self.adjustment_kind.is_purchase() {
             crate::debt::check_spendable_balance_in(tx, account).await?;
         }
+        // The paid-credit caller records its lot and snapshot after this credit.
+        let as_of = if self.adjustment_kind == AdjustmentKind::TopUp {
+            None
+        } else {
+            maturity::clock_if(tx, self.coin_maturity).await?
+        };
+        let reversal = if amount < 0
+            && let Some(as_of) = as_of
+            && actor == account
+            && reason == format!("coin-purchase-reversal:{key}")
+        {
+            Some(purchase_reversal_target(tx, key, account, as_of).await?)
+        } else {
+            None
+        };
         let before = balance(tx, account).await?;
-        // The paid-credit caller records its lot and snapshot with its own
-        // credit decision timestamp after the existing audited credit returns.
-        let as_of = maturity::clock_if(
-            tx,
-            self.coin_maturity && self.adjustment_kind != AdjustmentKind::TopUp,
-        )
-        .await?;
         if amount < 0 && as_of.is_some() {
             let spend = if self.adjustment_kind == AdjustmentKind::StorePurchase {
                 Spend::Eligible
-            } else if actor == account && reason == format!("coin-purchase-reversal:{key}") {
-                Spend::PurchaseReversal
+            } else if let Some(purchase) = reversal {
+                Spend::PurchaseReversal(purchase)
             } else {
                 Spend::OwnUse
             };
@@ -375,9 +383,6 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         amount: i64,
     ) -> Result<MaturityBalance, Error> {
         self.enabled()?;
-        if !self.coin_maturity {
-            return Err(Refusal::Disabled.into());
-        }
         valid_key(key)?;
         valid_key(source)?;
         valid_id(account)?;
@@ -631,6 +636,103 @@ fn positive(amount: i64) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Unwind affected Wallet-only service reservations under the payer lock.
+/// A character service order already has a published Game command, so its
+/// reservation stays in escrow until authoritative receipt reconciliation.
+pub async fn unwind_purchase_reservations_in(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+    purchase: Uuid,
+) -> Result<(), Error> {
+    let as_of = maturity::clock(tx).await?;
+    unwind_service_reservations(tx, account, purchase, as_of).await
+}
+
+async fn purchase_reversal_target(
+    tx: &mut Transaction<'_, Postgres>,
+    key: Uuid,
+    account: Uuid,
+    as_of: time::OffsetDateTime,
+) -> Result<Option<Uuid>, Error> {
+    let recorded = sqlx::query_scalar(
+        "SELECT order_id FROM coin_purchase_reversals WHERE id=$1 AND payer_account_id=$2",
+    )
+    .bind(key)
+    .bind(account)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if recorded.is_some() {
+        return Ok(recorded);
+    }
+    // The direct Wallet adjustment entry point also supports an intent already
+    // marked reversed by its caller. Refuse ambiguous unrecorded reversals.
+    let targets: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT l.purchase_id FROM wallet_purchase_lots l
+         JOIN payment_intents i ON i.id=l.credit_operation_id
+         WHERE l.account_id=$1 AND i.state IN ('refunded','chargeback')
+           AND NOT EXISTS (SELECT FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
+         LIMIT 2",
+    )
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?;
+    match targets.as_slice() {
+        [] => Ok(None),
+        [purchase] => {
+            unwind_service_reservations(tx, account, *purchase, as_of).await?;
+            Ok(Some(*purchase))
+        }
+        _ => Err(Refusal::TransferStateUnknown.into()),
+    }
+}
+
+async fn unwind_service_reservations(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+    purchase: Uuid,
+    as_of: time::OffsetDateTime,
+) -> Result<(), Error> {
+    let holds: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT r.id,r.amount FROM wallet_lot_allocations a
+         JOIN wallet_reservations r ON r.id=a.operation_id
+         JOIN wallet_operations o ON o.id=r.id
+         WHERE a.purchase_id=$1 AND r.account_id=$2 AND r.status='active'
+           AND o.reason='same-account-service'
+           AND NOT EXISTS (SELECT FROM character_service_orders s WHERE s.reservation_id=r.id)
+         ORDER BY r.id FOR UPDATE OF r",
+    )
+    .bind(purchase)
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (source, coins) in holds {
+        let key = Uuid::now_v7();
+        claim(
+            tx,
+            &Operation {
+                key,
+                kind: "release",
+                account,
+                counterparty: None,
+                amount: coins,
+                reference: Some(source),
+                reason: None,
+            },
+        )
+        .await?;
+        let lots = maturity::disposition(tx, source, key, coins, as_of).await?;
+        maturity::return_lots(tx, account, key, coins, -coins, lots, Some(purchase)).await?;
+        sqlx::query(
+            "UPDATE wallet_reservations SET status='released', updated_at=now() WHERE id=$1",
+        )
+        .bind(source)
+        .execute(&mut **tx)
+        .await?;
+        maturity::snapshot(tx, key, account, Some(as_of)).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn lock(tx: &mut PgConnection, account: Uuid) -> Result<(), Error> {
     // Creation also acquires a lock: callers order inserts as well as SELECTs.
     sqlx::query("INSERT INTO wallet_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING")
@@ -852,10 +954,17 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         account: Uuid,
         amount: i64,
     ) -> Result<Receipt, Error> {
-        let own_use = self.coin_maturity;
         self.validate_reservation(key, account, amount)?;
         self.active(tx, account).await?;
         lock(tx, account).await?;
+        // Replays keep their original binding across an issuance flag change.
+        let own_use = sqlx::query_scalar(
+            "SELECT COALESCE(reason='same-account-service',false) FROM wallet_operations WHERE id=$1",
+        )
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(self.coin_maturity);
         let operation = Operation {
             key,
             kind: "reserve",
@@ -959,10 +1068,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             return Err(Refusal::ReservationSettled.into());
         }
         let as_of = maturity::clock_if(tx, self.coin_maturity).await?;
-        if capture
-            && !RECONCILE
-            && !(self.coin_maturity && same_account_reservation(tx, reservation).await?)
-        {
+        if capture && !RECONCILE && !same_account_reservation(tx, reservation).await? {
             crate::debt::check_reserved_payer_in(tx, account).await?;
         }
         if let Some(as_of) = as_of {
@@ -1191,7 +1297,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             if status != "active" || amount > remaining {
                 return Err(Refusal::InsufficientFunds.into());
             }
-            if self.coin_maturity && same_account_reservation(&mut tx, reservation).await? {
+            if same_account_reservation(&mut tx, reservation).await? {
                 return Err(Refusal::ReservationMissing.into());
             }
             let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
@@ -1399,7 +1505,10 @@ pub async fn reverse_transfer_in(
         .execute(&mut **tx)
         .await?;
     }
-    if coin_maturity_enabled() {
+    if maturity::clock_if(tx, coin_maturity_enabled())
+        .await?
+        .is_some()
+    {
         receipt_with_maturity(tx, key, sender, replayed).await
     } else {
         receipt(tx, key, replayed).await

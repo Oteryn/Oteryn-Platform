@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! OTERYN_PAYMENT_PROVIDER_WEBHOOK_V1 through the real route, the real coin
-//! purchase service and PostgreSQL. Only the wallet host is a test double.
+//! purchase service, Wallet ledger and PostgreSQL. The host injects storage failures.
 use std::{
     sync::{
         Arc,
@@ -25,8 +25,12 @@ use oteryn_payments::{
         router, sign,
     },
 };
+use oteryn_wallet::{
+    AccountState, AccountStateReader, AdjustmentAudit, AdjustmentKind, AuditHook, Ledger, Refusal,
+    TransferBlockCheck, TransferPermission, WalletFlags, coin_maturity_enabled,
+};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -40,17 +44,41 @@ const SECRET: &str = "provider-webhook-test-secret-0123456789abcdef";
 const PREVIOUS: &str = "provider-webhook-previous-secret-0123456789ab";
 const PACKAGE: &str = "01934f10-7c02-7001-805b-3b1122334402";
 
-/// Coins kept as keyed deltas in a test table; reversal never goes below zero.
 /// `fail` makes host calls fail as a storage timeout does: bit 1
 /// `restriction_in`, bit 2 `credit_in`, bit 4 `reverse_in`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Host {
     pool: PgPool,
     fail: Arc<AtomicU8>,
 }
 impl Host {
+    fn ledger(&self) -> Ledger<Self, Self, Self> {
+        Ledger::new(
+            self.pool.clone(),
+            WalletFlags { enabled: true },
+            self.clone(),
+            self.clone(),
+            self.clone(),
+        )
+    }
+
     fn failing(&self, bit: u8) -> bool {
         self.fail.load(Ordering::SeqCst) & bit != 0
+    }
+}
+impl AccountStateReader for Host {
+    async fn state(&self, _: &mut PgConnection, _: Uuid) -> AccountState {
+        AccountState::Active
+    }
+}
+impl TransferBlockCheck for Host {
+    async fn permission(&self, _: &mut PgConnection, _: Uuid) -> TransferPermission {
+        TransferPermission::Allowed
+    }
+}
+impl AuditHook for Host {
+    async fn adjustment(&self, _: &mut PgConnection, _: &AdjustmentAudit) -> bool {
+        true
     }
 }
 impl CoinHost for Host {
@@ -84,26 +112,27 @@ impl CoinHost for Host {
             if self.failing(2) {
                 return Err(CoinError::Unavailable);
             }
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90101))")
-                .bind(payer)
-                .execute(&mut **tx)
-                .await?;
-            let total: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(sum(delta),0)::bigint FROM test_coins WHERE payer=$1",
-            )
-            .bind(payer)
-            .fetch_one(&mut **tx)
-            .await?;
-            if total
-                .checked_add(coins)
-                .is_none_or(|n| n > oteryn_payments::coin::MAX_COINS)
-            {
-                return Err(CoinError::Conflict);
+            let mut attempt = tx.begin().await?;
+            let result = self
+                .ledger()
+                .with_adjustment_kind(AdjustmentKind::TopUp)
+                .adjust_in(
+                    &mut attempt,
+                    key,
+                    payer,
+                    coins,
+                    payer,
+                    &format!("wallet-top-up:{key}"),
+                )
+                .await;
+            match result {
+                Ok(_) => attempt.commit().await.map_err(Into::into),
+                Err(oteryn_wallet::Error::Refused(Refusal::Overflow)) => {
+                    attempt.rollback().await?;
+                    Err(CoinError::Conflict)
+                }
+                Err(_) => Err(CoinError::Unavailable),
             }
-            sqlx::query("INSERT INTO test_coins (key,payer,delta) VALUES ($1,$2,$3) ON CONFLICT (key) DO NOTHING")
-                .bind(key).bind(payer).bind(coins)
-                .execute(&mut **tx).await?;
-            Ok(())
         })
     }
     fn reverse_in<'a>(
@@ -117,26 +146,18 @@ impl CoinHost for Host {
             if self.failing(4) {
                 return Err(CoinError::Unavailable);
             }
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
-                .bind(payer)
-                .execute(&mut **tx)
-                .await?;
-            let balance: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(sum(delta),0)::bigint FROM test_coins WHERE payer=$1",
-            )
-            .bind(payer)
-            .fetch_one(&mut **tx)
-            .await?;
-            if balance < coins {
-                return Ok(Debit::Insufficient);
-            }
-            sqlx::query("INSERT INTO test_coins (key,payer,delta) VALUES ($1,$2,$3)")
-                .bind(key)
-                .bind(payer)
-                .bind(-coins)
-                .execute(&mut **tx)
-                .await?;
-            Ok(Debit::Debited)
+            self.ledger()
+                .adjust_in(
+                    tx,
+                    key,
+                    payer,
+                    -coins,
+                    payer,
+                    &format!("coin-purchase-reversal:{key}"),
+                )
+                .await
+                .map(|_| Debit::Debited)
+                .map_err(|_| CoinError::Unavailable)
         })
     }
     fn wallet(&self, payer: Uuid) -> HostFuture<'_, Result<WalletSnapshot, CoinError>> {
@@ -152,16 +173,13 @@ impl CoinHost for Host {
         payer: Uuid,
     ) -> HostFuture<'a, Result<WalletSnapshot, CoinError>> {
         Box::pin(async move {
-            let (total, entries): (i64, i64) = sqlx::query_as(
-                "SELECT COALESCE(sum(delta),0)::bigint, count(*) FROM test_coins WHERE payer=$1",
-            )
-            .bind(payer)
-            .fetch_one(&mut **tx)
-            .await?;
+            let (balance, revision) = oteryn_wallet::read_snapshot_in(tx, payer)
+                .await
+                .map_err(|_| CoinError::Unavailable)?;
             Ok(WalletSnapshot {
-                revision: entries + 1,
-                total,
-                available: total,
+                revision,
+                total: balance.available + balance.reserved,
+                available: balance.available,
             })
         })
     }
@@ -204,9 +222,6 @@ impl Harness {
             .connect(&url)
             .await?;
         oteryn_db::migrate(&pool).await?;
-        sqlx::query("CREATE TABLE test_coins (key uuid PRIMARY KEY, payer uuid NOT NULL, delta bigint NOT NULL)")
-            .execute(&pool)
-            .await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -282,6 +297,12 @@ impl Harness {
             .unwrap();
         (payer, order, reference)
     }
+    fn host(&self) -> Host {
+        Host {
+            pool: self.pool.clone(),
+            fail: Arc::default(),
+        }
+    }
     async fn paid_order(&self) -> (Uuid, Uuid, String) {
         let (payer, order, reference) = self.unpaid_order().await;
         let paid = self
@@ -291,14 +312,28 @@ impl Harness {
             .unwrap();
         assert_eq!(paid.state, OrderState::Paid);
         assert_eq!(self.balance(payer).await, 500);
+        let lot: Option<(i16, i64, bool)> = sqlx::query_as(
+            "SELECT hold_days,remaining,matures_at=purchased_at+interval '30 days'
+             FROM wallet_purchase_lots WHERE purchase_id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(lot, coin_maturity_enabled().then_some((30, 500, true)));
+        let split = self.host().ledger().maturity_balance(payer).await.unwrap();
+        assert_eq!(
+            (split.pending, split.transferable),
+            if coin_maturity_enabled() {
+                (500, 0)
+            } else {
+                (0, 500)
+            }
+        );
         (payer, order.request_id, reference)
     }
     async fn balance(&self, payer: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT COALESCE(sum(delta),0)::bigint FROM test_coins WHERE payer=$1")
-            .bind(payer)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
+        self.host().ledger().balance(payer).await.unwrap().available
     }
     async fn state(&self, payer: Uuid, request: Uuid) -> OrderState {
         self.coins(true).order(payer, request).await.unwrap().state
@@ -435,17 +470,16 @@ async fn refund_reverses_the_credit_once() -> TestResult {
 async fn insufficient_refund_advances_balance_revision_without_a_wallet_debit() -> TestResult {
     let h = Harness::new().await?.ok_or("PostgreSQL is required")?;
     let (payer, request, reference) = h.paid_order().await;
-    sqlx::query("INSERT INTO test_coins(key,payer,delta) VALUES ($1,$2,-500)")
-        .bind(Uuid::now_v7())
-        .bind(payer)
-        .execute(&h.pool)
+    h.host()
+        .ledger()
+        .adjust(Uuid::now_v7(), payer, -500, payer, "spent purchase")
         .await?;
 
     let coins = h.coins(true);
     let before = coins.balance(payer).await?;
     assert!(!before.review_required);
     assert_eq!(before.total_coins, 0);
-    let entries = h.count("SELECT count(*) FROM test_coins").await;
+    let entries = h.count("SELECT count(*) FROM wallet_entries").await;
 
     let app = h.app_with(coins.clone());
     let refund = event("evt_spent_refund", "refund", &reference, 499);
@@ -453,7 +487,10 @@ async fn insufficient_refund_advances_balance_revision_without_a_wallet_debit() 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["outcome"], "applied");
     assert_eq!(h.state(payer, request).await, OrderState::Refunded);
-    assert_eq!(h.count("SELECT count(*) FROM test_coins").await, entries);
+    assert_eq!(
+        h.count("SELECT count(*) FROM wallet_entries").await,
+        entries
+    );
 
     let after = coins.balance(payer).await?;
     assert!(after.review_required);
@@ -905,7 +942,7 @@ async fn assert_retry_applies_once(
     order: Uuid,
 ) {
     let decisions = "SELECT count(*) FROM payment_provider_webhook_events";
-    let debits = "SELECT count(*) FROM test_coins WHERE delta < 0";
+    let debits = "SELECT count(*) FROM wallet_entries WHERE available_delta < 0";
     assert_eq!(h.count(decisions).await, 0);
     assert_eq!(h.count(debits).await, 0);
     assert_eq!(h.state(payer, order).await, OrderState::Paid);
@@ -1109,11 +1146,15 @@ async fn audit_09_01_ceiling_settlement_is_held_and_balance_readable() -> TestRe
             fail: Arc::default(),
         }),
     );
-    sqlx::query("INSERT INTO test_coins(key,payer,delta) VALUES ($1,$2,$3)")
-        .bind(Uuid::now_v7())
-        .bind(payer)
-        .bind(oteryn_payments::coin::MAX_COINS)
-        .execute(&h.pool)
+    h.host()
+        .ledger()
+        .adjust(
+            Uuid::now_v7(),
+            payer,
+            oteryn_payments::coin::MAX_COINS,
+            payer,
+            "ceiling fixture",
+        )
         .await?;
     let catalogue = coins.catalogue(payer, None).await?;
     let package = &catalogue.packages[0];
@@ -1260,7 +1301,7 @@ async fn audit_09_05_catalogue_reuses_caps_and_prunes_quotes() -> TestResult {
     coins.catalogue(concurrent_payer, None).await?;
     coins.catalogue(paid_payer, None).await?;
     assert_eq!(h.count("SELECT count(*) FROM coin_purchase_quotes q JOIN coin_purchase_orders o ON o.quote_id=q.id").await, 1);
-    sqlx::query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,created_at) SELECT gen_random_uuid(),$1,$2,1,1,'EUR',2,'testing',clock_timestamp()-interval '1 second',clock_timestamp()-interval '2 hours' FROM generate_series(1,250)")
+    sqlx::query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,created_at,maturity_policy) SELECT gen_random_uuid(),$1,$2,1,1,'EUR',2,'testing',clock_timestamp()-interval '1 second',clock_timestamp()-interval '2 hours', (SELECT maturity_policy FROM coin_purchase_quotes WHERE payer_account_id=$1 LIMIT 1) FROM generate_series(1,250)")
         .bind(payer).bind(Uuid::now_v7()).execute(&h.pool).await?;
     assert_eq!(
         coins
@@ -1328,6 +1369,16 @@ async fn host_storage_failure_in_a_coin_event_is_unavailable_and_a_retry_applies
         .bind(order.order_id)
         .fetch_one(&h.pool)
         .await?;
+    // Supply the sandbox's verified capture evidence so this event reaches the
+    // injected credit failure under either maturity setting.
+    if coin_maturity_enabled() {
+        sqlx::query(
+            "UPDATE coin_purchase_orders SET sandbox_captured_at=clock_timestamp() WHERE id=$1",
+        )
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    }
     let (paid, paid_sig) = coin_event(&h, intent, &reference, "succeeded");
     // The payer's restriction read, then the credit, fail: retryable, nothing kept.
     for fail in [1, 2] {

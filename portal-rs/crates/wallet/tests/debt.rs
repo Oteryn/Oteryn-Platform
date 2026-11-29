@@ -400,7 +400,15 @@ async fn both_reservation_apis_refuse_new_debits_and_replay_existing_ones() {
         tx.commit().await.unwrap();
         ledger.capture(id(), account, standalone).await.unwrap();
         ledger.release(id(), account, composed).await.unwrap();
-        assert_eq!(db.available(account).await, 90);
+        let repaid_on_release = !held && oteryn_wallet::coin_maturity_enabled();
+        assert_eq!(
+            db.available(account).await,
+            if repaid_on_release { 80 } else { 90 }
+        );
+        assert_eq!(
+            db.owed(account).await,
+            if held || repaid_on_release { 0 } else { 10 }
+        );
     }
     db.close().await;
 }
