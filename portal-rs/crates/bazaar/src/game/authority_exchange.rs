@@ -400,7 +400,14 @@ impl Authority {
         };
         // Before any sale handoff is issued, proven return custody suffices.
         // A published sale still requires its current terminal no-effect proof.
-        let safe = refused || self.handoff_unissued(db, listing.id).await?;
+        let reversed = listing.kind == crate::Kind::Character
+            && super::runtime::funding_reversal_resolved(
+                db,
+                listing.id,
+                self.fence.recovery_generation,
+            )
+            .await?;
+        let safe = refused || reversed || self.handoff_unissued(db, listing.id).await?;
         Ok(safe && self.custody(db, listing, "RETURNED").await?.is_some())
     }
     /// Close only after the return and financial release are both durable in

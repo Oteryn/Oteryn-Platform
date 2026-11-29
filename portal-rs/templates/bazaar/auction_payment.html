@@ -1,11 +1,19 @@
 {% if let Some(payment) = card.payment %}
 <dl>
+  <dt>{{ self.text("payment-reserve-applied") }}</dt>
+  <dd>{{ payment.applied }} {{ card.currency }}</dd>
+  {% if payment.released > 0 %}
+  <dt>{{ self.text("payment-reserve-released") }}</dt>
+  <dd>{{ payment.released }} {{ card.currency }}</dd>
+  {% endif %}
+  {% if payment.payable %}
   <dt>{{ self.text("payment-amount-due") }}</dt>
   <dd>{{ payment.due }} {{ card.currency }}</dd>
   <dt>{{ self.text("payment-deadline") }}</dt>
   <dd><time datetime="{{ payment.deadline }}">{{ payment.deadline }}</time></dd>
+  {% endif %}
 </dl>
-{% if detail %}
+{% if detail && payment.payable %}
 <form method="post" action="/{{ lang }}/account/bazaar/{{ card.id }}/control">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="request_id" value="{{ request }}">

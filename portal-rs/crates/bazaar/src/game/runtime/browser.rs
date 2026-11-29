@@ -36,6 +36,9 @@ struct Card {
 }
 #[derive(Debug)]
 struct Payment {
+    applied: i64,
+    released: i64,
+    payable: bool,
     due: i64,
     deadline: String,
 }
@@ -186,7 +189,9 @@ fn failure(lang: &str, e: Error) -> Response {
     }
     page.message = translated(
         lang,
-        if matches!(e, Error::Unavailable | Error::Database(_) | Error::Backlog) {
+        if matches!(e, Error::CoinsPendingMaturity) {
+            "coins-pending-maturity"
+        } else if matches!(e, Error::Unavailable | Error::Database(_) | Error::Backlog) {
             "unavailable"
         } else {
             "denied"
@@ -279,9 +284,13 @@ impl Runtime {
             let buyer = actor.is_some() && actor == candidate.payment_buyer;
             let awaiting_payment = row.state == State::Active
                 && candidate.payment_deadline.is_some()
-                && !candidate.annulled;
-            let payment = if awaiting_payment && buyer {
+                && !candidate.annulled
+                && !candidate.payment_failed;
+            let payment = if buyer && !candidate.annulled && !candidate.payment_failed {
                 Some(Payment {
+                    applied: candidate.payment_applied.ok_or(Error::Conflict)?,
+                    released: candidate.payment_released.ok_or(Error::Conflict)?,
+                    payable: awaiting_payment,
                     due: candidate.payment_due.ok_or(Error::Conflict)?,
                     deadline: candidate
                         .payment_deadline
@@ -1101,6 +1110,9 @@ struct Candidate {
     payment_deadline: Option<OffsetDateTime>,
     #[sqlx(default)]
     payment_due: Option<i64>,
+    payment_applied: Option<i64>,
+    payment_released: Option<i64>,
+    payment_failed: bool,
     #[sqlx(default)]
     annulled: bool,
 }
@@ -1120,12 +1132,17 @@ async fn candidate_page(
     Ok(sqlx::query_as(
         "SELECT l.*,p.buyer AS payment_buyer,p.deadline AS payment_deadline,
                 CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.price-p.original_reserve,0) END AS payment_due,
+                CASE WHEN p.listing_id IS NOT NULL THEN LEAST(p.price,p.original_reserve) END AS payment_applied,
+                CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.original_reserve-p.price,0) END AS payment_released,
+                (f.listing_id IS NOT NULL OR v.listing_id IS NOT NULL) AS payment_failed,
                 n.listing_id IS NOT NULL AS annulled
          FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
          LEFT JOIN bazaar_auction_payment_windows p ON p.listing_id=l.id
          LEFT JOIN bazaar_auction_annulments n ON n.listing_id=l.id
+         LEFT JOIN bazaar_auction_funding_failures f ON f.listing_id=l.id
+         LEFT JOIN bazaar_funding_reversals v ON v.listing_id=l.id
          WHERE ($1::uuid IS NULL OR l.id=$1)
-           AND (NOT $2 OR l.owner=$3 OR (l.state IN ('active','annulled') AND p.buyer=$3))
+           AND (NOT $2 OR l.owner=$3 OR p.buyer=$3)
            AND ((l.state='active' AND p.listing_id IS NULL) OR l.owner=$3 OR p.buyer=$3
                 OR EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3)
                 OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=l.id AND s.buyer=$3))

@@ -95,3 +95,7 @@ payment-deadline = Termin płatności (UTC)
 payment-confirm = Zapłać z portfela
 payment-awaiting = Oczekuje na płatność
 payment-annulled = Unieważniona z powodu braku płatności
+
+coins-pending-maturity = Do opłacenia tej aukcji potrzebujesz monet, które można już przenosić. Poczekaj, aż Twoje monety staną się zbywalne, lub użyj monet już dostępnych do przeniesienia.
+payment-reserve-applied = Wykorzystana rezerwa licytacji
+payment-reserve-released = Zwrócona nadwyżka rezerwy licytacji

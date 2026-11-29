@@ -1,6 +1,5 @@
 use super::coin_ports::wallet_error;
 use crate::Error;
-use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -70,7 +69,14 @@ pub(crate) async fn finish(db: &mut PgConnection, listing: Uuid, sold: bool) -> 
     .bind(amount)
     .execute(&mut *db)
     .await?;
-    if consumed.rows_affected() != 1 {
+    if consumed.rows_affected() != 1
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_deposit_refunds WHERE listing_id=$1)",
+        )
+        .bind(listing)
+        .fetch_one(&mut *db)
+        .await?
+    {
         return Err(Error::IllegalTransition);
     }
 
@@ -86,14 +92,28 @@ pub(crate) async fn refund(db: &mut PgConnection, listing: Uuid) -> Result<Optio
     if amount == 0 {
         return Ok(None);
     }
-    // The listing ID already names the debit. Domain-separate the refund key
-    // so it is stable across retries and works for existing paid listings.
-    let mut digest = Sha256::new();
-    digest.update(b"oteryn:bazaar:listing-deposit-refund:");
-    digest.update(listing.as_bytes());
-    let bytes = digest.finalize();
-    let operation = Uuid::from_slice(&bytes[..16]).map_err(|_| Error::InvalidInput)?;
-    oteryn_wallet::refund_listing_deposit_in(db, operation, listing, amount)
+    // Existing refunds keep their original operation. New refunds claim a
+    // UUIDv7 under the listing lock, together with the capacity and lot effects.
+    sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR UPDATE")
+        .bind(listing)
+        .fetch_one(&mut *db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO bazaar_deposit_refunds(listing_id,operation_id)
+         VALUES ($1,COALESCE((SELECT id FROM wallet_operations WHERE reference_id=$1
+            AND reason='bazaar-listing-deposit-refund' ORDER BY id LIMIT 1),$2))
+         ON CONFLICT(listing_id) DO NOTHING",
+    )
+    .bind(listing)
+    .bind(oteryn_core::new_id())
+    .execute(&mut *db)
+    .await?;
+    let operation =
+        sqlx::query_scalar("SELECT operation_id FROM bazaar_deposit_refunds WHERE listing_id=$1")
+            .bind(listing)
+            .fetch_one(&mut *db)
+            .await?;
+    oteryn_wallet::bazaar_funding::refund_deposit_in(db, operation, listing, amount)
         .await
         .map_err(wallet_error)?;
     Ok(Some(operation))

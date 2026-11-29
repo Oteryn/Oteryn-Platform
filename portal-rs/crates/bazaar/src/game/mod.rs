@@ -41,6 +41,8 @@ pub enum Error {
     Denied,
     #[error(transparent)]
     OutgoingGuard(oteryn_wallet::Refusal),
+    #[error("this purchase requires mature coins")]
+    CoinsPendingMaturity,
     #[error("immutable bazaar binding conflict")]
     Conflict,
     #[error("item delivery custody drift")]

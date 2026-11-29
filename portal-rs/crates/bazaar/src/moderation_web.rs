@@ -51,9 +51,10 @@ pub fn status(error: Error) -> StatusCode {
         Error::Disabled | Error::NotFound => StatusCode::NOT_FOUND,
         Error::InvalidInput | Error::Overflow => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Denied | Error::OutgoingGuard(_) => StatusCode::FORBIDDEN,
-        Error::IllegalTransition | Error::IdempotencyConflict | Error::InsufficientFunds => {
-            StatusCode::CONFLICT
-        }
+        Error::IllegalTransition
+        | Error::IdempotencyConflict
+        | Error::InsufficientFunds
+        | Error::CoinsPendingMaturity => StatusCode::CONFLICT,
         Error::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
