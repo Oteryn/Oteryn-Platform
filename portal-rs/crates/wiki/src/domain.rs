@@ -24,6 +24,19 @@ pub struct Translation {
     pub summary: String,
     pub markdown: String,
 }
+pub(crate) const ENTITY_KINDS: [&str; 8] = [
+    "items",
+    "creatures",
+    "npcs",
+    "spells",
+    "quests",
+    "loot",
+    "achievements",
+    "areas",
+];
+pub(crate) const WORLD_KEY_BYTES: usize = 512;
+pub(crate) const ENTITY_BINDING_BYTES: usize = "achievements:".len() + WORLD_KEY_BYTES;
+
 pub fn slug(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
@@ -35,7 +48,7 @@ pub fn slug(value: &str) -> bool {
 }
 impl Translation {
     pub fn validate(&self, publish: bool) -> Result<(), Error> {
-        let bounded = |s: &str, max| s.chars().count() <= max;
+        let bounded = |s: &str, max| !s.contains('\0') && s.chars().count() <= max;
         if !matches!(self.locale.as_str(), "pl" | "en")
             || !slug(&self.slug)
             || self.title.trim().is_empty()

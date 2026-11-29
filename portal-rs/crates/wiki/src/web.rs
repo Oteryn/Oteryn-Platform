@@ -1,7 +1,9 @@
 //! SSR wiki routes and trusted staff-session integration.
 use crate::{
     domain::{self, Action, Error, Translation},
-    repository::{Guide, HISTORY_PAGE_VERSIONS, PublicRepository, Repository, Revision},
+    repository::{
+        Guide, HISTORY_PAGE_VERSIONS, PublicRepository, Repository, Revision, STAFF_PAGE_SIZE,
+    },
 };
 use askama::Template;
 use axum::{
@@ -19,7 +21,7 @@ use oteryn_admin::{
 use oteryn_web::ratelimit::{RateLimit, RateLimiter, WikiSearch};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, types::time::OffsetDateTime};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -253,20 +255,51 @@ async fn article(
 struct List<'a> {
     lang: &'a str,
     rows: Vec<Guide>,
+    next: Option<String>,
 }
 impl List<'_> {
     fn t(&self, key: &str) -> String {
         text(self.lang, key)
     }
 }
+#[derive(Deserialize)]
+struct StaffListQuery {
+    before: Option<String>,
+}
+
+fn staff_cursor(value: &str) -> Result<(OffsetDateTime, Uuid), StatusCode> {
+    let bad = StatusCode::BAD_REQUEST;
+    let (timestamp, id) = value.split_once('~').ok_or(bad)?;
+    let timestamp = timestamp.parse().map_err(|_| bad)?;
+    let timestamp = OffsetDateTime::from_unix_timestamp_nanos(timestamp).map_err(|_| bad)?;
+    Ok((timestamp, id.parse().map_err(|_| bad)?))
+}
+
 async fn list<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
+    Query(query): Query<StaffListQuery>,
     headers: HeaderMap,
 ) -> Response {
     let lang = language(&headers);
-    match s.repository.list(context).await {
-        Ok(rows) => page(List { lang, rows }),
+    let before = match query.before.as_deref().map(staff_cursor).transpose() {
+        Ok(before) => before,
+        Err(status) => return status.into_response(),
+    };
+    match s.repository.list_page(context, before).await {
+        Ok(mut rows) => {
+            let has_more = rows.len() > STAFF_PAGE_SIZE;
+            rows.truncate(STAFF_PAGE_SIZE);
+            let next = rows
+                .last()
+                .filter(|_| has_more)
+                .map(|row| format!("{}~{}", row.updated_at.unix_timestamp_nanos(), row.guide.id));
+            page(List {
+                lang,
+                rows: rows.into_iter().map(|row| row.guide).collect(),
+                next,
+            })
+        }
         Err(e) => failure(e, lang),
     }
 }
@@ -283,6 +316,10 @@ struct Edit<'a> {
     entity_key: String,
 }
 impl Edit<'_> {
+    fn entity_binding_bytes(&self) -> usize {
+        domain::ENTITY_BINDING_BYTES
+    }
+
     fn t(&self, key: &str) -> String {
         text(self.lang, key)
     }

@@ -1016,6 +1016,103 @@ async fn edit_form_requires_manage_wiki_articles() {
     db.close().await;
 }
 
+#[test]
+fn translation_rejects_postgres_incompatible_text() {
+    assert!(domain::translations(&input(), true).is_ok());
+    let mut values = input();
+    values[0].title.push('\0');
+    assert!(matches!(values[0].validate(false), Err(Error::Invalid)));
+    let mut values = input();
+    values[0].summary.push('\0');
+    assert!(matches!(values[0].validate(true), Err(Error::Invalid)));
+    let mut values = input();
+    values[1].markdown.push('\0');
+    assert!(matches!(
+        domain::translations(&values, true),
+        Err(Error::Invalid)
+    ));
+}
+
+#[tokio::test]
+async fn staff_index_pages_past_guides_with_identical_update_times() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO wiki_guides(id) SELECT uuidv7() FROM generate_series(1,101) RETURNING id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let mut ids = ids;
+    ids.sort_unstable();
+    for path in ["/admin/wiki", "/admin/wiki/articles"] {
+        let first = get(db.app(), path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let html = body(first).await;
+        assert!(html.contains(&format!("{}/edit", ids[99])));
+        assert!(!html.contains(&format!("{}/edit", ids[100])));
+        let next = html
+            .split("rel=\"next\" href=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("next link")
+            .replace("&amp;", "&");
+        let second = get(db.app(), &format!("{path}{next}")).await;
+        assert_eq!(second.status(), StatusCode::OK);
+        let html = body(second).await;
+        assert!(html.contains(&format!("{}/edit", ids[100])));
+        assert!(!html.contains(&format!("{}/edit", ids[99])));
+        assert!(!html.contains("rel=\"next\""));
+        assert_eq!(
+            get(db.app(), &format!("{path}?before=invalid"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        db.app()
+            .oneshot(
+                Request::get("/admin/wiki")
+                    .header("host", "public.test")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn editorial_binding_accepts_the_full_world_key() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let repo = db.repo();
+    let context = db.context();
+    let key = "ż".repeat(256);
+    let binding = format!("achievements:{key}");
+    let overlong = format!("{binding}x");
+    assert!(matches!(
+        repo.create(context, &input(), Some(&overlong), "").await,
+        Err(Error::Invalid)
+    ));
+    let id = repo
+        .create(context, &input(), Some(&binding), "")
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get(context, id).await.unwrap().0.entity_key.as_deref(),
+        Some(binding.as_str())
+    );
+    let form = body(get(db.app(), &format!("/admin/wiki/articles/{id}/edit")).await).await;
+    assert!(form.contains("maxlength=\"525\""));
+    assert!(form.contains(&format!("value=\"{binding}\"")));
+    db.close().await;
+}
+
 #[tokio::test]
 async fn edit_form_saves_and_validates_entity_binding() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
