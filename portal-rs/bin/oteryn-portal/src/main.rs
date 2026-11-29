@@ -46,6 +46,16 @@ fn legal_install_requires_an_explicit_disposable_profile() {
 #[tokio::main]
 async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("check-readiness") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        return match readiness::command(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("readiness failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arg.as_deref() == Some("check-image") {
         let directory = std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "/app/static".into());
         return if std::fs::metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
@@ -582,6 +592,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                     .await;
             #[cfg(test)]
             record_route_registrations("internal", &app)?;
+            let public_app = public_app.merge(readiness::worker_route(db.clone()));
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
@@ -873,6 +884,7 @@ mod gateway;
 mod internal_tls;
 mod operator_routes;
 mod owner_surfaces;
+mod readiness;
 mod seed;
 mod wallet_topup;
 mod worker;

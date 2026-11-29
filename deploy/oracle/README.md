@@ -566,23 +566,109 @@ journal, stop, migrate, image swap and supervisor start.
   `<sha>-portal.gateway.before`, rewrite both files in place (owner and mode
   kept), `docker compose -p oteryn-portal -f /opt/oteryn-portal/compose.yml run
   --rm -T portal migrate`, then `up -d portal portal-worker portal-gateway`.
-- Readiness: all four containers running, not restarting and not unhealthy;
-  `portal`, `portal-worker` and `portal-gateway` on one image whose revision label
-  is the recorded release; `GET /readyz` on port 8080 at the portal's
-  `oteryn-oracle_private` address, sent from the host (the image has no HTTP
-  client and the port is not published; `/readyz` includes the database check).
-  Both localized signup routes, `/en/register` and `/pl/register`, must also
-  respond directly with HTTP 200.
-  This assumes the portal listens on `0.0.0.0:8080` inside its container, as
-  the edge already requires (`OTERYN_BIND` defaults to loopback).
-  A release is ready after two consecutive passing samples with unchanged
-  restart counts, within 180 s.
+- Readiness requires all four containers running and any configured Docker
+  healthchecks passing. From Oracle, the release helper uses `curl` to check
+  Portal `/readyz` and both signup locales on private port 8080 and Gateway
+  `/health` on 8081. These HTTP checks complement the per-role checks.
+  Inside each role, `/app/oteryn-portal check-readiness` checks Portal's full
+  migration ledger and core relations, requires a completed worker cycle
+  newer than the worker's Docker start time and less than 60 seconds old, and
+  checks the configured private issuer's database and signer when native
+  Gateway login is enabled. The worker progress contract assumes one worker
+  and synchronized Oracle/PostgreSQL clocks.
+  Public `/healthz` and Gateway `/health` are liveness endpoints.
+  The qualified image must pass twice with unchanged container IDs, start
+  times and restart counts under one 60-second deadline. The predecessor
+  preflight uses its existing HTTP check so this helper can be installed
+  before the release that adds the new CLI.
 - Failure after the rewrite (migration, start or readiness): both files are
   restored, the previous image is started again with `up -d`, and the pending
   journal stays, so `status` and the next `deploy` report reconciliation. The
   database is never dropped or restored automatically.
 - `status` fails until the first runner deploy records a release, since there
   is no recorded revision to compare with before that.
+
+### Independent monitoring and Discord paging
+
+Run `monitoring.compose.yml` on a separate Linux Docker host with a separate
+failure domain and outbound HTTPS and SMTP probe access. The observer runs
+Prometheus, Blackbox Exporter, Alertmanager, the Discord receiver and a
+provisioned Grafana dashboard. Their listeners are loopback-only. Use local
+access or a separate authorized SSH forward to reach Grafana on port 13000.
+The public portal and SMTP TLS probes run from the observer. The worker probe
+and authenticated metrics scrape use the private Oracle SSH forward. SMTP
+probes negotiate TLS without sending mail. Prometheus pages on failed or absent
+signals and can report a full Oracle outage while the observer remains up.
+
+1. Install the updated edge config and Compose file on Oracle. The edge
+   publishes the monitoring listener only as `127.0.0.1:19080`. It proxies
+   `/metrics` and `/release/worker`. Public ingress answers 404 for both.
+   Supply a random scrape token as `OTERYN_METRICS_TOKEN` in the existing
+   owner-protected Portal serve environment and restart that role. On the
+   observer, place the same token in
+   `/etc/oteryn/monitoring/metrics-token`, mode 0400, owned by UID 65534.
+   Keep the token out of shell history, command arguments and logs.
+2. On Oracle, grant a dedicated SSH identity local forwarding only, to
+   `127.0.0.1:19080`. Use `MaxSessions 0`, `AllowTcpForwarding local` and
+   `PermitOpen 127.0.0.1:19080` in the account's `Match User` block and
+   disable agent, X11 and remote forwarding for that identity. Pin Oracle's
+   verified host key in an owner-managed known-hosts file. On the observer
+   install `monitoring/oracle-monitor-tunnel.service`, create its dedicated
+   `oteryn-monitor` account, and configure
+   `/etc/oteryn/monitoring/oracle-ssh.conf` for that account.
+
+   ```sshconfig
+   Host oracle-monitor
+       HostName <Oracle SSH host>
+       User <dedicated Oracle monitor user>
+       IdentityFile /etc/oteryn/monitoring/oracle-ssh-key
+       UserKnownHostsFile /etc/oteryn/monitoring/oracle-known-hosts
+       BatchMode yes
+       IdentitiesOnly yes
+       StrictHostKeyChecking yes
+       ExitOnForwardFailure yes
+       ServerAliveInterval 15
+       ServerAliveCountMax 2
+       LocalForward 127.0.0.1:19080 127.0.0.1:19080
+   ```
+
+3. Put the configured submission service in
+   `/etc/oteryn/monitoring/targets/smtp.json`. For implicit TLS, use the
+   `smtp_implicit` module and the matching port. Use a DNS name that matches
+   the provider certificate.
+
+   ```json
+   [{"targets":["smtp.example.invalid:587"],"labels":{"module":"smtp_starttls"}}]
+   ```
+
+4. The owner creates a webhook in the intended Discord channel under
+   **Edit Channel → Integrations → Webhooks → New Webhook**. Copy the webhook
+   URL directly into `/etc/oteryn/alerts/discord-webhook-url` on the observer
+   using a secure editor. The file must be regular, mode 0400 or 0600, owned
+   by UID 65534. Set `OTERYN_DISCORD_WEBHOOK_FILE` to use a different host
+   path. Create the Grafana admin password file at
+   `/etc/oteryn/monitoring/grafana-admin-password`, mode 0400, owned by UID
+   472. These files are mounted read-only. After replacing a file, recreate
+   the affected service so the bind mount follows the replacement.
+5. Start the tunnel and run
+   `docker compose -f deploy/oracle/monitoring.compose.yml up -d` on the
+   observer. Check that Prometheus sees the three probes and the private
+   scrape, and open **Oteryn Portal operations** in Grafana. Alertmanager
+   groups by severity, waits 30 seconds to group new alerts, and batches
+   updates per severity at five-minute intervals. Unchanged firing groups
+   repeat after four hours. Recovery messages use the same route. Discord
+   receives the alert status, severity, service and fixed rule summary.
+   The local receiver logs delivery failures without the URL or response
+   body. Inspect it with
+   `docker compose -f deploy/oracle/monitoring.compose.yml logs discord`.
+
+Before activation, run `python3 deploy/oracle/monitoring/test_monitoring.py`
+with `prometheus`, `promtool`, `alertmanager`, `amtool`,
+`blackbox_exporter`, `caddy` and `openssl` on PATH. In the disposable observer drill,
+confirm firing and recovery, suppression of duplicate notifications,
+missing database and SMTP signals, and paging after the test origin is
+stopped. On the installed observer, confirm the owner receives a controlled
+test notification in the intended Discord channel.
 
 ### Rust application deployment
 

@@ -245,6 +245,7 @@ class LivePortalDeployment(unittest.TestCase):
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
              patch.object(deploy, 'inspect', return_value={'Image': 'old-id', 'State': {'Running': True}}), \
+             patch.object(deploy, 'inspect_platform', return_value={'Image': 'old-id', 'State': {'Running': True}}), \
              patch.object(deploy, 'inspect_image', return_value=image), \
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
              patch.object(deploy, 'contract', return_value='portal-rs-1'), \
@@ -415,8 +416,9 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
     def containers(self, *, image='new-id', worker_image=None, worker_state=None):
-        def container(name):
-            info = {'State': {'Running': True}, 'Image': image, 'RestartCount': 0,
+        def container(name, **kwargs):
+            info = {'Id': name, 'State': {'Running': True, 'StartedAt': '2026-11-29T00:00:00Z'},
+                    'Image': image, 'RestartCount': 0,
                     'NetworkSettings': {'Networks': {'oteryn-oracle_private': {'IPAddress': '172.18.0.42'}}}}
             if 'worker' in name:
                 if worker_image:
@@ -428,21 +430,19 @@ class LivePortalDeployment(unittest.TestCase):
 
     def status(self, state, *, revision=None, allow_pending=False, **containers):
         opened = []
-        class Response:
-            status = 200
-            def __init__(self, url): self.url = url
-            def geturl(self): return self.url
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-        def urlopen(url, timeout):
-            opened.append(url)
-            return Response(url)
+        def command(args, **kwargs):
+            if args[0] == 'curl':
+                opened.append(args[-1])
+                return '200'
+            self.assertEqual(args[:2], ['docker', 'exec'])
+            self.assertEqual(args[3:5], ['/app/oteryn-portal', 'check-readiness'])
         labels = {'Config': {'Labels': {'org.opencontainers.image.revision': revision or self.sha}}}
-        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect', side_effect=self.containers(**containers)), \
-             patch.object(deploy, 'inspect_image', return_value=labels), patch.object(deploy, 'run') as command, \
-             patch.object(deploy.urllib.request, 'urlopen', side_effect=urlopen):
+        def inspect_platform(kind, name, deadline):
+            return labels if kind == 'image' else self.containers(**containers)(name)
+
+        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+             patch.object(deploy, 'run', side_effect=command):
             deploy.status('platform', allow_pending=allow_pending)
-        command.assert_not_called()
         return opened
 
     def test_status_requires_the_recorded_release_in_every_role_and_a_ready_portal(self):
@@ -455,6 +455,7 @@ class LivePortalDeployment(unittest.TestCase):
                 'http://172.18.0.42:8080/readyz',
                 'http://172.18.0.42:8080/en/register',
                 'http://172.18.0.42:8080/pl/register',
+                'http://172.18.0.42:8081/health',
             ])
             for kwargs, message in [({'revision': 'b' * 40}, 'recorded release'),
                                     ({'worker_image': 'other-id'}, 'different images'),
@@ -503,24 +504,55 @@ class LivePortalDeployment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary)
             (state / 'platform-current.json').write_text(json.dumps({'sha': self.sha}))
-            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect', side_effect=self.containers()), \
-                 patch.object(deploy, 'inspect_image', return_value={'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}), \
-                 patch.object(deploy.urllib.request, 'urlopen', side_effect=ConnectionRefusedError()):
+            def inspect_platform(kind, name, deadline):
+                if kind == 'image':
+                    return {'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}
+                return self.containers()(name)
+
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+                 patch.object(deploy, 'run', side_effect=lambda args, **kw: '000' if args[0] == 'curl' else None):
                 with self.assertRaisesRegex(ValueError, 'readiness probe'):
                     deploy.status('platform')
 
     def test_readiness_needs_two_stable_samples_of_the_new_image(self):
-        samples = iter([0, 1, 1])
-        def container(name):
-            return {'Image': 'new-id', 'RestartCount': next(samples) if 'worker' in name else 0}
-        with patch.object(deploy, 'platform_status'), patch.object(deploy, 'inspect', side_effect=container), \
+        with patch.object(deploy, 'platform_status', side_effect=[[0], [1], [1]]) as status, \
              patch.object(deploy.time, 'sleep') as sleep:
             deploy.wait_platform('new-id')
         self.assertEqual(sleep.call_count, 2)
-        with patch.object(deploy, 'platform_status'), patch.object(deploy, 'inspect', return_value={'Image': 'old-id', 'RestartCount': 0}), \
-             patch.object(deploy.time, 'sleep'):
-            with self.assertRaisesRegex(ValueError, 'deadline'):
+        self.assertEqual(status.call_count, 3)
+        self.assertTrue(all(call.kwargs == {'image_id': 'new-id'} for call in status.call_args_list))
+        self.assertEqual(len({call.args[1] for call in status.call_args_list}), 1)
+
+        now = 0
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        with patch.object(deploy, 'platform_status', side_effect=ValueError('running image differs')), \
+             patch.object(deploy.time, 'monotonic', side_effect=lambda: now), \
+             patch.object(deploy.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(ValueError, 'deadline') as expired:
                 deploy.wait_platform('new-id')
+        self.assertEqual(now, deploy.RELEASE_TIMEOUT)
+        self.assertRegex(str(expired.exception.__cause__), 'running image differs')
+
+    def test_release_receipt_uses_the_bounded_platform_probe_without_another_retry_loop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            def qualified(directory, sha, run_id, attempt):
+                deploy.journal('platform', sha, 'schema_known')
+            with patch.object(deploy, 'STATE', state), patch.object(deploy.os, 'geteuid', return_value=0), \
+                 patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': f'deploy {self.sha} 100 1'}), \
+                 patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'platform']), \
+                 patch.object(deploy, 'reauthorize'), patch.object(deploy, 'qualify'), \
+                 patch.object(deploy, 'source', return_value=Path('/candidate')), \
+                 patch.object(deploy, 'platform_deploy', side_effect=qualified) as release, \
+                 patch.object(deploy, 'status') as status:
+                deploy.main()
+            release.assert_called_once_with(Path('/candidate'), self.sha, 100, 1)
+            status.assert_not_called()
+            self.assertEqual(json.loads((state / 'platform-current.json').read_text())['phase'], 'ready')
+            self.assertFalse((state / 'platform-pending.json').exists())
 
     def test_receipt_compares_every_portal_role_with_the_retained_image(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -756,7 +788,7 @@ class GameBranchUnchanged(unittest.TestCase):
         'receive_artifact': '041463e1f1e59d9411472ccbf4f404335c87adb33d1ee372c8de6e3bb6a4d112',
         'unpack_image': 'f6bb96fea3a0d6cfdebf78ba98614a0d7f2dec9908f216ba79c468e0185116b7',
         'load_image': '1d5a8dfa54f6706ebcbc4ff1e3cc97cdc7adcdb584754b97b89aa7b8e3d565e3',
-        'main': '2c911096117842cacbef27de7ccd184b4dbb5507ecbf52502a54545faa314430',
+        'main': 'c162af4eb2373ba0cdfa7268e60927e14fb2b9420fd97f2b6631cdc50fe8a5ec',
     }
 
     def test_shared_and_game_functions_are_unchanged(self):

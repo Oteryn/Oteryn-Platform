@@ -1485,3 +1485,87 @@ async fn clock_watchdog_bounds_database_pool_wait() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn pg_release_issuer_readiness_checks_configured_signer_and_database() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PostgreSQL required for issuer readiness test")?;
+    let result = check_release_issuer(&db).await;
+    db.close().await?;
+    result
+}
+
+async fn check_release_issuer(db: &Database) -> TestResult {
+    let grants = db.grants().await?;
+    let projection = Database::projection_settings();
+    let pool = db.pool.clone();
+    let route = |pool, flags: fn(&str) -> Option<String>| {
+        crate::readiness::issuer_routes(pool, &grants.issuance, &projection, None, None, flags)
+    };
+    fn good_flags(key: &str) -> Option<String> {
+        match key {
+            "PORTAL_NATIVE_ADMISSIONS_ENABLED" => Some("true".into()),
+            "PORTAL_GATEWAY_TOKEN_SHA256_FILE" => Some("already-validated-by-issuer".into()),
+            _ => None,
+        }
+    }
+    let status = |app: Router| async move {
+        let response = app
+            .oneshot(Request::get("/release/health").body(Body::empty())?)
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(response.status())
+    };
+    assert_eq!(
+        status(route(pool.clone(), good_flags)).await?,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(route(pool.clone(), |_| None)).await?,
+        StatusCode::NOT_FOUND
+    );
+    let invalid_budget = crate::readiness::issuer_routes(
+        pool.clone(),
+        &grants.issuance,
+        &projection,
+        None,
+        None,
+        |key| match key {
+            "PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE" => Some("0".into()),
+            _ => good_flags(key),
+        },
+    );
+    assert_eq!(
+        status(invalid_budget).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE native_admissions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let before = std::time::Instant::now();
+    assert_eq!(
+        status(route(pool.clone(), good_flags)).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(before.elapsed() < std::time::Duration::from_secs(4));
+    lock.rollback().await?;
+
+    // The running signer caches its last successful self-check briefly.
+    db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision+1")
+        .await?;
+    let start = std::time::Instant::now();
+    loop {
+        let observed = status(route(pool.clone(), good_flags)).await?;
+        if observed == StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision-1")
+        .await?;
+    assert_eq!(status(route(pool, good_flags)).await?, StatusCode::OK);
+    Ok(())
+}
