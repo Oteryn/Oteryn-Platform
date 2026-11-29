@@ -145,6 +145,8 @@ pub enum Delivery {
     Unauthenticated,
     /// 413: body over `MAX_BODY_BYTES`.
     TooLarge,
+    /// 202: verified Stripe evidence is durable and awaits reconciliation.
+    Queued { event_id: String },
     /// 503: off, or the outcome is unknown and the same event should be retried.
     Unavailable,
 }
@@ -457,6 +459,15 @@ fn respond(delivery: Delivery) -> Response {
                     "version": VERSION,
                     "event_id": event_id,
                     "code": outcome.code(),
+                })),
+            )
+                .into_response();
+        }
+        Delivery::Queued { event_id } => {
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "version": VERSION, "event_id": event_id, "outcome": "pending"
                 })),
             )
                 .into_response();

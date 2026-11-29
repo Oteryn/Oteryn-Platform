@@ -176,6 +176,7 @@ impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::Audit
 
 /// Read account trust under the caller's identity and wallet locks. The payment
 /// intent and reversal records include chargebacks even after a prior refund.
+/// Verified provider revisions retain disputes even when closed without a debit.
 pub async fn purchase_trust_in(
     db: &mut PgConnection,
     account: Uuid,
@@ -199,11 +200,21 @@ pub async fn purchase_trust_in(
                    SELECT 1 FROM coin_purchase_reversals r
                    WHERE r.payer_account_id=a.id AND r.kind='chargeback'
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM stripe_dispute_revisions d WHERE d.payer=a.id
+               )
                AND $4::bigint <= (SELECT count(*) FROM (
                    SELECT 1 FROM wallet_purchase_lots l
                    JOIN payment_intents i ON i.id=l.credit_operation_id AND i.account_id=l.account_id
                    WHERE l.account_id=a.id AND NOT l.sandbox AND l.matures_at <= $2
                      AND i.state='succeeded'
+                     AND (l.provider<>'stripe' OR EXISTS (
+                         SELECT FROM stripe_capture_evidence c
+                         JOIN stripe_checkout_requests q USING(order_id)
+                         WHERE c.order_id=l.purchase_id AND c.capture_id=l.capture_id
+                           AND c.environment='stripe:production' AND c.environment=q.environment
+                           AND c.merchant=q.merchant AND q.request_key=i.id
+                     ))
                      AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
                    LIMIT $4
                ) qualifying)

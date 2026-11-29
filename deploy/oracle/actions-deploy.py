@@ -10,6 +10,7 @@ remain separately installed.
 """
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -209,6 +210,9 @@ PORTAL = Path('/opt/oteryn-portal')
 PORTAL_PROJECT = 'oteryn-portal'
 PORTAL_NETWORK = 'oteryn-oracle_private'
 PORTAL_HTTP_PORT = 8080
+GATEWAY_HTTP_PORT = 8081
+RELEASE_TIMEOUT = 60
+PROBE_TIMEOUT = 4
 PORTAL_CONTAINERS = {'portal': 'oteryn-portal-portal-1', 'portal-worker': 'oteryn-portal-portal-worker-1',
                      'portal-gateway': 'oteryn-portal-portal-gateway-1', 'portal-pg': 'oteryn-portal-portal-pg-1'}
 PORTAL_APPS = ('portal', 'portal-worker', 'portal-gateway')
@@ -284,61 +288,140 @@ def portal_ready(*, signup=False):
             raise ValueError('portal readiness probe failed: ' + path) from error
 
 
-def portal_containers(services=PORTAL_CONTAINERS):
-    images = set()
+def remaining(deadline):
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        raise ValueError('deployment readiness deadline exceeded')
+    return min(budget, PROBE_TIMEOUT)
+
+
+def inspect_platform(kind, name, deadline):
+    return json.loads(run(['docker', 'inspect', '--type', kind, name],
+                          output=True, timeout=remaining(deadline)))[0]
+
+
+def portal_containers(deadline, services=PORTAL_CONTAINERS):
+    containers = {}
     for service in services:
         name = PORTAL_CONTAINERS[service]
-        info = inspect(name)
+        info = inspect_platform('container', name, deadline)
         state = info['State']
+        health = state.get('Health')
+        # Container state and an optional Docker healthcheck are liveness
+        # prerequisites. The release probes establish readiness independently.
         if (not state['Running'] or state.get('Restarting')
-                or state.get('Health', {}).get('Status', 'healthy') != 'healthy'):
+                or (health is not None and health.get('Status') != 'healthy')):
             raise ValueError('component is not healthy: ' + name)
-        if service in PORTAL_APPS:
-            images.add(info['Image'])
-    return images
+        containers[service] = info
+    return containers
 
 
-def platform_status(allow_pending):
+def role_ready(role, deadline, *args):
+    name = PORTAL_CONTAINERS[role]
+    readiness_role = {'portal': 'serve', 'portal-worker': 'worker', 'portal-gateway': 'gateway'}[role]
+    try:
+        run(['docker', 'exec', name, '/app/oteryn-portal', 'check-readiness', readiness_role, *args],
+            timeout=remaining(deadline))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError('release readiness probe failed: ' + role) from error
+
+
+def http_ready(address, port, path, deadline):
+    budget = remaining(deadline)
+    try:
+        status = run(['curl', '--disable', '--noproxy', '*', '--silent', '--output', '/dev/null',
+                      '--write-out', '%{http_code}', '--max-time', str(budget),
+                      f'http://{address}:{port}{path}'], output=True, timeout=budget)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError('HTTP readiness probe failed: ' + path) from error
+    if status != '200':
+        raise ValueError('HTTP readiness probe failed: ' + path)
+
+
+def portal_address(portal):
+    networks = portal['NetworkSettings']['Networks']
+    try:
+        return ipaddress.IPv4Address(networks.get(PORTAL_NETWORK, {}).get('IPAddress', ''))
+    except ipaddress.AddressValueError as error:
+        raise ValueError('portal has no valid address on the private network') from error
+
+
+def release_probes(containers, deadline, *, with_worker=True):
+    address = portal_address(containers['portal'])
+    started = None
+    if with_worker:
+        started = containers['portal-worker']['State'].get('StartedAt')
+        if not isinstance(started, str) or not started:
+            raise ValueError('worker start timestamp is missing')
+    role_ready('portal', deadline)
+    for path in ('/readyz', '/en/register', '/pl/register'):
+        http_ready(address, PORTAL_HTTP_PORT, path, deadline)
+    if with_worker:
+        role_ready('portal-worker', deadline, started)
+    http_ready(address, GATEWAY_HTTP_PORT, '/health', deadline)
+    role_ready('portal-gateway', deadline)
+
+
+def platform_sample(roles):
+    return [(info['Id'], info['RestartCount'], info['State']['StartedAt']) for info in roles]
+
+
+def predecessor_sample(image_id, deadline):
+    # A restored predecessor may predate both the receipt and the probe CLI.
+    containers = portal_containers(deadline)
+    roles = [containers[name] for name in PORTAL_APPS]
+    if any(info['Image'] != image_id for info in roles):
+        raise ValueError('running image differs from retained predecessor')
+    http_ready(portal_address(containers['portal']), PORTAL_HTTP_PORT, '/readyz', deadline)
+    return platform_sample(roles)
+
+
+def platform_status(allow_pending, deadline=None, *, image_id=None, with_worker=True):
+    deadline = time.monotonic() + RELEASE_TIMEOUT if deadline is None else deadline
     pending = STATE / 'platform-pending.json'
     record = pending if allow_pending and pending.exists() else STATE / 'platform-current.json'
     if not record.exists():
         raise ValueError('no runner-deployed portal release is recorded')
     sha = json.loads(record.read_text())['sha']
-    images = portal_containers()
+    services = PORTAL_APPS if with_worker else ('portal', 'portal-gateway')
+    containers = portal_containers(deadline, (*services, 'portal-pg'))
+    roles = [containers[name] for name in services]
+    images = {info['Image'] for info in roles}
     if len(images) != 1:
         raise ValueError('portal roles run different images')
-    labels = inspect_image(images.pop())['Config'].get('Labels') or {}
+    image = images.pop()
+    if image_id is not None and image != image_id:
+        raise ValueError('running image differs from qualified build')
+    labels = inspect_platform('image', image, deadline)['Config'].get('Labels') or {}
     if labels.get(REVISION) != sha:
         raise ValueError('running portal differs from the recorded release')
-    portal_ready(signup=True)
+    release_probes(containers, deadline, with_worker=with_worker)
+    remaining(deadline)
+    return platform_sample(roles)
 
 
 def wait_platform(image_id, *, predecessor=False, with_worker=True):
-    # Require two consecutive healthy samples with no role restart. A
-    # predecessor may predate runner receipts, so check its captured image ID.
-    services = PORTAL_APPS if with_worker else ('portal', 'portal-gateway')
+    # Each maintenance phase gets one deadline for two stable samples.
+    deadline = time.monotonic() + RELEASE_TIMEOUT
     previous = None
-    deadline = time.monotonic() + 180
-    for _ in range(90):
-        if time.monotonic() >= deadline:
-            break
+    last_error = None
+    while time.monotonic() < deadline:
         try:
-            if with_worker and not predecessor:
-                platform_status(True)
+            if predecessor:
+                sample = predecessor_sample(image_id, deadline)
             else:
-                portal_containers((*services, 'portal-pg'))
-                portal_ready(signup=not predecessor)
-            roles = [inspect(PORTAL_CONTAINERS[name]) for name in services]
-            if any(info['Image'] != image_id for info in roles):
-                raise ValueError('running image differs from expected release')
-            restarts = [info['RestartCount'] for info in roles]
-            if restarts == previous:
+                sample = platform_status(True, deadline, image_id=image_id, with_worker=with_worker)
+            remaining(deadline)
+            if sample == previous:
                 return
-            previous = restarts
-        except (ValueError, subprocess.SubprocessError):
+            previous = sample
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
             previous = None
-        time.sleep(2)
-    raise ValueError('deployment readiness deadline exceeded')
+            last_error = error
+        delay = min(2, deadline - time.monotonic())
+        if delay > 0:
+            time.sleep(delay)
+    raise ValueError('deployment readiness deadline exceeded') from last_error
 
 
 def stop_platform(compose):
@@ -385,7 +468,9 @@ def platform_deploy(directory, sha, run_id, attempt):
         raise ValueError('portal image provenance differs')
     run(['docker', 'run', '--rm', '--network', 'none', image, 'check-image'], timeout=120)
     texts = portal_texts(sha)
-    images = portal_containers()
+    deadline = time.monotonic() + RELEASE_TIMEOUT
+    containers = portal_containers(deadline)
+    images = {containers[name]['Image'] for name in PORTAL_APPS}
     if len(images) != 1:
         raise ValueError('predecessor Portal roles run different images')
     previous_image = images.pop()

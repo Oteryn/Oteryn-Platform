@@ -461,6 +461,7 @@ pub(crate) async fn stripe_refunded_minor_in(
     order: Uuid,
     intent: Uuid,
 ) -> Result<i64, Error> {
+    crate::storage::prepare_intent_account(tx, intent, "stripe").await?;
     sqlx::query("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
         .bind(intent)
         .fetch_one(&mut *tx)

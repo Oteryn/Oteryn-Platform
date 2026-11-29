@@ -116,16 +116,16 @@ struct Dispute {
     status: String,
 }
 
-enum Target {
+pub(super) enum Target {
     Session { order: Uuid, session: String },
     PaymentIntent,
 }
 
-struct Effect {
-    target: Target,
-    payment_intent: Option<String>,
-    amount: Amount,
-    state: EventState,
+pub(super) struct Effect {
+    pub(super) target: Target,
+    pub(super) payment_intent: Option<String>,
+    pub(super) amount: Amount,
+    pub(super) state: EventState,
     won: bool,
     dispute: Option<String>,
     charge_amount: Option<i64>,
@@ -134,7 +134,7 @@ struct Effect {
 pub(super) struct Event {
     id: String,
     kind: String,
-    effect: Option<Effect>,
+    pub(super) effect: Option<Effect>,
 }
 
 pub(super) fn stripe_id(value: &str, prefix: &str) -> bool {
@@ -286,6 +286,7 @@ impl Event {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Service {
     pub(crate) provider: StripeProvider,
     pub(crate) coins: Arc<CoinPurchases>,
@@ -317,6 +318,9 @@ impl Service {
             .is_err()
         {
             return Delivery::Unauthenticated;
+        }
+        if let Some(merchant) = self.provider.merchant() {
+            return self.deliver_qualified(merchant, body).await;
         }
         let Ok(event) = parse(body, self.provider.live) else {
             return Delivery::Invalid;

@@ -436,38 +436,19 @@ async fn run_until(
     pool: PgPool,
     registry: Registry,
     shutdown: impl Future<Output = ()>,
-    heartbeat_interval: Duration,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let heartbeats = async {
-        loop {
-            if let Err(error) = oteryn_admin::system::record_worker_heartbeat(&pool).await {
-                tracing::warn!(%error, "worker heartbeat could not be recorded");
-            }
-            tokio::time::sleep(heartbeat_interval).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        result = process_jobs(&pool, registry, shutdown) => result,
-        () = heartbeats => Ok(()),
-    }
-}
-
-async fn process_jobs(
-    pool: &PgPool,
-    registry: Registry,
-    shutdown: impl Future<Output = ()>,
+    progress_interval: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(shutdown);
+    let mut progress_due = tokio::time::Instant::now();
     loop {
         tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
-            result = registry.schedule(pool) => result?,
+            result = registry.schedule(&pool) => result?,
         }
         let claim_started = AtomicBool::new(false);
         let batch =
-            registry.claim_and_deliver(pool, || claim_started.store(true, Ordering::Relaxed));
+            registry.claim_and_deliver(&pool, || claim_started.store(true, Ordering::Relaxed));
         tokio::pin!(batch);
         let count = tokio::select! {
             biased;
@@ -490,6 +471,12 @@ async fn process_jobs(
             }
             result = &mut batch => result?,
         };
+        if tokio::time::Instant::now() >= progress_due {
+            if let Err(error) = oteryn_admin::system::record_worker_heartbeat(&pool).await {
+                tracing::warn!(%error, "worker progress could not be recorded");
+            }
+            progress_due = tokio::time::Instant::now() + progress_interval;
+        }
         if count == 0 {
             tokio::select! {
                 () = &mut shutdown => return Ok(()),
@@ -588,6 +575,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         oteryn_payments::refund_policy::Dispatch::configured(pool.clone(), lookup)
     {
         registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
+    }
+    if let Some(recovery) = oteryn_payments::stripe::Recovery::configured(pool.clone()) {
+        registry.cleanup(
+            oteryn_payments::stripe::Recovery::JOB,
+            5,
+            Arc::new(recovery),
+        )?;
     }
     if std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true")
         && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true")
@@ -808,6 +802,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "commerce.refund",
         oteryn_payments::order_expiry::JOB_KIND,
         oteryn_payments::refund_policy::JOB_KIND,
+        oteryn_payments::stripe::Recovery::JOB,
         "wallet.top_up",
         "email.password-reset",
         "email.verify",
@@ -1079,7 +1074,12 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            process_jobs(&worker_pool, Registry::default(), shutdown),
+            run_until(
+                worker_pool.clone(),
+                Registry::default(),
+                shutdown,
+                Duration::from_secs(15),
+            ),
         )
         .await?;
         worker_pool.close().await;
