@@ -653,6 +653,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         closure.worker_interval_seconds(),
         Arc::new(closure.terminations),
     )?;
+    registry.cleanup(
+        "identity.platform-retention",
+        3600,
+        Arc::new(oteryn_identity::termination::retention::Retention(
+            pool.clone(),
+        )),
+    )?;
     register_security_notifications(&mut registry, pool.clone())?;
     if std::env::var(money_events::ENABLED_ENV).as_deref() == Ok("true") {
         registry.cleanup(
