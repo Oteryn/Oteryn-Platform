@@ -281,6 +281,14 @@ pub async fn purchase_maturity_receipt_in(
     operation: Uuid,
     account: Uuid,
 ) -> Result<Option<MaturityBalance>, Error> {
+    // Legacy receipt reads can run before the maturity migration during upgrade.
+    let has_receipts: bool =
+        sqlx::query_scalar("SELECT to_regclass('wallet_maturity_receipts') IS NOT NULL")
+            .fetch_one(&mut *db)
+            .await?;
+    if !has_receipts {
+        return Ok(None);
+    }
     let row: Option<(OffsetDateTime, i64, i64, i64)> = sqlx::query_as(
         "SELECT r.as_of,r.available,r.pending,r.reserved FROM wallet_maturity_receipts r
          WHERE r.operation_id=$1 AND r.account_id=$2",

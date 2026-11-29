@@ -281,6 +281,42 @@ async fn reversal(app: Router, body: Vec<u8>) -> TestResult<(StatusCode, Value)>
     Ok((status, serde_json::from_slice(&raw)?))
 }
 
+struct ModelLot {
+    purchase: Uuid,
+    captured_at: time::OffsetDateTime,
+    pending: bool,
+    remaining: i64,
+}
+
+fn model_debit(
+    lots: &mut [ModelLot],
+    mut amount: i64,
+    target: Option<Uuid>,
+    eligible_only: bool,
+) -> Vec<(Option<Uuid>, i64, bool)> {
+    lots.sort_by_key(|lot| {
+        let priority = match (lot.pending, target == Some(lot.purchase)) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, _) => 2,
+        };
+        (priority, lot.captured_at, lot.purchase)
+    });
+    let mut allocations = Vec::new();
+    for lot in lots.iter_mut().filter(|lot| !eligible_only || !lot.pending) {
+        let used = amount.min(lot.remaining);
+        if used > 0 {
+            lot.remaining -= used;
+            amount -= used;
+            allocations.push((Some(lot.purchase), used, lot.pending));
+        }
+    }
+    if amount > 0 {
+        allocations.push((None, amount, false));
+    }
+    allocations
+}
+
 async fn sequence(
     host: &Host,
     coins: &Arc<CoinPurchases>,
@@ -365,6 +401,15 @@ async fn sequence(
     sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,$2,now(),'unused','active','en')")
         .bind(payer).bind(format!("{payer}@example.invalid")).execute(&host.0).await?;
 
+    let maturity = wallet::coin_maturity_enabled();
+    // Vary which purchase is mature at reversal, and retain cases with two
+    // immature purchases so the target-priority rule is independently checked.
+    let aged_slot = match seed % 3 {
+        0 => Some(0),
+        1 => Some(2),
+        _ => None,
+    };
+    let mut lots = Vec::new();
     let mut orders = [None; 4];
     let mut net = 0;
     let mut balance = 0;
@@ -389,7 +434,14 @@ async fn sequence(
                 }
                 Step::Settle(slot, paid) => {
                     let (order, _) = orders[slot].ok_or("order not opened")?;
+                    let aged = maturity && paid && aged_slot == Some(slot);
+                    if aged {
+                        sqlx::query("UPDATE property_clock SET offset_days=-31").execute(&host.0).await?;
+                    }
                     let first = coins.sandbox_complete(payer, order, paid).await?;
+                    if aged {
+                        sqlx::query("UPDATE property_clock SET offset_days=0").execute(&host.0).await?;
+                    }
                     let before = snapshot(host, payer).await?;
                     assert_eq!(first.state, if paid { OrderState::Paid } else { OrderState::Failed }, "{context}");
                     assert_eq!(coins.sandbox_complete(payer, order, paid).await?, first, "{context}");
@@ -397,6 +449,11 @@ async fn sequence(
                     if paid {
                         net += 500;
                         balance += 500;
+                        if maturity {
+                            let captured_at = sqlx::query_scalar("SELECT sandbox_captured_at FROM coin_purchase_orders WHERE id=$1")
+                                .bind(order).fetch_one(&host.0).await?;
+                            lots.push(ModelLot { purchase: order, captured_at, pending: !aged, remaining: 500 });
+                        }
                     }
                 }
                 Step::SettleWhileHeld => {
@@ -478,12 +535,28 @@ async fn sequence(
                             reversed[order] = true;
                             if order != 3 {
                                 net -= 500;
-                                if balance >= 500 {
-                                    balance -= 500;
+                                let recovered = balance.min(500);
+                                let remainder = 500 - recovered;
+                                balance -= recovered;
+                                debt += remainder;
+                                held |= remainder > 0;
+                                let (recorded, outstanding): (i64, i64) = sqlx::query_as(
+                                    "SELECT r.debited, COALESCE(d.owed,0)
+                                     FROM coin_purchase_reversals r LEFT JOIN coin_outstanding_debts d ON d.reversal_id=r.id
+                                     WHERE r.order_id=$1",
+                                ).bind(id).fetch_one(&host.0).await?;
+                                assert_eq!((recorded, outstanding), (recovered, remainder), "{context}");
+                                let actual: Vec<(Option<Uuid>, i64, bool)> = sqlx::query_as(
+                                    "SELECT a.purchase_id,a.coins,a.was_pending
+                                     FROM wallet_lot_allocations a JOIN coin_purchase_reversals r ON r.id=a.operation_id
+                                     WHERE r.order_id=$1 ORDER BY a.position",
+                                ).bind(id).fetch_all(&host.0).await?;
+                                let expected = if maturity {
+                                    model_debit(&mut lots, recovered, Some(id), false)
                                 } else {
-                                    debt += 500;
-                                    held = true;
-                                }
+                                    Vec::new()
+                                };
+                                assert_eq!(actual, expected, "{context}");
                             }
                         }
                     }
@@ -502,6 +575,9 @@ async fn sequence(
                     let repaid = amount.max(0).min(debt);
                     debt -= repaid;
                     balance += amount - repaid;
+                    if amount < 0 {
+                        model_debit(&mut lots, -amount, None, false);
+                    }
                 }
                 Step::Buy => {
                     let key = Uuid::now_v7();
@@ -528,6 +604,7 @@ async fn sequence(
                         assert_eq!(decoded["result"], "ACCOUNT_RESTRICTED", "{context}");
                     } else {
                         assert_eq!(decoded["result"], "ACCEPTED", "{context}");
+                        model_debit(&mut lots, 1, None, true);
                         balance -= 1;
                         net -= 1;
                         expected_store_orders += 1;
@@ -572,7 +649,7 @@ async fn payment_test_pool() -> TestResult<(PgPool, PgPool, String)> {
                 let schema = schema.clone();
                 Box::pin(async move {
                     sqlx::query("SELECT set_config('search_path',$1,false)")
-                        .bind(schema)
+                        .bind(format!("{schema}, pg_catalog"))
                         .execute(conn)
                         .await?;
                     Ok(())
@@ -590,6 +667,12 @@ async fn payment_sequences_conserve_coins_across_reversals_and_holds() -> TestRe
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let started = Instant::now();
     let (admin, pool, schema) = payment_test_pool().await?;
+    sqlx::raw_sql(
+        "CREATE TABLE property_clock (offset_days integer NOT NULL);
+         INSERT INTO property_clock VALUES (0);
+         CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+         AS 'SELECT pg_catalog.clock_timestamp() + make_interval(days => offset_days) FROM property_clock';",
+    ).execute(&pool).await?;
     let host = Host(pool.clone());
     let provider = TestProvider::new(&[9; 32])?;
     let coins = Arc::new(CoinPurchases::new(

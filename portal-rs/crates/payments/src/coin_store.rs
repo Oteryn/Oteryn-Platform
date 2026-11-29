@@ -620,9 +620,10 @@ impl CoinPurchases {
             // Consumed quotes retain the exact evidence accepted by their orders.
             sqlx::query(
                 "DELETE FROM coin_purchase_quotes WHERE id IN (
-                     SELECT id FROM coin_purchase_quotes
-                     WHERE payer_account_id=$1 AND environment=$2
-                       AND consumed_at IS NULL AND maturity_policy IS NULL
+                     SELECT q.id FROM coin_purchase_quotes q
+                     WHERE q.payer_account_id=$1 AND q.environment=$2
+                       AND q.consumed_at IS NULL AND q.maturity_policy IS NULL
+                       AND NOT EXISTS (SELECT FROM coin_purchase_orders o WHERE o.quote_id=q.id)
                      ORDER BY id LIMIT $3
                  )",
             )
