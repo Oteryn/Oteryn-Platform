@@ -2772,3 +2772,45 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_COIN_EXPIRY_WORKER";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "worker::tests::configured_worker_schedules_and_cancels_unpaid_coin_orders", "--nocapture"])
+            .env(CHILD, "true")
+            .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
+            .env("OTERYN_REFUNDS_ENABLED", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://checkout.example")
+            .env("OTERYN_ENV", "testing")
+            .output()?;
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let older = query_scalar::<_, Uuid>("WITH quote AS (
+        INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+        VALUES (uuidv7(),uuidv7(),uuidv7(),100,499,'PLN',2,'testing',now()-interval '1 hour')
+        RETURNING id,payer_account_id,package_id
+    ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,
+             currency,exponent,environment,payment_intent_id,state,code,checkout_url,created_at)
+      SELECT uuidv7(),payer_account_id,uuidv7(),id,package_id,100,499,'PLN',2,'testing',uuidv7(),
+             'awaiting_payment','COIN_ORDER_AWAITING_PAYMENT','https://checkout.example',now()-interval '24 hours'
+      FROM quote RETURNING id").fetch_one(&db.pool).await?;
+    let registry = configured(db.pool.clone()).await?;
+    assert_eq!(registry.schedules.get(oteryn_payments::order_expiry::JOB_KIND), Some(&60));
+    assert!(registry.handlers.contains_key(oteryn_payments::refund_policy::JOB_KIND));
+    registry.schedule(&db.pool).await?;
+    for _ in 0..3 {
+        registry.batch(&db.pool).await?;
+    }
+    let (code, checkout_url, audits): (String, Option<String>, i64) = outbox::query_as(
+        "SELECT code,checkout_url,(SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled')
+         FROM coin_purchase_orders WHERE id=$1",
+    ).bind(older).fetch_one(&db.pool).await?;
+    assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
+    db.close().await
+}

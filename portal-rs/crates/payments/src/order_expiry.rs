@@ -132,6 +132,17 @@ impl OrderExpiry {
     }
 }
 
+impl oteryn_db::outbox::Cleanup for OrderExpiry {
+    fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
+        Box::pin(async move {
+            self.run()
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
 /// Stripe calls this with a locked binding after authenticating session expiry.
 /// Take the intent lock before the order lock, as settlement does.
 pub(crate) async fn cancel_in(

@@ -574,6 +574,21 @@ fn register_security_notifications(
 }
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
     let mut registry = Registry::default();
+    let lookup = |key: &str| std::env::var(key).ok();
+    if let Some(expiry) =
+        oteryn_payments::order_expiry::OrderExpiry::configured(pool.clone(), lookup)
+    {
+        registry.cleanup(
+            oteryn_payments::order_expiry::JOB_KIND,
+            60,
+            Arc::new(expiry),
+        )?;
+    }
+    if let Some(refunds) =
+        oteryn_payments::refund_policy::Dispatch::configured(pool.clone(), lookup)
+    {
+        registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
+    }
     if std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true")
         && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true")
         && let Some(adapter) = oteryn_admin::commerce::configured_payment_adapter(pool.clone())?
@@ -791,6 +806,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     // Unknown kinds still reach execute() and are permanently refused.
     for kind in [
         "commerce.refund",
+        oteryn_payments::order_expiry::JOB_KIND,
+        oteryn_payments::refund_policy::JOB_KIND,
         "wallet.top_up",
         "email.password-reset",
         "email.verify",
@@ -839,6 +856,12 @@ impl Registry {
     #[allow(dead_code)]
     pub fn notifications(&mut self, delivery: oteryn_notify::Delivery) -> Result<(), String> {
         self.register(oteryn_notify::EMAIL_JOB, Arc::new(delivery))
+    }
+}
+
+impl Handler for oteryn_payments::refund_policy::Dispatch {
+    fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
+        Box::pin(async move { self.deliver(job).await.map_err(|error| error.to_string()) })
     }
 }
 

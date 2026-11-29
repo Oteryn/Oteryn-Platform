@@ -585,45 +585,6 @@ impl CoinPurchases {
         ownership_result(self.host.ownership(payer, character).await)
     }
 
-    /// Called under the payer allocation claim. Retire unpaid sandbox bindings
-    /// and Stripe orders whose checkout has never been started. Webhooks take the order lock before
-    /// changing the intent or writing evidence. Skip in-flight settlements and
-    /// leave intent rows alone to preserve their intent-before-order lock order.
-    async fn reclaim_expired(&self, tx: &mut PgConnection, payer: Uuid) -> Result<(), CoinError> {
-        sqlx::query(
-            "WITH expired AS (
-                SELECT o.id
-                FROM coin_purchase_orders o
-                JOIN coin_purchase_quotes q ON q.id=o.quote_id
-                WHERE o.payer_account_id=$1 AND o.environment=$2 AND o.state='awaiting_payment'
-                  AND NOT o.review_required AND q.expires_at<=clock_timestamp()
-                  AND q.payer_account_id=o.payer_account_id AND q.environment=o.environment
-                  AND q.consumed_at IS NOT NULL
-                  AND NOT EXISTS (
-                    SELECT FROM payment_intents i WHERE i.id=o.payment_intent_id
-                    AND (i.provider<>$3 OR i.account_id<>o.payer_account_id
-                        OR i.amount<>o.minor_units OR i.currency<>o.currency
-                        OR i.state NOT IN ('created','pending'))
-                  )
-                  AND o.stripe_checkout_started_at IS NULL
-                  AND NOT EXISTS (SELECT FROM invoices WHERE intent_id=o.payment_intent_id)
-                  AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=o.id)
-                ORDER BY o.id LIMIT $4 FOR UPDATE OF o SKIP LOCKED
-             )
-             UPDATE coin_purchase_orders o SET state='failed', checkout_url=NULL, code=$5,
-                 sandbox_expired_at=CASE WHEN $3='test' THEN clock_timestamp() END, revision=o.revision+1, updated_at=now()
-             FROM expired WHERE o.id=expired.id",
-        )
-        .bind(payer)
-        .bind(&self.settings.environment)
-        .bind(self.provider.name())
-        .bind(MAX_OUTSTANDING_QUOTES)
-        .bind(OrderState::Failed.code())
-        .execute(tx)
-        .await?;
-        Ok(())
-    }
-
     pub(crate) fn browser_packages(&self) -> &[PackageDef] {
         &self.settings.packages
     }
@@ -688,7 +649,6 @@ impl CoinPurchases {
             .bind(payer)
             .execute(&mut *tx)
             .await?;
-        self.reclaim_expired(&mut tx, payer).await?;
         if maturity_enabled {
             // Retire unused incompatible quotes before counting the allowance.
             // Consumed quotes retain the exact evidence accepted by their orders.
@@ -1081,7 +1041,6 @@ impl CoinPurchases {
         {
             return Err(CoinError::Conflict);
         }
-        self.reclaim_expired(&mut tx, payer).await?;
         if let Some(character) = request.character_id {
             ownership_result(self.host.ownership_in(&mut tx, payer, character).await)?;
         }
@@ -1701,6 +1660,12 @@ impl CoinPurchases {
             .bind(event.state.as_str())
             .execute(&mut **tx)
             .await?;
+        let mut remaining = order.clone();
+        if reversal.is_none() {
+            remaining.order.coins -=
+                crate::refund_policy::returned_coins_in(tx, order.order.order_id).await?;
+        }
+        let order = &remaining;
         let outcome = match reversal {
             // Refund then chargeback: the credit was reversed (or held) once.
             Some((_, outcome)) => outcome,
@@ -1921,7 +1886,7 @@ pub(super) mod cutover_tests {
     pub(crate) struct Host(pub(crate) PgPool);
 
     impl Host {
-        fn ledger(&self) -> Ledger<Self, Self, Self> {
+        pub(crate) fn ledger(&self) -> Ledger<Self, Self, Self> {
             Ledger::new(
                 self.0.clone(),
                 WalletFlags { enabled: true },

@@ -408,7 +408,14 @@ impl Service {
             .as_deref()
             .or(session)
             .ok_or(Error::Unavailable)?;
-        if binding.minor_units != effect.amount.minor_units
+        let refund = effect.state == EventState::Refunded;
+        let dispute = effect.state == EventState::Chargeback;
+        let amount_matches = if refund || dispute {
+            (1..=binding.minor_units).contains(&effect.amount.minor_units)
+        } else {
+            binding.minor_units == effect.amount.minor_units
+        };
+        if !amount_matches
             || binding.currency != effect.amount.currency
             || effect
                 .charge_amount
@@ -445,6 +452,23 @@ impl Service {
             .bind(&binding.currency)
             .execute(&mut **tx)
             .await?;
+        }
+        if refund || (dispute && effect.amount.minor_units != binding.minor_units) {
+            let returned =
+                crate::refund_policy::stripe_refunded_minor_in(tx, binding.id, binding.intent)
+                    .await?;
+            if refund && returned == effect.amount.minor_units {
+                return Ok(Some(Outcome::Ignored));
+            }
+            let expected = if refund {
+                binding.minor_units
+            } else {
+                binding.minor_units - returned
+            };
+            if effect.amount.minor_units != expected {
+                audit(tx, event, Some(binding.id), "unbound_partial_reversal").await?;
+                return Ok(Some(Outcome::Rejected));
+            }
         }
         if event.kind == "checkout.session.expired" {
             let now = sqlx::query_scalar("SELECT clock_timestamp()")
@@ -503,7 +527,12 @@ impl Service {
             event_id: event.id.clone(),
             intent_id: binding.intent,
             provider_reference: reference.to_owned(),
-            amount: effect.amount.clone(),
+            // The legacy reversal service binds to the original capture and
+            // subtracts the already returned coins when it books the recovery.
+            amount: Amount {
+                minor_units: binding.minor_units,
+                currency: binding.currency,
+            },
             state: effect.state,
         };
         match self.coins.verified_webhook_in(tx, &coin_event).await {

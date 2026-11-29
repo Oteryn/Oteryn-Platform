@@ -26,6 +26,7 @@ pub struct CoinPurchases {
     provider: CoinProvider,
     enabled: bool,
     bazaar_reversals: bool,
+    refunds: Option<crate::refund_policy::Dispatch>,
 }
 
 impl Deref for CoinPurchases {
@@ -80,6 +81,9 @@ impl CoinPurchases {
         Self {
             pool: pool.clone(),
             provider: provider.clone(),
+            refunds: (settings.enabled
+                && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true"))
+            .then(|| Self::refund_dispatch(pool.clone(), settings.environment.clone(), &provider)),
             enabled: settings.enabled,
             bazaar_reversals: oteryn_wallet::coin_maturity_enabled()
                 && std::env::var("OTERYN_BAZAAR_TIBIA_FUNDING").as_deref() == Ok("true"),
@@ -91,6 +95,60 @@ impl CoinPurchases {
     pub(crate) fn with_test_maturity(mut self) -> Self {
         self.native = self.native.with_test_maturity();
         self
+    }
+
+    fn refund_dispatch(
+        pool: PgPool,
+        environment: String,
+        provider: &CoinProvider,
+    ) -> crate::refund_policy::Dispatch {
+        let stripe = match provider {
+            CoinProvider::Stripe(stripe) => Some(stripe.clone()),
+            CoinProvider::Sandbox(_) => None,
+        };
+        crate::refund_policy::Dispatch::for_checkout(pool, environment, stripe)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_refunds(mut self, environment: &str) -> Self {
+        self.refunds = Some(Self::refund_dispatch(
+            self.pool.clone(),
+            environment.into(),
+            &self.provider,
+        ));
+        self
+    }
+
+    pub(crate) fn refunds_enabled(&self) -> bool {
+        self.refunds.is_some()
+    }
+
+    pub async fn refund_order(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+        request_id: Uuid,
+        coins: i64,
+    ) -> Result<crate::refund_policy::Refund, crate::refund_policy::Refusal> {
+        use crate::refund_policy::Refusal;
+        let refunds = self.refunds.as_ref().ok_or(Refusal::Disabled)?;
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let active: Option<bool> = sqlx::query_scalar(
+            "SELECT status='active' AND email_verified_at IS NOT NULL FROM accounts WHERE id=$1 FOR SHARE",
+        ).bind(payer).fetch_optional(&mut *tx).await?;
+        if active != Some(true) {
+            return Err(Refusal::UnavailablePurchase);
+        }
+        let intent: Uuid = sqlx::query_scalar(
+            "SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1 AND payer_account_id=$2",
+        ).bind(order).bind(payer).fetch_optional(&mut *tx).await?
+            .ok_or(Refusal::UnavailablePurchase)?;
+        let refund = refunds
+            .queue_in(&mut tx, intent, request_id, Some(coins), payer, Some(payer))
+            .await?;
+        tx.commit().await?;
+        Ok(refund)
     }
 
     fn verified(&self, body: &[u8], signature: &[u8]) -> Result<CoinEvent, Error> {
@@ -159,7 +217,7 @@ impl CoinPurchases {
         lock_gate(db).await?;
         let provider = self.provider.name();
         let payer = crate::storage::prepare_intent_account(db, event.intent_id, provider).await?;
-        let order: ReversalOrder = sqlx::query_as(
+        let mut order: ReversalOrder = sqlx::query_as(
             "SELECT o.id,o.payer_account_id AS payer,o.coins,o.state,o.receipt_id,
                     o.sandbox_expired_at IS NOT NULL AS sandbox_expired,
                     i.state AS intent_state,i.provider_reference,i.amount AS minor_units,i.currency,
@@ -237,6 +295,9 @@ impl CoinPurchases {
                 || (order.intent_state == "refunded" && kind == "chargeback"))
         {
             return Err(Error::IllegalTransition);
+        }
+        if first.is_none() {
+            order.coins -= crate::refund_policy::returned_coins_in(db, order.id).await?;
         }
         if first.is_none() && awaiting_game(db, &order, event).await? {
             return Ok(Disposition::Done(None));

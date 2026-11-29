@@ -244,11 +244,15 @@ struct CheckoutPage {
     state: String,
     awaiting: bool,
     sandbox: bool,
+    refundable: bool,
+    refund_request: Uuid,
 }
 
 #[derive(Deserialize)]
 struct Decision {
     action: String,
+    coins: Option<i64>,
+    refund_request: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +330,11 @@ async fn page(
         price: order.price.display(),
         state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
+        refundable: service.refunds_enabled()
+            && order.state == OrderState::Paid
+            && order.code == OrderState::Paid.code()
+            && !order.review_required,
+        refund_request: oteryn_core::new_id(),
         sandbox,
     })
 }
@@ -348,6 +357,18 @@ async fn act(
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if decision.action == "refund" {
+        let (Some(request_id), Some(coins)) = (decision.refund_request, decision.coins) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return match service
+            .refund_order(account, order, request_id, coins)
+            .await
+        {
+            Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(error) => refund_refusal(locale, error),
+        };
+    }
     let paid = match decision.action.as_str() {
         "pay" => true,
         "fail" => false,
@@ -357,6 +378,22 @@ async fn act(
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
         Err(error) => refusal(error),
     }
+}
+
+fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Response {
+    use crate::refund_policy::Refusal;
+    let (status, key) = match error {
+        Refusal::ExceedsUnspent { .. } => (StatusCode::CONFLICT, "coin-refund-spent"),
+        Refusal::AlreadyRequested => (StatusCode::CONFLICT, "coin-refund-already-requested"),
+        Refusal::UnavailablePurchase | Refusal::Disabled => {
+            (StatusCode::NOT_FOUND, "coin-refund-unavailable")
+        }
+        Refusal::InvalidAmount | Refusal::BelowMinorUnit => {
+            (StatusCode::BAD_REQUEST, "coin-refund-invalid")
+        }
+        Refusal::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "coin-refund-unavailable"),
+    };
+    (status, locale.text(key)).into_response()
 }
 
 #[cfg(test)]
