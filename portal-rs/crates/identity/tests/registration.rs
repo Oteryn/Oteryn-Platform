@@ -1101,7 +1101,7 @@ async fn registration_abuse_failure_is_distinct_from_legal_unavailability() -> R
         .await?;
     assert!(matches!(
         register::register(&db.pool, input(), &ConsentConfig::default(), "en", None).await,
-        Err(register::Error::Backend(sqlx::Error::Protocol(_)))
+        Err(register::Error::Closed)
     ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM accounts")
