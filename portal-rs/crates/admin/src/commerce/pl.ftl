@@ -128,3 +128,9 @@ status-filled = Zrealizowana
 status-released = Zwolniona
 status-remaining = Coiny nadal w rezerwacji
 status-gold-state = Rozliczenie złota w grze
+
+freeze-outgoing = Zablokuj wydawanie monet
+lift-outgoing = Odblokuj wydawanie monet i zdejmij bieżącą blokadę czasową
+reverse-transfer = Cofnij transfer monet
+transfer-operation = Identyfikator pierwotnego transferu
+freeze-reason-code = Kod powodu blokady (małe litery, cyfry lub znaki podkreślenia)

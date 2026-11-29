@@ -41,6 +41,11 @@ pub enum Command {
     Adjust {
         amount: i64,
     },
+    FreezeOutgoing {
+        reason_code: String,
+    },
+    LiftOutgoing,
+    ReverseTransfer,
     /// Review is deliberately incapable of changing payment state.
     Reconcile,
     /// Only full refunds are supported by the current payment provider contract.
@@ -50,7 +55,10 @@ impl Command {
     pub fn permission(&self) -> rbac::Permission {
         match self {
             Self::Grant { .. } | Self::Revoke => rbac::Permission::ManagePremiumTime,
-            Self::Adjust { .. } => rbac::Permission::ManageMarketplace,
+            Self::Adjust { .. }
+            | Self::FreezeOutgoing { .. }
+            | Self::LiftOutgoing
+            | Self::ReverseTransfer => rbac::Permission::ManageMarketplace,
             Self::Reconcile | Self::Refund => rbac::Permission::ReconcilePayments,
         }
     }
@@ -75,6 +83,9 @@ impl Command {
                 if *amount == 0 || !(-1_000_000_000..=1_000_000_000).contains(amount) {
                     return Err(Error::Invalid);
                 }
+                flags.wallet
+            }
+            Self::FreezeOutgoing { .. } | Self::LiftOutgoing | Self::ReverseTransfer => {
                 flags.wallet
             }
             Self::Reconcile => flags.payments,
@@ -201,11 +212,23 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         rbac::mutation_budget(&mut tx).await?;
         // Serialize with T10/T10b role writers. Check both staff permissions under
         // the lock, including on idempotent replays and approval requests.
-        let owner = payment_owner(&mut tx, &request.command, request.target).await?;
+        let mut participants = vec![context.account];
+        let mut missing_transfer = false;
+        if matches!(request.command, Command::ReverseTransfer) {
+            match oteryn_wallet::transfer_parties_in(&mut tx, request.target).await {
+                Ok((sender, recipient, _)) => participants.extend([sender, recipient]),
+                Err(oteryn_wallet::Error::Refused(oteryn_wallet::Refusal::TransferMissing)) => {
+                    missing_transfer = true;
+                }
+                Err(error) => return Err(wallet_action_error(error)),
+            }
+        } else {
+            participants.push(payment_owner(&mut tx, &request.command, request.target).await?);
+        }
         let operation_id = request.request_id;
         let authorization = rbac::authorize_mutation_with_resources(
             &mut tx,
-            &[context.account, owner],
+            &participants,
             move |connection| {
                 Box::pin(async move {
                     sqlx::query("SELECT id FROM commerce_operations WHERE id=$1 FOR UPDATE")
@@ -227,7 +250,8 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         let authorization = authorization.and_then(|()| {
             if context.mfa_verified
                 && valid_id(context.account)
-                && (owner != context.account || matches!(request.command, Command::Reconcile))
+                && (!participants[1..].contains(&context.account)
+                    || matches!(request.command, Command::Reconcile))
             {
                 Ok(())
             } else {
@@ -262,6 +286,9 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
                 tx.commit().await?;
             }
             return Err(error);
+        }
+        if missing_transfer {
+            return Err(Error::Invalid);
         }
         let inserted = sqlx::query("INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
             .bind(request.request_id).bind(context.account).bind(request.target).bind(&command).bind(&hash).bind(request.command.approval()).execute(&mut *tx).await?.rows_affected();
@@ -420,6 +447,20 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         })
     }
 }
+fn wallet_action_error(error: oteryn_wallet::Error) -> Error {
+    use oteryn_wallet::{Error as WalletError, Refusal};
+    match error {
+        WalletError::Storage(error) => Error::Storage(error),
+        WalletError::Refused(
+            Refusal::InvalidIdentifier
+            | Refusal::InvalidReason
+            | Refusal::TransferMissing
+            | Refusal::UnknownAccount,
+        ) => Error::Invalid,
+        WalletError::Refused(_) => Error::Conflict,
+    }
+}
+
 async fn complete(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,

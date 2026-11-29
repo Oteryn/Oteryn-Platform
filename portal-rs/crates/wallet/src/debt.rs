@@ -34,10 +34,10 @@ pub(crate) async fn repayable_debts(
     tx: &mut PgConnection,
     account: Uuid,
     coins: i64,
-) -> Result<Vec<(Uuid, Uuid, i64)>, Error> {
+) -> Result<Vec<(Uuid, Option<Uuid>, i64)>, Error> {
     // Staff may repeatedly release holds. Bound work even in that case;
     // refusal rolls back the credit and preserves every unsettled debt.
-    let mut debts: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
+    let mut debts: Vec<(Uuid, Option<Uuid>, i64)> = sqlx::query_as(
         "SELECT reversal_id,order_id,owed FROM coin_outstanding_debts WHERE account_id=$1 AND owed>0 ORDER BY created_at,reversal_id LIMIT 129",
     )
     .bind(account)
@@ -71,7 +71,10 @@ pub(crate) async fn settle(
     coins: i64,
 ) -> Result<i64, Error> {
     let debts = repayable_debts(tx, account, coins).await?;
-    let reversals: Vec<_> = debts.iter().map(|(reversal, _, _)| *reversal).collect();
+    let reversals: Vec<_> = debts
+        .iter()
+        .filter_map(|(reversal, order, _)| order.map(|_| *reversal))
+        .collect();
     // Fully repaid historical reversals do not consume the credit work budget.
     sqlx::query("SELECT id FROM coin_purchase_reversals WHERE id=ANY($1) ORDER BY created_at,id LIMIT 128 FOR UPDATE")
         .bind(&reversals).fetch_all(&mut *tx).await?;
@@ -105,9 +108,27 @@ pub(crate) async fn settle(
     Ok(total)
 }
 
-/// Refuse a new spend under the caller's wallet account lock. Replays and
-/// existing reservation settlements do not call this check.
+/// Refuse a new spend under the caller's wallet account lock. Committed replays
+/// and safe returns stay available.
 pub async fn check_payer_in(connection: &mut PgConnection, account: Uuid) -> Result<(), Error> {
+    check_reserved_payer_in(connection, account).await?;
+    check_spendable_balance_in(connection, account).await
+}
+
+/// Apply the outgoing guard when consuming an existing reservation. These
+/// captures retain the reservation's original authorization against debt.
+pub(crate) async fn check_reserved_payer_in(
+    connection: &mut PgConnection,
+    account: Uuid,
+) -> Result<(), Error> {
+    crate::outgoing::check(connection, account).await
+}
+
+/// Own purchases still need an unencumbered balance.
+pub(crate) async fn check_spendable_balance_in(
+    connection: &mut PgConnection,
+    account: Uuid,
+) -> Result<(), Error> {
     let held: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM coin_purchase_holds WHERE account_id=$1)")
             .bind(account)

@@ -50,7 +50,7 @@ pub fn status(error: Error) -> StatusCode {
     match error {
         Error::Disabled | Error::NotFound => StatusCode::NOT_FOUND,
         Error::InvalidInput | Error::Overflow => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::Denied => StatusCode::FORBIDDEN,
+        Error::Denied | Error::OutgoingGuard(_) => StatusCode::FORBIDDEN,
         Error::IllegalTransition | Error::IdempotencyConflict | Error::InsufficientFunds => {
             StatusCode::CONFLICT
         }

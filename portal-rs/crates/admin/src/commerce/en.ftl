@@ -128,3 +128,9 @@ status-filled = Filled
 status-released = Released
 status-remaining = Coins still reserved
 status-gold-state = Game gold settlement
+
+freeze-outgoing = Freeze outgoing coins
+lift-outgoing = Unfreeze outgoing coins and lift the current hold
+reverse-transfer = Reverse coin transfer
+transfer-operation = Original transfer operation ID
+freeze-reason-code = Freeze reason code (lowercase letters, digits or underscores)

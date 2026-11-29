@@ -165,6 +165,18 @@ fn answer(page: Page<'_>, status: StatusCode) -> Response {
 }
 fn failure(lang: &str, e: Error) -> Response {
     let mut page = Page::new(lang);
+    if let Error::OutgoingGuard(refusal) = e {
+        page.message = match (lang, refusal) {
+            ("pl", oteryn_wallet::Refusal::OutgoingFrozen) => {
+                "Wysyłanie monet z tego konta jest zablokowane. Skontaktuj się z pomocą.".into()
+            }
+            ("pl", oteryn_wallet::Refusal::SensitiveHold { until }) => {
+                format!("Wysyłanie monet jest wstrzymane do {until}.")
+            }
+            _ => refusal.to_string(),
+        };
+        return answer(page, StatusCode::FORBIDDEN);
+    }
     page.message = translated(
         lang,
         if matches!(e, Error::Unavailable | Error::Database(_) | Error::Backlog) {

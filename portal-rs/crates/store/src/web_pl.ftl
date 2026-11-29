@@ -74,3 +74,6 @@ delivery-reclaimed = Odzyskano przyznane przedmioty
 delivery-review = Dostawa wymaga weryfikacji przez zespół wsparcia
 delivery-partial = Częściowo cofnięto dostawę
 game-gold = Rozliczenie złota w grze
+
+outgoing-frozen = Wysyłanie monet z tego konta jest zablokowane. Skontaktuj się z pomocą.
+outgoing-held = Wysyłanie monet jest wstrzymane do { $until }.

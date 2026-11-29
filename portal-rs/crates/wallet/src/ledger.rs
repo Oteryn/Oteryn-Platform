@@ -156,6 +156,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             reason: None,
         };
         let replayed = claim(&mut tx, &operation).await?;
+        if !replayed {
+            crate::debt::check_payer_in(&mut tx, sender).await?;
+        }
         self.allowed(&mut tx, sender).await?;
         self.allowed(&mut tx, recipient).await?;
         if replayed {
@@ -163,7 +166,6 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             tx.commit().await?;
             return Ok(result);
         }
-        crate::debt::check_payer_in(&mut tx, sender).await?;
         entry(&mut tx, key, sender, -amount, 0).await?;
         credit(&mut tx, key, recipient, amount).await?;
         sqlx::query("INSERT INTO wallet_transfers (id, sender_id, recipient_id, amount) VALUES ($1,$2,$3,$4)")
@@ -282,7 +284,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             return receipt(tx, key, true).await;
         }
         if self.adjustment_kind.is_purchase() {
-            crate::debt::check_payer_in(tx, account).await?;
+            crate::debt::check_spendable_balance_in(tx, account).await?;
         }
         let before = balance(tx, account).await?;
         credit(tx, key, account, amount).await?;
@@ -369,6 +371,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         if status != "active" {
             return Err(Refusal::ReservationSettled.into());
+        }
+        if capture {
+            crate::debt::check_reserved_payer_in(&mut tx, account).await?;
         }
         entry(
             &mut tx,
@@ -510,7 +515,7 @@ fn positive(amount: i64) -> Result<(), Error> {
     }
     Ok(())
 }
-async fn lock(tx: &mut PgConnection, account: Uuid) -> Result<(), Error> {
+pub(crate) async fn lock(tx: &mut PgConnection, account: Uuid) -> Result<(), Error> {
     // Creation also acquires a lock: callers order inserts as well as SELECTs.
     sqlx::query("INSERT INTO wallet_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(account)
@@ -809,6 +814,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if status != "active" {
             return Err(Refusal::ReservationSettled.into());
         }
+        if capture && !RECONCILE {
+            crate::debt::check_reserved_payer_in(tx, account).await?;
+        }
         entry(tx, key, account, if capture { 0 } else { amount }, -amount).await?;
         sqlx::query("UPDATE wallet_reservations SET status=$2, updated_at=now() WHERE id=$1")
             .bind(reservation)
@@ -1003,7 +1011,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         self.allowed(&mut tx, seller).await?;
         self.allowed(&mut tx, buyer).await?;
         if !replayed {
-            crate::debt::unlocked(&mut tx, seller).await?;
+            crate::debt::check_payer_in(&mut tx, seller).await?;
             let row = sqlx::query("SELECT amount-consumed AS remaining,status FROM wallet_reservations WHERE id=$1 FOR UPDATE").bind(reservation).fetch_one(&mut *tx).await?;
             let remaining: i64 = row.try_get("remaining")?;
             let status: String = row.try_get("status")?;
@@ -1120,4 +1128,86 @@ pub async fn reserve_incoming_in(
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Resolve the immutable parties to a completed transfer for staff authorization.
+pub async fn transfer_parties_in(
+    db: &mut PgConnection,
+    transfer: Uuid,
+) -> Result<(Uuid, Uuid, i64), Error> {
+    valid_key(transfer)?;
+    sqlx::query_as("SELECT sender_id,recipient_id,amount FROM wallet_transfers WHERE id=$1")
+        .bind(transfer)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| Refusal::TransferMissing.into())
+}
+
+/// Reverse a completed transfer in the caller's staff authorization transaction.
+/// The sender receives the full amount. Any shortfall joins the recipient's
+/// existing coin debt. As with other staff mutations, roll back on error.
+pub async fn reverse_transfer_in(
+    tx: &mut Transaction<'_, Postgres>,
+    key: Uuid,
+    transfer: Uuid,
+    actor: Uuid,
+    reason: &str,
+) -> Result<Receipt, Error> {
+    valid_key(key)?;
+    valid_id(actor)?;
+    let reason = reason.trim();
+    if !(1..=1000).contains(&reason.chars().count()) {
+        return Err(Refusal::InvalidReason.into());
+    }
+    let (sender, recipient, amount) = transfer_parties_in(tx, transfer).await?;
+    for account in lock_order(sender, recipient) {
+        lock(tx, account).await?;
+    }
+    let existing: Option<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id,actor_id FROM wallet_transfer_reversals WHERE transfer_id=$1")
+            .bind(transfer)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if existing.is_some_and(|binding| binding != (key, actor)) {
+        return Err(Refusal::IdempotencyConflict.into());
+    }
+    let replayed = claim(
+        tx,
+        &Operation {
+            key,
+            kind: "transfer_reversal",
+            account: sender,
+            counterparty: Some(recipient),
+            amount,
+            reference: Some(transfer),
+            reason: Some(reason),
+        },
+    )
+    .await?;
+    if !replayed {
+        let debited = balance(tx, recipient).await?.available.min(amount);
+        if debited > 0 {
+            entry(tx, key, recipient, -debited, 0).await?;
+        }
+        credit(tx, key, sender, amount).await?;
+        sqlx::query("INSERT INTO wallet_transfer_reversals(id,transfer_id,actor_id,debited) VALUES ($1,$2,$3,$4)")
+            .bind(key).bind(transfer).bind(actor).bind(debited).execute(&mut **tx).await?;
+        sqlx::query(
+            "INSERT INTO audit_log (actor,action,target,before,after,request_id)
+             VALUES ($1,'wallet.transfer_reversed',$2::uuid::text,'null',
+                jsonb_build_object('reason',$3::text,'sender',$4::uuid,'recipient',$5::uuid,
+                                   'amount',$6::bigint,'debited',$7::bigint,'debt',$6-$7),$8)",
+        )
+        .bind(actor)
+        .bind(transfer)
+        .bind(reason)
+        .bind(sender)
+        .bind(recipient)
+        .bind(amount)
+        .bind(debited)
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    }
+    receipt(tx, key, replayed).await
 }

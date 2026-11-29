@@ -39,6 +39,8 @@ pub enum Error {
     Invalid,
     #[error("bazaar authorization denied")]
     Denied,
+    #[error(transparent)]
+    OutgoingGuard(oteryn_wallet::Refusal),
     #[error("immutable bazaar binding conflict")]
     Conflict,
     #[error("item delivery custody drift")]

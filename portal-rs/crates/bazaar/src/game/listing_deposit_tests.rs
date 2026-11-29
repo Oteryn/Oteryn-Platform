@@ -336,3 +336,51 @@ async fn listing_deposit_cancel_keeps_deposit() {
 async fn listing_deposit_unsold_expiry_keeps_deposit() {
     unsold(false).await;
 }
+
+#[tokio::test]
+async fn outgoing_freeze_blocks_a_paid_listing_deposit() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = fixture(100).await;
+    let seller = uid("11");
+    let staff = uid("13");
+    create(&db, auction(uid("61"))).await?;
+
+    let mut tx = db.pool.begin().await?;
+    oteryn_wallet::freeze_outgoing_in(
+        &mut tx,
+        Uuid::now_v7(),
+        seller,
+        staff,
+        "review",
+        "Account review requested",
+    )
+    .await?;
+    tx.commit().await?;
+    let input = auction(uid("31"));
+    let result = create(&db, input.clone()).await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::OutgoingGuard(oteryn_wallet::Refusal::OutgoingFrozen))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(available(&db).await, 100);
+    assert_eq!(character_count(&db).await, 1);
+
+    let mut tx = db.pool.begin().await?;
+    oteryn_wallet::lift_outgoing_in(
+        &mut tx,
+        Uuid::now_v7(),
+        seller,
+        staff,
+        "Account review completed",
+    )
+    .await?;
+    tx.commit().await?;
+    create(&db, input).await?;
+    assert_eq!(available(&db).await, 50);
+    assert_eq!(character_count(&db).await, 2);
+    db.end().await;
+    Ok(())
+}
