@@ -148,7 +148,6 @@ impl EmailTemplate {
     }
 
     fn render_for_delivery(&self, locale: Locale, unsubscribe: Option<&str>) -> Result<Rendered> {
-        let pl = matches!(locale, Locale::Pl);
         let tr = |key| translate(locale, key);
         let (subject, body) = match self {
             Self::NewDevice { device } => (
@@ -171,6 +170,23 @@ impl EmailTemplate {
                 ),
             },
         };
+        let label = if matches!(self, Self::Newsletter { .. }) {
+            unsubscribe
+                .map(|_| tr("newsletter-unsubscribe"))
+                .transpose()?
+        } else {
+            None
+        };
+        Rendered::message(locale, subject, body, label.as_deref().zip(unsubscribe))
+    }
+}
+impl Rendered {
+    pub(crate) fn message(
+        locale: Locale,
+        subject: String,
+        body: String,
+        footer: Option<(&str, &str)>,
+    ) -> Result<Self> {
         if subject.trim().is_empty()
             || subject.len() > 200
             || subject.contains(['\r', '\n'])
@@ -179,16 +195,11 @@ impl EmailTemplate {
         {
             return Err(invalid());
         }
-        let label = if matches!(self, Self::Newsletter { .. }) {
-            unsubscribe
-                .map(|_| tr("newsletter-unsubscribe"))
-                .transpose()?
-        } else {
-            None
-        };
-        let footer = label.as_deref().zip(unsubscribe);
         let html = Html {
-            lang: if pl { "pl" } else { "en" },
+            lang: match locale {
+                Locale::Pl => "pl",
+                Locale::En => "en",
+            },
             subject: &subject,
             body: &body,
             footer,
@@ -203,7 +214,7 @@ impl EmailTemplate {
             body: &text_body,
         }
         .render()?;
-        Ok(Rendered {
+        Ok(Self {
             subject,
             text,
             html,
@@ -662,6 +673,14 @@ pub struct Delivery {
 }
 
 pub(crate) fn translate(locale: Locale, key: &str) -> Result<String> {
+    translate_with_args(locale, key, None)
+}
+
+pub(crate) fn translate_with_args(
+    locale: Locale,
+    key: &str,
+    args: Option<&fluent_bundle::FluentArgs<'_>>,
+) -> Result<String> {
     use fluent_bundle::{FluentBundle, FluentResource};
     let (language, source) = match locale {
         Locale::Pl => ("pl", include_str!("../locales/pl.ftl")),
@@ -676,7 +695,7 @@ pub(crate) fn translate(locale: Locale, key: &str) -> Result<String> {
         .ok_or_else(invalid)?;
     let mut errors = Vec::new();
     let value = bundle
-        .format_pattern(message, None, &mut errors)
+        .format_pattern(message, args, &mut errors)
         .into_owned();
     if !errors.is_empty() {
         return Err(invalid());
