@@ -51,6 +51,7 @@
 | [BAZAAR-47](#bazaar-47) | Global command capacity can impede independent progress | important | M | Owner (capacity policy) | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:90` |
 | [BAZAAR-48](#bazaar-48) | Stored scoped authorization can be bypassed by changing the rollout flag | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:55` |
 | [BAZAAR-49](#bazaar-49) | Buyer delivery destination cannot be corrected before item handoff | nice-to-have | M | Game + owner | `portal-rs/crates/bazaar/src/game/runtime/mod.rs:500` |
+| [BAZAAR-50](#bazaar-50) | Four maturity funding tests fail before their assertions | important | M | No for focused coverage, Game for production v2 | `portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs:399` |
 
 ## Details
 
@@ -76,7 +77,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-03
 
-**Maturity v2 character funding, asset clearance and onward ownership fence.** Fresh coin character creation deliberately refuses under maturity before custody or debit. Fresh maturity transfer Bind also refuses. Mature-only allocation, payout provenance and refusal tests exist, but the legacy funding tuple has no signed asset coverage, maturity clearance or committed onward fence.
+**Maturity v2 character funding, asset clearance and onward ownership fence.** Fresh coin character creation deliberately refuses under maturity before custody or debit. Fresh maturity transfer Bind also refuses. Mature-only allocation and payout provenance code exists, but several full-schema maturity tests fail during setup (BAZAAR-50). The legacy funding tuple has no signed asset coverage, maturity clearance or committed onward fence.
 
 **Evidence** `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:48–69,101,105–107` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:313–321,392–400,907` · `portal-rs/crates/bazaar/src/game/runtime/worker.rs:733–749,1193–1199` · `portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs:973–1027`
 
@@ -364,7 +365,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-39
 
-**Qualified maturity and restore evidence.** The included producer is synthetic. Existing tests check local escrow, signed snapshots, restore fences, payment, maturity refusal and Wallet provenance. The release is missing exact-head bilateral proof of funded v2 handoff, downstream onward fence, restored finance conservation, cumulative provider reversal, and malformed/unsupported peers across legacy and v2.
+**Qualified maturity and restore evidence.** The included producer is synthetic. Existing tests check local escrow, signed snapshots, restore fences and payment. Four maturity-specific cases cannot reach bid, payout-provenance or forfeit assertions (BAZAAR-50). The release is missing exact-head bilateral proof of funded v2 handoff, downstream onward fence, restored finance conservation, cumulative provider reversal, and malformed/unsupported peers across legacy and v2.
 
 **Evidence** `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:94–109,134–144` · `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:478–503` · `portal-rs/crates/bazaar/src/game/PLAT3.md:76–89,194–206` · `portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs:973–1027,1267–1392`
 
@@ -450,6 +451,18 @@ The read-through started at the portal README and plan, then followed the binary
 
 **Implementation** Allow a tightly scoped, audited destination correction only before issuance or after proven terminal no effect and explicit same-sale rebinding. Revalidate current ownership/world and keep the original operation immutable. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/game/runtime/mod.rs, portal-rs/crates/bazaar/src/game/runtime/worker.rs, portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs and Game contract fixtures.
 
+### BAZAAR-50
+
+**Four maturity funding tests fail before their assertions.** After bypassing only the migration setup blocker in a disposable PostgreSQL database, four tests panicked at fixture line 411 with Unavailable. The shared fixture enables coin maturity then invokes fresh Coin character create, which correctly refuses before a supported Game v2 negotiation exists. The pending-only bid, mature-only close and seller-lot allocation, manual pay/forfeit allocation and trusted zero-hold bid assertions never execute in those cases.
+
+**Evidence** `portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs:399–413,973–1023,1267–1301` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:313–321,907`
+
+**Implementation** Preserve the separate fresh-create refusal test. Build explicit prior-obligation fixtures for supported legacy replay and exercise maturity allocation through the Wallet/settlement boundary. When the v2 Game path exists, add negotiated end-to-end fixtures that enter the real protocol. Keep every amount and conservation assertion. Own portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs, portal-rs/crates/bazaar/src/game/runtime/mod.rs tests and maturity integration fixtures.
+
 ## Validation
 
 The exact base was built with Rust 1.97.0. PostgreSQL 18.6 was available to the focused Bazaar suite via `PORTAL_TEST_DATABASE_URL`. The unmodified full migration chain failed with SQLSTATE `42704` at migration `20261130070000` (BAZAAR-36). A separate disposable database diagnostic restored the missing constraint name immediately before the failing DROP using a redundant copy of the existing recovery check. The diagnostic exercised PostgreSQL cases past migration setup and leaves the exact-base migration failure in place. Browser specs and harness files were inspected as source evidence.
+
+- Exact base, focused domain and core repository suites on PostgreSQL 18.6 where applicable. 3 domain and 19 PostgreSQL tests passed. The core fixtures apply a subset of the migrations.
+- Exact base, full-schema Bazaar suite. Clean migration failed before full-schema assertions (BAZAAR-36).
+- Separate PostgreSQL diagnostic, listing-deposit and auction-funding group. 30 passed and 4 failed during fixture creation (BAZAAR-50). The diagnostic constraint exists only in the disposable database. No repository migration, test or assertion was changed.
