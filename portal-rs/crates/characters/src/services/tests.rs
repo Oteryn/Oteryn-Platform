@@ -620,6 +620,305 @@ async fn postgres_rename_receipt_capture_refusal_release_and_exact_replay() {
     assert_eq!(balance(&s, a).await, (130, 0));
     db.close().await;
 }
+// Seed Wallet's credited principal and its corresponding available lot.
+async fn service_purchase_lot(
+    s: &Services,
+    account: Uuid,
+    coins: i64,
+    age: i32,
+    hold: i32,
+) -> Uuid {
+    let purchase = Uuid::now_v7();
+    let credit = Uuid::now_v7();
+    sqlx::query(
+        "WITH operation AS (
+            INSERT INTO wallet_operations(id,kind,account_id,amount)
+            VALUES ($2,'top_up',$3,$4) RETURNING id
+         ), entry AS (
+            INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+            SELECT $5,id,$3,$4,0 FROM operation
+         )
+         INSERT INTO wallet_purchase_lots(purchase_id,credit_operation_id,account_id,
+             credited,remaining,provider,capture_id,method_code,sandbox,purchased_at,
+             matures_at,hold_days,policy_revision)
+         SELECT $1,id,$3,$4,$4,'test',$1::uuid::text,'card',false,
+                statement_timestamp()-$6::int*interval '24 hours',
+                statement_timestamp()+($7::int-$6::int)*interval '24 hours',$7,'test'
+         FROM operation",
+    )
+    .bind(purchase)
+    .bind(credit)
+    .bind(account)
+    .bind(coins)
+    .bind(Uuid::now_v7())
+    .bind(age)
+    .bind(hold)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    purchase
+}
+
+async fn service_lots(s: &Services, account: Uuid) -> Vec<(Uuid, i64, String)> {
+    sqlx::query_as(
+        "SELECT purchase_id,remaining,matures_at::text FROM wallet_purchase_lots
+         WHERE account_id=$1 ORDER BY purchased_at,purchase_id",
+    )
+    .bind(account)
+    .fetch_all(&s.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_own_use_release_after_flag_off_restores_original_lots() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    s.coin_maturity = true;
+    let (a, c) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&s, a, c, 100).await;
+    let older = service_purchase_lot(&s, a, 50, 2, 180).await;
+    let newer = service_purchase_lot(&s, a, 40, 1, 30).await;
+    let original = service_lots(&s, a).await;
+    let cmd = s.request(a, rename(c)).await.unwrap();
+    let held = service_lots(&s, a).await;
+    assert_eq!(
+        held,
+        vec![
+            (older, 0, original[0].2.clone()),
+            (newer, 20, original[1].2.clone())
+        ]
+    );
+    assert_eq!(balance(&s, a).await, (120, 70));
+
+    s.coin_maturity = false;
+    let raw = receipt(&cmd, false, 3);
+    s.receive(raw.as_bytes()).await.unwrap();
+    s.receive(raw.as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (190, 0));
+    let restored = service_lots(&s, a).await;
+    db.close().await;
+    assert_eq!(restored, original);
+}
+
+#[tokio::test]
+async fn postgres_own_use_keeps_debt_and_owner_checks() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    s.coin_maturity = true;
+    let (a, b, c, other) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    seed(&s, a, c, 100).await;
+    seed(&s, b, other, 100).await;
+    assert!(matches!(s.request(b, rename(c)).await, Err(Error::Denied)));
+    oteryn_db::test_support::coin_chargeback_hold(&db.pool, a)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM coin_purchase_holds WHERE account_id=$1")
+        .bind(a)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut conn = db.pool.acquire().await.unwrap();
+    assert_eq!(
+        oteryn_wallet::outstanding_debt(&mut conn, a).await.unwrap(),
+        10
+    );
+    drop(conn);
+    assert!(matches!(s.request(a, rename(c)).await, Err(Error::Denied)));
+    assert_eq!(balance(&s, a).await, (100, 0));
+    assert_eq!(balance(&s, b).await, (100, 0));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_service_orders")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_own_use_flag_off_keeps_legacy_reserve_and_release() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    s.coin_maturity = false;
+    let (a, c) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&s, a, c, 100).await;
+    let cmd = s.request(a, rename(c)).await.unwrap();
+    assert_eq!(balance(&s, a).await, (30, 70));
+
+    s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (100, 0));
+    let reserve_reason: Option<String> =
+        sqlx::query_scalar("SELECT reason FROM wallet_operations WHERE kind='reserve'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(reserve_reason, None);
+
+    let cmd = s.request(a, rename(c)).await.unwrap();
+    s.coin_maturity = true;
+    s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (100, 0));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM wallet_lot_allocations),
+                    (SELECT count(*) FROM wallet_maturity_receipts)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        (0, 0)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_own_use_captures_once_and_refunds_original_payer_under_outgoing_freeze() {
+    use oteryn_wallet::{Error as WalletError, Refusal};
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    let (a, b, c, other) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    seed(&s, a, c, 100).await;
+    seed(&s, b, other, 0).await;
+    service_purchase_lot(&s, a, 30, 2, 0).await;
+    service_purchase_lot(&s, a, 20, 1, 30).await;
+    let original = service_lots(&s, a).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    oteryn_wallet::freeze_outgoing_in(&mut tx, Uuid::now_v7(), a, b, "review", "test freeze")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    s.coin_maturity = false;
+    let request = rename(c);
+    assert!(matches!(
+        s.request(a, request.clone()).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(balance(&s, a).await, (150, 0));
+
+    s.coin_maturity = true;
+    let cmd = s.request(a, request.clone()).await.unwrap();
+    assert_eq!(s.request(a, request).await.unwrap(), cmd);
+    let (reservation, capture): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT reservation_id, settlement_id FROM character_service_orders WHERE operation_id=$1",
+    )
+    .bind(cmd.operation_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let allocations: Vec<(Option<Uuid>, i64, bool)> = sqlx::query_as(
+        "SELECT purchase_id,coins,was_pending FROM wallet_lot_allocations
+         WHERE operation_id=$1 ORDER BY position",
+    )
+    .bind(reservation)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        allocations,
+        vec![
+            (Some(original[1].0), 20, true),
+            (Some(original[0].0), 30, false),
+            (None, 20, false)
+        ]
+    );
+
+    let altered = receipt(&cmd, true, 3).replace("Aldric Vale", "Different Name");
+    assert!(s.receive(altered.as_bytes()).await.is_err());
+    assert_eq!(balance(&s, a).await, (80, 70));
+    let raw = receipt(&cmd, true, 3);
+    s.receive(raw.as_bytes()).await.unwrap();
+    s.receive(raw.as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (80, 0));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM wallet_operations WHERE kind='capture' AND reference_id=$1",
+        )
+        .bind(reservation)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        1
+    );
+
+    let refund = Uuid::now_v7();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(matches!(
+        s.wallet()
+            .refund_own_use_in(&mut tx, refund, b, capture, 70)
+            .await,
+        Err(WalletError::Refused(Refusal::ReservationMissing))
+    ));
+    assert!(matches!(
+        s.wallet()
+            .refund_own_use_in(&mut tx, refund, a, reservation, 70)
+            .await,
+        Err(WalletError::Refused(Refusal::ReservationMissing))
+    ));
+    tx.rollback().await.unwrap();
+    assert_eq!(balance(&s, b).await, (0, 0));
+
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(matches!(
+        s.wallet()
+            .with_coin_maturity(false)
+            .refund_own_use_in(&mut tx, refund, a, capture, 70)
+            .await,
+        Err(WalletError::Refused(Refusal::Disabled))
+    ));
+    tx.rollback().await.unwrap();
+    assert_eq!(balance(&s, a).await, (80, 0));
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let refunded = s
+        .wallet()
+        .refund_own_use_in(&mut tx, refund, a, capture, 70)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(
+        s.wallet()
+            .refund_own_use_in(&mut tx, refund, a, capture, 70)
+            .await
+            .unwrap(),
+        refunded
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        (refunded.pending, refunded.transferable, refunded.reserved),
+        (20, 130, 0)
+    );
+    assert_eq!(balance(&s, a).await, (150, 0));
+    assert_eq!(service_lots(&s, a).await, original);
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
