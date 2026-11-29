@@ -703,12 +703,12 @@ async fn page(
     let locale = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     let account = account(shop, session, locale).await?;
     let mut page = Page::new(locale, section);
-    if shop.coin_maturity {
-        let snapshot = shop
-            .backend
-            .maturity_balance(account)
-            .await
-            .map_err(|e| Box::new(failure(locale, e)))?;
+    let snapshot = shop
+        .backend
+        .maturity_balance(account)
+        .await
+        .map_err(|e| Box::new(failure(locale, e)))?;
+    if shop.coin_maturity || snapshot.pending > 0 {
         page.maturity_balance = Some(WalletView {
             transferable: snapshot.transferable,
             pending: snapshot.pending,
@@ -720,12 +720,10 @@ async fn page(
                 .collect(),
         });
     } else {
-        page.balance = Some(
-            shop.backend
-                .balance(account)
-                .await
-                .map_err(|e| Box::new(failure(locale, e)))?,
-        );
+        page.balance = Some(oteryn_wallet::Balance {
+            available: snapshot.transferable,
+            reserved: snapshot.reserved,
+        });
     }
     page.csrf = session
         .csrf_token()
