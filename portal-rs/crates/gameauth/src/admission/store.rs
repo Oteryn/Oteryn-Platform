@@ -146,7 +146,12 @@ pub(super) async fn prepare_admission(
         (3, Some(settings)) => Some(settings),
         _ => return Err(Error::UnsupportedVersion.into()),
     };
-    let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+    // The route reads must see a publisher that committed while we waited
+    // for the World fence, even if the connection has a different default.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .map_err(|_| Error::Unavailable)?;
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *tx)
         .await
