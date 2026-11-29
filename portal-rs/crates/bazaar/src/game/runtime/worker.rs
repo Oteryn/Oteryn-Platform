@@ -730,6 +730,24 @@ impl Runtime {
         }
         let existing =
             super::characters::reconcile_transfer(self.authority(), tx, l.id, purpose).await?;
+        if l.currency == Currency::Coins && purpose != "BAZAAR_ESCROW_RETURN" {
+            let needs_new_wire: bool = sqlx::query_scalar(
+                "SELECT mature_coin_funding AND NOT EXISTS (
+                     SELECT FROM bazaar_game_outbox
+                     WHERE listing_id=$1 AND command='BindBazaarCharacterTransfer'
+                       AND intent::jsonb->>'transfer_operation_id'=$2
+                 ) FROM bazaar_listings WHERE id=$1",
+            )
+            .bind(l.id)
+            .bind(existing.map(|operation| operation.to_string()))
+            .fetch_one(&mut **tx)
+            .await?;
+            if needs_new_wire {
+                // The stored legacy binding remains replayable. A new maturity
+                // handoff needs the peer-selected funding and receipt codec.
+                return Err(Error::Unavailable);
+            }
+        }
         let operation = if let Some(operation) = existing {
             operation
         } else {

@@ -87,3 +87,10 @@ insufficient-funds = Niewystarczające środki.
 maturity-refusal = Obecnie możesz przekazać { $transferable }. Jeśli saldo i rezerwacje się nie zmienią, żądaną kwotę będzie można przekazać od { $date }.
 wallet-store-spendable = Dostępne do wydania w sklepie
 checkout-credited-transferable = Można przekazać od { $date }
+
+op-confirm-title = Potwierdź operację na monetach
+op-confirm-detail = { $amount } monet · Odbiorca { $recipient }
+op-email-code = Wpisz kod wysłany na zweryfikowany adres e-mail
+op-totp-code = Wpisz kod z aplikacji uwierzytelniającej
+op-invalid-code = Kod został odrzucony. Sprawdź aktualny kod i spróbuj ponownie.
+op-confirm-submit = Potwierdź

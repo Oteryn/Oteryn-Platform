@@ -314,6 +314,11 @@ impl Runtime {
         if let Some(row)=sqlx::query("SELECT a.listing_id,a.input_binding,l.owner FROM bazaar_authority_assets a JOIN bazaar_listings l ON l.id=a.listing_id WHERE a.request_id=$1").bind(input.request_id).fetch_optional(&mut *tx).await? {
             if row.try_get::<Uuid,_>("owner")?!=actor || row.try_get::<String,_>("input_binding")?!=binding{return Err(Error::Conflict);}return Ok(row.try_get("listing_id")?);
         }
+        // This runtime can issue only the legacy Bazaar wire. A maturity
+        // listing needs the peer-selected revision before any custody or debit.
+        if currency == Currency::Coins && input.kind == "character" && self.config.coin_maturity {
+            return Err(Error::Unavailable);
+        }
         if !self.authority().fresh(&mut tx).await? {
             return Err(Error::Unavailable);
         }
@@ -411,6 +416,26 @@ impl Runtime {
         buyer_character: Uuid,
         key: Uuid,
     ) -> Result<(), Error> {
+        self.bid_with_authorization(
+            actor,
+            listing,
+            maximum,
+            buyer_character,
+            key,
+            oteryn_wallet::op_auth::enabled(),
+        )
+        .await
+    }
+
+    pub(in crate::game) async fn bid_with_authorization(
+        &self,
+        actor: Uuid,
+        listing: Uuid,
+        maximum: i64,
+        buyer_character: Uuid,
+        key: Uuid,
+        scoped: bool,
+    ) -> Result<(), Error> {
         self.config.current()?;
         id(&key.to_string())?;
         id(&buyer_character.to_string())?;
@@ -504,12 +529,45 @@ impl Runtime {
         {
             return Err(Error::Unavailable);
         }
+        if scoped {
+            let mut buyers = vec![actor];
+            buyers.extend(row.leader);
+            buyers.sort_unstable();
+            buyers.dedup();
+            CoinReservations {
+                authority: self.authority().clone(),
+            }
+            .lock_accounts(&mut tx, &buyers)
+            .await
+            .map_err(core_error)?;
+            let context = format!("{listing}:{buyer_character}");
+            super::coin_ports::consume_bid_authorization(
+                &mut tx, key, actor, row.owner, maximum, &context,
+            )
+            .await
+            .map_err(core_error)?;
+        }
         let outcome = self
             .core(None)
             .bid_in(&mut tx, listing, actor, maximum, &key.to_string())
             .await
             .map_err(core_error)?;
-        sqlx::query("INSERT INTO bazaar_authority_bid_requests(request_id,listing_id,buyer,character_id,maximum) VALUES($1,$2,$3,$4,$5)").bind(key).bind(listing).bind(actor).bind(buyer_character).bind(maximum).execute(&mut *tx).await?;
+        let record_bid = if scoped {
+            "INSERT INTO bazaar_authority_bid_requests
+                (request_id,listing_id,buyer,character_id,maximum,funding_authorization)
+             VALUES($1,$2,$3,$4,$5,$1)"
+        } else {
+            "INSERT INTO bazaar_authority_bid_requests
+                (request_id,listing_id,buyer,character_id,maximum) VALUES($1,$2,$3,$4,$5)"
+        };
+        sqlx::query(record_bid)
+            .bind(key)
+            .bind(listing)
+            .bind(actor)
+            .bind(buyer_character)
+            .bind(maximum)
+            .execute(&mut *tx)
+            .await?;
         if outcome.leader == actor {
             sqlx::query("INSERT INTO bazaar_authority_destinations(listing_id,buyer,character_id) VALUES($1,$2,$3) ON CONFLICT(listing_id,buyer) DO UPDATE SET character_id=EXCLUDED.character_id").bind(listing).bind(actor).bind(buyer_character).execute(&mut *tx).await?;
         }
@@ -836,6 +894,83 @@ mod request_key_tests {
             "postgres_concurrent_request_key_binding_conflicts_before_effect: {:?}",
             started.elapsed()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod maturity_capability_tests {
+    use super::*;
+    use crate::game::authority_tests::{BrowserFixture, uid};
+
+    #[tokio::test]
+    async fn fresh_maturity_listing_requires_peer_capability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let mut db = BrowserFixture::new().await;
+        sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+            .bind(uid("11"))
+            .bind([0u8; 32].as_slice())
+            .execute(&db.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at,sudo_until)
+             VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '15 minutes')",
+        )
+        .bind([1u8; 32].as_slice())
+        .bind(uid("11"))
+        .bind("c".repeat(64))
+        .execute(&db.pool).await?;
+        let config = Arc::make_mut(&mut db.runtime.config);
+        config.authority.config.worlds = vec![uid("12")];
+        config.escrow_account = Some(uid("40"));
+        config.authority.config.escrow_account_id = config.escrow_account;
+        config.tibia_funding = true;
+        config.coin_maturity = true;
+        config.listing_deposit_tc = 0;
+        config.fence.character_history_complete_since = Some(1);
+        config.authority.config.character_history_complete_since = Some(1);
+        std::fs::write(
+            &config.fence_file,
+            serde_json::json!({
+                "projection_epoch": 3,
+                "recovery_generation": 3,
+                "incarnation": config.fence.incarnation,
+                "character_history_complete_since": 1,
+            })
+            .to_string(),
+        )?;
+        sqlx::query("INSERT INTO world_status(id,name) VALUES($1,'Fixture')")
+            .bind(uid("12"))
+            .execute(&db.pool)
+            .await?;
+        let request = NewAuction {
+            request_id: Uuid::now_v7(),
+            currency: "COINS".into(),
+            kind: "character".into(),
+            world_id: uid("12"),
+            seller_character_id: uid("21"),
+            asset_id: uid("21"),
+            expected_revision: "7".into(),
+            quantity: 1,
+            definition_key: "character".into(),
+            definition_revision: "v1".into(),
+            starting_bid: 100,
+            duration_days: 1,
+            publish_snapshot: true,
+            _csrf: None,
+        };
+        let result = db.runtime.create(uid("11"), [1; 32], request.clone()).await;
+        let stored: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_authority_assets WHERE request_id=$1)",
+        )
+        .bind(request.request_id)
+        .fetch_one(&db.pool)
+        .await?;
+        db.end().await;
+        assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+        assert!(!stored);
         Ok(())
     }
 }

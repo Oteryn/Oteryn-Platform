@@ -76,6 +76,20 @@ pub trait Backend: Send + Sync {
         recipient: Uuid,
         amount: i64,
     ) -> FutureResult<'_, Uuid>;
+    fn transfer_with_proof<'a>(
+        &'a self,
+        _binding: &'a oteryn_wallet::op_auth::Binding<'a>,
+        _session: &'a [u8],
+    ) -> FutureResult<'a, Uuid> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+    fn grant_authorization<'a>(
+        &'a self,
+        _account: Uuid,
+        _form: &'a PurchaseForm,
+    ) -> FutureResult<'a, Option<(i64, String)>> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()>;
     fn test_checkout(&self) -> bool {
         false
@@ -157,6 +171,62 @@ where
                 .map_err(Error::from)
         })
     }
+    fn transfer_with_proof<'a>(
+        &'a self,
+        binding: &'a oteryn_wallet::op_auth::Binding<'a>,
+        session: &'a [u8],
+    ) -> FutureResult<'a, Uuid> {
+        Box::pin(async move {
+            self.wallet
+                .authorized_browser_transfer(binding, session)
+                .await
+                .map(|receipt| receipt.operation_id)
+                .map_err(Error::from)
+        })
+    }
+    fn grant_authorization<'a>(
+        &'a self,
+        account: Uuid,
+        form: &'a PurchaseForm,
+    ) -> FutureResult<'a, Option<(i64, String)>> {
+        Box::pin(async move {
+            let catalog = self.catalog().await?.ok_or(Error::Unavailable)?;
+            let Some(offer) = catalog
+                .offers()
+                .iter()
+                .find(|offer| offer.offer_key == form.offer)
+                .filter(|offer| {
+                    offer.available()
+                        && offer.unit_price == form.price
+                        && offer.max_quantity >= form.quantity
+                        && catalog.revision() == form.revision
+                })
+            else {
+                return Ok(None);
+            };
+            if offer.allows_pending_coins() {
+                return Ok(None);
+            }
+            if !self
+                .access
+                .target(account, form.character, form.world)
+                .await?
+            {
+                return Err(Error::Denied);
+            }
+            let authority = self
+                .purchases
+                .as_ref()
+                .ok_or(Error::Unavailable)?
+                .authority();
+            let total = super::amount(&form.price)?
+                .checked_mul(i64::from(form.quantity))
+                .ok_or(Error::Invalid)?;
+            let bytes = purchase_body(authority, account, form)?;
+            use sha2::{Digest, Sha256};
+            Ok(Some((total, format!("{:x}", Sha256::digest(bytes)))))
+        })
+    }
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()> {
         Box::pin(async move {
             if !self
@@ -167,23 +237,7 @@ where
                 return Err(Error::Denied);
             }
             let purchases = self.purchases.as_ref().ok_or(Error::Unavailable)?;
-            let request = purchase::PurchaseRequest {
-                contract_version: 1,
-                operation: "PurchaseStoreOfferV1".into(),
-                source_authority: purchases.authority().into(),
-                purchase_request_id: form.operation.to_string(),
-                account_id: account.to_string(),
-                character_id: form.character.to_string(),
-                world_id: form.world.to_string(),
-                catalog_revision: form.revision,
-                offer_key: form.offer,
-                currency: "COINS".into(),
-                unit_price: form.price,
-                quantity: form.quantity,
-            };
-            // Struct member order matches the canonical T29 request contract.
-            let bytes = serde_json::to_vec(&request).map_err(|_| Error::Invalid)?;
-            purchase::PurchaseRequest::decode(&bytes).map_err(Error::from)?;
+            let bytes = purchase_body(purchases.authority(), account, &form)?;
             let bytes = purchases.buy(bytes).await?;
             let result: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
@@ -226,6 +280,27 @@ where
                 .await
         })
     }
+}
+
+fn purchase_body(authority: &str, account: Uuid, form: &PurchaseForm) -> Result<Vec<u8>, Error> {
+    let request = purchase::PurchaseRequest {
+        contract_version: 1,
+        operation: "PurchaseStoreOfferV1".into(),
+        source_authority: authority.into(),
+        purchase_request_id: form.operation.to_string(),
+        account_id: account.to_string(),
+        character_id: form.character.to_string(),
+        world_id: form.world.to_string(),
+        catalog_revision: form.revision.clone(),
+        offer_key: form.offer.clone(),
+        currency: "COINS".into(),
+        unit_price: form.price.clone(),
+        quantity: form.quantity,
+    };
+    // Struct member order matches the canonical T29 request contract.
+    let bytes = serde_json::to_vec(&request).map_err(|_| Error::Invalid)?;
+    purchase::PurchaseRequest::decode(&bytes).map_err(Error::from)?;
+    Ok(bytes)
 }
 
 /// Current identity state and D14 restrictions are read under the ledger transaction.

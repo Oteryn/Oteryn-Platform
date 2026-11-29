@@ -133,8 +133,7 @@ fn certificates(
     Ok(certs)
 }
 
-/// Identity of a verified leaf certificate: its only DNS SAN. Zero or several
-/// DNS names are ambiguous and refused.
+/// Identity of a verified leaf certificate: its sole, valid DNS SAN.
 pub fn identity(der: &[u8]) -> Option<Identity> {
     let certificate = parse_leaf(der)?;
     let names = certificate.subject_alternative_name().ok()??;
@@ -150,7 +149,7 @@ pub fn identity(der: &[u8]) -> Option<Identity> {
     if dns.next().is_some() {
         return None;
     }
-    Identity::san(first).ok()
+    Identity::dns_san(first).ok()
 }
 
 fn parse_leaf(der: &[u8]) -> Option<X509Certificate<'_>> {
@@ -341,3 +340,24 @@ pub(crate) fn scoped(
 #[cfg(test)]
 #[path = "internal_tls_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn leaf_dns_san_boundaries() -> Result<(), rcgen::Error> {
+    let max = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    for (san, accepted) in [
+        (format!("{max}d"), false),
+        (format!("{}.test", "a".repeat(64)), false),
+        (max, true),
+    ] {
+        let cert = rcgen::generate_simple_self_signed(vec![san])?.cert;
+        assert_eq!(identity(cert.der()).is_some(), accepted);
+    }
+    Ok(())
+}

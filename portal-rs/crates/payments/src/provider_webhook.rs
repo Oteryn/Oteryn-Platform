@@ -322,13 +322,9 @@ impl ProviderWebhook {
         }
     }
 
-    /// One transaction under the event ID's lock: a recorded ID is a replay or
-    /// a conflict; a new one gets its effect and its row, committed together
-    /// with the decision. A reversal runs through the coin purchase webhook
-    /// in this same transaction, keyed by a sub-event ID derived from the
-    /// event ID, so the event row and the reversal commit or roll back
-    /// together and a retry after a failure applies the reversal once. An
-    /// unknown effect rolls back and answers 503.
+    /// Serialize each event ID and bind it to the signed body. A verified
+    /// wait commits with its funding fence and is retried with the same body.
+    /// Unknown effects roll back and answer 503.
     async fn record(
         &self,
         envelope: &Envelope,
@@ -350,7 +346,7 @@ impl ProviderWebhook {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some((stored, outcome)) = existing {
-            if stored == digest {
+            if stored == digest && outcome != "pending" {
                 tx.commit().await?;
                 let outcome = Outcome::parse(&outcome).ok_or(Error::InvalidInput)?;
                 return Ok(Delivery::Replay {
@@ -358,29 +354,39 @@ impl ProviderWebhook {
                     outcome,
                 });
             }
-            sqlx::query("INSERT INTO audit_log(actor,action,target,before,after,request_id) VALUES(NULL,'payment_provider_webhook.event_replay_refused',$1,$2::text::jsonb,$3::text::jsonb,$4)")
+            if stored != digest {
+                sqlx::query(
+                    "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                     VALUES(NULL,'payment_provider_webhook.event_replay_refused',
+                            $1,$2::text::jsonb,$3::text::jsonb,$4)",
+                )
                 .bind(&envelope.event_id)
                 .bind(json!({"body_sha256": hex(&stored), "outcome": outcome}).to_string())
                 .bind(json!({"body_sha256": hex(digest), "type": envelope.kind}).to_string())
                 .bind(oteryn_core::new_id())
                 .execute(&mut *tx)
                 .await?;
-            tx.commit().await?;
-            return Ok(Delivery::Conflict);
+                tx.commit().await?;
+                return Ok(Delivery::Conflict);
+            }
         }
         let outcome = match reversal {
-            None => Outcome::Ignored,
+            None => Some(Outcome::Ignored),
             Some(reversal) => self.reverse(&mut tx, envelope, reversal).await?,
         };
-        sqlx::query("INSERT INTO payment_provider_webhook_events (event_id,body_sha256,event_type,order_reference,outcome) VALUES ($1,$2,$3,$4,$5)")
+        sqlx::query("INSERT INTO payment_provider_webhook_events (event_id,body_sha256,event_type,order_reference,outcome) VALUES ($1,$2,$3,$4,$5)
+                    ON CONFLICT (event_id) DO UPDATE SET outcome=EXCLUDED.outcome")
             .bind(&envelope.event_id)
             .bind(digest)
             .bind(&envelope.kind)
             .bind(reversal.map(|r| r.order_reference.as_str()))
-            .bind(outcome.as_str())
+            .bind(outcome.map_or("pending", Outcome::as_str))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        let Some(outcome) = outcome else {
+            return Ok(Delivery::Unavailable);
+        };
         let event_id = envelope.event_id.clone();
         Ok(match outcome {
             Outcome::Applied | Outcome::Ignored => Delivery::Accepted { event_id, outcome },
@@ -389,21 +395,21 @@ impl ProviderWebhook {
     }
 
     /// Maps a refund or chargeback onto the coin order paid through this
-    /// order reference. Only a definite answer is returned; anything else is
-    /// an error, so nothing is recorded.
+    /// order reference. A verified wait is retryable and an unknown effect
+    /// is returned as an error.
     async fn reverse(
         &self,
         tx: &mut Transaction<'static, Postgres>,
         envelope: &Envelope,
         reversal: &Reversal,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Option<Outcome>, Error> {
         let intent: Option<Uuid> = sqlx::query_scalar("SELECT i.id FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id WHERE i.provider=$1 AND i.provider_reference=$2")
             .bind(self.signer.name())
             .bind(&reversal.order_reference)
             .fetch_optional(&mut **tx)
             .await?;
         let Some(intent_id) = intent else {
-            return Ok(Outcome::UnknownOrder);
+            return Ok(Some(Outcome::UnknownOrder));
         };
         let event = CoinEvent {
             event_id: format!(
@@ -422,11 +428,11 @@ impl ProviderWebhook {
         let body = serde_json::to_vec(&event).map_err(|_| Error::InvalidInput)?;
         let signature = self.signer.sign(&body)?;
         match self.coins.webhook_in(tx, &body, &signature).await {
-            Ok(_) => Ok(Outcome::Applied),
+            Ok(outcome) => Ok(outcome.map(|_| Outcome::Applied)),
             // The amount, currency or reference differs from the order.
-            Err(Error::InvalidInput) => Ok(Outcome::Rejected),
-            Err(Error::IllegalTransition) => Ok(Outcome::IllegalTransition),
-            Err(Error::NotFound) => Ok(Outcome::UnknownOrder),
+            Err(Error::InvalidInput) => Ok(Some(Outcome::Rejected)),
+            Err(Error::IllegalTransition) => Ok(Some(Outcome::IllegalTransition)),
+            Err(Error::NotFound) => Ok(Some(Outcome::UnknownOrder)),
             // Disabled, wallet or database failure, a signer mismatch: unknown.
             Err(error) => Err(error),
         }

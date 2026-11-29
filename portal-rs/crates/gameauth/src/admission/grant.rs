@@ -563,6 +563,30 @@ fn record(world: Uuid, row: &sqlx::postgres::PgRow) -> Result<Option<Route>, Err
     }))
 }
 
+/// Fence route publishing for this World until the caller commits or rolls
+/// back. Take this before changing World metadata or locking any channel row.
+pub async fn lock_route_publication(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    world: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('native-world-routes:' || $1::uuid::text, 0))")
+        .bind(world)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Take the shared side of the publication fence before reading or locking
+/// channel records. Concurrent issuers can hold it for the same World.
+pub(super) async fn lock_world_routes(db: &mut PgConnection, world: Uuid) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('native-world-routes:' || $1::uuid::text, 0))")
+        .bind(world)
+        .execute(db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    Ok(())
+}
+
 /// Read the complete World's route records in canonical order. Qualification
 /// and endpoint collision checks must see every page, including disabled and
 /// keyless records whose otherwise valid endpoints can collide (§19.2.1 M1).
@@ -710,8 +734,8 @@ pub(super) async fn revalidate(
     current(db, world, route.channel, &route.endpoint, &route.revision).await
 }
 /// §19.2.3 M1 at signing: no other valid route record of the World may have
-/// taken the selected endpoint since selection. Only the selected record is
-/// share-locked, so a write to another record does not wait for the grant.
+/// taken the selected endpoint. The World fence holds route publications until
+/// the issuance transaction finishes.
 pub(super) async fn unshared(
     db: &mut PgConnection,
     world: Uuid,

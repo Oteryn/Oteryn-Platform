@@ -360,6 +360,56 @@ async fn cleanup(pool: sqlx::PgPool, schema: String) {
         .unwrap();
     pool.close().await;
 }
+
+#[tokio::test]
+async fn postgres_http_delivery_renders_rare_drop_percentiles() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    sqlx::query("UPDATE world_entities SET data = $1 WHERE kind = 'Loot' AND key = 'loot:rat'")
+        .bind(
+            json!({"definition":{"algorithm":"IndependentBernoulliPpm","entries":[
+                {"item":{"key":"item:ore"},"probability_ppm":1,"min_count":1,"max_count":1}
+            ]}}),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = router(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+    )
+    .oneshot(
+        Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    cleanup(pool, schema).await;
+
+    assert_eq!(response.status(), 200);
+    let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    let label = "Estimated kills (expected, P50, P80, P95)";
+    let estimate = body
+        .split_once(label)
+        .unwrap()
+        .1
+        .split("</p>")
+        .next()
+        .unwrap();
+    // Independently computed by inverting the regularized incomplete beta at 60 digits.
+    assert_eq!(
+        estimate,
+        ": 770000000.00; P50: 769666692; P80: 793251520; P95: 816204217"
+    );
+}
+
 #[tokio::test]
 async fn postgres_http_delivery_map_link_reaches_viewer() {
     let started = std::time::Instant::now();

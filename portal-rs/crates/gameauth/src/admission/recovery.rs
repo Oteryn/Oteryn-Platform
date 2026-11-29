@@ -621,6 +621,7 @@ async fn target(
         }
         channel = entry.try_get("channel_id").map_err(get)?;
     }
+    grant::lock_world_routes(tx, bound.world).await?;
     // Never a substitute channel (FND-04B §23).
     let candidate = grant::candidates(tx, runtime, bound.world, now)
         .await?
@@ -656,7 +657,11 @@ pub(super) async fn prepare_recovery(
     runtime: &runtime::Settings,
 ) -> Result<store::PreparedAttempt, Refusal> {
     let signer = issuer.signer()?;
-    let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+    // Read the committed route records after acquiring the World fence.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .map_err(|_| Error::Unavailable)?;
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *tx)
         .await

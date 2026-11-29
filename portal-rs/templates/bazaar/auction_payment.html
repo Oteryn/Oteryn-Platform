@@ -22,7 +22,7 @@
   {% endif %}
 </dl>
 {% if detail && payment.payable %}
-<form method="post" action="/{{ lang }}/account/bazaar/{{ card.id }}/control">
+<form method="post" action="{% if oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/control{% endif %}">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="request_id" value="{{ request }}">
   <button name="action" value="pay">{{ self.text("payment-confirm") }}</button>

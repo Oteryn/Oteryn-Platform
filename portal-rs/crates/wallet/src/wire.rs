@@ -282,11 +282,14 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             if reconciliation_kind(&ledger.pool, key).await?.is_none() {
                 return Err(Refusal::UnknownAccount.into());
             }
-            return ledger
+            if !ledger.legacy_wire_receipt_visible(key).await? {
+                return Err(Refusal::UnknownAccount.into());
+            }
+            let r = ledger
                 .operation(key)
                 .await?
-                .map(receipt)
-                .ok_or(Refusal::UnknownAccount.into());
+                .ok_or(Refusal::UnknownAccount)?;
+            return legacy_receipt(ledger, r).await;
         }
         if parts.len() != 3 || parts[0] != "accounts" {
             return Err(Refusal::InvalidIdentifier.into());
@@ -297,14 +300,16 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             if req.uri().query().is_some() {
                 return Err(Refusal::InvalidPage.into());
             }
-            let b = ledger.balance(account).await?;
+            let b = ledger.maturity_balance(account).await?;
+            if b.pending != 0 {
+                return Ok(failure("unavailable"));
+            }
             return Ok(response(
                 StatusCode::OK,
                 obj(vec![
                     ("result", text("ok")),
                     ("account_id", text(account)),
-                    // One coin class: the whole balance is transferable.
-                    ("transferable", text(b.available)),
+                    ("transferable", text(b.transferable)),
                     ("non_transferable", text(0)),
                     ("reserved", text(b.reserved)),
                 ]),
@@ -426,6 +431,9 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         "transfers" => {
             let a = id(&value, "sender_account_id", false)?;
             let b = id(&value, "recipient_account_id", false)?;
+            if op_auth::enabled() && !op_auth::legacy_transfer_replay(&ledger.pool, key).await? {
+                return Err(Refusal::TransferStateUnknown.into());
+            }
             ledger.coin_account(a).await?;
             ledger.coin_account(b).await?;
             ledger
@@ -435,14 +443,30 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         "market/offers" => {
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
-            ledger
+            match ledger
                 .reserve_offer(
                     key,
                     a,
                     amount(&value, "amount")?,
                     amount(&value, "gold_price")?,
                 )
-                .await?
+                .await
+            {
+                Err(Error::Refused(Refusal::CoinsPendingMaturity {
+                    transferable,
+                    eligible_at,
+                })) if ledger.market_maturity_enabled() => {
+                    return Ok(response(
+                        StatusCode::CONFLICT,
+                        obj(vec![
+                            ("result", text("coins_pending_maturity")),
+                            ("transferable", text(transferable)),
+                            ("eligible_at", text(timestamp(eligible_at))),
+                        ]),
+                    ));
+                }
+                result => result?,
+            }
         }
         "market/settlements" => {
             let b = id(&value, "buyer_account_id", false)?;
@@ -464,6 +488,19 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
                 .await?
         }
     };
+    legacy_receipt(ledger, r).await
+}
+
+async fn legacy_receipt<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
+    ledger: &Ledger<A, B, H>,
+    r: Receipt,
+) -> Result<Response, Error> {
+    if ledger
+        .legacy_wire_receipt_unavailable(r.operation_id)
+        .await?
+    {
+        return Ok(failure("unavailable"));
+    }
     Ok(receipt(r))
 }
 

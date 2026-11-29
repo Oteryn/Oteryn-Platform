@@ -68,6 +68,39 @@ impl Accounts for PlatformAccounts {
         }))
     }
 }
+pub(super) async fn consume_bid_authorization(
+    db: &mut PgConnection,
+    operation: Uuid,
+    buyer: Uuid,
+    seller: Uuid,
+    maximum: i64,
+    context: &str,
+) -> Result<(), Error> {
+    use oteryn_wallet::op_auth::{Binding, Effect};
+    let session: Vec<u8> = sqlx::query_scalar(
+        "SELECT session_hash FROM wallet_op_authorizations WHERE operation_id=$1 AND sender_id=$2",
+    )
+    .bind(operation)
+    .bind(buyer)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(Error::Denied)?;
+    oteryn_wallet::op_auth::consume_in(
+        db,
+        &Binding {
+            operation,
+            effect: Effect::BazaarBid,
+            sender: buyer,
+            recipient: seller,
+            amount: maximum,
+            context,
+        },
+        &session,
+    )
+    .await
+    .map_err(wallet_error)
+}
+
 #[derive(Clone, Debug)]
 pub struct CoinReservations {
     pub authority: Authority,

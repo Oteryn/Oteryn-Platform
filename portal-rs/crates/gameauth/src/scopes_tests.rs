@@ -64,6 +64,73 @@ fn golden_and_bad_input() -> TestResult {
     Ok(())
 }
 #[tokio::test]
+async fn long_dns_node_can_publish_scope_and_runtime_status() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let node = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    let raw = |node: &str| {
+        ASSIGN.replace(
+            "<certificate subject of the assigned node host's runtime-status identity>",
+            node,
+        )
+    };
+    for invalid in [format!("{node}d"), format!("{}.test", "a".repeat(64))] {
+        assert!(
+            Publication::decode(
+                &canonical::decode(raw(&invalid).as_bytes(), 2048, 2)?,
+                false
+            )
+            .is_err()
+        );
+    }
+    let p = Publication::decode(&canonical::decode(raw(&node).as_bytes(), 2048, 2)?, false)?;
+    let authority =
+        serde_json::json!({"authority": [format!("{}/{}", p.world, p.channel)]}).to_string();
+    let runtime_node =
+        serde_json::json!({(&node): [format!("{}/{}", p.world, p.channel)]}).to_string();
+    let lookup = |key: &str| match key {
+        "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED" | "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED" => {
+            Some("true".into())
+        }
+        "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES" => Some(authority.clone()),
+        "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => Some(runtime_node.clone()),
+        _ => None,
+    };
+    let scopes: Router = configured_routes(db.pool.clone(), lookup);
+    let response = scopes
+        .oneshot(request(
+            ASSIGN_PATH,
+            Some("authority"),
+            raw(&node).into_bytes(),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let runtime: Router = runtime::configured_routes(db.pool.clone(), lookup);
+    let response = runtime
+        .oneshot(request(
+            RUNTIME_PATH,
+            Some(&node),
+            runtime_report(&p, runtime::now()?)?,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored: String =
+        sqlx::query_scalar("SELECT node_identity FROM native_runtime_status_reports")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored, node);
+    db.close().await
+}
+
+#[tokio::test]
 async fn default_off_and_wrong_purpose() -> TestResult {
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unreachable")?;
     let disabled: Router = configured_routes(pool.clone(), |_| None);

@@ -36,10 +36,15 @@ pub(crate) const ENTITY_KINDS: [&str; 8] = [
 ];
 pub(crate) const WORLD_KEY_BYTES: usize = 512;
 pub(crate) const ENTITY_BINDING_BYTES: usize = "achievements:".len() + WORLD_KEY_BYTES;
+pub(crate) const TITLE_CHARS: usize = 200;
+pub(crate) const SLUG_BYTES: usize = 160;
+pub(crate) const SUMMARY_CHARS: usize = 1_000;
+pub(crate) const MARKDOWN_CHARS: usize = 100_000;
+pub(crate) const NOTE_CHARS: usize = 500;
 
 pub fn slug(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 160
+        && value.len() <= SLUG_BYTES
         && value.split('-').all(|p| {
             !p.is_empty()
                 && p.bytes()
@@ -52,9 +57,9 @@ impl Translation {
         if !matches!(self.locale.as_str(), "pl" | "en")
             || !slug(&self.slug)
             || self.title.trim().is_empty()
-            || !bounded(&self.title, 200)
-            || !bounded(&self.summary, 1000)
-            || !bounded(&self.markdown, 100_000)
+            || !bounded(&self.title, TITLE_CHARS)
+            || !bounded(&self.summary, SUMMARY_CHARS)
+            || !bounded(&self.markdown, MARKDOWN_CHARS)
             || (publish && (self.summary.trim().is_empty() || self.markdown.trim().is_empty()))
         {
             return Err(Error::Invalid);
