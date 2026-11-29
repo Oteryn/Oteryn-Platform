@@ -690,3 +690,180 @@ async fn reissue_browser(
     )?;
     Ok((cookie, html))
 }
+
+pub(crate) struct ForgotBrowser {
+    app: Router,
+    cookie: String,
+    csrf: String,
+}
+
+impl ForgotBrowser {
+    pub(crate) async fn open(
+        pool: &PgPool,
+        key: DeliveryKey,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let app = router(
+            pool.clone(),
+            key,
+            SessionLayer::new(pool.clone()),
+            Enabled(false),
+        )
+        .layer(Extension(ConnectInfo(
+            "127.0.0.2:2345".parse::<SocketAddr>()?,
+        )));
+        let (cookie, html) = reissue_browser(&app, "/en/forgot-password").await?;
+        let csrf = reissue_field(&html, "_csrf")?.to_owned();
+        Ok(Self { app, cookie, csrf })
+    }
+
+    pub(crate) async fn request(&self, email: &str) -> TestResult {
+        let response = self
+            .app
+            .clone()
+            .oneshot(post(
+                "/en/forgot-password",
+                &self.cookie,
+                format!("_csrf={}&email={}", self.csrf, email.replace('@', "%40")),
+            ))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()["location"], "/en/forgot-password");
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/en/forgot-password")
+                    .header("cookie", &self.cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 100000)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(
+            "<p role=\"status\">If an account exists for that email, a password reset link has been sent.</p>"
+        ));
+        Ok(())
+    }
+}
+
+pub(crate) const RESET_PRIMARY: &str = "resend@example.test";
+
+pub(crate) async fn resend_account(pool: &PgPool) -> Result<uuid::Uuid, sqlx::Error> {
+    sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at) VALUES ($1,'old','en','active',now()) RETURNING id")
+        .bind(RESET_PRIMARY).fetch_one(pool).await
+}
+
+pub(crate) async fn queued_reset_tokens(
+    pool: &PgPool,
+    key: &DeliveryKey,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let payloads: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM outbox WHERE kind='email.password-reset' ORDER BY created_at,id",
+    )
+    .fetch_all(pool)
+    .await?;
+    payloads
+        .into_iter()
+        .map(|payload| {
+            let ciphertext: Vec<u8> = serde_json::from_value(payload["ciphertext"].clone())?;
+            key.open(&ciphertext)
+                .ok_or_else(|| "invalid delivery ciphertext".into())
+        })
+        .collect()
+}
+
+pub(crate) async fn assert_replacement_is_single_use(
+    pool: &PgPool,
+    key: &DeliveryKey,
+    original: &str,
+    recipient: &str,
+) -> TestResult {
+    let tokens = queued_reset_tokens(pool, key).await?;
+    assert_eq!(tokens.len(), 2, "expected a new queued reset");
+    assert_eq!(tokens[0], original);
+    assert_ne!(tokens[1], original);
+    let stored: String = sqlx::query_scalar("SELECT recovery_email FROM account_password_resets")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(stored, recipient);
+
+    let password = "a long replacement password";
+    let digest = oteryn_identity::breach::sha1_hex(password);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(pool).await?;
+    for (email, token, expected) in [
+        (RESET_PRIMARY, original, reset::Completion::Refused),
+        (recipient, &tokens[1], reset::Completion::Completed),
+        (recipient, &tokens[1], reset::Completion::Refused),
+    ] {
+        let input = Input {
+            email: email.into(),
+            token: token.into(),
+            password: password.into(),
+            password_confirmation: password.into(),
+        };
+        assert_eq!(reset::complete(pool, input).await?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn forgot_password_replaces_undelivered_link_after_cooldown() -> TestResult {
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    let id = resend_account(&db.pool).await?;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    let browser = ForgotBrowser::open(&db.pool, key.clone()).await?;
+    browser.request("unknown@example.test").await?;
+    assert!(queued_reset_tokens(&db.pool, &key).await?.is_empty());
+    browser.request(RESET_PRIMARY).await?;
+    let original = queued_reset_tokens(&db.pool, &key)
+        .await?
+        .pop()
+        .ok_or("missing reset")?;
+    browser.request(RESET_PRIMARY).await?;
+    assert_eq!(
+        queued_reset_tokens(&db.pool, &key).await?,
+        std::slice::from_ref(&original)
+    );
+    sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    browser.request(RESET_PRIMARY).await?;
+    assert_replacement_is_single_use(&db.pool, &key, &original, RESET_PRIMARY).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn forgot_password_replaces_primary_link_through_verified_backup() -> TestResult {
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    let id = resend_account(&db.pool).await?;
+    let backup = "backup@example.test";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp()+interval '1 hour')")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    let browser = ForgotBrowser::open(&db.pool, key.clone()).await?;
+    browser.request(RESET_PRIMARY).await?;
+    let original = queued_reset_tokens(&db.pool, &key)
+        .await?
+        .pop()
+        .ok_or("missing reset")?;
+    browser.request(backup).await?;
+    assert_eq!(
+        queued_reset_tokens(&db.pool, &key).await?,
+        std::slice::from_ref(&original)
+    );
+    sqlx::query(
+        "UPDATE account_backup_emails SET verified_at=clock_timestamp() WHERE account_id=$1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    browser.request(backup).await?;
+    browser.request(RESET_PRIMARY).await?;
+    assert_replacement_is_single_use(&db.pool, &key, &original, backup).await?;
+    db.close().await
+}
