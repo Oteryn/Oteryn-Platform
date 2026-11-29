@@ -1520,7 +1520,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     let bid = Uuid::now_v7();
     assert!(
         db.runtime
-            .bid_with_authorization(buyer, listing, 121, character, bid, true)
+            .bid_with_session(buyer, listing, 121, character, bid, Some(&hash))
             .await
             .is_err()
     );
@@ -1545,10 +1545,16 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     .await?;
     assert!(
         db.runtime
-            .bid_with_authorization(buyer, listing, 122, character, bid, true)
+            .bid_with_session(buyer, listing, 122, character, bid, Some(&hash))
             .await
             .is_err()
     );
+    assert!(matches!(
+        db.runtime.bid(buyer, listing, 121, character, bid).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(portfolio(&db, buyer).await, (13, 0));
+
     let other_token = "a".repeat(64);
     use sha2::{Digest, Sha256};
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
@@ -1557,6 +1563,24 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     let bid_form = format!("request_id={bid}&maximum=121&buyer_character_id={character}");
     let wrong_session = post(&db, &bid_path, &other_token, &bid_form).await?;
     let wrong_session_balance = portfolio(&db, buyer).await;
+    let invalid_form = format!(
+        "request_id={}&maximum=121&buyer_character_id={character}",
+        Uuid::nil()
+    );
+    assert_eq!(
+        post(&db, &bid_path, BUYER_SESSION_TOKEN, &invalid_form).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (consumed, recorded): (bool, bool) = sqlx::query_as(
+        "SELECT consumed_at IS NOT NULL,
+                EXISTS(SELECT FROM bazaar_authority_bid_requests WHERE request_id=$1)
+         FROM wallet_op_authorizations WHERE operation_id=$1",
+    )
+    .bind(bid)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((consumed, recorded), (false, false));
+    assert_eq!(portfolio(&db, buyer).await, (13, 0));
     assert_eq!(
         post(&db, &bid_path, BUYER_SESSION_TOKEN, &bid_form).await?,
         StatusCode::SEE_OTHER
@@ -1565,9 +1589,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         post(&db, &bid_path, &other_token, &bid_form).await?,
         StatusCode::SEE_OTHER
     );
-    db.runtime
-        .bid_with_authorization(buyer, listing, 121, character, bid, true)
-        .await?;
+    db.runtime.bid(buyer, listing, 121, character, bid).await?;
     assert_eq!(portfolio(&db, buyer).await, (0, 13));
     let recorded: Uuid = sqlx::query_scalar(
         "SELECT funding_authorization FROM bazaar_authority_bid_requests WHERE request_id=$1",
@@ -1576,6 +1598,12 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(recorded, bid);
+    let changed_form = format!("request_id={bid}&maximum=122&buyer_character_id={character}");
+    assert_eq!(
+        post(&db, &bid_path, &other_token, &changed_form).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(portfolio(&db, buyer).await, (0, 13));
 
     close(&db, listing, 1).await;
     assert!(awaiting_payment(&db, listing).await);

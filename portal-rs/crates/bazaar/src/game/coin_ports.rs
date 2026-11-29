@@ -75,16 +75,9 @@ pub(super) async fn consume_bid_authorization(
     seller: Uuid,
     maximum: i64,
     context: &str,
+    session_hash: &[u8],
 ) -> Result<(), Error> {
     use oteryn_wallet::op_auth::{Binding, Effect};
-    let session: Vec<u8> = sqlx::query_scalar(
-        "SELECT session_hash FROM wallet_op_authorizations WHERE operation_id=$1 AND sender_id=$2",
-    )
-    .bind(operation)
-    .bind(buyer)
-    .fetch_optional(&mut *db)
-    .await?
-    .ok_or(Error::Denied)?;
     oteryn_wallet::op_auth::consume_in(
         db,
         &Binding {
@@ -95,7 +88,7 @@ pub(super) async fn consume_bid_authorization(
             amount: maximum,
             context,
         },
-        &session,
+        session_hash,
     )
     .await
     .map_err(wallet_error)
