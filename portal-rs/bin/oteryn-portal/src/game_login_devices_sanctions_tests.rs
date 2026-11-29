@@ -82,7 +82,6 @@ async fn sanctioned_device_is_refused(ban: bool) -> TestResult {
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
     let account = db.account().await?;
     db.publish(account).await?;
-    let access = db.access_token(account).await?;
     let settings = devices::Settings {
         enabled: true,
         environment: "testing".into(),
@@ -103,42 +102,35 @@ async fn sanctioned_device_is_refused(ban: bool) -> TestResult {
         AUTHORITY.into(),
     )));
     let https = Https::new(app).await?;
-    let (status, enrolled) = https
-        .post(
-            "",
-            "Bearer",
-            &access,
-            serde_json::json!({"protocol_version":1,"remember_device":true}),
-        )
-        .await?;
-    assert_eq!(status, 200);
-    let credential = enrolled["device_credential"]
-        .as_str()
-        .ok_or("missing enrolled credential")?
-        .to_owned();
     let operation = serde_json::json!({"protocol_version":1,"client_id":db.client});
-    // Establish both actor-to-result paths before applying an account-level sanction.
-    let (status, ticket) = https
-        .post("/tickets", "OterynDevice", &credential, operation.clone())
-        .await?;
-    assert_eq!(status, 200);
-    let credential = ticket["device_credential"]
-        .as_str()
-        .ok_or("missing rotated credential")?
-        .to_owned();
-    let (status, characters) = https
-        .post(
-            "/native-characters",
-            "OterynDevice",
-            &credential,
-            operation.clone(),
-        )
-        .await?;
-    assert_eq!(status, 200);
-    let credential = characters["device_credential"]
-        .as_str()
-        .ok_or("missing rotated credential")?
-        .to_owned();
+    // Give each route its own family so each refusal exercises sanction invalidation.
+    let mut credentials = Vec::new();
+    for suffix in ["/tickets", "/native-characters"] {
+        let access = db.access_token(account).await?;
+        let (status, enrolled) = https
+            .post(
+                "",
+                "Bearer",
+                &access,
+                serde_json::json!({"protocol_version":1,"remember_device":true}),
+            )
+            .await?;
+        assert_eq!(status, 200);
+        let credential = enrolled["device_credential"]
+            .as_str()
+            .ok_or("missing enrolled credential")?;
+        let (status, rotated) = https
+            .post(suffix, "OterynDevice", credential, operation.clone())
+            .await?;
+        assert_eq!(status, 200, "{suffix}");
+        credentials.push((
+            suffix,
+            rotated["device_credential"]
+                .as_str()
+                .ok_or("missing rotated credential")?
+                .to_owned(),
+        ));
+    }
     let before: (String, i64, i64) = sqlx::query_as(
         "SELECT status,game_auth_generation,native_security_generation FROM accounts WHERE id=$1",
     )
@@ -173,11 +165,11 @@ async fn sanctioned_device_is_refused(ban: bool) -> TestResult {
             .await?;
     let credentials_before: i64 = sqlx::query_scalar("SELECT count(*) FROM device_session_credentials c JOIN device_sessions f ON f.id=c.family_id WHERE f.account_id=$1")
         .bind(account).fetch_one(&db.pool).await?;
-    for suffix in ["/tickets", "/native-characters"] {
+    for (suffix, credential) in &credentials {
         let (status, body) = https
-            .post(suffix, "OterynDevice", &credential, operation.clone())
+            .post(suffix, "OterynDevice", credential, operation.clone())
             .await?;
-        assert_eq!(status, 401);
+        assert_eq!(status, 401, "{suffix}");
         assert_eq!(
             body,
             serde_json::json!({"error":"device_authorization_unavailable"})
@@ -220,17 +212,29 @@ async fn sanctioned_device_is_refused(ban: bool) -> TestResult {
         credentials_before, credentials_after,
         "no successor credential"
     );
-    let unused: i64 = sqlx::query_scalar("SELECT count(*) FROM device_session_credentials c JOIN device_sessions f ON f.id=c.family_id WHERE f.account_id=$1 AND c.consumed_at IS NULL AND f.revoked_at IS NULL")
-        .bind(account).fetch_one(&db.pool).await?;
-    assert_eq!(unused, 1, "sanctions refusal rolls back device rotation");
-    let (status, body) = https
-        .post("/revoke", "OterynDevice", &credential, operation)
-        .await?;
-    assert_eq!(status, 200, "sanctioned accounts can still revoke devices");
+    let (unconsumed, revoked): (i64, bool) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE c.consumed_at IS NULL), bool_and(f.revoked_at IS NOT NULL)
+         FROM device_session_credentials c JOIN device_sessions f ON f.id=c.family_id
+         WHERE f.account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
     assert_eq!(
-        body,
-        serde_json::json!({"protocol_version":1,"revoked":true})
+        unconsumed, 2,
+        "sanctions refusal leaves each credential unconsumed"
     );
+    assert!(revoked, "sanctions refusal revokes both device families");
+    for (_, credential) in credentials {
+        let (status, body) = https
+            .post("/revoke", "OterynDevice", &credential, operation.clone())
+            .await?;
+        assert_eq!(status, 200, "sanctioned accounts can still revoke devices");
+        assert_eq!(
+            body,
+            serde_json::json!({"protocol_version":1,"revoked":true})
+        );
+    }
     drop(https);
     db.close().await
 }
