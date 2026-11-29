@@ -34,7 +34,13 @@ struct Card {
     cancelled: bool,
     payment: Option<Payment>,
     bid_reserve: Option<i64>,
+    sale: Option<SaleAmounts>,
     proceeds: Option<Proceeds>,
+}
+#[derive(Debug, sqlx::FromRow)]
+struct SaleAmounts {
+    commission: i64,
+    seller_net: i64,
 }
 #[derive(Debug)]
 struct Proceeds {
@@ -340,6 +346,26 @@ impl Runtime {
                     .latest(&mut tx, row.id, Command::Unlock)
                     .await?
                     .is_some_and(|(_, receipt)| receipt.committed);
+            let sale = if completed && !finalizing && owner {
+                sqlx::query_as(
+                    "SELECT commission, seller_net FROM bazaar_settlements
+                     WHERE listing_id=$1 AND seller=$2 AND currency=$3 AND completed_at IS NOT NULL
+                         AND ($3='coins' OR NOT EXISTS (
+                             SELECT FROM bazaar_authority_gold_sales WHERE listing_id=$1
+                         ))
+                     UNION ALL
+                     SELECT fee_amount AS commission, seller_amount AS seller_net
+                     FROM bazaar_authority_gold_sales
+                     WHERE listing_id=$1 AND seller=$2 AND $3='gold' AND completed_at IS NOT NULL",
+                )
+                .bind(row.id)
+                .bind(row.owner)
+                .bind(row.currency)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
             let mut snapshot = None;
             let mut publication = None;
             let mut quantity = 0;
@@ -440,6 +466,7 @@ impl Runtime {
                 cancelled: row.state == State::Cancelled,
                 payment,
                 bid_reserve,
+                sale,
                 proceeds,
             });
         }

@@ -1,4 +1,5 @@
 use oteryn_db::outbox;
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -13,13 +14,15 @@ pub enum WebhookOutcome {
     Replay,
 }
 
-/// Core API only: callers provide account policy and the provider; no wallet dependency.
+/// Callers provide account policy and the provider.
 #[derive(Debug)]
 pub struct Payments<P, A> {
     pool: PgPool,
     provider: P,
     accounts: A,
     flags: PaymentFlags,
+    browser_refunds: bool,
+    native_refunds: bool,
 }
 
 /// Discover the immutable intent owner before taking the intent row. Staff
@@ -53,6 +56,8 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             provider,
             accounts,
             flags,
+            browser_refunds: browser_refunds_enabled(),
+            native_refunds: native_test_refunds_enabled(),
         }
     }
 
@@ -204,9 +209,13 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         id: Uuid,
     ) -> Result<Intent, Error> {
         self.enabled()?;
+        let prepared = prepare_intent_account(connection, id, self.provider.name()).await?;
         let row = sqlx::query("SELECT account_id, amount, currency, state, provider_reference FROM payment_intents WHERE id=$1 AND provider=$2 FOR SHARE")
             .bind(id).bind(self.provider.name()).fetch_optional(&mut *connection).await?.ok_or(Error::NotFound)?;
         let account_id = row.try_get("account_id")?;
+        if account_id != prepared {
+            return Err(Error::InvalidInput);
+        }
         if self.accounts.state_in(connection, account_id).await? != AccountState::Active {
             return Err(Error::AccountDenied);
         }
@@ -220,6 +229,38 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             state: IntentState::parse(row.try_get("state")?)?,
             provider_reference: row.try_get("provider_reference")?,
         })
+    }
+
+    /// Validate the credit a staff refund would reverse while the caller
+    /// holds the intent lock. Undelivered intents keep the existing rail.
+    pub async fn ensure_refundable_credit_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &Intent,
+    ) -> Result<(), Error> {
+        self.enabled()?;
+        let credited: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='top_up')",
+        )
+        .bind(intent.id)
+        .fetch_one(&mut *db)
+        .await?;
+        if !credited {
+            return Ok(());
+        }
+        if self.provider.name() == "test" {
+            if self.browser_refunds
+                && browser_credit(db, intent.id, intent.account_id, &intent.amount)
+                    .await?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            if self.native_refunds && crate::coin_store::sandbox_receipt_in(db, intent).await? {
+                return Ok(());
+            }
+        }
+        Err(Error::IllegalTransition)
     }
 
     /// A duplicate event is a no-op, including concurrent deliveries. Validation, state change,
@@ -252,8 +293,10 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         if coin {
             return Err(Error::NotFound);
         }
+        let event_key = oteryn_core::new_id();
+        let digest: [u8; 32] = Sha256::digest(body).into();
         let inserted = sqlx::query("INSERT INTO payment_events (id, provider, provider_event_id, intent_id, state) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (provider,provider_event_id) DO NOTHING")
-            .bind(oteryn_core::new_id()).bind(self.provider.name()).bind(&event.event_id).bind(event.intent_id).bind(event.state.as_str())
+            .bind(event_key).bind(self.provider.name()).bind(&event.event_id).bind(event.intent_id).bind(event.state.as_str())
             .execute(&mut *tx).await?.rows_affected();
         let amount: i64 = row.try_get("amount")?;
         let currency: String = row.try_get("currency")?;
@@ -265,8 +308,10 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             return Err(Error::InvalidInput);
         }
         if inserted == 0 {
-            let same: bool = sqlx::query_scalar("SELECT intent_id=$3 AND state=$4 FROM payment_events WHERE provider=$1 AND provider_event_id=$2")
+            let same: bool = sqlx::query_scalar("SELECT intent_id=$3 AND state=$4 AND (browser_reversal_digest IS NULL OR browser_reversal_digest=$5)
+                 FROM payment_events WHERE provider=$1 AND provider_event_id=$2")
                 .bind(self.provider.name()).bind(&event.event_id).bind(event.intent_id).bind(event.state.as_str())
+                .bind(&digest[..])
                 .fetch_one(&mut *tx).await?;
             if !same {
                 return Err(Error::InvalidInput);
@@ -274,12 +319,11 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             tx.commit().await?;
             return Ok(WebhookOutcome::Replay);
         }
-        let browser_reversal = if matches!(
+        let (browser_reversal, delivered) = if matches!(
             event.state,
             IntentState::Refunded | IntentState::Chargeback
         ) {
             // The delivery worker takes the same intent lock before crediting.
-            // A delivered browser credit needs reconciliation before reversal.
             let (browser, delivered): (bool, bool) = sqlx::query_as(
                 "SELECT EXISTS(SELECT 1 FROM store_web_topups WHERE COALESCE(payment_intent_id,intended_payment_intent_id)=$1),
                         EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='top_up')",
@@ -287,12 +331,14 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(event.intent_id)
             .fetch_one(&mut *tx)
             .await?;
-            if (browser && delivered) || (!browser && event.state == IntentState::Refunded) {
+            if (browser && delivered && !(self.browser_refunds && self.provider.name() == "test"))
+                || (!browser && event.state == IntentState::Refunded)
+            {
                 return Err(Error::IllegalTransition);
             }
-            browser
+            (browser, browser && delivered)
         } else {
-            false
+            (false, false)
         };
         IntentState::parse(row.try_get("state")?)?.transition(event.state)?;
         let state = if browser_reversal {
@@ -316,6 +362,14 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             if let Some(coins) = coins {
                 check_wallet_capacity(&mut tx, account_id, coins).await?;
             }
+        }
+        if delivered {
+            reverse_browser_credit(&mut tx, &event, event_key, account_id).await?;
+            sqlx::query("UPDATE payment_events SET browser_reversal_digest=$2 WHERE id=$1")
+                .bind(event_key)
+                .bind(&digest[..])
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query("UPDATE payment_intents SET state=$2, updated_at=now() WHERE id=$1")
             .bind(event.intent_id)
@@ -345,6 +399,122 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         tx.commit().await?;
         Ok(WebhookOutcome::Applied)
     }
+}
+
+fn browser_refunds_enabled() -> bool {
+    oteryn_wallet::coin_maturity_enabled()
+        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+        && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
+        && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
+}
+
+pub(crate) fn native_test_refunds_enabled() -> bool {
+    oteryn_wallet::coin_maturity_enabled()
+        && matches!(
+            std::env::var("OTERYN_ENV").as_deref(),
+            Ok("testing" | "preprod")
+        )
+        && std::env::var("PORTAL_COIN_PURCHASES_ENABLED").as_deref() == Ok("true")
+        && std::env::var("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED").as_deref() == Ok("true")
+        && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
+}
+
+/// Called with a payment intent lock. A definitive refusal releases the
+/// delivery fence, while a queued, in-flight or dispatched refund retains it.
+pub async fn approved_refund_in(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id
+         WHERE r.intent_id=$1 AND
+              (r.provider_reference IS NOT NULL OR o.result->>'refund_outcome' IS DISTINCT FROM 'refused'))",
+    )
+    .bind(intent)
+    .fetch_one(db)
+    .await
+}
+
+async fn browser_credit(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+    payer: Uuid,
+    amount: &Amount,
+) -> Result<Option<(Uuid, i64)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT i.id,t.coins FROM store_web_topups t
+         JOIN invoices i ON i.intent_id=t.payment_intent_id AND i.account_id=t.account_id
+             AND i.amount=t.minor_units AND i.currency=t.currency
+         JOIN wallet_operations w ON w.id=i.intent_id AND w.account_id=i.account_id
+             AND w.kind='top_up' AND w.amount=t.coins AND w.reference_id=w.account_id
+             AND w.reason='wallet-top-up:' || w.id::text
+         JOIN wallet_entries e ON e.operation_id=w.id AND e.account_id=w.account_id
+             AND e.available_delta=t.coins AND e.reserved_delta=0
+         WHERE i.intent_id=$1 AND i.account_id=$2 AND i.amount=$3 AND i.currency=$4
+         FOR SHARE OF t",
+    )
+    .bind(intent)
+    .bind(payer)
+    .bind(amount.minor_units)
+    .bind(&amount.currency)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// The caller holds the original intent lock, shared with top-up delivery.
+async fn reverse_browser_credit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &crate::PaymentEvent,
+    key: Uuid,
+    payer: Uuid,
+) -> Result<(), Error> {
+    let (receipt, coins) = browser_credit(tx, event.intent_id, payer, &event.amount)
+        .await?
+        .ok_or(Error::InvalidInput)?;
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(payer)
+        .fetch_one(&mut **tx)
+        .await?;
+    let reversed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM browser_topup_reversals WHERE intent_id=$1 AND receipt_id=$2)",
+    )
+    .bind(event.intent_id)
+    .bind(receipt)
+    .fetch_one(&mut **tx)
+    .await?;
+    if reversed {
+        // A verified refund can advance to chargeback with the same receipt.
+        return Ok(());
+    }
+    let debited =
+        oteryn_wallet::bazaar_funding::reverse_purchase_in(tx, key, payer, event.intent_id, coins)
+            .await
+            .map_err(crate::coin_store::wallet_error)?;
+    sqlx::query(
+        "INSERT INTO browser_topup_reversals(id,intent_id,receipt_id,payer,coins,debited)
+         VALUES($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(key)
+    .bind(event.intent_id)
+    .bind(receipt)
+    .bind(payer)
+    .bind(coins)
+    .bind(debited)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES(NULL,'wallet.top_up.reversed',$1,'null',
+                jsonb_build_object('receipt',$2::uuid,'coins',$3::bigint,'debited',$4::bigint),$5)",
+    )
+    .bind(event.intent_id.to_string())
+    .bind(receipt)
+    .bind(coins)
+    .bind(debited)
+    .bind(key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Serialize the checkout decision with wallet mutations. Include reserved
@@ -386,4 +556,160 @@ async fn check_wallet_capacity(
         return Err(Error::InvalidInput);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        PaymentEvent, TestProvider,
+        coin_store::{CoinHost, Debit, TestCoinHost},
+    };
+    use sqlx::{AssertSqlSafe, PgConnection, postgres::PgPoolOptions};
+
+    struct Active;
+    impl AccountReader for Active {
+        async fn state(&self, _: Uuid) -> Result<AccountState, Error> {
+            Ok(AccountState::Active)
+        }
+
+        async fn state_in(&self, _: &mut PgConnection, _: Uuid) -> Result<AccountState, Error> {
+            Ok(AccountState::Active)
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let admin = PgPool::connect(&url).await?;
+        let schema = format!("browser_reversal_{}", Uuid::now_v7().simple());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await?;
+        let pool = PgPoolOptions::new()
+            .after_connect({
+                let schema = schema.clone();
+                move |db, _| {
+                    let schema = schema.clone();
+                    Box::pin(async move {
+                        sqlx::query("SELECT set_config('search_path',$1,false)")
+                            .bind(schema)
+                            .execute(db)
+                            .await?;
+                        Ok(())
+                    })
+                }
+            })
+            .connect(&url)
+            .await?;
+        oteryn_db::migrate(&pool).await?;
+        let provider = TestProvider::new(&[42; 32])?;
+        let mut payments = Payments::new(
+            pool.clone(),
+            provider.clone(),
+            Active,
+            PaymentFlags { enabled: true },
+        );
+        payments.browser_refunds = false;
+        let payer = Uuid::now_v7();
+        let amount = Amount {
+            minor_units: 149,
+            currency: "EUR".to_owned(),
+        };
+        let intent = payments.create_intent(payer, amount.clone()).await?;
+        sqlx::query(
+            "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
+                 minor_units,currency,payment_intent_id) VALUES($1,$2,'test-package',25,$3,$4,$1)",
+        )
+        .bind(intent.id)
+        .bind(payer)
+        .bind(amount.minor_units)
+        .bind(&amount.currency)
+        .execute(&pool)
+        .await?;
+        let mut event = PaymentEvent {
+            event_id: "test-credit".to_owned(),
+            intent_id: intent.id,
+            provider_reference: intent.provider_reference,
+            amount,
+            state: IntentState::Succeeded,
+        };
+        let body = serde_json::to_vec(&event)?;
+        payments.webhook(&body, &provider.sign(&body)?).await?;
+        let wallet = TestCoinHost(pool.clone());
+        let mut tx = pool.begin().await?;
+        wallet.credit_in(&mut tx, intent.id, payer, 25).await?;
+        assert_eq!(
+            wallet
+                .reverse_in(&mut tx, Uuid::now_v7(), payer, 15)
+                .await?,
+            Debit::Debited
+        );
+        tx.commit().await?;
+
+        event.event_id = "test-refund".to_owned();
+        event.state = IntentState::Refunded;
+        let refund = serde_json::to_vec(&event)?;
+        let signature = provider.sign(&refund)?;
+        assert!(matches!(
+            payments.webhook(&refund, &signature).await,
+            Err(Error::IllegalTransition)
+        ));
+        payments.browser_refunds = true;
+        assert!(matches!(
+            payments.webhook(&refund, &[0; 32]).await,
+            Err(Error::BadSignature)
+        ));
+        event.amount.minor_units -= 1;
+        let wrong = serde_json::to_vec(&event)?;
+        assert!(matches!(
+            payments.webhook(&wrong, &provider.sign(&wrong)?).await,
+            Err(Error::InvalidInput)
+        ));
+        assert_eq!(
+            payments.webhook(&refund, &signature).await?,
+            WebhookOutcome::Applied
+        );
+        assert_eq!(
+            payments.webhook(&refund, &signature).await?,
+            WebhookOutcome::Replay
+        );
+
+        let mut changed = refund.clone();
+        changed.push(b' ');
+        assert!(matches!(
+            payments.webhook(&changed, &provider.sign(&changed)?).await,
+            Err(Error::InvalidInput)
+        ));
+        event.amount.minor_units += 1;
+        event.event_id = "test-chargeback".to_owned();
+        event.state = IntentState::Chargeback;
+        let chargeback = serde_json::to_vec(&event)?;
+        assert_eq!(
+            payments
+                .webhook(&chargeback, &provider.sign(&chargeback)?)
+                .await?,
+            WebhookOutcome::Applied
+        );
+        let result: (i64, i64, i64) = sqlx::query_as(
+            "SELECT r.coins,r.debited,d.owed FROM browser_topup_reversals r
+             JOIN invoices i ON i.id=r.receipt_id JOIN coin_outstanding_debts d ON d.reversal_id=r.id
+             WHERE i.intent_id=$1",
+        )
+        .bind(intent.id).fetch_one(&pool).await?;
+        assert_eq!(result, (25, 10, 15));
+        assert_eq!(wallet.wallet(payer).await?.available, 0);
+        let mut tx = pool.begin().await?;
+        wallet.credit_in(&mut tx, Uuid::now_v7(), payer, 20).await?;
+        assert_eq!(oteryn_wallet::outstanding_debt(&mut tx, payer).await?, 0);
+        tx.commit().await?;
+        assert_eq!(wallet.wallet(payer).await?.available, 5);
+
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
 }

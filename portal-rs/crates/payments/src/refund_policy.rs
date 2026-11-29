@@ -334,7 +334,11 @@ impl Dispatch {
     }
 }
 
-fn proportional_amount(total_coins: i64, total_minor: i64, coins: i64) -> Result<i64, Refusal> {
+pub(crate) fn proportional_amount(
+    total_coins: i64,
+    total_minor: i64,
+    coins: i64,
+) -> Result<i64, Refusal> {
     i64::try_from(i128::from(total_minor) * i128::from(coins) / i128::from(total_coins))
         .map_err(|_| Refusal::InvalidAmount)
 }
@@ -375,10 +379,17 @@ async fn booked_in(tx: &mut PgConnection, order: Uuid) -> Result<Option<(Uuid, i
     .await
 }
 
-/// Presence records a terminal provider outcome. True means paid.
-async fn payout_in(tx: &mut PgConnection, request: Uuid) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT action='coin_purchase.refund_dispatched' FROM audit_log WHERE request_id=$1
+#[derive(sqlx::FromRow)]
+struct Payout {
+    paid: bool,
+    prior_capture_refunded_minor: i64,
+}
+
+async fn payout_in(tx: &mut PgConnection, request: Uuid) -> Result<Option<Payout>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT action='coin_purchase.refund_dispatched' AS paid,
+                COALESCE((after->>'prior_capture_refunded_minor')::bigint,0) AS prior_capture_refunded_minor
+         FROM audit_log WHERE request_id=$1
          AND action IN ('coin_purchase.refund_dispatched','coin_purchase.refund_refused')",
     )
     .bind(request)
@@ -396,6 +407,15 @@ async fn settle_in(
         RefundOutcome::Paid(reference) => (reference, true),
         RefundOutcome::Refused(reference) => (reference, false),
     };
+    // Reversal routing shares the intent lock. A cumulative provider notice
+    // after this payout includes these previously recorded capture refunds.
+    let prior_capture_refunded_minor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(max(minor_units),0) FROM coin_capture_reversals
+         WHERE order_id=$1 AND phase='refund'",
+    )
+    .bind(refund.order)
+    .fetch_one(&mut **tx)
+    .await?;
     oteryn_wallet::finish_purchase_refund_in(
         tx,
         purchase.payer_account_id,
@@ -435,7 +455,8 @@ async fn settle_in(
         &refund.order.to_string(),
         refund.request_id,
         Value::Null,
-        json!({"coins":refund.coins,"amount":refund.amount,"provider_reference":reference}),
+        json!({"coins":refund.coins,"amount":refund.amount,"provider_reference":reference,
+               "prior_capture_refunded_minor":prior_capture_refunded_minor}),
     )
     .await?;
     Ok(())
@@ -444,12 +465,28 @@ async fn settle_in(
 /// Called under the payment intent and purchase locks, before an unrelated
 /// verified reversal can mutate the same purchase.
 pub(crate) async fn returned_coins_in(tx: &mut PgConnection, order: Uuid) -> Result<i64, Error> {
+    Ok(paid_refund_in(tx, order).await?.coins)
+}
+
+#[derive(Default)]
+pub(crate) struct PaidRefund {
+    pub coins: i64,
+    pub prior_capture_refunded_minor: i64,
+}
+
+pub(crate) async fn paid_refund_in(
+    tx: &mut PgConnection,
+    order: Uuid,
+) -> Result<PaidRefund, Error> {
     let Some((request, coins)) = booked_in(tx, order).await? else {
-        return Ok(0);
+        return Ok(PaidRefund::default());
     };
     match payout_in(tx, request).await? {
-        Some(true) => Ok(coins),
-        Some(false) => Ok(0),
+        Some(payout) if payout.paid => Ok(PaidRefund {
+            coins,
+            prior_capture_refunded_minor: payout.prior_capture_refunded_minor,
+        }),
+        Some(_) => Ok(PaidRefund::default()),
         None => Err(Error::Unavailable),
     }
 }
@@ -461,6 +498,7 @@ pub(crate) async fn stripe_refunded_minor_in(
     order: Uuid,
     intent: Uuid,
 ) -> Result<i64, Error> {
+    crate::coin_store::lock_gate(tx).await?;
     crate::storage::prepare_intent_account(tx, intent, "stripe").await?;
     sqlx::query("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
         .bind(intent)

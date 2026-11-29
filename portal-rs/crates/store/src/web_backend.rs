@@ -305,7 +305,10 @@ fn purchase_body(authority: &str, account: Uuid, form: &PurchaseForm) -> Result<
 
 /// Current identity state and D14 restrictions are read under the ledger transaction.
 #[derive(Clone)]
-struct ReadAccounts(PgPool);
+struct ReadAccounts {
+    pool: PgPool,
+    roster_authority: Option<String>,
+}
 impl AccountStateReader for ReadAccounts {
     async fn safe_return(
         &self,
@@ -354,10 +357,42 @@ impl AuditHook for ReadAccounts {
 }
 impl Access for ReadAccounts {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool> {
-        Box::pin(active(&self.0, account))
+        Box::pin(active(&self.pool, account))
     }
-    fn target(&self, _: Uuid, _: Uuid, _: Uuid) -> FutureResult<'_, bool> {
-        Box::pin(async { Ok(false) })
+    fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
+        Box::pin(async move {
+            let Some(authority) = self.roster_authority.as_deref() else {
+                return Ok(false);
+            };
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM account_characters c
+                    JOIN account_character_snapshots s USING (account_id)
+                    JOIN account_character_feed f ON f.id=1
+                        AND s.projection_epoch=f.highest_epoch AND f.highest_epoch=f.watermark_epoch
+                        AND s.source_authority=f.source_authority
+                    WHERE c.account_id=$1 AND c.character_id=$2 AND c.world_id=$3
+                        AND c.availability='AVAILABLE' AND NOT s.invalid AND f.source_authority=$4
+                        AND f.complete_through BETWEEN extract(epoch FROM statement_timestamp())-29
+                                                   AND extract(epoch FROM statement_timestamp())+1
+                        AND f.complete_through>=s.source_observed_at
+                        AND NOT EXISTS (
+                            SELECT FROM account_characters other
+                            JOIN account_character_snapshots os USING (account_id)
+                            WHERE other.character_id=c.character_id AND other.account_id<>c.account_id
+                                AND NOT os.invalid AND os.projection_epoch=f.highest_epoch
+                                AND os.source_authority=f.source_authority
+                        )
+                )",
+            )
+            .bind(account)
+            .bind(character)
+            .bind(world)
+            .bind(authority)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)
+        })
     }
 }
 async fn active(pool: &PgPool, account: Uuid) -> Result<bool, Error> {
@@ -375,7 +410,19 @@ async fn active(pool: &PgPool, account: Uuid) -> Result<bool, Error> {
     Ok(allowed)
 }
 pub fn configured(pool: PgPool, top_ups: Option<Arc<dyn TopUps>>) -> Arc<dyn Backend> {
-    let accounts = ReadAccounts(pool.clone());
+    configured_with_purchases(pool, top_ups, None, None)
+}
+
+pub(super) fn configured_with_purchases(
+    pool: PgPool,
+    top_ups: Option<Arc<dyn TopUps>>,
+    roster_authority: Option<String>,
+    purchases: Option<Arc<dyn Buy>>,
+) -> Arc<dyn Backend> {
+    let accounts = ReadAccounts {
+        pool: pool.clone(),
+        roster_authority,
+    };
     Arc::new(Domain {
         wallet: Ledger::new(
             pool.clone(),
@@ -386,7 +433,7 @@ pub fn configured(pool: PgPool, top_ups: Option<Arc<dyn TopUps>>) -> Arc<dyn Bac
         ),
         catalog: CatalogStore::new(pool, CatalogFlags { enabled: true }),
         access: Arc::new(accounts),
-        purchases: None,
+        purchases,
         top_ups,
     })
 }
