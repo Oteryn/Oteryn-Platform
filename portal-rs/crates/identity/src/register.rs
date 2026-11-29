@@ -33,7 +33,13 @@ pub enum Error {
 pub fn validate(input: &Registration, config: &ConsentConfig) -> Vec<(&'static str, &'static str)> {
     let mut errors = Vec::new();
     let email = normalize_email(&input.email);
-    if email.len() > 254 || !email.is_ascii() || !email_address::EmailAddress::is_valid(&email) {
+    let options = email_address::Options::default().without_display_text();
+    // Verification delivery requires a bare address and rejects quoted local parts.
+    if email.len() > 254
+        || !email.is_ascii()
+        || email.starts_with('"')
+        || email_address::EmailAddress::parse_with_options(&email, options).is_err()
+    {
         errors.push(("email", "register-email-error"));
     }
     if !password::valid(&input.password) {

@@ -766,3 +766,31 @@ async fn separate_admin_origin_can_submit_login() -> TestResult {
     assert_eq!(status, StatusCode::FOUND, "admin-origin login form");
     Ok(())
 }
+
+#[tokio::test]
+async fn login_displays_recovery_confirmation_once() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let guest = cookie(
+        &app.clone()
+            .oneshot(request("GET", "/en/login", "", "")?)
+            .await?,
+    )?;
+    sqlx::query(r#"UPDATE web_sessions SET data='{"identity.recovery_key_flash":"recovered"}'"#)
+        .execute(pool)
+        .await?;
+    for expected in [true, false] {
+        let page = app
+            .clone()
+            .oneshot(request("GET", "/en/login", &guest, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body(page).await?;
+        assert_eq!(html.contains("Your account has been recovered."), expected);
+        assert!(html.contains("name=\"password\""));
+    }
+    db.close().await
+}

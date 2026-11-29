@@ -130,6 +130,8 @@ pub enum Outcome {
     Requested,
     Confirmed,
     Changed,
+    BackupConfirmed,
+    BackupRemoved,
     Cancelled,
     Reverted,
     Refused,
@@ -379,7 +381,7 @@ impl Service {
                     return Ok(Outcome::Refused);
                 }
                 mark_reverted(&mut tx, change.id).await?;
-                Outcome::Reverted
+                Outcome::BackupRemoved
             } else {
                 // Both timestamps were recorded by the transaction that installed
                 // this address. Reusing the same address does not revive an old link.
@@ -418,9 +420,25 @@ impl Service {
                 if !available(&mut tx, account, &change.new_email).await? {
                     return Ok(Outcome::Refused);
                 }
-                sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now()) ON CONFLICT(account_id) DO UPDATE SET email=$2,verified_at=now(),updated_at=now()") .bind(account).bind(&change.new_email).execute(&mut *tx).await?;
-                mark_applied(&mut tx, change.id).await?;
-                Outcome::Changed
+                // Use a timestamp taken after the lock waits. A primary
+                // change requested during the wait must see this as a newer backup.
+                sqlx::query(
+                    "WITH stamp AS (
+                        UPDATE account_email_changes
+                        SET applied_at=clock_timestamp(),updated_at=clock_timestamp()
+                        WHERE id=$1 RETURNING applied_at
+                     )
+                     INSERT INTO account_backup_emails(account_id,email,verified_at)
+                     SELECT $2,$3,applied_at FROM stamp
+                     ON CONFLICT(account_id) DO UPDATE SET email=EXCLUDED.email,
+                         verified_at=EXCLUDED.verified_at,updated_at=EXCLUDED.verified_at",
+                )
+                .bind(change.id)
+                .bind(account)
+                .bind(&change.new_email)
+                .execute(&mut *tx)
+                .await?;
+                Outcome::BackupConfirmed
             } else if change.apply_after <= now {
                 if !self.replace(&mut tx, &change, false).await? {
                     return Ok(Outcome::Refused);
@@ -553,8 +571,8 @@ async fn available(
 }
 async fn mark_applied(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE account_email_changes c SET applied_at=CASE WHEN c.kind='primary'
-            THEN a.email_verified_at ELSE now() END, updated_at=clock_timestamp()
+        "UPDATE account_email_changes c SET applied_at=a.email_verified_at,
+            updated_at=clock_timestamp()
            FROM accounts a WHERE c.id=$1 AND a.id=c.account_id",
     )
     .bind(id)

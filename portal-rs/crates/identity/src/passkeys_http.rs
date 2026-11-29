@@ -155,7 +155,10 @@ async fn page(
     let lang = language(&lang)?;
     let account = session.account_id().await;
     let ids = if let Some(id) = account {
-        service.list(id).await.map_err(|_| StatusCode::FORBIDDEN)?
+        service.list(id).await.map_err(|error| match error {
+            Error::Refused => StatusCode::FORBIDDEN,
+            Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        })?
     } else {
         Vec::new()
     };

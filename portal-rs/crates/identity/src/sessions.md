@@ -12,9 +12,12 @@ Routes exist without a language prefix and under `/pl` and `/en`:
 - `POST /account/sessions/all`: revoke every web session, including current.
 
 Mutations require T02 CSRF verification, a fresh active verified account/session,
-and the existing account/source revocation rate limit. Successful mutations use
-302 redirects; current/all revocation clears the cookie and redirects to login.
+and the existing account/source revocation rate limit. Successful POST mutations
+return 302 redirects. Successful DELETE mutations return 303 See Other so the
+browser follows the redirect with GET. Revoking the current session clears the
+cookie and redirects to login.
 An unavailable or foreign target uses the same generic flash message and redirect.
+The sessions page consumes the flash on its first visit after revocation.
 Malformed UUIDs return 400; unauthenticated page access redirects to login.
 
 The source of the owner-scoping, redirect and preserve-current behavior is

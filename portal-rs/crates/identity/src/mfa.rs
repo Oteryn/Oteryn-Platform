@@ -462,7 +462,7 @@ impl Mfa {
         seconds: i32,
     ) -> Result<String, sqlx::Error> {
         let token = random_token()?;
-        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7))").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7),clock_timestamp())").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
         Ok(token)
     }
     /// Password validation never creates an authenticated session. Unknown accounts do equal-cost hashing.
@@ -549,10 +549,6 @@ impl Mfa {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
-        sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1 AND purpose='email'")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
         let token = Self::token(&mut tx, id, &state, &hash, "email", Some(challenge), 300).await?;
         let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
             .bind(id)
@@ -561,6 +557,21 @@ impl Mfa {
         Self::audit(&mut tx, Some(id), "mfa.email_issued").await?;
         tx.commit().await?;
         Ok(Some((email, token)))
+    }
+    /// Retire older codes for this challenge once the mail transport accepts
+    /// the replacement. Delayed acknowledgements leave newer codes alone.
+    pub async fn email_delivered(&self, challenge: &str, code: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "DELETE FROM account_mfa_tokens old USING account_mfa_tokens sent
+             WHERE sent.token_hash=$1 AND sent.parent_hash=$2 AND sent.purpose='email'
+               AND old.account_id=sent.account_id AND old.parent_hash=sent.parent_hash
+               AND old.purpose='email' AND old.created_at<sent.created_at",
+        )
+        .bind(digest(code))
+        .bind(digest(challenge))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
     pub async fn complete(
         &self,
@@ -607,7 +618,7 @@ impl Mfa {
             Self::refuse(tx, Some(id)).await?;
             return Ok(None);
         }
-        sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 OR parent_hash=$1")
+        sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 OR (purpose='email' AND parent_hash=$1)")
             .bind(digest(challenge))
             .execute(&mut *tx)
             .await?;
@@ -636,26 +647,40 @@ impl Mfa {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
-        // Lock order remains account first; never acquire a second account lock for a foreign device.
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_mfa_tokens WHERE token_hash=$1 AND account_id=$2 AND purpose='trusted' AND expires_at>clock_timestamp() AND generation=$3 AND credential_hash=$4)").bind(digest(device)).bind(id).bind(state.generation).bind(digest(&hash)).fetch_one(&mut *tx).await?;
-        if !valid {
+        // Rotate only a live credential for this account. A concurrent expiry
+        // sweep can win the row lock, leaving the challenge available for MFA.
+        let rotated = random_token()?;
+        let changed = sqlx::query(
+            "UPDATE account_mfa_tokens SET token_hash=$5,
+                parent_hash=COALESCE(parent_hash,token_hash),updated_at=clock_timestamp()
+             WHERE token_hash=$1 AND account_id=$2 AND purpose='trusted'
+                AND expires_at>clock_timestamp() AND generation=$3 AND credential_hash=$4",
+        )
+        .bind(digest(device))
+        .bind(id)
+        .bind(state.generation)
+        .bind(digest(&hash))
+        .bind(digest(&rotated))
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
             Self::refuse(tx, Some(id)).await?;
             return Ok(None);
         }
-        sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1")
-            .bind(digest(challenge))
-            .execute(&mut *tx)
-            .await?;
-        let expires: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
-            "DELETE FROM account_mfa_tokens WHERE token_hash=$1 RETURNING expires_at",
+        let consumed = sqlx::query(
+            "DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND expires_at>clock_timestamp()
+             AND EXISTS(SELECT FROM account_mfa_tokens WHERE token_hash=$2 AND expires_at>clock_timestamp())",
         )
-        .bind(digest(device))
-        .fetch_one(&mut *tx)
+        .bind(digest(challenge))
+        .bind(digest(&rotated))
+        .execute(&mut *tx)
         .await?;
-        let rotated = Self::token(&mut tx, id, &state, &hash, "trusted", None, 30 * 86400).await?;
-        sqlx::query("UPDATE account_mfa_tokens SET expires_at=$2 WHERE token_hash=$1")
-            .bind(digest(&rotated))
-            .bind(expires)
+        if consumed.rows_affected() != 1 {
+            // Roll back rotation if either credential expired during the wait.
+            return Ok(None);
+        }
+        sqlx::query("DELETE FROM account_mfa_tokens WHERE purpose='email' AND parent_hash=$1")
+            .bind(digest(challenge))
             .execute(&mut *tx)
             .await?;
         let trusted = Some(rotated);
@@ -742,7 +767,7 @@ impl Mfa {
     }
     /// Safe identifiers only; bearer material is never listed.
     pub async fn devices(&self, id: AccountId) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar("SELECT encode(token_hash,'hex') FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND expires_at>clock_timestamp() ORDER BY created_at DESC,token_hash LIMIT 50").bind(id).fetch_all(&self.pool).await
+        sqlx::query_scalar("SELECT encode(COALESCE(parent_hash,token_hash),'hex') FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND expires_at>clock_timestamp() ORDER BY created_at DESC,token_hash LIMIT 50").bind(id).fetch_all(&self.pool).await
     }
     pub async fn remove_device(
         &self,
@@ -758,7 +783,7 @@ impl Mfa {
         }
 
         let removed = if active && valid_token(identifier) {
-            sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND encode(token_hash,'hex')=$2").bind(id).bind(identifier).execute(&mut *tx).await?.rows_affected()==1
+            sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND COALESCE(parent_hash,token_hash)=decode($2,'hex')").bind(id).bind(identifier).execute(&mut *tx).await?.rows_affected()==1
         } else {
             false
         };

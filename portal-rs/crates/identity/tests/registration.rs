@@ -1111,3 +1111,39 @@ async fn registration_abuse_failure_is_distinct_from_legal_unavailability() -> R
     );
     db.close().await
 }
+
+#[test]
+fn registration_refuses_addresses_that_verification_cannot_mail() {
+    let config = ConsentConfig::default();
+    let mut registration = input();
+    assert!(register::validate(&registration, &config).is_empty());
+    for address in [
+        r#""has space"@example.test"#,
+        "Display Name <valid@example.test>",
+        "invalid",
+    ] {
+        registration.email = address.into();
+        assert!(
+            register::validate(&registration, &config).contains(&("email", "register-email-error")),
+            "{address}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resend_queues_fresh_link_when_existing_link_is_near_expiry() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = create(&db).await?;
+    let original = token(&db).await?;
+    sqlx::query("UPDATE account_email_tokens SET expires_at=clock_timestamp()+interval '10 minutes',updated_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    assert!(verify::resend(&db.pool, id).await?);
+    let replacement = token(&db).await?;
+    assert_ne!(replacement, original);
+    assert!(verify::available(&db.pool, &original).await?);
+    assert!(verify::available(&db.pool, &replacement).await?);
+    assert!(!verify::resend(&db.pool, id).await?);
+    assert_eq!(verify::consume(&db.pool, &replacement).await?, Some(id));
+    assert_eq!(verify::consume(&db.pool, &original).await?, None);
+    db.close().await
+}

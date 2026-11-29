@@ -209,7 +209,7 @@ fn unavailable(_: sqlx::Error) -> StatusCode {
 }
 #[derive(Template)]
 #[template(
-    path = "account/mfa/page.html",
+    path = "identity/mfa.html",
     config = "../../templates/account/mfa/askama.toml"
 )]
 struct Page {
@@ -218,6 +218,7 @@ struct Page {
     csrf: String,
     mode: &'static str,
     failed: bool,
+    recovery_notice: String,
     passkeys_enabled: bool,
     recovery_enabled: bool,
     secret: String,
@@ -269,6 +270,7 @@ async fn page(
             csrf: String::new(),
             mode,
             failed,
+            recovery_notice: String::new(),
             passkeys_enabled: false,
             recovery_enabled: false,
             secret,
@@ -313,6 +315,7 @@ async fn show_login(
             csrf: String::new(),
             mode: "login",
             failed: false,
+            recovery_notice: crate::login_http::take_recovery_notice(&session, language).await?,
             passkeys_enabled: crate::passkeys_http::sign_in_available(&uri, &headers),
             recovery_enabled: recovery_enabled(flags.as_deref()),
             secret: String::new(),
@@ -796,6 +799,7 @@ async fn email(
         csrf: String::new(),
         mode: "",
         failed: false,
+        recovery_notice: String::new(),
         passkeys_enabled: false,
         recovery_enabled: false,
         secret: String::new(),
@@ -805,6 +809,11 @@ async fn email(
     let subject = text.text("mfa-email-subject");
     let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
     send_email(&host, &from, &to, subject, body).await?;
+    context
+        .mfa
+        .email_delivered(&token, &code)
+        .await
+        .map_err(unavailable)?;
     Ok(redirect(language, CHALLENGE_PATH))
 }
 
@@ -965,19 +974,28 @@ async fn confirm(
         .await
         .map_err(unavailable)?
     {
-        session::rotate(&session, PrivilegeChange::Logout)
-            .await
-            .map_err(unavailable)?;
-        return page(
+        // Confirmation already revoked the session in the transaction. The
+        // one-time recovery codes must reach the browser without a second write.
+        let mut response = oteryn_web::render(&Page {
+            lang: language.code(),
             language,
-            &session,
-            "codes",
-            false,
-            String::new(),
+            csrf: String::new(),
+            mode: "codes",
+            failed: false,
+            recovery_notice: String::new(),
+            passkeys_enabled: false,
+            recovery_enabled: false,
+            secret: String::new(),
             codes,
-            vec![],
-        )
-        .await;
+            devices: vec![],
+        });
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_static(
+                "__Host-oteryn_session=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+            ),
+        );
+        return Ok(response);
     }
     refusal(language, &session, "/mfa").await
 }

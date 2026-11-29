@@ -426,3 +426,46 @@ async fn passkey_login_consumes_oauth_return() {
     assert_eq!(stored, None);
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn passkey_management_distinguishes_storage_failure_from_refusal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('list@example.test','unused','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let app = app(&db, Some(id)).await;
+    let page = || {
+        Request::get("/en/account/passkeys")
+            .header("cookie", format!("{}={COOKIE}", session::COOKIE_NAME))
+            .body(Body::empty())
+    };
+    assert_eq!(app.clone().oneshot(page()?).await?.status(), StatusCode::OK);
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    seed_session(&db, Some(id)).await;
+    assert_eq!(
+        app.clone().oneshot(page()?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    seed_session(&db, Some(id)).await;
+    sqlx::query("ALTER TABLE account_passkeys RENAME TO unavailable_passkeys")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        app.oneshot(page()?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    db.close().await
+}

@@ -60,7 +60,7 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
 }
 #[derive(Template)]
 #[template(
-    path = "account/login/page.html",
+    path = "identity/login.html",
     config = "../../templates/account/login/askama.toml"
 )]
 struct LoginPage {
@@ -69,6 +69,7 @@ struct LoginPage {
     csrf: String,
     failed: bool,
     passkeys_enabled: bool,
+    recovery_notice: String,
 }
 impl LoginPage {
     fn text(&self, key: &str) -> String {
@@ -114,8 +115,30 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         failed,
         passkeys_enabled,
+        recovery_notice: take_recovery_notice(session, language).await?,
     };
     Ok(oteryn_web::render(&page))
+}
+pub(crate) async fn take_recovery_notice(
+    session: &BrowserSession,
+    language: Language,
+) -> Result<String, StatusCode> {
+    // Written by the recovery route's browser-session adapter.
+    const KEY: SessionKey<String> = SessionKey::new("identity.recovery_key_flash");
+    let notice = session
+        .get(KEY)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if notice.as_deref() != Some("recovered") {
+        return Ok(String::new());
+    }
+    session
+        .set(KEY, &String::new())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(oteryn_identity::recovery_key_http::confirmation_notice(
+        language.code(),
+    ))
 }
 async fn show(
     Extension(language): Extension<Language>,
