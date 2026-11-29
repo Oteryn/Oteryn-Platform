@@ -130,7 +130,17 @@ pub async fn prepare_in(
         };
     }
     ledger::lock(tx, binding.sender).await?;
-    crate::outgoing::check(tx, binding.sender).await?;
+    if matches!(binding.effect, Effect::BrowserTransfer) {
+        crate::outgoing::check_browser_transfer(
+            tx,
+            binding.sender,
+            binding.amount,
+            crate::coin_maturity_enabled(),
+        )
+        .await?;
+    } else {
+        crate::outgoing::check(tx, binding.sender).await?;
+    }
     let challenge = if !binding.needs_step_up(tx).await? {
         Challenge::Ready
     } else if mfa {
@@ -308,13 +318,22 @@ pub async fn approved_browser_in(
     binding: &Binding<'_>,
     session: &[u8],
 ) -> Result<(), Error> {
-    let mut db = pool.acquire().await?;
-    let needs_step_up = binding.needs_step_up(&mut db).await?;
+    approved_browser_on(&mut *pool.acquire().await?, binding, session).await
+}
+
+/// Re-evaluate the rule under the sender Wallet lock and keep the matching
+/// proof locked until the transfer trigger consumes it.
+pub(crate) async fn approved_browser_on(
+    db: &mut PgConnection,
+    binding: &Binding<'_>,
+    session: &[u8],
+) -> Result<(), Error> {
+    let needs_step_up = binding.needs_step_up(db).await?;
     let proof: Option<(bool, bool)> = sqlx::query_as(
         "SELECT (effect,sender_id,recipient_id,amount,context)=($2,$3,$4,$5,$6),
                 consumed_at IS NOT NULL OR (session_hash=$7 AND verified_at IS NOT NULL
                     AND expires_at>clock_timestamp() AND (NOT $8 OR factor<>'none'))
-         FROM wallet_op_authorizations WHERE operation_id=$1",
+         FROM wallet_op_authorizations WHERE operation_id=$1 FOR UPDATE",
     )
     .bind(binding.operation)
     .bind(binding.effect.code())
@@ -333,33 +352,40 @@ pub async fn approved_browser_in(
     }
 }
 
-impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::AuditHook>
-    crate::Ledger<A, B, H>
-{
-    pub async fn authorized_browser_transfer(
-        &self,
-        binding: &Binding<'_>,
-        session: &[u8],
-    ) -> Result<crate::Receipt, Error> {
-        if !legacy_transfer_replay(&self.pool, binding.operation).await? {
-            approved_browser_in(&self.pool, binding, session).await?;
-        }
-        self.browser_transfer(
-            binding.operation,
-            binding.sender,
-            binding.recipient,
-            binding.amount,
-        )
-        .await
-        .map_err(|error| match error {
-            Error::Storage(db)
-                if db.as_database_error().and_then(|e| e.code()).as_deref() == Some("PWA01") =>
-            {
-                Refusal::TransferStateUnknown.into()
-            }
-            error => error,
-        })
+pub(crate) async fn require_no_browser_proof(
+    db: &mut PgConnection,
+    operation: Uuid,
+) -> Result<(), Error> {
+    let has_proof: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM wallet_op_authorizations WHERE operation_id=$1)",
+    )
+    .bind(operation)
+    .fetch_one(db)
+    .await?;
+    if has_proof {
+        return Err(Refusal::TransferStateUnknown.into());
     }
+    Ok(())
+}
+
+pub(crate) async fn require_browser_session(
+    db: &mut PgConnection,
+    sender: Uuid,
+    session: &[u8],
+) -> Result<(), Error> {
+    let authorized: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1 AND account_id=$2
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+           FOR SHARE)",
+    )
+    .bind(session)
+    .bind(sender)
+    .fetch_one(db)
+    .await?;
+    if !authorized {
+        return Err(Refusal::AccountDenied.into());
+    }
+    Ok(())
 }
 
 /// Carry the authenticated browser session and the canonical request digest into
@@ -543,12 +569,84 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(matches!(
+            ledger
+                .authorized_browser_transfer(&transfer, &[1_u8; 31])
+                .await,
+            Err(Error::Refused(Refusal::InvalidIdentifier))
+        ));
+        assert!(matches!(
+            ledger
+                .browser_transfer(operation, sender, recipient, transfer.amount)
+                .await,
+            Err(Error::Refused(Refusal::TransferStateUnknown))
+        ));
+        let held_at: time::OffsetDateTime = sqlx::query_scalar(
+            "INSERT INTO audit_log (actor,action,target,before,after,request_id)
+             VALUES ($1,'identity.password_reset_completed','password-reset','null','null',uuidv7())
+             RETURNING created_at",
+        )
+        .bind(sender)
+        .fetch_one(&pool)
+        .await?;
+        let held = ledger
+            .authorized_browser_transfer(&transfer, &session)
+            .await;
+        assert!(
+            matches!(
+                held,
+                Err(Error::Refused(Refusal::SensitiveHold { until }))
+                    if until == held_at + time::Duration::hours(24)
+            ),
+            "{held:?}"
+        );
+        let mut tx = pool.begin().await?;
+        crate::lift_recovery_hold_in(&mut tx, Uuid::now_v7(), sender, recipient, "Reviewed")
+            .await?;
+        crate::freeze_outgoing_in(
+            &mut tx,
+            Uuid::now_v7(),
+            sender,
+            recipient,
+            "review",
+            "Reviewed",
+        )
+        .await?;
+        tx.commit().await?;
+        assert!(matches!(
+            ledger
+                .authorized_browser_transfer(&transfer, &session)
+                .await,
+            Err(Error::Refused(Refusal::OutgoingFrozen))
+        ));
+        assert_eq!(ledger.balance(sender).await?.available, 50);
+        assert_eq!(ledger.balance(recipient).await?.available, 0);
+        let mut tx = pool.begin().await?;
+        crate::unfreeze_outgoing_in(&mut tx, Uuid::now_v7(), sender, recipient, "Reviewed").await?;
+        tx.commit().await?;
         let first = ledger
             .authorized_browser_transfer(&transfer, &session)
             .await?;
+        let mut tx = pool.begin().await?;
+        crate::freeze_outgoing_in(
+            &mut tx,
+            Uuid::now_v7(),
+            sender,
+            recipient,
+            "review",
+            "Reviewed",
+        )
+        .await?;
+        tx.commit().await?;
         let replay = ledger
             .authorized_browser_transfer(&transfer, &session)
             .await?;
+        assert!(matches!(
+            ledger
+                .authorized_browser_transfer(&transfer, &[2_u8; 32])
+                .await,
+            Err(Error::Refused(Refusal::AccountDenied))
+        ));
         assert!(replay.replayed);
         assert_eq!(first.available_after, replay.available_after);
         assert_eq!(first.occurred_at, replay.occurred_at);
@@ -561,6 +659,10 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(notices, 1);
+
+        let mut tx = pool.begin().await?;
+        crate::unfreeze_outgoing_in(&mut tx, Uuid::now_v7(), sender, recipient, "Reviewed").await?;
+        tx.commit().await?;
 
         let known = Binding {
             operation: Uuid::now_v7(),

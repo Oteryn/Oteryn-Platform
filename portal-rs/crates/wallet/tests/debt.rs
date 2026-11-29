@@ -730,7 +730,7 @@ async fn create_account(db: &Database) -> Result<Uuid, sqlx::Error> {
 async fn install_outgoing_clock(pool: &PgPool) -> Result<time::OffsetDateTime, sqlx::Error> {
     use time::OffsetDateTime;
 
-    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp()")
         .fetch_one(pool)
         .await?;
     sqlx::raw_sql(
@@ -827,6 +827,118 @@ async fn outgoing_guard_holds_after_credential_changes() -> Result<(), Box<dyn s
         ledger.transfer(id(), account, recipient, 10).await?;
         ledger.reserve_offer(id(), account, 10, 100).await?;
     }
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_transfer_combines_maturity_and_recovery_under_the_wallet_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    use time::Duration;
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger().with_coin_maturity(true);
+    let sender = create_account(&db).await?;
+    let recipient = create_account(&db).await?;
+    let now = install_outgoing_clock(&db.pool).await?;
+    let recovery_until = now + Duration::hours(24);
+    let near = now + Duration::hours(3);
+    let far = now + Duration::hours(25);
+    ledger.adjust(id(), sender, 10, recipient, "Funds").await?;
+    for (amount, matures_at) in [(20, near), (30, far)] {
+        let credit = id();
+        ledger
+            .adjust(credit, sender, amount, recipient, "Test lot")
+            .await?;
+        sqlx::query(
+            "INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,
+                    capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+             VALUES($1,$2,$1,'test',$1::uuid::text,'test:sandbox',true,
+                    $3::timestamptz-interval '30 days',$3,30,'test',$4,$4)",
+        )
+        .bind(credit)
+        .bind(sender)
+        .bind(matures_at)
+        .bind(amount)
+        .execute(&db.pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         VALUES ($1,'identity.password_reset_completed','password-reset','null','null',uuidv7(),$2)",
+    )
+    .bind(sender)
+    .bind(now)
+    .execute(&db.pool)
+    .await?;
+
+    for (amount, refusal) in [
+        (0, Refusal::InvalidAmount),
+        (
+            10,
+            Refusal::SensitiveHold {
+                until: recovery_until,
+            },
+        ),
+        (
+            30,
+            Refusal::CoinsPendingMaturity {
+                transferable: 10,
+                eligible_at: recovery_until,
+            },
+        ),
+        (
+            31,
+            Refusal::CoinsPendingMaturity {
+                transferable: 10,
+                eligible_at: far,
+            },
+        ),
+        (61, Refusal::InsufficientFunds),
+    ] {
+        refused(
+            ledger
+                .browser_transfer(id(), sender, recipient, amount)
+                .await,
+            refusal,
+        );
+    }
+    let operation = id();
+    sqlx::query("UPDATE wallet_fixture_clock SET instant=$1")
+        .bind(recovery_until)
+        .execute(&db.pool)
+        .await?;
+    refused(
+        ledger
+            .browser_transfer(operation, sender, recipient, 31)
+            .await,
+        Refusal::CoinsPendingMaturity {
+            transferable: 30,
+            eligible_at: far,
+        },
+    );
+    assert_eq!(db.available(sender).await, 60);
+    assert_eq!(db.available(recipient).await, 0);
+
+    sqlx::query("UPDATE wallet_fixture_clock SET instant=$1")
+        .bind(far)
+        .execute(&db.pool)
+        .await?;
+    let first = ledger
+        .browser_transfer(operation, sender, recipient, 31)
+        .await?;
+    db.debt(sender, 5, 0).await;
+    refused(
+        ledger.browser_transfer(id(), sender, recipient, 1).await,
+        Refusal::DebtOutstanding,
+    );
+    let replay = ledger
+        .browser_transfer(operation, sender, recipient, 31)
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.available_after, first.available_after);
+    assert_eq!(replay.occurred_at, first.occurred_at);
+    assert_eq!(db.available(recipient).await, 31);
     db.close().await;
     Ok(())
 }
