@@ -18,6 +18,12 @@ pub struct Guide {
     pub entity_key: Option<String>,
 }
 
+impl Guide {
+    pub(crate) fn is_editable(&self) -> bool {
+        matches!(self.status.as_str(), "draft" | "in_review")
+    }
+}
+
 pub(crate) const STAFF_PAGE_SIZE: usize = 100;
 
 #[derive(sqlx::FromRow)]
@@ -152,6 +158,13 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
         Ok(sqlx::query_as("SELECT version,locale,title,slug,summary,markdown,editor,change_note,source_version FROM wiki_revisions WHERE guide_id=$1 AND version IN (SELECT DISTINCT version FROM wiki_revisions WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2) ORDER BY version DESC LIMIT $3) ORDER BY version DESC,locale").bind(id).bind(before).bind(HISTORY_PAGE_VERSIONS).fetch_all(&self.pool).await?)
+    }
+    pub(crate) async fn has_restore_permission(&self, context: CheckContext) -> bool {
+        // History already checks staff MFA, panel access, wiki access and editorial permission.
+        self.auth
+            .check(context, Permission::PublishWiki)
+            .await
+            .is_ok()
     }
     pub async fn create(
         &self,
@@ -447,7 +460,7 @@ fn entity_columns(entity: Option<&str>) -> (Option<&str>, Option<&str>) {
 }
 
 fn editable(guide: &Guide, expected: i64) -> Result<(), Error> {
-    if guide.version != expected || !matches!(guide.status.as_str(), "draft" | "in_review") {
+    if guide.version != expected || !guide.is_editable() {
         return Err(Error::Conflict);
     }
     Ok(())

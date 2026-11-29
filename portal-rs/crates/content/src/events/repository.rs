@@ -69,6 +69,14 @@ pub(super) struct ExportEvent {
     pub updated_at: OffsetDateTime,
 }
 
+#[derive(sqlx::FromRow)]
+pub(super) struct AdminEvent {
+    pub id: Uuid,
+    pub title: Option<String>,
+    pub status: String,
+    pub version: i64,
+}
+
 impl Events {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -224,10 +232,25 @@ impl Events {
             .bind(locale).bind(at).fetch_all(&self.pool).await?)
     }
     pub async fn list(&self) -> Result<Vec<Event>, Error> {
-        self.list_page(0).await
+        Ok(sqlx::query_as("SELECT id,status,starts_at,ends_at,featured,lock_version,published_by FROM events ORDER BY updated_at DESC,id DESC LIMIT 200").fetch_all(&self.pool).await?)
     }
-    pub(crate) async fn list_page(&self, offset: i64) -> Result<Vec<Event>, Error> {
-        Ok(sqlx::query_as("SELECT id,status,starts_at,ends_at,featured,lock_version,published_by FROM events ORDER BY updated_at DESC,id DESC LIMIT 200 OFFSET $1").bind(offset).fetch_all(&self.pool).await?)
+    pub(super) async fn list_page(
+        &self,
+        offset: i64,
+        locale: &str,
+    ) -> Result<Vec<AdminEvent>, Error> {
+        Ok(sqlx::query_as(
+            "SELECT e.id,COALESCE(localized.title,english.title) AS title,
+                    e.status,e.lock_version AS version
+             FROM events e
+             LEFT JOIN event_translations localized ON localized.event_id=e.id AND localized.locale=$2
+             LEFT JOIN event_translations english ON english.event_id=e.id AND english.locale='en'
+             ORDER BY e.updated_at DESC,e.id DESC LIMIT 200 OFFSET $1",
+        )
+        .bind(offset)
+        .bind(locale)
+        .fetch_all(&self.pool)
+        .await?)
     }
     pub async fn load(&self, id: Uuid) -> Result<(Event, Translation, Option<Translation>), Error> {
         #[derive(FromRow)]
