@@ -10,7 +10,7 @@
 | [MONEY-08](#money-08-native-quote-and-checkout-maturity) | Native quote and checkout maturity | blocker-for-launch | L | Yes | No |
 | [MONEY-09](#money-09-cancel-or-recover-an-unpaid-order) | Cancel or recover an unpaid order | important | M | Native UX | Yes, cancellation terms |
 | [MONEY-10](#money-10-browser-store-purchase-composition) | Browser Store purchase composition | blocker-for-launch | L | Yes, targeted grants | No |
-| [MONEY-11](#money-11-browser-transfer-production-composition) | Browser transfer production composition | blocker-for-launch | M | No | No |
+| [MONEY-11](#money-11-browser-transfer-production-composition) | Browser transfer production composition<br>DONE 194a38c0 ([configured flag](../../crates/store/src/web.rs#L256), [Wallet caller](../../crates/store/src/web_backend.rs#L174), [browser PG cases](../../crates/store/src/web_tests.rs#L188)) | blocker-for-launch | M | No | No |
 | [MONEY-12](#money-12-store-v2-and-revision-bound-funding) | Store v2 and revision-bound funding | blocker-for-launch | L | Yes | No |
 | [MONEY-13](#money-13-native-step-up-issuance) | Native step-up issuance | blocker-for-launch | L | Yes | No |
 | [MONEY-14](#money-14-legacy-market-recovery-fence) | Legacy market recovery fence | blocker-for-launch | M | Yes | No |
@@ -37,7 +37,7 @@
 | [MONEY-35](#money-35-store-restore-and-reversal-contract-drift) | Store restore and reversal contract drift | important | S | Yes, amend shared contract | No |
 | [MONEY-36](#money-36-payment-readme-drift) | Payment README drift | important | S | No | No |
 | [MONEY-37](#money-37-reversal-migrations-break-clean-install-and-upgrade) | Reversal migrations break clean install and upgrade | blocker-for-launch | S | No | No |
-| [MONEY-38](#money-38-browser-transfer-recovery-guard) | Browser transfer recovery guard | blocker-for-launch | M | No | No |
+| [MONEY-38](#money-38-browser-transfer-recovery-guard) | Browser transfer recovery guard<br>DONE 194a38c0 ([locked guard and proof](../../crates/wallet/src/ledger.rs#L229), [shared deadline](../../crates/wallet/src/outgoing.rs#L39), [browser refusal](../../crates/store/src/web.rs#L989), [proof PG case](../../crates/wallet/src/op_auth.rs#L464), [deadline PG case](../../crates/wallet/tests/debt.rs#L834)) | blocker-for-launch | M | No | No |
 | [MONEY-39](#money-39-browser-held-payment-recovery) | Browser held payment recovery | important | M | No | No |
 | [MONEY-40](#money-40-premium-grant-product-validation) | Premium grant product validation | important | S | For catalogue qualification | No |
 | [MONEY-41](#money-41-premium-renewal-and-provider-managed-subscriptions) | Premium renewal and provider-managed subscriptions | nice-to-have | L | No | Yes, subscription model |
