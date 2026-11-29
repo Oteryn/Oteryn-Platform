@@ -98,7 +98,7 @@ async fn private(request: Request, next: Next) -> Response {
 async fn worker() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../../../../static/journal-reminders-sw.js"),
+        include_str!("../../static/journal-reminders-sw.js"),
     )
 }
 
