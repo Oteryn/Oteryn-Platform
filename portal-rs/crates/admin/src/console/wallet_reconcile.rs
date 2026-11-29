@@ -28,7 +28,7 @@ pub async fn run(args: &[String]) -> ExitCode {
         eprintln!("Portal database unavailable");
         return ExitCode::FAILURE;
     };
-    let result = reconcile(&pool, account).await;
+    let result = reconcile(&pool, account, oteryn_wallet::coin_maturity_enabled()).await;
     pool.close().await;
     match result {
         Ok(report) => match report.print(&mut std::io::stdout().lock()) {
@@ -70,7 +70,11 @@ impl Report {
     }
 }
 
-async fn reconcile(pool: &PgPool, account: Option<Uuid>) -> Result<Report, sqlx::Error> {
+async fn reconcile(
+    pool: &PgPool,
+    account: Option<Uuid>,
+    maturity: bool,
+) -> Result<Report, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::raw_sql(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
@@ -84,6 +88,7 @@ async fn reconcile(pool: &PgPool, account: Option<Uuid>) -> Result<Report, sqlx:
         let rows = sqlx::query(CHECK_PAGE)
             .bind(account)
             .bind(after)
+            .bind(maturity)
             .fetch_all(&mut *tx)
             .await?;
         if rows.is_empty() {
@@ -144,6 +149,23 @@ WITH accounts AS MATERIALIZED (
         WHERE s.operation_id = r.id AND s.source_operation_id IS NULL
           AND (s.purchase_id IS NULL OR l.account_id = r.account_id)
     ) backing
+), bazaar_backing AS (
+    -- A source row establishes tracked issuance even if all its allocations are missing.
+    SELECT h.account_id, h.id, h.amount,
+           coalesce(sum(s.coins - d.used) FILTER (
+               WHERE s.purchase_id IS NULL OR l.account_id = h.account_id
+           ), 0) AS live
+    FROM accounts a JOIN wallet_bazaar_reserve_sources b USING (account_id)
+    JOIN bazaar_coin_holds h ON (h.id, h.account_id) = (b.reservation, b.account_id)
+    LEFT JOIN wallet_lot_allocations s ON s.operation_id = b.operation_id
+        AND s.source_operation_id IS NULL
+    LEFT JOIN wallet_purchase_lots l USING (purchase_id)
+    CROSS JOIN LATERAL (
+        SELECT coalesce(sum(coins), 0) AS used FROM wallet_lot_allocations
+        WHERE source_operation_id = s.operation_id AND source_position = s.position
+    ) d
+    WHERE $3
+    GROUP BY h.account_id, h.id, h.amount
 ), balances AS (
     SELECT a.account_id, ledger.available, ledger.reserved, inventory.tracked,
            inventory.pending, inventory.matured,
@@ -180,11 +202,19 @@ WITH accounts AS MATERIALIZED (
                                      ELSE 'short' END,
                                 l.purchase_id, l.remaining, bounds.minimum, bounds.maximum)
     FROM lots l
+    LEFT JOIN wallet_bazaar_sale_allocations sale ON $3 AND sale.seller_lot_id = l.purchase_id
     CROSS JOIN LATERAL (
-        SELECT l.credited::numeric - coalesce(sum(d.amount), 0) AS credited
-        FROM wallet_operations d
-        WHERE d.kind = 'debt_settlement' AND d.reference_id = l.credit_operation_id
-          AND d.account_id = l.account_id
+        SELECT l.credited::numeric - CASE WHEN sale.seller_lot_id IS NULL THEN debt.paid
+            -- Capture proceeds repay debt in position order, including untracked slices.
+            ELSE least(sale.net, greatest(0, debt.paid - (
+                SELECT coalesce(sum(previous.net), 0) FROM wallet_bazaar_sale_allocations previous
+                WHERE previous.sale_id = sale.sale_id AND previous.position < sale.position
+            ))) END AS credited
+        FROM (
+            SELECT coalesce(sum(d.amount), 0) AS paid FROM wallet_operations d
+            WHERE d.kind = 'debt_settlement' AND d.account_id = l.account_id
+              AND d.reference_id = coalesce(sale.capture_operation_id, l.credit_operation_id)
+        ) debt
     ) credit
     CROSS JOIN LATERAL (
         -- Refunds and releases may restore less than they consume from an allocation.
@@ -226,10 +256,17 @@ WITH accounts AS MATERIALIZED (
                               id, amount, allocated, held, live)
     FROM reservations
     WHERE (allocated <> amount OR live <> held)
-      AND (status = 'active' OR allocated <> 0 OR EXISTS (
+      AND ((NOT $3 AND (status = 'active' OR allocated <> 0)) OR ($3 AND EXISTS (
+          SELECT 1 FROM wallet_lot_allocations s WHERE s.operation_id = reservations.id
+      )) OR EXISTS (
           SELECT 1 FROM wallet_maturity_receipts m WHERE m.operation_id = reservations.id
             AND m.account_id = reservations.account_id
       ))
+
+    UNION ALL
+    SELECT account_id, format('bazaar hold allocation mismatch hold=%s held=%s backed=%s',
+                              id, amount, live)
+    FROM bazaar_backing WHERE amount <> live
 )
 SELECT a.account_id, v.violation FROM accounts a LEFT JOIN violations v USING (account_id)
 ORDER BY a.account_id, v.violation";
@@ -267,6 +304,8 @@ mod tests {
         );
         INSERT INTO wallet_reservations (id, account_id, amount, consumed) VALUES
             ('00000000-0000-0000-0000-000000000013', '00000000-0000-0000-0000-000000000001', 30, 10);
+        INSERT INTO wallet_maturity_receipts (operation_id, account_id, as_of, available, pending, reserved) VALUES
+            ('00000000-0000-0000-0000-000000000013', '00000000-0000-0000-0000-000000000001', now(), 90, 70, 30);
         INSERT INTO wallet_lot_allocations (operation_id, position, purchase_id, coins, was_pending) VALUES
             ('00000000-0000-0000-0000-000000000013', 1, '00000000-0000-0000-0000-000000000031', 30, true);
         INSERT INTO wallet_lot_allocations (
@@ -297,7 +336,7 @@ mod tests {
                 if !corruption.is_empty() {
                     sqlx::raw_sql(corruption).execute(&pool).await?;
                 }
-                let report = reconcile(&pool, account).await?;
+                let report = reconcile(&pool, account, true).await?;
                 let mut output = Vec::new();
                 let code = report.print(&mut output)?;
                 Ok((code, String::from_utf8(output)?))
