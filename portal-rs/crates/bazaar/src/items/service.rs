@@ -112,6 +112,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 accept_offers: matches!(input.mode, Mode::Offers | Mode::Buy),
                 ends_at: end,
             },
+            None,
         )
         .await?;
         sqlx::query("INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity,requested_price,buy_now_price,message) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")

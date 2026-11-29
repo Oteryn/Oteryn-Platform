@@ -271,6 +271,11 @@ impl Harness {
         .execute(&pool)
         .await?;
         sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261129110000_integration_bazaar_listing_deposit.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
             "../../../../migrations/20261105230102_t59_character_auctions.sql"
         ))
         .execute(&pool)

@@ -127,6 +127,21 @@ pub async fn unlocked_in(connection: &mut PgConnection, account: Uuid) -> Result
     unlocked(connection, account).await
 }
 
+/// Debit available coins inside the caller's transaction. The caller locks the
+/// wallet row and claims the operation ID before calling this function.
+pub async fn debit_in(
+    connection: &mut PgConnection,
+    operation: Uuid,
+    account: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 {
+        return Err(Refusal::InvalidAmount.into());
+    }
+    check_payer_in(connection, account).await?;
+    crate::ledger::entry(connection, operation, account, -coins, 0).await
+}
+
 /// For a module that moves coins inside its own transaction (bazaar): enter a
 /// credit of `coins` to `account` under the caller's wallet operation
 /// `operation`, then pay the account's debt from it as every wallet credit

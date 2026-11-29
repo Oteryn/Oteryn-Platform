@@ -483,7 +483,7 @@ fn gold_error(e: super::Error) -> Error {
 
 /// Wallet refusals on the coin path. Outstanding coin debt reads as
 /// insufficient funds: those coins are not the account's to spend.
-fn wallet_error(e: oteryn_wallet::Error) -> Error {
+pub(super) fn wallet_error(e: oteryn_wallet::Error) -> Error {
     use oteryn_wallet::Refusal;
     match e {
         oteryn_wallet::Error::Storage(e) => Error::Database(e),

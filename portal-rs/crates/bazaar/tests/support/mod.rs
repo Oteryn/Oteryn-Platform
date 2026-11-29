@@ -244,6 +244,11 @@ impl Harness {
         ))
         .execute(&pool)
         .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261129110000_integration_bazaar_listing_deposit.sql"
+        ))
+        .execute(&pool)
+        .await?;
         // The core harness omits the authority outbox; completion queries only
         // read this table's listing_id (migration 20261115110034).
         sqlx::query("CREATE TABLE bazaar_authority_compensations(listing_id uuid PRIMARY KEY)")
