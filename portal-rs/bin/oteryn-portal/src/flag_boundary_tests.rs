@@ -15,6 +15,10 @@ mod flag_boundary {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
 
+    mod turnstile {
+        include!("../../../crates/identity/src/abuse/turnstile_browser_tests.rs");
+    }
+
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     const CHILD: &str = "FLAG_BOUNDARY_CHILD";
@@ -350,6 +354,7 @@ mod flag_boundary {
         if test == "flags_off_keep_routes_jobs_and_tables_inert" {
             launch_case(test, false, route_profiles.path(), "enabled")?;
             launch_case(test, false, route_profiles.path(), "enabled-with-restore")?;
+            launch_case(test, false, route_profiles.path(), "enabled-with-coin-op-auth")?;
             launch_case(test, referrals_enabled, route_profiles.path(), "")?;
             let prerequisites = ROUTE_PREREQUISITES
                 .iter()
@@ -445,6 +450,17 @@ mod flag_boundary {
             command.env("OTERYN_ACCOUNT_LOGIN", "true");
         }
 
+        if test.starts_with("turnstile::") {
+            turnstile::configure_child(&mut command, route_profile);
+            let verify = LISTENER_SETTINGS
+                .iter()
+                .zip(&listeners)
+                .find(|(setting, _)| **setting == RETIRED_BINDS[0])
+                .ok_or("missing Siteverify listener reservation")?
+                .1
+                .local_addr()?;
+            command.env("OTERYN_TURNSTILE_VERIFY_URL", format!("http://{verify}/siteverify"));
+        }
         if test == "game_staff_browser_permissions" {
             enable_route_profile(&mut command, tls.path())?;
             command.env(ROUTE_PROFILE, route_profile);
@@ -467,6 +483,9 @@ mod flag_boundary {
                         command.env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true");
                         command.env("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED", "false");
                     }
+                    "enabled-with-coin-op-auth" => {
+                        command.env("OTERYN_COIN_OP_AUTH_ENABLED", "true");
+                    }
                     "enabled" => {}
                     // A JSON policy: only an absent one is off ("false" is
                     // malformed, so enabled and refusing).
@@ -486,12 +505,20 @@ mod flag_boundary {
         if !output.status.success() || !stdout.contains("test result: ok. 1 passed") {
             return Err(format!("{route_profile} profile failed:\n{stdout}\n{stderr}").into());
         }
+        if test.starts_with("turnstile::") {
+            turnstile::check_logs(route_profile, &stdout, &stderr);
+        }
         eprint!("{stderr}");
         Ok(())
     }
 
     fn enable_route_profile(command: &mut Command, tls: &Path) -> TestResult {
         command.envs(FLAGS.iter().map(|flag| (*flag, "true")));
+        // Turnstile alters existing form submissions and has its own browser profile.
+        command.env("OTERYN_TURNSTILE_ENABLED", "false");
+        // Operation authorization also mounts the shop router. Capture its route
+        // independently so the existing shop prerequisites test the shop flag.
+        command.env("OTERYN_COIN_OP_AUTH_ENABLED", "false");
         command.envs(crate::game_routes::CHARACTER_CREATION_TEST_EXCHANGE);
         command.envs([
             // Restore notice and Store delivery are mutually exclusive at startup.
@@ -685,6 +712,9 @@ mod flag_boundary {
             .await?;
         let result = async {
             oteryn_db::migrate(&pool).await?;
+            if test.starts_with("turnstile::") {
+                return turnstile::exercise(&pool).await;
+            }
             if let Ok(profile) = std::env::var(ROUTE_PROFILE)
                 && !profile.is_empty()
             {
@@ -1633,6 +1663,9 @@ mod flag_boundary {
         "OTERYN_ACCOUNT_EMAIL_CHANGE",
         "OTERYN_ACCOUNT_EXPORT_ENABLED",
         "OTERYN_ACCOUNT_LOGIN",
+        "OTERYN_TURNSTILE_ENABLED",
+        "OTERYN_COIN_MATURITY_ENABLED",
+        "OTERYN_COIN_OP_AUTH_ENABLED",
         "OTERYN_ACCOUNT_MFA",
         "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
         "OTERYN_ACCOUNT_PASSKEYS",
@@ -2158,6 +2191,9 @@ mod flag_boundary {
         let mut routes = enabled.clone();
         routes.extend(route_snapshot(
             &Path::new(&profiles).join("enabled-with-restore"),
+        )?);
+        routes.extend(route_snapshot(
+            &Path::new(&profiles).join("enabled-with-coin-op-auth"),
         )?);
         routes.extend(route_snapshot(&Path::new(&profiles).join("disabled"))?);
         routes.extend(disabled.iter().cloned());

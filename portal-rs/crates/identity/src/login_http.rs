@@ -2,15 +2,20 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode, Uri},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, Method, StatusCode, Uri},
+    middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_identity::login::{self, Credentials};
+use oteryn_identity::{
+    abuse::turnstile::{Rejection, Verifier, Widget},
+    login::{self, Credentials},
+};
 use oteryn_web::{
-    Language,
+    CspNonce, Language,
+    chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
@@ -46,6 +51,7 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
         .route("/logout", post(logout))
         .route("/pl/logout", post(logout))
         .route("/en/logout", post(logout))
+        .route_layer(axum::middleware::from_fn(turnstile_submission))
         .route_layer(axum::middleware::from_fn_with_state(
             sessions,
             session::middleware,
@@ -70,6 +76,7 @@ struct LoginPage {
     failed: bool,
     passkeys_enabled: bool,
     recovery_notice: String,
+    turnstile: Widget,
 }
 impl LoginPage {
     fn text(&self, key: &str) -> String {
@@ -105,6 +112,7 @@ async fn page(
     session: &BrowserSession,
     failed: bool,
     passkeys_enabled: bool,
+    turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
@@ -115,9 +123,19 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         failed,
         passkeys_enabled,
-        recovery_notice: take_recovery_notice(session, language).await?,
+        recovery_notice: if turnstile.error.is_empty() {
+            take_recovery_notice(session, language).await?
+        } else {
+            String::new()
+        },
+        turnstile,
     };
-    Ok(oteryn_web::render(&page))
+    let mut response = oteryn_web::render(&page);
+    TurnstileCsp::mark(&mut response, &page.turnstile);
+    if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
 }
 pub(crate) async fn take_recovery_notice(
     session: &BrowserSession,
@@ -145,6 +163,8 @@ async fn show(
     Extension(session): Extension<BrowserSession>,
     uri: Uri,
     headers: HeaderMap,
+    Extension(nonce): Extension<CspNonce>,
+    verifier: Option<Extension<Verifier>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(redirect(&format!("/{}/", language.code())));
@@ -165,18 +185,39 @@ async fn show(
         &session,
         failed,
         crate::passkeys_http::sign_in_available(&uri, &headers),
+        Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
     )
     .await
 }
+pub(crate) type TurnstileForm = (
+    Extension<CspNonce>,
+    Option<Extension<Verifier>>,
+    Option<Extension<Rejection>>,
+);
+
 async fn submit(
     State(pool): State<PgPool>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    Extension(limiter): Extension<RateLimiter>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    (Extension(limiter), peer, headers, uri): (
+        Extension<RateLimiter>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+        HeaderMap,
+        Uri,
+    ),
+    (Extension(nonce), verifier, rejection): TurnstileForm,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    if rejection.is_some() {
+        return page(
+            language,
+            &session,
+            false,
+            crate::passkeys_http::sign_in_available(&uri, &headers),
+            Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
+        )
+        .await;
+    }
     let source = match submission_source(&limiter, peer, &headers) {
         Ok(ip) => ip,
         Err(e) => return Ok(e.response(language, false)),
@@ -217,6 +258,48 @@ async fn submit(
         record_failure(&pool).await;
         refuse(language, &session).await
     }
+}
+
+/// Runs inside the browser CSRF layers, before the password or recovery handler.
+pub(crate) async fn turnstile_submission(mut request: Request, next: Next) -> Response {
+    let login = matches!(
+        request.uri().path(),
+        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+    );
+    let forgot = matches!(
+        request.uri().path(),
+        "/forgot-password" | "/pl/forgot-password" | "/en/forgot-password"
+    );
+    if request.method() == Method::POST
+        && (login || forgot)
+        && let Some(verifier) = request.extensions().get::<Verifier>().cloned()
+    {
+        let Some(limiter) = request.extensions().get::<RateLimiter>() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .copied()
+            .map(Extension);
+        let source = match submission_source(limiter, peer, request.headers()) {
+            Ok(ip) => ip,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        match verifier.verify_submission(&mut request, source).await {
+            Ok(()) => {}
+            Err(Rejection::Invalid) => {
+                request.extensions_mut().insert(Rejection::Invalid);
+            }
+            Err(Rejection::Unavailable) if login => {
+                tracing::warn!(
+                    "Turnstile verification unavailable; using existing login rate limits"
+                );
+            }
+            Err(Rejection::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    next.run(request).await
 }
 
 pub(crate) fn submission_source(

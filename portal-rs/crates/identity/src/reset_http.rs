@@ -1,4 +1,5 @@
 //! Browser composition adapter; session middleware owns CSRF validation.
+use crate::login_http::TurnstileForm;
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -8,11 +9,13 @@ use axum::{
     routing::get,
 };
 use oteryn_identity::{
+    abuse::turnstile::Widget,
     recovery_key::{Enabled, Error as KeyError},
     reset::{self, DeliveryKey, Input},
 };
 use oteryn_web::{
     Language,
+    chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, SessionKey, SessionLayer},
 };
@@ -77,6 +80,9 @@ fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabl
     }
     oteryn_web::ratelimit::finish_routes(
         routes
+            .route_layer(axum::middleware::from_fn(
+                crate::login_http::turnstile_submission,
+            ))
             .route_layer(axum::middleware::from_fn_with_state(
                 sessions,
                 session::middleware,
@@ -118,6 +124,7 @@ struct Page {
     notice: bool,
     failed: bool,
     breached: bool,
+    turnstile: Widget,
 }
 impl Page {
     fn text(&self, key: &str) -> String {
@@ -160,25 +167,31 @@ async fn page(
     token: String,
     email: String,
     reissue: Enabled,
+    turnstile: Widget,
 ) -> Result<Response, StatusCode> {
-    let notice = session
-        .get(NOTICE)
-        .await
-        .map_err(unavailable)?
-        .unwrap_or(false);
-    let failed = session
-        .get(FAILED)
-        .await
-        .map_err(unavailable)?
-        .unwrap_or(false);
-    let breached = session
-        .get(BREACHED)
-        .await
-        .map_err(unavailable)?
-        .unwrap_or(false);
-    session.set(NOTICE, &false).await.map_err(unavailable)?;
-    session.set(FAILED, &false).await.map_err(unavailable)?;
-    session.set(BREACHED, &false).await.map_err(unavailable)?;
+    let (notice, failed, breached) = if turnstile.error.is_empty() {
+        let notice = session
+            .get(NOTICE)
+            .await
+            .map_err(unavailable)?
+            .unwrap_or(false);
+        let failed = session
+            .get(FAILED)
+            .await
+            .map_err(unavailable)?
+            .unwrap_or(false);
+        let breached = session
+            .get(BREACHED)
+            .await
+            .map_err(unavailable)?
+            .unwrap_or(false);
+        session.set(NOTICE, &false).await.map_err(unavailable)?;
+        session.set(FAILED, &false).await.map_err(unavailable)?;
+        session.set(BREACHED, &false).await.map_err(unavailable)?;
+        (notice, failed, breached)
+    } else {
+        (false, false, false)
+    };
     let page = Page {
         lang: language.code(),
         language,
@@ -190,8 +203,14 @@ async fn page(
         notice,
         failed,
         breached,
+        turnstile,
     };
-    Ok(private_response(oteryn_web::render(&page)))
+    let mut response = private_response(oteryn_web::render(&page));
+    TurnstileCsp::mark(&mut response, &page.turnstile);
+    if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
 }
 fn private_response(mut response: Response) -> Response {
     use axum::http::{HeaderValue, header};
@@ -210,6 +229,7 @@ fn unavailable(_: sqlx::Error) -> StatusCode {
 async fn forgot(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    (Extension(nonce), verifier, rejection): TurnstileForm,
 ) -> Result<Response, StatusCode> {
     page(
         language,
@@ -218,6 +238,12 @@ async fn forgot(
         String::new(),
         String::new(),
         Enabled(false),
+        Widget::new(
+            verifier.as_deref(),
+            Some(&nonce.0),
+            rejection.is_some(),
+            language.code(),
+        ),
     )
     .await
 }
@@ -240,6 +266,7 @@ async fn show_reset(
         link.token,
         link.email,
         state.reissue,
+        Widget::default(),
     )
     .await
 }
@@ -250,7 +277,16 @@ async fn show_link(
     Path(token): Path<String>,
     Query(link): Query<Link>,
 ) -> Result<Response, StatusCode> {
-    page(language, session, true, token, link.email, state.reissue).await
+    page(
+        language,
+        session,
+        true,
+        token,
+        link.email,
+        state.reissue,
+        Widget::default(),
+    )
+    .await
 }
 fn redirect(language: Language, path: &str) -> Response {
     let mut response = Redirect::to(&format!("/{}/{path}", language.code())).into_response();
@@ -297,11 +333,17 @@ async fn submit_forgot(
     Extension(state): Extension<RecoveryState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    Extension(limiter): Extension<RateLimiter>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    (Extension(limiter), peer, headers): (
+        Extension<RateLimiter>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+        HeaderMap,
+    ),
+    turnstile: TurnstileForm,
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    if turnstile.2.is_some() {
+        return forgot(Extension(language), Extension(session), turnstile).await;
+    }
     let RecoveryState { pool, key, .. } = state;
     let input = form.ok().map(|Form(i)| i);
     if let Err(e) = charge(
