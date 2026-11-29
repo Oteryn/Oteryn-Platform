@@ -840,33 +840,35 @@ mod flag_boundary {
             }
             if matches!(role, "game_master_senior" | "platform_admin") {
                 let platform = role == "platform_admin";
-                for (path, platform_marker) in [
-                    ("/admin/console/audit", "platform-audit-visibility-marker"),
-                    (
-                        "/admin/analytics/economy/data?start=86400&end=172800",
-                        "Platform wallet ledger",
-                    ),
+                let audit = exchange(address, None, "GET", "/admin/console/audit").await?;
+                assert_eq!(audit.split_whitespace().nth(1), Some("200"), "{role} audit");
+                assert_eq!(
+                    audit.contains("platform-audit-visibility-marker"),
+                    platform,
+                    "{role} audit"
+                );
+                let expected = if platform { "200" } else { "403" };
+                for path in [
+                    "/admin/analytics",
+                    "/admin/analytics/economy/data?start=86400&end=172800",
                 ] {
                     let response = exchange(address, None, "GET", path).await?;
                     assert_eq!(
                         response.split_whitespace().nth(1),
-                        Some("200"),
+                        Some(expected),
                         "{role} GET {path}"
                     );
-                    assert_eq!(
-                        response.contains(platform_marker),
-                        platform,
-                        "{role} GET {path}"
-                    );
+                    if path.starts_with("/admin/analytics/economy/") {
+                        assert_eq!(
+                            response.contains("Platform wallet ledger"),
+                            platform,
+                            "{role} GET {path}"
+                        );
+                    }
                 }
             }
             if role == "game_master_senior" {
-                for path in [
-                    "/console/dashboard",
-                    "/admin/console/players",
-                    "/admin/console/audit",
-                    "/admin/analytics",
-                ] {
+                for path in ["/console/dashboard", "/admin/console/players"] {
                     let response = exchange(address, None, "GET", path).await?;
                     assert_eq!(
                         response.split_whitespace().nth(1),
