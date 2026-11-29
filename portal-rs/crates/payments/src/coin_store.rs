@@ -517,6 +517,10 @@ impl CoinPurchases {
         self
     }
 
+    pub(super) fn maturity_enabled(&self) -> bool {
+        self.coin_maturity
+    }
+
     fn enabled(&self) -> Result<(), CoinError> {
         if self.settings.enabled {
             Ok(())
@@ -1585,6 +1589,12 @@ impl CoinPurchases {
         tx: &mut Transaction<'static, Postgres>,
         order: &OrderRow,
     ) -> Result<Option<String>, CoinError> {
+        if self.provider.sandbox()
+            && crate::storage::native_test_refunds_enabled()
+            && crate::storage::approved_refund_in(tx, order.intent).await?
+        {
+            return Ok(Some("purchase_refund_approved".to_owned()));
+        }
         sqlx::query("INSERT INTO wallet_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING")
             .bind(order.payer)
             .execute(&mut **tx)
@@ -2025,6 +2035,30 @@ pub async fn release_purchase_hold_in(
             debt_coins,
         }),
     )
+}
+
+/// Match a native sandbox order, receipt and wallet credit before a staff
+/// refund can be sent through its existing signed reversal route.
+pub(crate) async fn sandbox_receipt_in(
+    db: &mut PgConnection,
+    intent: &crate::Intent,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM coin_purchase_orders o
+             JOIN invoices i ON i.intent_id=o.payment_intent_id AND i.id=o.receipt_id
+                AND i.account_id=o.payer_account_id AND i.amount=o.minor_units AND i.currency=o.currency
+             JOIN wallet_operations w ON w.id=i.intent_id AND w.account_id=i.account_id
+                AND w.kind='top_up' AND w.amount=o.coins AND w.reference_id=w.account_id
+                AND w.reason='wallet-top-up:' || w.id::text
+             JOIN wallet_entries e ON e.operation_id=w.id AND e.account_id=w.account_id
+                AND e.available_delta=o.coins AND e.reserved_delta=0
+             WHERE o.payment_intent_id=$1 AND o.payer_account_id=$2 AND o.minor_units=$3
+                AND o.currency=$4 AND o.environment IN ('testing','preprod') AND o.state='paid'
+         )",
+    )
+    .bind(intent.id).bind(intent.account_id).bind(intent.amount.minor_units).bind(&intent.amount.currency)
+    .fetch_one(db).await?)
 }
 
 #[cfg(test)]

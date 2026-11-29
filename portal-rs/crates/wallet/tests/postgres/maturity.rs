@@ -715,14 +715,69 @@ async fn charge_back_sale(db: &Database, proceeds: &InheritedProceeds) -> (i64, 
     (debited, liability)
 }
 
-async fn sell_offer(app: &axum::Router, seller: Uuid) -> Uuid {
-    let reservation = id();
+const MATURITY_GAME_PEER: &str = "coins.test.invalid";
+
+fn maturity_game_router(ledger: &TestLedger) -> axum::Router {
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap};
+
+    let identities = IdentityMap::new(vec![Binding {
+        identity: Identity::san(MATURITY_GAME_PEER).unwrap(),
+        group: "game-coins".into(),
+    }])
+    .unwrap();
+    ledger.clone().coin_v2_router(true, identities)
+}
+
+async fn sell_offer(db: &Database, app: &axum::Router, seller: Uuid) -> Uuid {
+    let (reservation, intent, session) = (id(), id(), id());
     let request = format!(
-        r#"{{"operation_id":"{reservation}","seller_account_id":"{seller}","amount":"{SALE_PROCEEDS}","gold_price":"1"}}"#
+        r#"{{"operation_id":"{reservation}","seller_account_id":"{seller}","amount":"{SALE_PROCEEDS}","gold_price":"1","intent_id":"{intent}","session_id":"{session}"}}"#
     );
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,$2,now(),'unused','active','en')",
+    )
+    .bind(seller)
+    .bind(format!("{seller}@example.invalid"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,
+             native_generation,game_generation,expires_at)
+         SELECT $1,id,'game','fixture',native_security_generation,game_auth_generation,
+                clock_timestamp()+interval '1 hour'
+         FROM accounts WHERE id=$2",
+    )
+    .bind(session)
+    .bind(seller)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let publisher = [
+        &[1, u8::try_from(MATURITY_GAME_PEER.len()).unwrap()],
+        MATURITY_GAME_PEER.as_bytes(),
+    ]
+    .concat();
+    sqlx::query(
+        "INSERT INTO wallet_coin_wire_intents(operation_id,intent_id,route,publisher,
+             account_id,security_generation,session_id,request_digest,expires_at)
+         SELECT $1,$2,'market/offers',$3,id,native_security_generation,$4,sha256($5),
+                clock_timestamp()+interval '10 minutes'
+         FROM accounts WHERE id=$6",
+    )
+    .bind(reservation)
+    .bind(intent)
+    .bind(publisher)
+    .bind(session)
+    .bind(request.as_bytes())
+    .bind(seller)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let (status, body) = super::coin_http::call(
         app.clone(),
-        "/internal/v1/coins/market/offers",
+        "/internal/v2/coins/market/offers",
         Some(request.into_bytes()),
         true,
     )
@@ -735,8 +790,8 @@ async fn sell_offer(app: &axum::Router, seller: Uuid) -> Uuid {
 async fn game_offer_reserves_inherited_proceeds_before_older_direct_lots() {
     let db = maturity_db().await.expect("real PostgreSQL required");
     let (ledger, proceeds) = inherited_proceeds(&db, true).await;
-    let app = super::coin_http::app(ledger.clone(), super::coin_http::enabled());
-    sell_offer(&app, proceeds.seller).await;
+    let app = maturity_game_router(&ledger);
+    sell_offer(&db, &app, proceeds.seller).await;
 
     let (debited, _) = charge_back_sale(&db, &proceeds).await;
     assert_eq!(
@@ -796,8 +851,8 @@ async fn store_debit_spends_inherited_proceeds_before_older_direct_lots() {
 async fn game_cancellation_repays_linked_seller_liability_before_older_debt() {
     let db = maturity_db().await.expect("real PostgreSQL required");
     let (ledger, proceeds) = inherited_proceeds(&db, false).await;
-    let app = super::coin_http::app(ledger.clone(), super::coin_http::enabled());
-    let reservation = sell_offer(&app, proceeds.seller).await;
+    let app = maturity_game_router(&ledger);
+    let reservation = sell_offer(&db, &app, proceeds.seller).await;
 
     let (order, older_debt) = (id(), id());
     chargeback_order(&db, order, proceeds.seller, id(), SALE_PROCEEDS).await;
@@ -821,7 +876,7 @@ async fn game_cancellation_repays_linked_seller_liability_before_older_debt() {
     let body = format!(
         r#"{{"operation_id":"{cancel}","seller_account_id":"{seller}","reservation_id":"{reservation}"}}"#
     ).into_bytes();
-    let path = "/internal/v1/coins/market/cancellations";
+    let path = "/internal/v2/coins/market/cancellations";
     let receipt = super::coin_http::call(app.clone(), path, Some(body.clone()), true).await;
     assert_eq!(receipt.0, axum::http::StatusCode::OK, "{receipt:?}");
     let settlements: Vec<(Uuid, i64)> = sqlx::query_as(

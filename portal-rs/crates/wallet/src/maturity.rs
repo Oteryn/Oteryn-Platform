@@ -110,6 +110,18 @@ pub async fn purchase_trust_in(
                    WHERE r.payer_account_id=a.id AND r.kind='chargeback'
                )
                AND NOT EXISTS (
+                   SELECT 1 FROM stripe_events e JOIN coin_purchase_orders o ON o.id=e.pending_loss_order
+                   WHERE o.payer_account_id=a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM coin_capture_reversals r WHERE r.payer=a.id
+                     AND (r.phase='lost' OR (r.phase='open' AND NOT EXISTS (
+                         SELECT 1 FROM coin_capture_reversals closed
+                         WHERE closed.order_id=r.order_id AND closed.dispute_id=r.dispute_id
+                           AND closed.phase='won'
+                     )))
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM stripe_dispute_revisions d WHERE d.payer=a.id
                )
                AND $4::bigint <= (SELECT count(*) FROM (
@@ -125,6 +137,8 @@ pub async fn purchase_trust_in(
                            AND c.merchant=q.merchant AND q.request_key=i.id
                      ))
                      AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
+                     AND NOT EXISTS (SELECT 1 FROM coin_capture_reversals r
+                                     WHERE r.order_id=l.purchase_id AND r.phase IN ('refund','lost'))
                    LIMIT $4
                ) qualifying)
          )",
@@ -462,7 +476,7 @@ pub(crate) async fn disposition(
              RETURNING position,purchase_id,coins
          )
          SELECT d.purchase_id,d.coins,
-                (COALESCE(i.state IN ('refunded','chargeback'),false) OR r.id IS NOT NULL) AS reversed,
+                (COALESCE(i.state IN ('refunded','chargeback'),false) OR (r.id IS NOT NULL AND NOT r.partial)) AS reversed,
                 COALESCE(r.outcome IN ('debited','held'),false) AS recovery_recorded
          FROM disposition d LEFT JOIN wallet_purchase_lots l USING (purchase_id)
          LEFT JOIN payment_intents i ON i.id=l.credit_operation_id
@@ -565,7 +579,11 @@ async fn credit_return(
     let linked: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
         "SELECT a.seller_lot_id,d.reversal_id,d.owed
          FROM wallet_bazaar_sale_allocations a
-         JOIN bazaar_chargeback_allocations c ON c.sale_allocation_id=a.id
+         JOIN (
+             SELECT id,sale_allocation_id FROM bazaar_chargeback_allocations
+             UNION ALL
+             SELECT id,sale_allocation_id FROM bazaar_capture_reversal_allocations
+         ) c ON c.sale_allocation_id=a.id
          JOIN coin_outstanding_debts d ON d.reversal_id=c.id
          WHERE a.seller_lot_id=ANY($1) AND d.account_id=$2 AND d.owed>0
          ORDER BY d.created_at,d.reversal_id",
