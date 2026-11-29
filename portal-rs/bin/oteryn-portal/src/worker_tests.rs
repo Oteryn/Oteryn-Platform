@@ -333,12 +333,14 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         db.enqueue("gated", "key", 5).await?;
-        started.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await.map_err(|_| "gated handler did not start")?;
         let blocked: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
             .fetch_one(&db.pool).await?;
         assert!(blocked >= completed);
         shutdown.notify_one();
-        draining.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), draining.notified())
+            .await.map_err(|_| "worker did not emit drain event")?;
         assert_eq!(outbox::counts(&db.pool).await?.running, 1);
         let draining: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
             .fetch_one(&db.pool).await?;
@@ -346,12 +348,10 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
         release.notify_one();
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let (result, control_result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(worker, control)
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(worker, control)
     })
-    .await?;
-    result?;
-    control_result?;
+    .await??;
     assert_eq!(outbox::counts(&db.pool).await?.done, 1);
     db.close().await
 }
