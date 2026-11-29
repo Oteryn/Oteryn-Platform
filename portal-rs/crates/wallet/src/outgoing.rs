@@ -86,9 +86,8 @@ pub async fn freeze_outgoing_in(
     Ok(())
 }
 
-/// Unfreeze outgoing coins and lift any hold from changes already recorded.
-/// New credential changes can start a fresh hold.
-pub async fn lift_outgoing_in(
+/// Clear an active staff freeze in the caller's staff authorization transaction.
+pub async fn unfreeze_outgoing_in(
     tx: &mut Transaction<'_, Postgres>,
     request: Uuid,
     account: Uuid,
@@ -100,20 +99,40 @@ pub async fn lift_outgoing_in(
     sqlx::query(
         "WITH prior AS MATERIALIZED (SELECT to_jsonb(g) AS state FROM wallet_outgoing_guards g WHERE account_id=$1),
               changed AS (
-                INSERT INTO wallet_outgoing_guards AS g (account_id,unfrozen_by,unfrozen_at)
-                VALUES ($1,$2,clock_timestamp())
-                ON CONFLICT (account_id) DO UPDATE SET unfrozen_by=$2,unfrozen_at=EXCLUDED.unfrozen_at
+                UPDATE wallet_outgoing_guards g SET unfrozen_by=$2,unfrozen_at=clock_timestamp()
+                WHERE account_id=$1 AND frozen_at IS NOT NULL AND unfrozen_at IS NULL
                 RETURNING to_jsonb(g) AS state
-              ),
-              lifted AS (
-                INSERT INTO wallet_lifted_credential_events (account_id,event_key)
-                SELECT account_id,event_key FROM wallet_credential_changes WHERE account_id=$1
-                ON CONFLICT DO NOTHING RETURNING event_key
               )
          INSERT INTO audit_log (actor,action,target,before,after,request_id)
-         SELECT $2,'wallet.outgoing_lifted',$1::uuid::text,COALESCE((SELECT state FROM prior),'null'),
-                state || jsonb_build_object('reason',$3::text,'credential_events_lifted',(SELECT count(*) FROM lifted)),
-                $4 FROM changed",
+         VALUES ($2,'wallet.outgoing_unfrozen',$1::uuid::text,COALESCE((SELECT state FROM prior),'null'),
+                 COALESCE((SELECT state FROM changed),(SELECT state FROM prior),'{}')
+                   || jsonb_build_object('reason',$3::text),$4)",
+    )
+    .bind(account).bind(actor).bind(reason).bind(request)
+    .execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Lift the recovery hold for recorded events in the caller's staff authorization
+/// transaction. A later credential change can start a fresh hold.
+pub async fn lift_recovery_hold_in(
+    tx: &mut Transaction<'_, Postgres>,
+    request: Uuid,
+    account: Uuid,
+    actor: Uuid,
+    reason: &str,
+) -> Result<(), Error> {
+    validate_reason(reason)?;
+    lock_target(tx, account).await?;
+    sqlx::query(
+        "WITH lifted AS (
+            INSERT INTO wallet_lifted_credential_events (account_id,event_key)
+            SELECT account_id,event_key FROM wallet_credential_changes WHERE account_id=$1
+            ON CONFLICT DO NOTHING RETURNING event_key
+         )
+         INSERT INTO audit_log (actor,action,target,before,after,request_id)
+         VALUES ($2,'wallet.recovery_hold_lifted',$1::uuid::text,'null',
+                 jsonb_build_object('reason',$3::text,'credential_events_lifted',(SELECT count(*) FROM lifted)),$4)",
     )
     .bind(account).bind(actor).bind(reason).bind(request)
     .execute(&mut **tx).await?;

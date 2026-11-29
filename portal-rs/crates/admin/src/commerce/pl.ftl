@@ -130,7 +130,8 @@ status-remaining = Coiny nadal w rezerwacji
 status-gold-state = Rozliczenie złota w grze
 
 freeze-outgoing = Zablokuj wydawanie monet
-lift-outgoing = Odblokuj wydawanie monet i zdejmij bieżącą blokadę czasową
+unfreeze-outgoing = Odblokuj wysyłanie monet
+lift-recovery-hold = Zdejmij blokadę po odzyskaniu konta
 reverse-transfer = Cofnij transfer monet
 transfer-operation = Identyfikator pierwotnego transferu
 freeze-reason-code = Kod powodu blokady (małe litery, cyfry lub znaki podkreślenia)

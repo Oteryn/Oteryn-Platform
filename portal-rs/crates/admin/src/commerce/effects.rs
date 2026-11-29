@@ -146,8 +146,8 @@ impl<
                 .map_err(wallet_action_error)?;
                 Ok(json!({"frozen":true}))
             }
-            Command::LiftOutgoing => {
-                wallet::lift_outgoing_in(
+            Command::UnfreezeOutgoing => {
+                wallet::unfreeze_outgoing_in(
                     tx,
                     request.request_id,
                     request.target,
@@ -157,6 +157,18 @@ impl<
                 .await
                 .map_err(wallet_action_error)?;
                 Ok(json!({"frozen":false}))
+            }
+            Command::LiftRecoveryHold => {
+                wallet::lift_recovery_hold_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    &request.reason,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"recovery_hold_lifted":true}))
             }
             Command::ReverseTransfer => {
                 let receipt = wallet::reverse_transfer_in(
