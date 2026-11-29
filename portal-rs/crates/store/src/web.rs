@@ -662,7 +662,7 @@ impl Page {
             own_transfer_label: l.text("own-transfer-label"),
             own_transfer_id: String::new(),
             authorize_transfer: false,
-            authorize_purchase: op_auth::enabled() && oteryn_wallet::coin_maturity_enabled(),
+            authorize_purchase: op_auth::enabled(),
             transfer_hint: l.text("transfer-hint"),
             top_up_hint: l.text("top-up-hint"),
             buy: l.text("buy"),
@@ -1234,6 +1234,11 @@ async fn top_up(
         Err(e) => failure(l, e),
     }
 }
+tokio::task_local! {
+    // Preserve the browser origin across the byte-oriented Store purchase adapter.
+    pub(crate) static CHECKOUT_SESSION: (Uuid, Uuid, Vec<u8>);
+}
+
 async fn buy(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
@@ -1256,15 +1261,35 @@ async fn buy(
     {
         return failure(l, Error::Invalid);
     }
-    if op_auth::enabled() && s.coin_maturity {
-        let required = match s.backend.grant_authorization(a, &form).await {
-            Ok(required) => required,
-            Err(error) => return failure(l, error),
+    let checkout_session = if op_auth::enabled() {
+        let Some(hash) = session.identity_hash().await else {
+            return failure(l, Error::Denied);
+        };
+        Some(hash)
+    } else {
+        None
+    };
+    if let Some(hash) = &checkout_session
+        && (form.authorize.as_deref() == Some("yes") || form.proof.is_some())
+    {
+        let committed: Result<bool, _> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM store_purchase_requests
+                            WHERE purchase_request_id=$1 AND account_id=$2)",
+        )
+        .bind(form.operation)
+        .bind(a)
+        .fetch_one(&s.pool)
+        .await;
+        let required = match committed {
+            // The repository compares the exact bytes before returning the stored answer.
+            Ok(true) => None,
+            Ok(false) => match s.backend.grant_authorization(a, &form).await {
+                Ok(required) => required,
+                Err(error) => return failure(l, error),
+            },
+            Err(_) => return failure(l, Error::Unavailable),
         };
         if let Some((amount, context)) = required {
-            let Some(hash) = session.identity_hash().await else {
-                return failure(l, Error::Denied);
-            };
             let binding = Binding {
                 operation: form.operation,
                 effect: Effect::StoreGrant,
@@ -1273,46 +1298,41 @@ async fn buy(
                 amount,
                 context: &context,
             };
-            if form.authorize.as_deref() == Some("yes") || form.proof.is_some() {
-                let challenge = match confirm_operation(
-                    &s.pool,
-                    &binding,
-                    &hash,
-                    form.proof.as_deref(),
-                )
-                .await
-                {
+            let challenge =
+                match confirm_operation(&s.pool, &binding, hash, form.proof.as_deref()).await {
                     Ok(challenge) => challenge,
                     Err(error) => return failure(l, error),
                 };
-                if challenge != Challenge::Ready {
-                    let fields = [
-                        ("operation", form.operation.to_string()),
-                        ("character", form.character.to_string()),
-                        ("world", form.world.to_string()),
-                        ("revision", form.revision),
-                        ("offer", form.offer),
-                        ("price", form.price),
-                        ("quantity", form.quantity.to_string()),
-                    ];
-                    return operation_confirmation(
-                        l,
-                        &form.csrf,
-                        &format!("/{}/shop", l.0),
-                        &fields,
-                        &binding,
-                        challenge,
-                        form.proof.is_some(),
-                    );
-                }
-            }
-            match op_auth::approved_browser_in(&s.pool, &binding, &hash).await {
-                Ok(()) => {}
-                Err(error) => return failure(l, error.into()),
+            if challenge != Challenge::Ready {
+                let fields = [
+                    ("operation", form.operation.to_string()),
+                    ("character", form.character.to_string()),
+                    ("world", form.world.to_string()),
+                    ("revision", form.revision),
+                    ("offer", form.offer),
+                    ("price", form.price),
+                    ("quantity", form.quantity.to_string()),
+                ];
+                return operation_confirmation(
+                    l,
+                    &form.csrf,
+                    &format!("/{}/shop", l.0),
+                    &fields,
+                    &binding,
+                    challenge,
+                    form.proof.is_some(),
+                );
             }
         }
     }
-    match s.backend.purchase(a, form).await {
+    let purchase = if let Some(hash) = checkout_session {
+        CHECKOUT_SESSION
+            .scope((a, form.operation, hash), s.backend.purchase(a, form))
+            .await
+    } else {
+        s.backend.purchase(a, form).await
+    };
+    match purchase {
         Ok(()) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
         Err(e) => funding_failure(l, e, s.coin_maturity),
     }

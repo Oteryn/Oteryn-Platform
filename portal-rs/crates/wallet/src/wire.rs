@@ -416,7 +416,7 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         return Err(Refusal::InvalidIdentifier.into());
     }
     let key = id(&value, "operation_id", true)?;
-    binding(ledger, &path, key, &value).await?;
+    let replay = binding(ledger, &path, key, &value).await?;
     if matches!(path.as_str(), "market/settlements" | "market/cancellations") {
         let reservation = id(&value, "reservation_id", true)?;
         if reconciliation_kind(&ledger.pool, reservation)
@@ -441,6 +441,11 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
                 .await?
         }
         "market/offers" => {
+            // Both a SELL and the seller side of taking a BUY open a reserve.
+            // V1 carries no operation proof. Existing reserves can still reconcile.
+            if op_auth::enabled() && !replay {
+                return Err(Refusal::TransferStateUnknown.into());
+            }
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
             match ledger
@@ -532,7 +537,7 @@ async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     path: &str,
     key: uuid::Uuid,
     value: &Value,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let kind = match path {
         "transfers" => "transfer",
         "market/offers" => "reserve",
@@ -572,7 +577,7 @@ async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     if same == Some(false) {
         return Err(Refusal::IdempotencyConflict.into());
     }
-    Ok(())
+    Ok(same == Some(true))
 }
 
 /// Production adapters deny on missing or failed authoritative state. Grants are

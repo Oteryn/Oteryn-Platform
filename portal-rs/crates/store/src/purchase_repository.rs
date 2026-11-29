@@ -1,5 +1,6 @@
 use super::*;
 use crate::catalog::Offer;
+use oteryn_wallet::op_auth::{self, Binding, Effect};
 use oteryn_wallet::{
     AccountStateReader, AdjustmentKind, AuditHook, Ledger, NumericHistoryPage, Refusal,
     TransferBlockCheck,
@@ -307,10 +308,23 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         let total = total.ok_or(Error::Unavailable)?;
-        let own_use = self
-            .own_use_wallet
-            .as_ref()
-            .filter(|_| offer.allows_pending_coins());
+        let allows_pending = offer.allows_pending_coins();
+        let own_use = self.own_use_wallet.as_ref().filter(|_| allows_pending);
+        let checkout = if op_auth::enabled() && !allows_pending {
+            if !browser {
+                return Err(Error::Unavailable.into());
+            }
+            let session = crate::web::CHECKOUT_SESSION
+                .try_with(|(actor, operation, session)| {
+                    (*actor == account && *operation == key).then(|| session.clone())
+                })
+                .ok()
+                .flatten()
+                .ok_or(Error::Unavailable)?;
+            Some((session, format!("{:x}", Sha256::digest(raw))))
+        } else {
+            None
+        };
         let mut units = offer.units;
         units.sort_by(|a, b| {
             a.product_id
@@ -344,6 +358,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         };
         let debit = match preflight {
             Ok(()) => {
+                if let Some((session, context)) = &checkout
+                    && self.own_use_wallet.is_some()
+                {
+                    op_auth::bind_store_grant_in(&mut tx, context, session).await?;
+                }
                 wallet
                     .adjust_in(&mut tx, key, account, -total, account, &reason)
                     .await
@@ -394,6 +413,25 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     tracing::warn!("products_entitlements.store_wallet_idempotency_conflict");
                 }
                 return Err(Error::Unavailable.into());
+            }
+        }
+        if let Some((session, context)) = &checkout
+            && self.own_use_wallet.is_none()
+        {
+            // With maturity disabled, adjust_in still locks the payer and Wallet.
+            // Consume under those locks before the checkout transaction commits.
+            let binding = Binding {
+                operation: key,
+                effect: Effect::StoreGrant,
+                sender: account,
+                recipient: account,
+                amount: total,
+                context,
+            };
+            match op_auth::consume_in(&mut tx, &binding, session).await {
+                Ok(()) => {}
+                Err(oteryn_wallet::Error::Storage(error)) => return Err(error.into()),
+                Err(error) => return Err(Error::from(error).into()),
             }
         }
         let after = self
