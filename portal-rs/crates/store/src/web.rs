@@ -248,21 +248,36 @@ pub fn configured_router(pool: PgPool) -> Router {
 
 /// The binary supplies T31 here, avoiding a store/payments dependency cycle.
 pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps>>) -> Router {
-    let enabled = |name| std::env::var(name).as_deref() == Ok("true");
+    configured_router_from_lookup(pool, topups, |name| std::env::var(name).ok())
+}
+
+fn configured_router_from_lookup(
+    pool: PgPool,
+    topups: Option<Arc<dyn TopUps>>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Router {
+    let enabled = |name| get(name).as_deref() == Some("true");
+    let settings = crate::purchase::Settings::from_lookup(&get);
+    let roster_authority = get("OTERYN_LCFA_SOURCE_AUTHORITY")
+        .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
         top_ups: topups.is_some() && enabled("OTERYN_SHOP_TOP_UPS_ENABLED"),
-        purchases: false, // Authoritative character ownership is not available in the portal DB.
+        purchases: settings.purchase_enabled,
         transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
-    let origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .into_iter()
-        .collect();
+    let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
+    let purchases = settings.valid().then(|| {
+        Arc::new(crate::purchase::database(
+            pool.clone(),
+            settings,
+            enabled("OTERYN_PREMIUM_ENABLED"),
+        )) as Arc<dyn Buy>
+    });
     let routes = router(
         pool.clone(),
         flags,
-        backend::configured(pool, topups),
+        backend::configured_with_purchases(pool, topups, roster_authority, purchases),
         origins,
     );
     if enabled("OTERYN_STORE_CODES_ENABLED") {
