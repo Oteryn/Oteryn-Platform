@@ -514,10 +514,13 @@ async fn db_audit_update_delete_and_truncate_are_rejected() {
         )
         .await
         .unwrap();
-    for query in [
-        "UPDATE audit_log SET action = 'tampered'",
-        "DELETE FROM audit_log",
-        "TRUNCATE audit_log",
+    // A bare TRUNCATE hits the foreign-key guard before the append-only trigger.
+    // CASCADE gets past that check so the test still exercises the trigger.
+    for (query, code) in [
+        ("UPDATE audit_log SET action = 'tampered'", "42501"),
+        ("DELETE FROM audit_log", "42501"),
+        ("TRUNCATE audit_log", "0A000"),
+        ("TRUNCATE audit_log CASCADE", "42501"),
     ] {
         let error = sqlx::query(AssertSqlSafe(query))
             .execute(&db.pool)
@@ -525,7 +528,8 @@ async fn db_audit_update_delete_and_truncate_are_rejected() {
             .unwrap_err();
         assert_eq!(
             error.as_database_error().unwrap().code().as_deref(),
-            Some("42501")
+            Some(code),
+            "{query}"
         );
     }
     assert_eq!(db.audit_count(request).await, 1);
