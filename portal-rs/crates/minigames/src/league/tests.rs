@@ -2024,13 +2024,11 @@ async fn verified_prediction_and_standings_lifecycle() -> TestResult {
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(count, 1);
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    snapshot.projection_revision = "3".into();
+    // A conflicting rewrite at the installed revision still closes serving.
     snapshot.source_observed_at = runtime::now()?.to_string();
-    snapshot.event[0].state = "SETTLED".into();
-    snapshot.event[0].reason_code = "NATIVE_RESULT".into();
-    let previous = publication(&c, admission::EVENT, serde_json::to_vec(&snapshot)?)?;
-    enqueue_publication(&db, &c, &previous).await?;
+    snapshot.event[0].outcome = vec!["timed-out".into()];
+    let rewrite = publication(&c, admission::EVENT, serde_json::to_vec(&snapshot)?)?;
+    enqueue_publication(&db, &c, &rewrite).await?;
     let worker = runtime::FeedJob {
         pool: db.pool.clone(),
     };
@@ -2042,5 +2040,101 @@ async fn verified_prediction_and_standings_lifecycle() -> TestResult {
         league.overview(Some(player)).await,
         Err(Error::Unavailable)
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_each_snapshot_uses_its_own_family_watermark() -> TestResult {
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let clock = runtime::now()?;
+    let raw = String::from_utf8(wire("settlement")?)?.replace(
+        "\"source_observed_at\":\"1790000200\"",
+        &format!("\"source_observed_at\":\"{clock}\""),
+    );
+    let event = publication(&c, admission::EVENT, raw.into_bytes())?;
+    enqueue_publication(&db, &c, &event).await?;
+    let job = runtime::FeedJob {
+        pool: db.pool.clone(),
+    };
+    let watermark = |family: &str,
+                     complete: u64|
+     -> std::result::Result<Publication, Box<dyn std::error::Error>> {
+        publication(
+            &c,
+            admission::WATERMARK,
+            serde_json::to_vec(&admission::Watermark {
+                contract_version: 1,
+                operation: "PublishLeagueWatermarkV1".into(),
+                source_authority: c.authority.clone(),
+                family: family.into(),
+                projection_epoch: "3".into(),
+                complete_through: complete.to_string(),
+                observed_at: clock.to_string(),
+            })?,
+        )
+    };
+    for family in ["world_event_outcome", "guild_season"] {
+        enqueue_publication(&db, &c, &watermark(family, clock - 5)?).await?;
+    }
+    job.run_config(c.clone()).await?;
+    let league = League::new(
+        db.pool.clone(),
+        flags(),
+        runtime::GameAuthority::new(c.clone()),
+    );
+    assert!(matches!(league.read(clock).await, Err(Error::Unavailable)));
+    enqueue_publication(&db, &c, &watermark("world_event_outcome", clock)?).await?;
+    job.run_config(c.clone()).await?;
+    assert_eq!(league.read(clock).await?.len(), 1);
+    sqlx::query("UPDATE league_feed_state SET season_complete=$1")
+        .bind(clock as i64 - 31)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(league.read(clock).await, Err(Error::Unavailable)));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_equal_content_retains_the_first_observation_and_audit() -> TestResult {
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let first = wire("settlement")?;
+    let refresh = String::from_utf8(first.clone())?
+        .replace(
+            "\"source_observed_at\":\"1790000200\"",
+            "\"source_observed_at\":\"1790000201\"",
+        )
+        .into_bytes();
+    let original = publication(&c, admission::EVENT, first.clone())?;
+    let retry = publication(&c, admission::EVENT, refresh)?;
+    enqueue_publication(&db, &c, &original).await?;
+    advance_watermarks(&db, &c, "3").await?;
+    assert!(!enqueue_publication(&db, &c, &retry).await?);
+    let job = runtime::FeedJob {
+        pool: db.pool.clone(),
+    };
+    job.run_config(c.clone()).await?;
+    assert!(enqueue_publication(&db, &c, &retry).await?);
+    for table_query in [
+        "SELECT wire FROM league_subjects",
+        "SELECT wire FROM league_audit",
+    ] {
+        let wires: Vec<Vec<u8>> = sqlx::query_scalar(table_query).fetch_all(&db.pool).await?;
+        assert!(
+            wires == [first.clone()],
+            "{table_query} must retain the first observation"
+        );
+    }
+    let league = League::new(db.pool.clone(), flags(), runtime::GameAuthority::new(c));
+    assert_eq!(league.read(runtime::now()?).await?[0].observed()?, NOW);
     db.close().await
 }

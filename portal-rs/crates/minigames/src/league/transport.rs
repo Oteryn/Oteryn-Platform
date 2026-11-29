@@ -27,20 +27,27 @@ struct Surface {
     config: Arc<Config>,
     rate: Arc<Mutex<VecDeque<u64>>>,
 }
-fn response(status: StatusCode) -> Response {
-    if status == StatusCode::OK {
-        (
-            status,
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONTENT_TYPE, "application/json"),
-            ],
-            "{\"contract_version\":1,\"result\":\"accepted\"}",
-        )
-            .into_response()
-    } else {
-        (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
-    }
+pub(super) fn response(status: StatusCode) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
+}
+
+pub(super) fn acknowledgement(result: Result<bool>) -> Response {
+    let body = match result {
+        Ok(true) => r#"{"contract_version":1,"result":"accepted"}"#,
+        Err(Error::Superseded) => r#"{"contract_version":1,"result":"superseded"}"#,
+        Err(Error::Conflict) => return response(StatusCode::CONFLICT),
+        Err(Error::Invalid) => return response(StatusCode::BAD_REQUEST),
+        _ => return response(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
+    )
+        .into_response()
 }
 async fn ingest(State(s): State<Surface>, request: Request) -> Response {
     if request.version() != axum::http::Version::HTTP_11 || request.uri().query().is_some() {
@@ -93,14 +100,7 @@ async fn ingest(State(s): State<Surface>, request: Request) -> Response {
         return response(StatusCode::SERVICE_UNAVAILABLE);
     };
     let signature = peer.0.as_bytes();
-    match runtime::receive(&s.pool, &s.config, &path, &body, &meta, signature).await {
-        Ok(true) => response(StatusCode::OK),
-        Ok(false) => response(StatusCode::SERVICE_UNAVAILABLE),
-        Err(Error::Superseded) => response(StatusCode::CONFLICT),
-        Err(Error::Conflict) => response(StatusCode::CONFLICT),
-        Err(Error::Invalid) => response(StatusCode::BAD_REQUEST),
-        Err(_) => response(StatusCode::SERVICE_UNAVAILABLE),
-    }
+    acknowledgement(runtime::receive(&s.pool, &s.config, &path, &body, &meta, signature).await)
 }
 /// None means the single feature flag is off or deployment trust is incomplete;
 /// pages remain mounted/refusing when enabled, never switched to fake authority.
@@ -306,6 +306,81 @@ mod tests {
         assert_eq!(reply.status(), StatusCode::OK);
         assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
         assert!(to_bytes(reply.into_body(), 256).await?.len() <= 256);
+        db.close().await
+    }
+    #[tokio::test]
+    async fn postgres_older_same_epoch_revision_has_a_durable_superseded_acknowledgement()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let Some(db) = Db::new().await? else {
+            return Ok(());
+        };
+        let dir = tempfile::tempdir()?;
+        let config = real_config(dir.path());
+        write_recovery(&config, "1")?;
+        let app = private_router(db.pool.clone(), config.clone());
+        let job = runtime::FeedJob {
+            pool: db.pool.clone(),
+        };
+        let current = String::from_utf8(wire("settlement")?)?;
+        let older = current.replace(
+            "\"projection_revision\":\"2\"",
+            "\"projection_revision\":\"1\"",
+        );
+        assert_ne!(older, current);
+        let send = |body: &str| {
+            let app = app.clone();
+            let peer = config.client_spki_sha256.clone();
+            let body = body.to_owned();
+            async move {
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri(admission::EVENT)
+                    .version(axum::http::Version::HTTP_11)
+                    .body(Body::from(body))?;
+                request.extensions_mut().insert(VerifiedPeer(peer));
+                Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
+            }
+        };
+        assert_eq!(
+            send(&current).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        job.run_config(config.clone()).await?;
+        let reply = send(&current).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(reply.into_body(), 256).await?.as_ref(),
+            br#"{"contract_version":1,"result":"accepted"}"#
+        );
+        assert_eq!(
+            send(&older).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        job.run_config(config.clone()).await?;
+        let reply = send(&older).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(reply.into_body(), 256).await?.as_ref(),
+            br#"{"contract_version":1,"result":"superseded"}"#
+        );
+        let conflicted: bool = sqlx::query_scalar("SELECT conflicted FROM league_feed_state")
+            .fetch_one(&db.pool)
+            .await?;
+        assert!(!conflicted);
+        let projection: Vec<u8> = sqlx::query_scalar("SELECT wire FROM league_subjects")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(projection, current.as_bytes());
+        sqlx::query("DELETE FROM league_feed_inbox WHERE body=$1")
+            .bind(older.as_bytes())
+            .execute(&db.pool)
+            .await?;
+        let reply = send(&older).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(reply.into_body(), 256).await?.as_ref(),
+            br#"{"contract_version":1,"result":"superseded"}"#
+        );
         db.close().await
     }
 }

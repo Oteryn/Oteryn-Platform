@@ -19,6 +19,7 @@ use crate::{Error, UpdaterPolicy, Upload, Versions};
 type TransportStream =
     Pin<Box<dyn futures::Stream<Item = Result<Bytes, TransportError>> + Send + Sync>>;
 
+const MAX_ROOT_ROTATIONS: u64 = 16;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_BUNDLE_BYTES: usize = 8 * MAX_METADATA_BYTES;
 pub(crate) const MAX_POLICY_BYTES: usize = 256 * 1024;
@@ -101,6 +102,11 @@ pub(crate) async fn verify(upload: Upload, trusted_root: &[u8]) -> Result<Verifi
     {
         return Err(Error::Verification);
     }
+    // tough checks the limit before probing for the first missing successor.
+    let root_probe_limit = MAX_ROOT_ROTATIONS + 1;
+    anchor_version
+        .checked_add(root_probe_limit)
+        .ok_or(Error::Verification)?;
     let policy_file = format!(
         "{}.{}",
         hex::encode(Sha256::digest(&upload.policy)),
@@ -119,7 +125,7 @@ pub(crate) async fn verify(upload: Upload, trusted_root: &[u8]) -> Result<Verifi
     )
     .transport(BundleTransport(Arc::new(files)))
     .limits(tough::Limits {
-        max_root_updates: 16,
+        max_root_updates: root_probe_limit,
         ..Default::default()
     })
     .load()
@@ -186,6 +192,9 @@ pub(crate) async fn verify(upload: Upload, trusted_root: &[u8]) -> Result<Verifi
         snapshot: repository.snapshot().signed.version.get(),
         timestamp: repository.timestamp().signed.version.get(),
     };
+    if versions.root - anchor_version > MAX_ROOT_ROTATIONS {
+        return Err(Error::Verification);
+    }
     let mut expected = BTreeMap::new();
     for version in anchor_version..=versions.root {
         expected.insert(format!("{version}.root.json"), ());

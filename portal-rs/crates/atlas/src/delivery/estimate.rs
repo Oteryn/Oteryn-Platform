@@ -57,12 +57,12 @@ pub fn fixed_rational(
     if expected > MAX_KILLS as f64 {
         return Err(EstimateError::NumericEnvelope);
     }
-    let threshold = |confidence| minimum(required, p, confidence);
+    let threshold = |confidence| minimum(required, (numerator, denominator), p, confidence);
     Ok(Estimate {
         expected_kills: expected,
-        p50_kills: threshold(0.5)?,
-        p80_kills: threshold(0.8)?,
-        p95_kills: threshold(0.95)?,
+        p50_kills: threshold(50)?,
+        p80_kills: threshold(80)?,
+        p95_kills: threshold(95)?,
     })
 }
 
@@ -104,15 +104,64 @@ fn tail(kills: u64, p: f64, required: u64) -> f64 {
     }
 }
 
-fn minimum(required: u64, p: f64, confidence: f64) -> Result<u64, EstimateError> {
-    if p == 1.0 {
+fn meets_confidence(
+    kills: u64,
+    required: u64,
+    (numerator, denominator): (u64, u64),
+    p: f64,
+    percent: u8,
+) -> Result<bool, EstimateError> {
+    // At 2r−1 trials the median boundary is exactly p=1/2 by binomial symmetry.
+    if percent == 50 && kills == 2 * required - 1 {
+        return Ok(2 * numerator >= denominator);
+    }
+    let difference = tail(kills, p, required) - f64::from(percent) / 100.0;
+    // Log-space recurrence and summation round each term. Near the threshold,
+    // compare integer masses before trusting the sign of the difference.
+    let tolerance = 32.0 * f64::EPSILON * required as f64 * (1.0 + (kills as f64).ln());
+    if difference.abs() > tolerance {
+        return Ok(difference > 0.0);
+    }
+    let (mut a, mut b) = (numerator, denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let successes = u128::from(numerator / a);
+    let total = u128::from(denominator / a);
+    let failures = total - successes;
+    let total_mass = total
+        .checked_pow(u32::try_from(kills).map_err(|_| EstimateError::NumericEnvelope)?)
+        .ok_or(EstimateError::NumericEnvelope)?;
+    // checked_pow bounds both the work and every intermediate mass below.
+    let required = required as usize;
+    let mut masses = vec![0_u128; required + 1];
+    masses[0] = 1;
+    for _ in 0..kills {
+        masses[required] = masses[required] * total + masses[required - 1] * successes;
+        for i in (1..required).rev() {
+            masses[i] = masses[i] * failures + masses[i - 1] * successes;
+        }
+        masses[0] *= failures;
+    }
+    let percent = u128::from(percent);
+    let threshold = (total_mass / 100) * percent + ((total_mass % 100) * percent).div_ceil(100);
+    Ok(masses[required] >= threshold)
+}
+
+fn minimum(
+    required: u64,
+    probability: (u64, u64),
+    p: f64,
+    percent: u8,
+) -> Result<u64, EstimateError> {
+    if probability.0 == probability.1 {
         return Ok(required);
     }
     let mut low = required - 1;
     let mut high = ((required as f64 / p).ceil() as u64)
         .max(required)
         .min(MAX_KILLS);
-    while tail(high, p, required) < confidence {
+    while !meets_confidence(high, required, probability, p, percent)? {
         if high == MAX_KILLS {
             return Err(EstimateError::NumericEnvelope);
         }
@@ -121,7 +170,7 @@ fn minimum(required: u64, p: f64, confidence: f64) -> Result<u64, EstimateError>
     }
     while high - low > 1 {
         let mid = low + (high - low) / 2;
-        if tail(mid, p, required) >= confidence {
+        if meets_confidence(mid, required, probability, p, percent)? {
             high = mid;
         } else {
             low = mid;

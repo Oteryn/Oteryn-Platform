@@ -604,7 +604,8 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         directory: directory.path().into(),
         world: store.clone(),
     }));
-    let get_delivery = |query| {
+    let get_delivery = |query: &str| {
+        let query = query.to_owned();
         let app = app.clone();
         async move {
             let response = app
@@ -627,6 +628,37 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     };
     let body = get_delivery("item=item%3Aore").await;
     let filtered = get_delivery("item=item%3Aore&floor=8").await;
+
+    let tab_page = get_delivery(
+        "tab=all&item=item%3Aore&count=10&creature=Rat%20%26%20Co&q=a%2Bb&floor=8&city=%C5%81%C3%B3d%C5%BA&level=9&rarity=3",
+    ).await;
+    let hrefs: Vec<_> = tab_page
+        .split("href=\"?tab=")
+        .skip(1)
+        .take(3)
+        .filter_map(|link| link.split('"').next())
+        .collect();
+    assert_eq!(hrefs.len(), 3);
+    for (href, tab) in hrefs.into_iter().zip(["all", "creatures", "quests"]) {
+        assert!(href.starts_with(&format!("{tab}&amp;version=")));
+        for field in [
+            "item=item%3Aore",
+            "count=10",
+            "creature=Rat%20%26%20Co",
+            "q=a%2Bb",
+            "floor=8",
+            "city=%C5%81%C3%B3d%C5%BA",
+            "level=9",
+            "rarity=3",
+        ] {
+            assert!(
+                href.split("&amp;").any(|part| part == field),
+                "{field} missing from {href}"
+            );
+        }
+        let target = get_delivery(&format!("tab={}", href.replace("&amp;", "&"))).await;
+        assert!(target.contains("name=\"count\" type=\"number\" value=\"10\""));
+    }
     let unselected = get_delivery("").await;
     let mut tiles = Vec::new();
     for floor in [7, 8] {
@@ -879,5 +911,23 @@ fn approved_shop_offers_preserve_unit_terms_and_require_visible_endpoints() {
             .unwrap()
             .shops
             .is_empty()
+    );
+}
+
+#[test]
+fn bernoulli_percentile_distinguishes_equality_from_a_near_miss() {
+    // For three kills and two required drops the tail is 3p² − 2p³.
+    assert_eq!(estimate::fixed(2, 1, 500_000).unwrap().p50_kills, 3);
+    assert_eq!(
+        estimate::fixed_rational(2, 1, 4_000_000_000_000_000, 8_000_000_000_000_001)
+            .unwrap()
+            .p50_kills,
+        4
+    );
+    assert_eq!(
+        estimate::fixed_rational(1, 1, 7_599_999_999_999_999, 7_999_999_999_999_999)
+            .unwrap()
+            .p95_kills,
+        2
     );
 }
