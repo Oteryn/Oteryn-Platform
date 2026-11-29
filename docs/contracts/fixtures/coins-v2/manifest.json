@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "vectors": [
+    {
+      "file": "balance.json",
+      "size": 168,
+      "sha256": "b356f5c240c056bb59cbc0c4dd360f32d0c30a5e0b866b2c6f96f982d66c02cb"
+    },
+    {
+      "file": "pending.json",
+      "size": 102,
+      "sha256": "48c796c5ab32ba7c978deb8abe0a97e87bb77f68a60542e6256cd6bed5a6c9fb"
+    },
+    {
+      "file": "receipt.json",
+      "size": 344,
+      "sha256": "ffed8b1cc27953235842fbc1ab9caab69acd67b97af35a948ce14308da9342b4"
+    }
+  ]
+}
