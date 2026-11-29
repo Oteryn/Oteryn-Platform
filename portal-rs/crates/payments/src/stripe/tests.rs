@@ -77,6 +77,7 @@ fn stripe_signature_checks_raw_body_timestamp_and_header() -> TestResult {
 struct Mock {
     requests: Mutex<Vec<Request<String>>>,
     timeouts: usize,
+    sandbox: bool,
 }
 
 impl Transport for Mock {
@@ -99,7 +100,7 @@ impl Transport for Mock {
             serde_json::to_vec(&json!({
                 "id": format!("cs_{operation}"),
                 "url": format!("https://checkout.stripe.com/c/pay/{operation}"),
-                "livemode": true,
+                "livemode": !self.sandbox,
             }))
             .map_err(|_| Error::Unavailable)
         })
@@ -109,9 +110,14 @@ impl Transport for Mock {
 fn provider(pool: PgPool, transport: Arc<Mock>) -> StripeProvider {
     StripeProvider {
         pool,
-        environment: "stripe:production".into(),
+        environment: if transport.sandbox {
+            "stripe:testing"
+        } else {
+            "stripe:production"
+        }
+        .into(),
         origin: ORIGIN.into(),
-        live: true,
+        live: !transport.sandbox,
         key: KEY.into(),
         webhook_secret: SECRET.into(),
         transport,
@@ -243,6 +249,10 @@ struct Harness {
 
 impl Harness {
     async fn new(timeouts: usize) -> TestResult<Self> {
+        Self::in_mode(timeouts, false).await
+    }
+
+    async fn in_mode(timeouts: usize, sandbox: bool) -> TestResult<Self> {
         // Missing PostgreSQL is a test failure. These cases must execute.
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
@@ -276,6 +286,7 @@ impl Harness {
         .await?;
         let mock = Arc::new(Mock {
             timeouts,
+            sandbox,
             ..Mock::default()
         });
         let provider = provider(pool.clone(), mock.clone());
@@ -318,7 +329,7 @@ impl Harness {
 
     async fn new_order(&self) -> TestResult<CoinOrder> {
         let catalogue = self.coins.catalogue(self.payer, None).await?;
-        assert!(!catalogue.sandbox);
+        assert_eq!(catalogue.sandbox, self.mock.sandbox);
         let package = catalogue.packages.first().ok_or("no package")?;
         let order = self
             .coins
@@ -332,7 +343,7 @@ impl Harness {
                 },
             )
             .await?;
-        assert!(!order.sandbox);
+        assert_eq!(order.sandbox, self.mock.sandbox);
         assert_eq!(
             order.checkout_url,
             Some(format!("{ORIGIN}{}", checkout_path(order.order_id)))
@@ -647,5 +658,210 @@ async fn postgres_signed_expiry_reconciles_checkout_after_a_lost_response() -> T
     h.assert_state(&order, OrderState::Failed, 0).await?;
     let requests = h.mock.requests.lock().map_err(|_| "mock poisoned")?.len();
     assert_eq!(requests, 1);
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_capture_reverses_only_incremental_coins() -> TestResult {
+    let h = Harness::in_mode(0, true).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    let mut paid = session(&order, "paid", "completed", "paid");
+    paid["livemode"] = json!(false);
+    h.deliver(&paid, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+
+    let charge = format!("ch_{}", order.order_id.simple());
+    let refund = |id, total| {
+        let mut event = event(
+            id,
+            "charge.refunded",
+            json!({
+                "id": charge, "payment_intent": pi(&order), "amount": 499,
+                "amount_refunded": total, "currency": "pln"
+            }),
+        );
+        event["livemode"] = json!(false);
+        event
+    };
+    let first = refund("first_partial", 125);
+    h.deliver(&first, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    assert_eq!(h.deliver(&first, StatusCode::OK).await?["replay"], true);
+    assert_eq!(
+        h.deliver(&refund("stale", 120), StatusCode::OK).await?["outcome"],
+        "ignored"
+    );
+    h.deliver(&refund("second_partial", 250), StatusCode::OK)
+        .await?;
+    h.assert_state(&order, OrderState::Paid, 50).await?;
+    h.deliver(&refund("too_large", 500), StatusCode::UNPROCESSABLE_ENTITY)
+        .await?;
+    let mut wrong_capture = refund("wrong_capture", 300);
+    wrong_capture["data"]["object"]["id"] = json!("ch_wrong");
+    h.deliver(&wrong_capture, StatusCode::UNPROCESSABLE_ENTITY)
+        .await?;
+    h.assert_state(&order, OrderState::Paid, 50).await?;
+
+    let dispute_event = |id, kind, status| {
+        let mut event = dispute(&order, id, kind, status);
+        event["livemode"] = json!(false);
+        event["data"]["object"]["charge"] = json!(charge);
+        event["data"]["object"]["balance_transactions"] = json!([{"amount":-499,"fee":200}]);
+        event
+    };
+    h.deliver(
+        &dispute_event("open", "created", "needs_response"),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Paid, 50).await?;
+    h.deliver(&dispute_event("lost", "closed", "lost"), StatusCode::OK)
+        .await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    h.deliver(&refund("whole_refund", 499), StatusCode::OK)
+        .await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let deltas: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT event_id,coins FROM coin_capture_reversals WHERE order_id=$1 ORDER BY created_at",
+    )
+    .bind(order.order_id)
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(
+        deltas,
+        [
+            ("evt_first_partial".into(), 25),
+            ("evt_second_partial".into(), 25),
+            ("evt_open".into(), 0),
+            ("evt_lost".into(), 50),
+            ("evt_whole_refund".into(), 0)
+        ]
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_partial_dispute_requires_distinct_debit_evidence() -> TestResult {
+    let h = Harness::in_mode(0, true).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    let mut paid = session(&order, "paid", "completed", "paid");
+    paid["livemode"] = json!(false);
+    h.deliver(&paid, StatusCode::OK).await?;
+    let charge = format!("ch_{}", order.order_id.simple());
+    let mut partial = event(
+        "partial",
+        "charge.refunded",
+        json!({
+            "id": charge, "payment_intent": pi(&order), "amount": 499,
+            "amount_refunded": 125, "currency": "pln",
+        }),
+    );
+    partial["livemode"] = json!(false);
+    h.deliver(&partial, StatusCode::OK).await?;
+    let mut lost = dispute(&order, "missing_proof", "closed", "lost");
+    lost["livemode"] = json!(false);
+    lost["data"]["object"]["charge"] = json!(charge);
+    lost["data"]["object"]["amount"] = json!(100);
+    h.deliver(&lost, StatusCode::SERVICE_UNAVAILABLE).await?;
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+
+    let mut conflicting = lost.clone();
+    conflicting["id"] = json!("evt_conflicting");
+    conflicting["data"]["object"]["status"] = json!("won");
+    h.deliver(&conflicting, StatusCode::UNPROCESSABLE_ENTITY)
+        .await?;
+
+    let mut proven = lost.clone();
+    proven["id"] = json!("evt_proven");
+    proven["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_dispute","currency":"pln","reporting_category":"dispute",
+        "amount":-100,"fee":75,"net":-175
+    }]);
+    h.deliver(&proven, StatusCode::OK).await?;
+    // Confirmed distinct principal is 225 / 499 of the 100-coin credit.
+    h.assert_state(&order, OrderState::Paid, 55).await?;
+    assert_eq!(
+        h.deliver(&lost, StatusCode::OK).await?["outcome"],
+        "ignored"
+    );
+    partial["id"] = json!("evt_full");
+    partial["data"]["object"]["amount_refunded"] = json!(499);
+    h.deliver(&partial, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_won_sandbox_dispute_closes_without_reversal() -> TestResult {
+    let h = Harness::in_mode(0, true).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    let mut paid = session(&order, "paid", "completed", "paid");
+    paid["livemode"] = json!(false);
+    h.deliver(&paid, StatusCode::OK).await?;
+    // Seed one historical mature capture so the dispute is the only
+    // changing input to the Wallet trust decision.
+    let historical = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,'fixture',true)",
+    )
+    .bind(h.payer)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES($1,$2,'stripe','historical-trust-capture',499,'PLN','succeeded')",
+    ).bind(historical).bind(h.payer).execute(&h.pool).await?;
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,100)",
+    )
+    .bind(historical)
+    .bind(h.payer)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,
+             capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+         SELECT $1,$2,$1,'stripe','historical-trust-capture','stripe:checkout',false,
+                $3,$3,0,'fixture',100,0",
+    ).bind(historical).bind(h.payer).bind(time::OffsetDateTime::now_utc()).execute(&h.pool).await?;
+    let trusted = async || -> TestResult<bool> {
+        let mut db = h.pool.acquire().await?;
+        Ok(oteryn_wallet::purchase_trust_in(
+            &mut db,
+            h.payer,
+            time::OffsetDateTime::now_utc(),
+            0,
+            1,
+        )
+        .await?)
+    };
+    assert!(trusted().await?);
+    let charge = format!("ch_{}", order.order_id.simple());
+    for (id, kind, status, expected) in [
+        ("opened", "created", "needs_response", "applied"),
+        ("won", "closed", "won", "applied"),
+        ("stale_open", "created", "needs_response", "ignored"),
+    ] {
+        let mut event = dispute(&order, id, kind, status);
+        event["livemode"] = json!(false);
+        event["data"]["object"]["charge"] = json!(charge);
+        event["data"]["object"]["amount"] = json!(100);
+        assert_eq!(
+            h.deliver(&event, StatusCode::OK).await?["outcome"],
+            expected
+        );
+        assert_eq!(trusted().await?, id != "opened");
+        h.assert_state(&order, OrderState::Paid, 100).await?;
+    }
+    let events: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT phase,coins FROM coin_capture_reversals WHERE order_id=$1 ORDER BY created_at",
+    )
+    .bind(order.order_id)
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(events, [("open".into(), 0), ("won".into(), 0)]);
     h.close().await
 }
