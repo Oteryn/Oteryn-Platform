@@ -14,6 +14,7 @@
   const zoomIn = document.getElementById('in'), zoomOut = document.getElementById('out');
   const cache = new Map();
   let markerFloor = null, markersShown = false;
+  let historyTimer, shareUrl;
   let x = data.x, y = data.y, z = data.floor, zoom = data.zoom;
   for (const m of data.manifests) {
     const option = document.createElement('option');
@@ -72,8 +73,20 @@
     if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
     else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
     url.searchParams.set('zoom',zoom);
-    if (url.href !== location.href) history.replaceState(null, '', url);
-    overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx});
+    shareUrl = url.href;
+    if (historyTimer === undefined && shareUrl !== location.href) {
+      // Coalesce pointer moves and tile callbacks below Safari's history update limit.
+      historyTimer = setTimeout(() => {
+        historyTimer = undefined;
+        if (shareUrl === location.href) return;
+        try {
+          history.replaceState(null, '', shareUrl);
+        } catch (error) {
+          if (error.name !== 'SecurityError') throw error;
+        }
+      }, 350);
+    }
+    overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx,shareUrl});
     zoomIn.setAttribute('aria-disabled', zoom === m.levels.at(-1).z);
     zoomOut.setAttribute('aria-disabled', zoom === m.levels[0].z);
   }
@@ -209,7 +222,7 @@ async function atlasSpawns(publication, redraw, install) {
     },180);
   }
   install(current => {
-    state=current; place.href=location.href;
+    state=current; place.href=state.shareUrl;
     if (toggle.checked) requestSpawns();
     const shown=toggle.checked ? points.filter(p=>visible(p.cell)) : [];
     announce(count, toggle.checked && loadedKey===requestKey

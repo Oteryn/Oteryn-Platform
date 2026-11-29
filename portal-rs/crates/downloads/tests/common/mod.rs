@@ -60,6 +60,7 @@ fn descriptor(bytes: &[u8], version: i64) -> Value {
 
 pub struct SignerFixture {
     root: Vec<u8>,
+    root_keys: [SigningKey; 2],
     targets_key: SigningKey,
     snapshot_key: SigningKey,
     timestamp_key: SigningKey,
@@ -99,10 +100,23 @@ impl SignerFixture {
         );
         Self {
             root,
+            root_keys: [root_a, root_b],
             targets_key,
             snapshot_key,
             timestamp_key,
             channel_key,
+        }
+    }
+
+    pub fn add_root_rotations(&self, upload: &mut Upload, rotations: u64) {
+        let root: Value = serde_json::from_slice(&self.root).unwrap();
+        for version in 2..=rotations + 1 {
+            let mut successor = root["signed"].clone();
+            successor["version"] = json!(version);
+            upload.metadata.insert(
+                format!("{version}.root.json"),
+                signed(successor, &[&self.root_keys[0], &self.root_keys[1]]),
+            );
         }
     }
 

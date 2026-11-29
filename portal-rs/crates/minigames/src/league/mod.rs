@@ -27,7 +27,7 @@ pub enum Error {
     Denied,
     #[error("invalid league evidence")]
     Invalid,
-    #[error("league publication superseded by the recovery fence")]
+    #[error("league publication superseded by newer evidence")]
     Superseded,
     #[error("league decision conflict")]
     Conflict,
@@ -140,6 +140,17 @@ pub trait Authority: Send + Sync {
         tx: &mut Transaction<'_, Postgres>,
         now: u64,
     ) -> impl Future<Output = Result<Fence>> + Send;
+    /// Serving fence and completeness watermarks, in event then season order.
+    fn serving_fence(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: u64,
+    ) -> impl Future<Output = Result<(Fence, [u64; 2])>> + Send {
+        async move {
+            let fence = self.fence(tx, now).await?;
+            Ok((fence, [fence.complete_through; 2]))
+        }
+    }
     fn admission_fence(
         &self,
         tx: &mut Transaction<'_, Postgres>,

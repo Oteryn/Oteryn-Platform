@@ -910,3 +910,160 @@ async fn db_bundle_expiring_during_publication_leaves_the_previous_head_intact()
     assert_eq!(history, [head]);
     assert_eq!(policy.unwrap(), original.policy);
 }
+
+#[tokio::test]
+async fn db_rollback_authorization_can_refresh_a_release_below_the_high_water_mark() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let signer = SignerFixture::new();
+    let downloads = Downloads::new(db.pool.clone(), ON, signer.roots());
+    let actor = Uuid::now_v7();
+    for (revision, release) in [(1, "rel-a"), (2, "rel-b")] {
+        downloads
+            .publish(
+                &ALLOW,
+                actor,
+                signer.upload(signer.policy(revision, release, revision)),
+            )
+            .await
+            .unwrap();
+    }
+    for revision in [3, 4] {
+        let mut policy = signer.policy(revision, "rel-a", 1);
+        policy.rollback_authorization = RollbackAuthorization::Explicit;
+        let refresh = signer.upload(policy);
+        downloads
+            .publish(&ALLOW, actor, refresh.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            downloads.policy(Channel::Stable, None).await.unwrap(),
+            refresh.policy
+        );
+    }
+    let mut invalid = signer.policy(5, "rel-b", 2);
+    invalid.rollback_authorization = RollbackAuthorization::Explicit;
+    assert!(matches!(
+        downloads
+            .publish(&ALLOW, actor, signer.upload(invalid))
+            .await,
+        Err(Error::Conflict)
+    ));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn db_same_release_can_remove_only_revoked_artifacts() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let signer = SignerFixture::new();
+    let downloads = Downloads::new(db.pool.clone(), ON, signer.roots());
+    let actor = Uuid::now_v7();
+    let mut policy = signer.policy(1, "rel-a", 1);
+    let windows = policy.artifacts[0].clone();
+    let mut linux = windows.clone();
+    linux.platform = "linux".into();
+    linux.target_path = "channels/stable/releases/rel-a/linux/x86_64/client.zip".into();
+    policy.artifacts.push(linux.clone());
+    let original = signer.upload(policy.clone());
+    downloads
+        .publish(&ALLOW, actor, original.clone())
+        .await
+        .unwrap();
+
+    policy.policy_revision = 2;
+    policy.artifacts.remove(0);
+    assert!(matches!(
+        downloads
+            .publish(&ALLOW, actor, signer.upload(policy.clone()))
+            .await,
+        Err(Error::Conflict)
+    ));
+    policy
+        .revoked_artifact_targets
+        .push(windows.target_path.clone());
+    let changed_bytes =
+        signer.upload_artifact(policy.clone(), "2099-01-01T00:00:00Z", false, b"different");
+    assert!(matches!(
+        downloads.publish(&ALLOW, actor, changed_bytes).await,
+        Err(Error::Conflict)
+    ));
+    let revoked = signer.upload(policy.clone());
+    downloads
+        .publish(&ALLOW, actor, revoked.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        downloads.policy(Channel::Stable, None).await.unwrap(),
+        revoked.policy
+    );
+    assert_eq!(
+        downloads
+            .metadata(Channel::Stable, "1.stable.json")
+            .await
+            .unwrap(),
+        original.metadata["1.stable.json"]
+    );
+
+    policy.policy_revision = 3;
+    let mut replacement = linux.clone();
+    replacement.target_path = linux.target_path.replace("client.zip", "replacement.zip");
+    let mut rewritten = policy.clone();
+    rewritten.revoked_artifact_targets.push(linux.target_path);
+    rewritten.artifacts = vec![replacement];
+    assert!(matches!(
+        downloads
+            .publish(&ALLOW, actor, signer.upload(rewritten))
+            .await,
+        Err(Error::Conflict)
+    ));
+    let mut restored = policy.clone();
+    restored.artifacts.push(windows);
+    assert!(matches!(
+        downloads
+            .publish(&ALLOW, actor, signer.upload(restored))
+            .await,
+        Err(Error::Invalid("artifact"))
+    ));
+    downloads
+        .publish(&ALLOW, actor, signer.upload(policy))
+        .await
+        .unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn db_sixteen_root_rotations_are_allowed_but_gaps_and_extra_roots_are_refused() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let signer = SignerFixture::new();
+    let downloads = Downloads::new(db.pool.clone(), ON, signer.roots());
+    let actor = Uuid::now_v7();
+    let mut upload = signer.upload(signer.policy(1, "rel-a", 1));
+    signer.add_root_rotations(&mut upload, 16);
+    let mut missing = upload.clone();
+    missing.metadata.remove("8.root.json");
+    assert!(downloads.publish(&ALLOW, actor, missing).await.is_err());
+    let mut excess = upload.clone();
+    signer.add_root_rotations(&mut excess, 17);
+    assert!(matches!(
+        downloads.publish(&ALLOW, actor, excess).await,
+        Err(Error::Verification)
+    ));
+    let root = upload.metadata["17.root.json"].clone();
+    downloads.publish(&ALLOW, actor, upload).await.unwrap();
+    assert_eq!(
+        downloads
+            .metadata(Channel::Stable, "root.json")
+            .await
+            .unwrap(),
+        root
+    );
+    db.close().await;
+}

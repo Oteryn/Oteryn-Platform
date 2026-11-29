@@ -158,19 +158,35 @@ async fn page(
         t.text("estimate"),
         t.text("tabs")
     );
+    let mut tab_filters = String::new();
+    for (key, value) in [
+        ("item", filters.item.as_deref()),
+        ("creature", filters.creature.as_deref()),
+        ("q", filters.q.as_deref()),
+        ("city", filters.city.as_deref()),
+    ] {
+        if let Some(value) = value {
+            tab_filters += &format!("&amp;{key}={}", encode(value));
+        }
+    }
+    for (key, value) in [
+        ("count", filters.count.map(i64::from)),
+        ("level", filters.level.map(i64::from)),
+        ("floor", filters.floor),
+        ("rarity", filters.rarity.map(i64::from)),
+    ] {
+        if let Some(value) = value {
+            tab_filters += &format!("&amp;{key}={value}");
+        }
+    }
     for (value, key) in [
         ("all", "all"),
         ("creatures", "creatures"),
         ("quests", "quests"),
     ] {
         body += &format!(
-            "<a href=\"?tab={value}&amp;version={}{}\">{}</a>",
+            "<a href=\"?tab={value}&amp;version={}{tab_filters}\">{}</a>",
             snapshot.version,
-            filters
-                .item
-                .as_ref()
-                .map(|i| format!("&amp;item={}", encode(i)))
-                .unwrap_or_default(),
             t.text(key)
         );
     }

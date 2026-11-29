@@ -30,7 +30,7 @@ impl GameAuthority {
         tx: &mut Transaction<'_, Postgres>,
         clock: u64,
         serving: bool,
-    ) -> Result<Fence> {
+    ) -> Result<(Fence, [u64; 2])> {
         let c = self.config.as_ref().ok_or(Error::Unavailable)?;
         let recovery = c.recovery()?;
         let database_now: i64 =
@@ -49,18 +49,27 @@ impl GameAuthority {
         if serving && !r.try_get::<bool, _>("ready")? {
             return Err(Error::Unavailable);
         }
-        let complete = r
-            .try_get::<i64, _>("event_complete")?
-            .min(r.try_get::<i64, _>("season_complete")?);
+        let events = u64::try_from(r.try_get::<i64, _>("event_complete")?)
+            .map_err(|_| Error::Unavailable)?;
+        let seasons = u64::try_from(r.try_get::<i64, _>("season_complete")?)
+            .map_err(|_| Error::Unavailable)?;
         let f = Fence {
             epoch: schema::number(&recovery.projection_epoch, false)?,
             recovery_generation: schema::number(&recovery.recovery_generation, false)?,
-            complete_through: u64::try_from(complete).map_err(|_| Error::Unavailable)?,
+            complete_through: events.min(seasons),
         };
-        if serving && !f.valid(clock) {
+        if serving
+            && [events, seasons].into_iter().any(|complete_through| {
+                !Fence {
+                    complete_through,
+                    ..f
+                }
+                .valid(clock)
+            })
+        {
             return Err(Error::Unavailable);
         }
-        Ok(f)
+        Ok((f, [events, seasons]))
     }
 }
 impl Authority for GameAuthority {
@@ -187,6 +196,13 @@ impl Authority for GameAuthority {
         true
     }
     async fn fence(&self, tx: &mut Transaction<'_, Postgres>, clock: u64) -> Result<Fence> {
+        Ok(self.checked_fence(tx, clock, true).await?.0)
+    }
+    async fn serving_fence(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        clock: u64,
+    ) -> Result<(Fence, [u64; 2])> {
         self.checked_fence(tx, clock, true).await
     }
     async fn admission_fence(
@@ -194,7 +210,7 @@ impl Authority for GameAuthority {
         tx: &mut Transaction<'_, Postgres>,
         clock: u64,
     ) -> Result<Fence> {
-        self.checked_fence(tx, clock, false).await
+        Ok(self.checked_fence(tx, clock, false).await?.0)
     }
     async fn verify(
         &self,
@@ -393,13 +409,13 @@ async fn receive_inner(
     sqlx::query("SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)")
         .execute(&mut *tx)
         .await?;
-    let existing: Option<(String, String)> = sqlx::query_as(
-        "SELECT fingerprint,state FROM league_feed_requests WHERE request_id=$1 FOR UPDATE",
+    let existing: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT fingerprint,state,superseded FROM league_feed_requests WHERE request_id=$1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((hash, state)) = existing {
+    if let Some((hash, state, superseded)) = existing {
         if hash != fingerprint {
             sqlx::query(
                 "UPDATE league_feed_state SET conflicted=true,ready=false WHERE authority=$1",
@@ -411,6 +427,7 @@ async fn receive_inner(
             return Err(Error::Conflict);
         }
         return match state.as_str() {
+            "done" if superseded => Err(Error::Superseded),
             "done" => Ok(true),
             "refused" => Err(Error::Conflict),
             "gone" => Err(Error::Unavailable),
@@ -549,8 +566,9 @@ impl FeedJob {
             .await;
             match result {
                 Ok(()) | Err(Error::Superseded | Error::Expired) => {
-                    sqlx::query("WITH updated AS (UPDATE league_feed_inbox SET state='done' WHERE request_id=$1 RETURNING request_id) UPDATE league_feed_requests SET state='done' WHERE request_id IN (SELECT request_id FROM updated)")
+                    sqlx::query("WITH updated AS (UPDATE league_feed_inbox SET state='done' WHERE request_id=$1 RETURNING request_id) UPDATE league_feed_requests SET state='done',superseded=$2 WHERE request_id IN (SELECT request_id FROM updated)")
                         .bind(id)
+                        .bind(matches!(result, Err(Error::Superseded)))
                         .execute(&self.pool)
                         .await?;
                 }
@@ -633,9 +651,10 @@ impl FeedJob {
                     if next_revision > old_revision.saturating_add(1) {
                         return Err(Error::MissingPredecessor);
                     }
-                    if next_revision < old_revision
-                        || (next_revision == old_revision && hash != schema::hash(&s.record()?))
-                    {
+                    if next_revision < old_revision {
+                        return Err(Error::Superseded);
+                    }
+                    if next_revision == old_revision && hash != schema::hash(&s.record()?) {
                         return Err(Error::Conflict);
                     }
                 }
@@ -664,11 +683,11 @@ impl FeedJob {
                         schema::number(&revision, false)?,
                     );
                     let next_revision = schema::number(s.revision(), false)?;
-                    if old.0 > original.0
-                        || old.1 > original.1
-                        || ((old.0, old.1) == original && old.2 > next_revision)
-                    {
+                    if old.0 > original.0 || old.1 > original.1 {
                         return Err(Error::Conflict);
+                    }
+                    if (old.0, old.1) == original && old.2 > next_revision {
+                        return Err(Error::Superseded);
                     }
                     if (old.0, old.1) == original && old.2 == next_revision {
                         let identical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM league_feed_withdrawals WHERE authority=$1 AND family=$2 AND world_id=$3 AND subject_id=$4 AND epoch=$5::numeric AND revision=$6::numeric AND withdrawn AND record_hash=$7)")
@@ -682,7 +701,11 @@ impl FeedJob {
                     .bind(s.authority()).bind(s.family()).bind(schema::id(s.world())?).bind(schema::id(s.subject())?).bind(s.epoch()).bind(s.revision()).bind(&m.recovery_generation).execute(&mut *tx).await?;
             }
             let request_id = schema::id(&m.request_id)?;
-            sqlx::query("INSERT INTO league_feed_withdrawals(authority,family,world_id,subject_id,epoch,revision,withdrawn,record_hash,recovery_generation,prediction_publication) VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9::numeric,$10) ON CONFLICT(authority,family,world_id,subject_id) DO UPDATE SET epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,withdrawn=EXCLUDED.withdrawn,record_hash=EXCLUDED.record_hash,recovery_generation=EXCLUDED.recovery_generation,prediction_publication=EXCLUDED.prediction_publication")
+            sqlx::query("INSERT INTO league_feed_withdrawals(authority,family,world_id,subject_id,epoch,revision,withdrawn,record_hash,recovery_generation,prediction_publication) VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9::numeric,$10) ON CONFLICT(authority,family,world_id,subject_id) DO UPDATE SET epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,withdrawn=EXCLUDED.withdrawn,record_hash=EXCLUDED.record_hash,recovery_generation=EXCLUDED.recovery_generation,prediction_publication=CASE
+                    WHEN (league_feed_withdrawals.epoch,league_feed_withdrawals.recovery_generation,league_feed_withdrawals.revision) =
+                         (EXCLUDED.epoch,EXCLUDED.recovery_generation,EXCLUDED.revision)
+                    THEN COALESCE(league_feed_withdrawals.prediction_publication,EXCLUDED.prediction_publication)
+                    ELSE EXCLUDED.prediction_publication END")
                 .bind(s.authority()).bind(s.family()).bind(schema::id(s.world())?).bind(schema::id(s.subject())?).bind(s.epoch()).bind(s.revision()).bind(withdrawn).bind(schema::hash(&s.record()?)).bind(&m.recovery_generation)
                 .bind(nonterminal(&s).then_some(request_id)).execute(&mut *tx).await?;
             sqlx::query("WITH updated AS (UPDATE league_feed_inbox SET state='done' WHERE request_id=$1 RETURNING request_id) UPDATE league_feed_requests SET state='done' WHERE request_id IN (SELECT request_id FROM updated)")

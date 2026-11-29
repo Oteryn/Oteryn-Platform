@@ -93,6 +93,21 @@ const assert = require('node:assert/strict');
     }
     await page.setViewportSize({ width: 390, height: 900 });
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
+    await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
+    await page.evaluate(() => {
+      window.historyThrottleAttempts = 0;
+      history.replaceState = () => {
+        window.historyThrottleAttempts++;
+        throw new DOMException('History throttled', 'SecurityError');
+      };
+      document.getElementById('in').click();
+    });
+    assert.equal(await page.locator('#in').getAttribute('aria-disabled'), 'true');
+    await page.waitForFunction(() => document.querySelector('.spawn-panel>ul').children.length === 2);
+    await page.waitForFunction(() => window.historyThrottleAttempts > 0);
+    assert.match(await page.locator('.spawn-panel nav a').getAttribute('href'), /zoom=1/);
+    assert.deepEqual(errors, []);
+    await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     const markerInput = page.getByRole('textbox', {name:'Marker label (1–80 characters)'});
     await markerInput.focus();
     await page.keyboard.type('Browser marker');

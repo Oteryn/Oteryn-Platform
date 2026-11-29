@@ -182,7 +182,11 @@ impl Downloads {
             let old = history_row(&row)?;
             check_identity(&old, &verified, &mut known, &mut highest_sequence)?;
         }
-        if !known && verified.policy.current_release_sequence <= highest_sequence {
+        let sequence = verified.policy.current_release_sequence;
+        if (!known && sequence <= highest_sequence)
+            || (verified.policy.rollback_authorization == RollbackAuthorization::Explicit
+                && sequence >= highest_sequence)
+        {
             return Err(Error::Conflict);
         }
         if !access.authorize_in(&mut tx, actor, channel).await {
@@ -325,7 +329,7 @@ fn check_head(head: Option<&History>, new: &verification::Verified) -> Result<()
             || v.delegated <= p.delegated
             || v.snapshot <= p.snapshot
             || v.timestamp <= p.timestamp
-            || rollback != (policy.rollback_authorization == RollbackAuthorization::Explicit)
+            || (rollback && policy.rollback_authorization != RollbackAuthorization::Explicit)
             || policy.minimum_supported_release_sequence
                 < old.policy.minimum_supported_release_sequence
             || !old
@@ -370,8 +374,17 @@ fn check_identity(
         *known = true;
         if policy.current_release_sequence != old.policy.current_release_sequence
             || policy.current_version_display != old.policy.current_version_display
-            || policy.artifacts != old.policy.artifacts
-            || new.artifacts != old.artifacts
+            || !old
+                .policy
+                .artifacts
+                .iter()
+                .filter(|old| !policy.revoked_artifact_targets.contains(&old.target_path))
+                .eq(&policy.artifacts)
+            || !old
+                .artifacts
+                .iter()
+                .filter(|(path, _)| !policy.revoked_artifact_targets.contains(path))
+                .eq(&new.artifacts)
         {
             return Err(Error::Conflict);
         }
