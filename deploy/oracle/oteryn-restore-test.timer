@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly Oteryn PostgreSQL restore test
+
+[Timer]
+OnCalendar=Sun *-*-* 04:10:00 UTC
+Persistent=true
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target
