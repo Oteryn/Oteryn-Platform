@@ -1,9 +1,9 @@
 | ID | Gap | Severity | Effort | Oteryn-Game | Owner decision |
 | --- | --- | --- | --- | --- | --- |
 | [MONEY-01](#money-01-production-payment-provider) | Production payment provider | blocker-for-launch | L | Native qualification | Yes, provider and rails |
-| [MONEY-02](#money-02-authoritative-capture-and-dispute-evidence) | Authoritative capture and dispute evidence | blocker-for-launch | L | No | No, once rails selected |
-| [MONEY-03](#money-03-durable-provider-intent-recovery) | Durable provider intent recovery | blocker-for-launch | L | No | No |
-| [MONEY-04](#money-04-live-webhook-routing-and-event-recovery) | Live webhook routing and event recovery | blocker-for-launch | L | No | No |
+| [MONEY-02](#money-02-authoritative-capture-and-dispute-evidence) | Authoritative capture and dispute evidence<br>DONE 25fd8db5df71e50267a79e63c774e95ae2cbcba5 · `portal-rs/crates/payments/src/stripe/inbox.rs:659`, `portal-rs/crates/payments/src/coin_store.rs:1579`, `portal-rs/crates/wallet/src/maturity.rs:75`, `portal-rs/crates/payments/src/stripe/tests.rs:1107` | blocker-for-launch | L | No | No, once rails selected |
+| [MONEY-03](#money-03-durable-provider-intent-recovery) | Durable provider intent recovery<br>DONE 25fd8db5df71e50267a79e63c774e95ae2cbcba5 · `portal-rs/crates/payments/src/stripe/recovery.rs:36`, `portal-rs/bin/oteryn-portal/src/worker.rs:577`, `portal-rs/crates/payments/src/stripe/tests.rs:816` | blocker-for-launch | L | No | No |
+| [MONEY-04](#money-04-live-webhook-routing-and-event-recovery) | Live webhook routing and event recovery<br>DONE 25fd8db5df71e50267a79e63c774e95ae2cbcba5 · `portal-rs/crates/payments/src/stripe/inbox.rs:310`, `portal-rs/crates/payments/src/stripe/inbox.rs:365`, `portal-rs/crates/payments/src/stripe/tests.rs:882`, `portal-rs/crates/payments/src/stripe/tests.rs:1006` | blocker-for-launch | L | No | No |
 | [MONEY-05](#money-05-cumulative-partial-reversals) | Cumulative partial reversals | blocker-for-launch | L | No | No |
 | [MONEY-06](#money-06-delivered-top-up-reversal-and-staff-refund) | Delivered top-up reversal and staff refund | blocker-for-launch | L | No | No |
 | [MONEY-07](#money-07-provider-and-payout-reconciliation) | Provider and payout reconciliation | blocker-for-launch | L | No | Yes, settlement ownership |
