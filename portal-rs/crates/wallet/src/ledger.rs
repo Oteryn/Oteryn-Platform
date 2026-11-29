@@ -1258,7 +1258,35 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             check_wire_recovery(&mut tx, account, Some(amount), wire).await?;
             crate::debt::check_payer_in(&mut tx, account).await?;
             let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
-            maturity::allocate(&mut tx, key, account, amount, Spend::Eligible, as_of).await?;
+            let allocation =
+                maturity::allocate(&mut tx, key, account, amount, Spend::Eligible, as_of).await;
+            if let (
+                Err(Error::Refused(Refusal::CoinsPendingMaturity {
+                    transferable,
+                    eligible_at,
+                })),
+                Some(price),
+                None,
+            ) = (&allocation, gold_price, wire)
+            {
+                tx.rollback().await?;
+                let mut db = self.pool.acquire().await?;
+                retain_direct_offer_refusal(
+                    &mut db,
+                    key,
+                    account,
+                    amount,
+                    price,
+                    (*transferable, *eligible_at),
+                )
+                .await?;
+                return Err(Refusal::CoinsPendingMaturity {
+                    transferable: *transferable,
+                    eligible_at: *eligible_at,
+                }
+                .into());
+            }
+            allocation?;
             entry(&mut tx, key, account, -amount, amount).await?;
             maturity::snapshot(&mut tx, key, account, as_of).await?;
             sqlx::query("INSERT INTO wallet_reservations (id,account_id,amount) VALUES ($1,$2,$3)")
@@ -2483,6 +2511,24 @@ struct CoinWireMutation {
     recovery: std::sync::OnceLock<(i64, time::OffsetDateTime)>,
 }
 
+struct CoinWireIntentBinding<'a> {
+    route: Mutation,
+    publisher: &'a [u8],
+    bytes: &'a [u8],
+    authorization: Option<(Uuid, Uuid)>,
+}
+
+impl CoinWireMutation {
+    fn intent_binding(&self) -> CoinWireIntentBinding<'_> {
+        CoinWireIntentBinding {
+            route: self.route,
+            publisher: self.call.publisher.as_bytes(),
+            bytes: &self.call.bytes,
+            authorization: self.authorization,
+        }
+    }
+}
+
 impl std::fmt::Debug for CoinWireMutation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2534,8 +2580,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             }
             return Ok(());
         };
-        if wire.route != Mutation::Cancel {
-            consume_coin_wire_intent(tx, key, account, wire).await?;
+        if wire.route != Mutation::Cancel
+            && !update_coin_wire_intent(tx, key, account, wire.intent_binding(), None).await?
+        {
+            return Err(if wire.route == Mutation::Settlement {
+                Refusal::TransferStateUnknown
+            } else {
+                Refusal::AuditDenied
+            }
+            .into());
         }
         let r = receipt(tx, key, false).await?;
         let snapshot = purchase_maturity_receipt_in(tx, key, account)
@@ -2642,17 +2695,37 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
             Route::Mutation(kind) => return self.mutate_coin_v2(kind, call).await,
             Route::Operation => {
                 let key = wire_id(call.suffix.trim_start_matches("operations/"), true)?;
-                let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-                    "SELECT receipt FROM wallet_coin_wire_operations
-                     WHERE operation_id=$1 AND publisher=$2",
+                let row = sqlx::query(
+                    "SELECT wire.receipt, intent.account_id, intent.maturity_transferable,
+                            intent.maturity_eligible_at
+                     FROM (SELECT $1::uuid AS id) AS requested
+                     LEFT JOIN wallet_coin_wire_operations wire
+                       ON wire.operation_id=requested.id AND wire.publisher=$2
+                     LEFT JOIN wallet_coin_wire_intents intent
+                       ON intent.operation_id=requested.id AND intent.publisher=$2
+                       AND intent.maturity_eligible_at IS NOT NULL AND intent.consumed_at IS NULL
+                       AND NOT EXISTS (SELECT FROM wallet_operations WHERE id=requested.id)
+                     WHERE wire.receipt IS NOT NULL OR intent.operation_id IS NOT NULL",
                 )
                 .bind(key)
                 .bind(call.publisher.as_bytes())
                 .fetch_optional(&self.pool)
-                .await?;
-                let bytes = bytes.ok_or(Refusal::UnknownAccount)?;
-                self.operation(key).await?.ok_or(Refusal::UnknownAccount)?;
-                return Ok(v2::receipt(bytes, false));
+                .await?
+                .ok_or(Refusal::UnknownAccount)?;
+                if let Some(bytes) = row.try_get::<Option<Vec<u8>>, _>("receipt")? {
+                    self.operation(key).await?.ok_or(Refusal::UnknownAccount)?;
+                    return Ok(v2::receipt(bytes, false));
+                }
+                let account = row.try_get("account_id")?;
+                let transferable = row.try_get("maturity_transferable")?;
+                let eligible_at = row.try_get("maturity_eligible_at")?;
+                self.coin_account(account).await?;
+                return Ok(wire_timed_refusal(
+                    StatusCode::OK,
+                    "coins_pending_maturity",
+                    transferable,
+                    eligible_at,
+                ));
             }
             Route::Balance | Route::History => {
                 let account = call
@@ -2771,10 +2844,31 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
         };
         if let Some(&(transferable, date)) = wire.recovery.get() {
             return Ok(wire_timed_refusal(
+                StatusCode::CONFLICT,
                 "outgoing_recovery_hold",
                 transferable,
                 date,
             ));
+        }
+        if let Err(Error::Refused(Refusal::CoinsPendingMaturity {
+            transferable,
+            eligible_at,
+        })) = &outcome
+        {
+            let actor = match route {
+                Mutation::Transfer => id("sender_account_id", false)?,
+                Mutation::Offer => id("seller_account_id", false)?,
+                _ => return Err(Refusal::TransferStateUnknown.into()),
+            };
+            let mut db = self.pool.acquire().await?;
+            update_coin_wire_intent(
+                &mut db,
+                key,
+                actor,
+                wire.intent_binding(),
+                Some((*transferable, *eligible_at)),
+            )
+            .await?;
         }
         let r = outcome?;
         let bytes = sqlx::query_scalar(
@@ -2902,15 +2996,65 @@ async fn check_wire_recovery(
     check
 }
 
-async fn consume_coin_wire_intent(
+// A trusted in-process offer can be reconciled on the v2 wire only when an
+// existing intent binds its exact amount, price, actor and publisher.
+async fn retain_direct_offer_refusal(
     db: &mut PgConnection,
     key: Uuid,
     account: Uuid,
-    wire: &CoinWireMutation,
+    amount: i64,
+    price: i64,
+    refusal: (i64, time::OffsetDateTime),
 ) -> Result<(), Error> {
-    let (intent, session) = wire.authorization.unzip();
-    let consumed = sqlx::query(
-        "UPDATE wallet_coin_wire_intents i SET consumed_at=clock_timestamp()
+    let binding: Option<(Vec<u8>, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT publisher,intent_id,session_id FROM wallet_coin_wire_intents
+         WHERE operation_id=$1 AND account_id=$2 AND route='market/offers'",
+    )
+    .bind(key)
+    .bind(account)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some((publisher, intent, session)) = binding {
+        let bytes = canonical::encode(&object([
+            ("operation_id", text(key)),
+            ("seller_account_id", text(account)),
+            ("amount", text(amount)),
+            ("gold_price", text(price)),
+            ("intent_id", text(intent)),
+            ("session_id", text(session)),
+        ]))
+        .map_err(|_| Refusal::TransferStateUnknown)?;
+        update_coin_wire_intent(
+            db,
+            key,
+            account,
+            CoinWireIntentBinding {
+                route: Mutation::Offer,
+                publisher: &publisher,
+                bytes: &bytes,
+                authorization: Some((intent, session)),
+            },
+            Some(refusal),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn update_coin_wire_intent(
+    db: &mut PgConnection,
+    key: Uuid,
+    account: Uuid,
+    binding: CoinWireIntentBinding<'_>,
+    refusal: Option<(i64, time::OffsetDateTime)>,
+) -> Result<bool, Error> {
+    let (intent, session) = binding.authorization.unzip();
+    let (transferable, eligible_at) = refusal.unzip();
+    let updated = sqlx::query(
+        "UPDATE wallet_coin_wire_intents i
+         SET consumed_at=CASE WHEN $8::bigint IS NULL THEN clock_timestamp() ELSE i.consumed_at END,
+             maturity_transferable=COALESCE(i.maturity_transferable,$8),
+             maturity_eligible_at=COALESCE(i.maturity_eligible_at,$9)
          FROM accounts a
          WHERE i.operation_id=$1 AND a.id=$2 AND i.account_id=a.id
             AND i.route=$3 AND i.publisher=$4 AND i.request_digest=sha256($5)
@@ -2928,23 +3072,17 @@ async fn consume_coin_wire_intent(
     )
     .bind(key)
     .bind(account)
-    .bind(wire.route.suffix())
-    .bind(wire.call.publisher.as_bytes())
-    .bind(&wire.call.bytes)
+    .bind(binding.route.suffix())
+    .bind(binding.publisher)
+    .bind(binding.bytes)
     .bind(intent)
     .bind(session)
+    .bind(transferable)
+    .bind(eligible_at)
     .execute(db)
     .await?
     .rows_affected();
-    if consumed != 1 {
-        return Err(if wire.route == Mutation::Settlement {
-            Refusal::TransferStateUnknown
-        } else {
-            Refusal::AuditDenied
-        }
-        .into());
-    }
-    Ok(())
+    Ok(updated == 1)
 }
 
 fn wire_member<'a>(value: &'a Value, name: &str) -> Result<&'a str, Error> {
@@ -3015,9 +3153,14 @@ fn wire_timestamp(date: time::OffsetDateTime) -> String {
     )
 }
 
-fn wire_timed_refusal(code: &str, transferable: i64, date: time::OffsetDateTime) -> Response {
+fn wire_timed_refusal(
+    status: StatusCode,
+    code: &str,
+    transferable: i64,
+    date: time::OffsetDateTime,
+) -> Response {
     v2::response(
-        StatusCode::CONFLICT,
+        status,
         &object([
             ("result", text(code)),
             ("transferable", text(transferable)),
@@ -3033,7 +3176,12 @@ fn wire_error(error: Error) -> Response {
             transferable,
             eligible_at,
         }) => {
-            return wire_timed_refusal("coins_pending_maturity", transferable, eligible_at);
+            return wire_timed_refusal(
+                StatusCode::CONFLICT,
+                "coins_pending_maturity",
+                transferable,
+                eligible_at,
+            );
         }
         Error::Refused(Refusal::InsufficientFunds | Refusal::ReservationSettled) => {
             (StatusCode::CONFLICT, "insufficient_transferable")

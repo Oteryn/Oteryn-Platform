@@ -443,35 +443,19 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         "market/offers" => {
             // Both a SELL and the seller side of taking a BUY open a reserve.
             // V1 carries no operation proof. Existing reserves can still reconcile.
-            if op_auth::enabled() && !replay {
+            if !replay && (ledger.market_maturity_enabled() || op_auth::enabled()) {
                 return Err(Refusal::TransferStateUnknown.into());
             }
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
-            match ledger
+            ledger
                 .reserve_offer(
                     key,
                     a,
                     amount(&value, "amount")?,
                     amount(&value, "gold_price")?,
                 )
-                .await
-            {
-                Err(Error::Refused(Refusal::CoinsPendingMaturity {
-                    transferable,
-                    eligible_at,
-                })) if ledger.market_maturity_enabled() => {
-                    return Ok(response(
-                        StatusCode::CONFLICT,
-                        obj(vec![
-                            ("result", text("coins_pending_maturity")),
-                            ("transferable", text(transferable)),
-                            ("eligible_at", text(timestamp(eligible_at))),
-                        ]),
-                    ));
-                }
-                result => result?,
-            }
+                .await?
         }
         "market/settlements" => {
             let b = id(&value, "buyer_account_id", false)?;
@@ -630,6 +614,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
     };
     let config = identities(std::env::vars().collect());
     let valid = config.is_ok();
+    let v2 = Ledger::configured_coin_v2_router(pool.clone());
     let ledger = Ledger::new(
         pool,
         WalletFlags {
@@ -644,6 +629,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
         if valid { flags } else { Flags::default() },
         config.unwrap_or_default(),
     )
+    .merge(v2)
 }
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
     let mut bindings = Vec::new();
