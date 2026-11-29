@@ -2369,6 +2369,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
         db.premium(true),
         true,
     );
+    let mut own_use_revision = None;
     for (units, expected) in cases {
         let mut offer = Catalog::parse(PRICE_LIST.as_bytes()).unwrap().offers()[0].clone();
         offer.units = units
@@ -2387,6 +2388,9 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             .activate(&revision, account, &TestAccounts)
             .await
             .unwrap();
+        if expected == "ACCEPTED" {
+            own_use_revision = Some(revision.clone());
+        }
         let raw = unique(&request(&revision));
         let answer = service.purchase(&raw).await.unwrap();
         assert_eq!(string(&value(&answer), "result"), expected);
@@ -2448,10 +2452,23 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
         false,
     );
     let raw = unique(&request(&db.revision));
+    let entries = db.count("wallet_entries").await;
+    let operations = db.count("wallet_operations").await;
     assert_eq!(
-        string(&value(&flag_off.purchase(&raw).await.unwrap()), "result"),
-        "ACCEPTED"
+        flag_off.purchase_browser(&raw).await,
+        Err(Error::Funding(
+            oteryn_wallet::Refusal::CoinsPendingMaturity {
+                transferable: 0,
+                eligible_at,
+            }
+        )),
     );
+    let answer = flag_off.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "INSUFFICIENT_BALANCE");
+    assert_eq!(flag_off.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(db.count("wallet_entries").await, entries);
+    assert_eq!(db.count("wallet_operations").await, operations);
+    assert_eq!(db.count("store_orders").await, 2);
     let remaining: i64 =
         sqlx::query_scalar("SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1")
             .bind(credit)
@@ -2459,5 +2476,33 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             .await
             .unwrap();
     assert_eq!(remaining, 750);
+
+    let revision = own_use_revision.unwrap();
+    catalog
+        .activate(&revision, account, &TestAccounts)
+        .await
+        .unwrap();
+    let raw = unique(&request(&revision));
+    assert_eq!(
+        flag_off
+            .purchase(&change(&raw, "quantity", number(0)))
+            .await,
+        Err(Error::Invalid),
+    );
+    let answer = flag_off.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(flag_off.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(db.count("wallet_entries").await, entries + 1);
+    assert_eq!(db.count("store_orders").await, 3);
+    let balance = db
+        .wallet()
+        .with_coin_maturity(false)
+        .maturity_balance(account)
+        .await
+        .unwrap();
+    assert_eq!(
+        (balance.available, balance.transferable, balance.pending),
+        (500, 0, 500)
+    );
     db.finish().await;
 }

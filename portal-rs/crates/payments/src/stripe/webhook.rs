@@ -121,45 +121,47 @@ struct Dispute {
 }
 
 #[derive(Deserialize)]
-struct BalanceTransaction {
+pub(super) struct BalanceTransaction {
     id: Option<String>,
     amount: i64,
     currency: Option<String>,
     reporting_category: Option<String>,
 }
 
-impl Dispute {
-    fn debit_proven(&self) -> bool {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut principal = 0i128;
-        for entry in &self.balance_transactions {
-            let Some(id) = entry.id.as_deref().filter(|id| stripe_id(id, "txn_")) else {
-                return false;
-            };
-            if entry.currency.as_deref() != Some(&self.currency) || !seen.insert(id) {
-                return false;
-            }
-            match (entry.reporting_category.as_deref(), entry.amount) {
-                (Some("dispute"), ..=-1) | (Some("dispute_reversal"), 1..) => {
-                    principal += i128::from(entry.amount);
-                }
-                _ => return false,
-            }
+pub(super) fn dispute_debit_proven(
+    transactions: &[BalanceTransaction],
+    currency: &str,
+    amount: i64,
+) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut principal = 0i128;
+    for entry in transactions {
+        let Some(id) = entry.id.as_deref().filter(|id| stripe_id(id, "txn_")) else {
+            return false;
+        };
+        if entry.currency.as_deref() != Some(currency) || !seen.insert(id) {
+            return false;
         }
-        principal == -i128::from(self.amount)
+        match (entry.reporting_category.as_deref(), entry.amount) {
+            (Some("dispute"), ..=-1) | (Some("dispute_reversal"), 1..) => {
+                principal += i128::from(entry.amount);
+            }
+            _ => return false,
+        }
     }
+    principal == -i128::from(amount)
 }
 
-enum Target {
+pub(super) enum Target {
     Session { order: Uuid, session: String },
     PaymentIntent,
 }
 
-struct Effect {
-    target: Target,
-    payment_intent: Option<String>,
-    amount: Amount,
-    state: EventState,
+pub(super) struct Effect {
+    pub(super) target: Target,
+    pub(super) payment_intent: Option<String>,
+    pub(super) amount: Amount,
+    pub(super) state: EventState,
     won: bool,
     dispute_debit_proven: bool,
     dispute: Option<String>,
@@ -170,10 +172,10 @@ struct Effect {
 pub(super) struct Event {
     id: String,
     kind: String,
-    effect: Option<Effect>,
+    pub(super) effect: Option<Effect>,
 }
 
-fn stripe_id(value: &str, prefix: &str) -> bool {
+pub(super) fn stripe_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix)
         && value.len() > prefix.len()
         && value.len() <= 128
@@ -269,7 +271,11 @@ pub(super) fn parse(body: &[u8], live: bool) -> Result<Event, Error> {
                 }
                 _ => return Err(Error::InvalidInput),
             };
-            let dispute_debit_proven = dispute.debit_proven();
+            let dispute_debit_proven = dispute_debit_proven(
+                &dispute.balance_transactions,
+                &dispute.currency,
+                dispute.amount,
+            );
             dispute.payment_intent.map(|payment_intent| Effect {
                 target: Target::PaymentIntent,
                 payment_intent: Some(payment_intent),
@@ -329,6 +335,7 @@ impl Event {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Service {
     pub(crate) provider: StripeProvider,
     pub(crate) coins: Arc<CoinPurchases>,
@@ -363,6 +370,9 @@ impl Service {
             .is_err()
         {
             return Delivery::Unauthenticated;
+        }
+        if let Some(merchant) = self.provider.merchant() {
+            return self.deliver_qualified(merchant, body).await;
         }
         let Ok(event) = parse(body, self.provider.live) else {
             return Delivery::Invalid;

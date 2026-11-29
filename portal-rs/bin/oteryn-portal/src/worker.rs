@@ -574,6 +574,13 @@ fn register_security_notifications(
 }
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
     let mut registry = Registry::default();
+    if let Some(recovery) = oteryn_payments::stripe::Recovery::configured(pool.clone()) {
+        registry.cleanup(
+            oteryn_payments::stripe::Recovery::JOB,
+            5,
+            Arc::new(recovery),
+        )?;
+    }
     if std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true")
         && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true")
         && let Some(adapter) = oteryn_admin::commerce::configured_payment_adapter(pool.clone())?
@@ -652,6 +659,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "identity.finalize-terminations",
         closure.worker_interval_seconds(),
         Arc::new(closure.terminations),
+    )?;
+    registry.cleanup(
+        "identity.platform-retention",
+        3600,
+        Arc::new(oteryn_identity::termination::retention::Retention(
+            pool.clone(),
+        )),
     )?;
     register_security_notifications(&mut registry, pool.clone())?;
     if std::env::var(money_events::ENABLED_ENV).as_deref() == Ok("true") {

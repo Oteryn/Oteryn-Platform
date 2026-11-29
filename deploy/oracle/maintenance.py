@@ -1,0 +1,169 @@
+"""Host controls for the scheduled Portal deployment window."""
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import tempfile
+import time
+from zoneinfo import ZoneInfo
+
+WINDOW = Path('/run/oteryn-portal-maintenance')
+WARSAW = ZoneInfo('Europe/Warsaw')
+EDGE = 'oteryn-oracle-edge-edge-1'
+MARKER = '/config/portal-maintenance'
+BACKUP_TIMEOUT = 300
+RESTORE_TIMEOUT = 600
+
+# Work on the same filesystem as PGDATA. The verified plain backup includes
+# the WAL needed to recover to the cut without depending on an archive server.
+BACKUP = r'''
+umask 077
+scratch=$(mktemp -d "${PGDATA%/*}/.portal-backup.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+pg_basebackup -w -h /var/run/postgresql -U "$POSTGRES_USER" \
+    -D "$scratch" -Fp -X stream -c fast -P >&2
+pg_verifybackup "$scratch" >&2
+tar -C "$scratch" -cf - .
+'''
+
+# Extract and verify before touching PGDATA. Leave the displaced directory
+# available for inspection and keep a verified staging directory if a swap
+# fails. The calling process keeps PostgreSQL stopped on any error.
+RESTORE = r'''
+umask 077
+parent=${PGDATA%/*}
+scratch=$(mktemp -d "$parent/.portal-restore.XXXXXXXX")
+trap 'test -z "$scratch" || rm -rf -- "$scratch"' EXIT
+test ! -e "$PGDATA/postmaster.pid"
+tar -xf - -C "$scratch"
+pg_verifybackup "$scratch"
+sync -f "$scratch"
+trap - EXIT
+if test -e "$PGDATA"; then
+    retained=$(mktemp -d "$parent/.portal-displaced.XXXXXXXX")
+    rmdir "$retained"
+    mv -T -- "$PGDATA" "$retained"
+fi
+mv -T -- "$scratch" "$PGDATA"
+sync -f "$parent"
+'''
+
+LOCAL_SQL = r'''
+psql -XwAt -v ON_ERROR_STOP=1 -h /var/run/postgresql -U "$POSTGRES_USER" \
+    -d "${POSTGRES_DB:-$POSTGRES_USER}" -c "$1"
+'''
+
+
+def window_open():
+    now = datetime.now(WARSAW)
+    try:
+        stamp = datetime.fromtimestamp(WINDOW.stat().st_mtime, WARSAW)
+    except FileNotFoundError:
+        return False
+    return now.hour == 4 and now.minute < 5 and now.replace(
+        minute=0, second=0, microsecond=0) <= stamp <= now
+
+
+def await_window():
+    # Waiting is bounded so a late or canceled workflow cannot survive until
+    # the next day's timer. The caller rechecks workflow identity after waiting.
+    now = datetime.now(WARSAW)
+    if not (now.hour == 3 and now.minute >= 15 or now.hour == 4 and now.minute < 5):
+        raise ValueError('Platform candidate must be ready for the 04:00 Europe/Warsaw window')
+    deadline = time.monotonic() + 50 * 60
+    while not window_open():
+        now = datetime.now(WARSAW)
+        if (now.hour == 4 and now.minute >= 5) or time.monotonic() >= deadline:
+            raise ValueError('Platform maintenance timer did not open the window')
+        time.sleep(1)
+
+
+def edge_preflight(run):
+    command = ['docker', 'exec', EDGE]
+    installed = json.loads(run(command + ['sh', '-ec', 'caddy adapt --config /etc/caddy/Caddyfile 2>/dev/null'],
+                               output=True, timeout=15))
+    active = json.loads(run(command + ['wget', '-qO-', 'http://127.0.0.1:2019/config/'],
+                            output=True, timeout=15))
+    servers = installed['apps']['http']['servers']
+    if active['apps']['http']['servers'] != servers:
+        raise ValueError('Caddy does not serve the installed routes')
+    hosts = {host for server in servers.values() for route in server.get('routes', [])
+             if 'portal-maintenance' in json.dumps(route.get('handle', []))
+             for match in route.get('match', []) for host in match.get('host', [])}
+    if not {'oteryn.com', 'www.oteryn.com', 'gateway.oteryn.com', 'login.oteryn.com',
+            'api.oteryn.com'} <= hosts:
+        raise ValueError('Caddy maintenance routes are missing')
+    run(command + ['sh', '-ec', 'test -w /config && test ! -e "$1"', 'sh', MARKER], timeout=15)
+
+
+def edge_maintenance(run, enabled):
+    # /config is the persistent edge volume. Caddy checks the marker per
+    # request, so switching the edge needs no reload or gameplay interruption.
+    action = ['touch', MARKER] if enabled else ['rm', '-f', '--', MARKER]
+    run(['docker', 'exec', EDGE, *action], timeout=15)
+
+
+class PostgresRestorePoint:
+    def __init__(self, info):
+        self.container = info['Id']
+        self.image = info['Image']
+        self.data = next((entry[7:] for entry in info['Config']['Env'] if entry.startswith('PGDATA=')), '')
+        data = PurePosixPath(self.data)
+        mounts = {PurePosixPath(mount['Destination']): mount for mount in info['Mounts']}
+        parents = [mount for mount in mounts if mount in data.parents]
+        if (not data.is_absolute() or '..' in data.parts or str(data) != self.data
+                or len(parents) != 1 or not mounts[parents[0]]['RW']
+                or mounts[parents[0]]['Type'] not in ('bind', 'volume')
+                or any(mount.is_relative_to(data.parent) for mount in mounts if mount not in parents)):
+            raise ValueError('Portal PGDATA must be a directory inside a single retained mount')
+
+    def command(self, *args):
+        return ['docker', 'exec', '--user', 'postgres', self.container, *args]
+
+    def sql(self, run, statement):
+        return run(self.command('sh', '-ec', LOCAL_SQL, 'sh', statement),
+                   output=True, timeout=15).strip()
+
+    def preflight(self, run):
+        data = self.sql(run, "SELECT current_setting('data_directory') WHERE "
+                        "NOT pg_is_in_recovery() AND NOT EXISTS (SELECT 1 FROM pg_tablespace "
+                        "WHERE spcname NOT IN ('pg_default', 'pg_global'))")
+        if data != self.data:
+            raise ValueError('Portal PostgreSQL must be a primary at PGDATA without custom tablespaces')
+        run(self.command('sh', '-ec', 'test "$(realpath "$PGDATA")" = "$PGDATA" && '
+                         'test -w "${PGDATA%/*}" && test -z "$(find "$PGDATA" -type l -print -quit)"'),
+            timeout=15)
+
+    def backup(self, path, publish):
+        with tempfile.TemporaryDirectory(prefix=path.name + '-', dir=path.parent) as attempt:
+            staged = Path(attempt) / 'archive'
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as archive:
+                subprocess.run(self.command('sh', '-ec', BACKUP), check=True, stdout=archive,
+                               stderr=subprocess.PIPE, text=True, timeout=BACKUP_TIMEOUT)
+                archive.flush()
+                os.fsync(archive.fileno())
+            publish(staged, path)
+
+    def restore(self, path, run, inspect):
+        run(['docker', 'stop', '--time', '60', self.container], timeout=75)
+        if inspect(self.container)['State']['Running']:
+            raise ValueError('Portal PostgreSQL is still running')
+        with path.open('rb') as archive:
+            subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none', '--user', 'postgres',
+                            '--volumes-from', self.container, '-e', 'PGDATA=' + self.data,
+                            '--entrypoint', 'sh', self.image, '-ec', RESTORE],
+                           stdin=archive, check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True, timeout=RESTORE_TIMEOUT)
+        run(['docker', 'start', self.container], timeout=30)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                if self.sql(run, 'SELECT NOT pg_is_in_recovery()') == 't':
+                    return
+            except subprocess.SubprocessError:
+                pass
+            time.sleep(1)
+        raise ValueError('restored Portal PostgreSQL did not become ready')

@@ -1,4 +1,5 @@
 //! HTTP adapter: mount inside the existing browser session/CSRF middleware.
+use super::turnstile::{Rejection, Verifier};
 use super::{Error, check_password, consume, issue_with_policy, load_policy};
 use axum::{
     Router,
@@ -21,7 +22,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
         .with_state(pool)
 }
 
-fn text(language: &str, key: &str) -> String {
+pub(super) fn text(language: &str, key: &str) -> String {
     let (locale, source) = if language == "en" {
         (unic_langid::langid!("en"), include_str!("en.ftl"))
     } else {
@@ -149,6 +150,21 @@ pub async fn protect(State(pool): State<PgPool>, mut request: Request, next: Nex
         return next.run(request).await;
     }
     let language = language(&request);
+    if request.method() == Method::POST
+        && let Some(verifier) = request.extensions().get::<Verifier>().cloned()
+    {
+        let Some(ClientIp(source)) = request.extensions().get::<ClientIp>().copied() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match verifier.verify_submission(&mut request, source).await {
+            Ok(()) => {}
+            Err(Rejection::Invalid) => {
+                request.extensions_mut().insert(Rejection::Invalid);
+                return next.run(request).await;
+            }
+            Err(Rejection::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
     let policy = match load_policy(&pool).await {
         Ok(policy) if policy.enabled => policy,
         Ok(policy) => {

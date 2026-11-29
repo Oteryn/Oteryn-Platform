@@ -6,7 +6,7 @@ the Polish and English reasons from the policy. A missing policy row or database
 error denies registration. The setting also applies to the trusted Rust
 registration function's password check.
 
-There is no external captcha. The breach corpus is the Have I Been Pwned range
+The breach corpus is the Have I Been Pwned range
 API with a 30-day PostgreSQL cache (owner decision 2026-11-21); it is the shared
 breached-password check (`crate::breach`) used by registration, password change,
 password reset and recovery-key recovery. The registration policy flag gates only
@@ -54,6 +54,31 @@ incomplete. To roll the migration back, drop the trigger
 ignored by the check, and the live range API decides. Production requires the
 complete corpus (owner decision 2026-11-21): the live check with its cache
 provides it; a `--min-count 1` import is optional and only pre-fills the cache.
+
+## Cloudflare Turnstile
+
+On owner decision 2026-11-29, the portal supports optional Cloudflare Turnstile
+on the browser login, registration and forgot-password forms in both locales.
+Set `OTERYN_TURNSTILE_ENABLED=true` to enable it (default `false`).
+Provide the public `OTERYN_TURNSTILE_SITE_KEY` and private
+`OTERYN_TURNSTILE_SECRET_KEY`. Serve refuses startup when either key is missing
+or blank. Configure the widget for the host from `OTERYN_PUBLIC_ORIGIN` and,
+if a dedicated staff origin is enabled, the host from `OTERYN_ADMIN_HOST`.
+Siteverify must return the exact hostname used for the form submission.
+It receives the token and the IP from the existing trusted-proxy policy.
+
+`OTERYN_TURNSTILE_VERIFY_URL` overrides the full Siteverify endpoint and
+defaults to `https://challenges.cloudflare.com/turnstile/v0/siteverify`.
+Use HTTPS or loopback HTTP for a local test service. The verifier uses a
+three-second total deadline, a 4 KiB response limit and no redirects.
+Invalid or missing responses return a localized form error. A verification
+outage returns 503 for registration and forgot-password. Login logs a warning
+and proceeds with its existing rate limits. With MFA enabled, the password
+entry alias under `/mfa/login` redirects to the corresponding `/login` form.
+Registration's proof-of-work and breached-password checks still apply after
+Turnstile succeeds.
+
+## Registration proof-of-work
 
 Challenges require the existing browser session's CSRF verification. Work
 defaults to 16 leading SHA-256 zero bits over the ASCII string `TOKEN:NONCE`.

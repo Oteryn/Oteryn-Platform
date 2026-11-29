@@ -307,10 +307,15 @@ async fn policy(mut request: Request, next: Next) -> Response {
         }
         response = replacement;
     }
-    let headers = response.headers_mut();
     let csp = format!(
         "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
+    let csp = if let Some(turnstile) = response.extensions().get::<crate::chrome::TurnstileCsp>() {
+        turnstile.extend(&csp)
+    } else {
+        csp
+    };
+    let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, value);
     }
