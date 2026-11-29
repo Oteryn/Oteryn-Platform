@@ -214,3 +214,36 @@ async fn disabled_create_gate_preserves_ordinary_signup() -> Result<(), Box<dyn 
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn committed_signup_redirects_when_session_reissue_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (db, app) = setup(Settings::default()).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_session_reissue() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'test session reissue failure'; END $$;
+         CREATE TRIGGER refuse_session_reissue BEFORE UPDATE OF csrf_token ON web_sessions
+         FOR EACH ROW EXECUTE FUNCTION refuse_session_reissue();",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let status = submit_form(&app, &db.pool, "committed", "").await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM accounts WHERE email='committed@example.test'
+               AND status='pending_verification'"
+        )
+        .fetch_one(&db.pool)
+        .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE kind='email.verify'")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    db.close().await
+}

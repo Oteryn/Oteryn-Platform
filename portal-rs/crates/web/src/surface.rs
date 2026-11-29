@@ -268,8 +268,13 @@ async fn policy(mut request: Request, next: Next) -> Response {
             .extensions()
             .get::<crate::register::PausedRegistration>()
             .is_some();
-    if path != oteryn_gameauth::locator::PATH
-        && !registration_paused
+    if !matches!(
+        path.as_str(),
+        oteryn_gameauth::locator::PATH
+            | "/internal/v1/game-auth/native-runtime-status"
+            | "/internal/v1/game-auth/native-scope-assignments"
+            | "/internal/v1/game-auth/native-scope-revocations"
+    ) && !registration_paused
         && matches!(
             status.as_u16(),
             400 | 403 | 404 | 405 | 413 | 422 | 429 | 500 | 503
@@ -438,6 +443,68 @@ mod tests {
             html(response).await?.is_empty(),
             "locator 503 must be empty"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_wire_refusals_keep_empty_bodies() -> TestResult {
+        use oteryn_internal_api::guard::{Identity, VerifiedClient};
+
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let config = |key: &str| {
+            Some(match key {
+                "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED"
+                | "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED" => "true",
+                "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => {
+                    r#"{"node":["01934f10-7c02-7001-805b-3b1122334401/01934f10-7c02-7001-805b-3b1122334402"]}"#
+                }
+                "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES" => {
+                    r#"{"authority":["01934f10-7c02-7001-805b-3b1122334401/01934f10-7c02-7001-805b-3b1122334402"]}"#
+                }
+                _ => return None,
+            }.to_owned())
+        };
+        let disabled = app()?;
+        let enabled = finish(
+            oteryn_gameauth::runtime::configured_routes(pool.clone(), config)
+                .merge(oteryn_gameauth::scopes::configured_routes(pool, config)),
+        );
+
+        for (path, peer) in [
+            ("/internal/v1/game-auth/native-runtime-status", "node"),
+            (
+                "/internal/v1/game-auth/native-scope-assignments",
+                "authority",
+            ),
+            (
+                "/internal/v1/game-auth/native-scope-revocations",
+                "authority",
+            ),
+        ] {
+            let verified = VerifiedClient::from_verified_tls13_http11(Identity::san(peer)?);
+            for accept in ["text/html", "application/json"] {
+                for (router, identity, status) in [
+                    (&disabled, None, StatusCode::SERVICE_UNAVAILABLE),
+                    (&enabled, None, StatusCode::UNAUTHORIZED),
+                    (&enabled, Some(verified.clone()), StatusCode::BAD_REQUEST),
+                ] {
+                    let mut request = HttpRequest::post(path)
+                        .header(header::ACCEPT, accept)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{"))?;
+                    if let Some(identity) = identity {
+                        request.extensions_mut().insert(identity);
+                    }
+                    let response = router.clone().oneshot(request).await?;
+                    assert_eq!(response.status(), status, "{path} ({accept})");
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    assert!(
+                        html(response).await?.is_empty(),
+                        "{path} ({accept}, {status})"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

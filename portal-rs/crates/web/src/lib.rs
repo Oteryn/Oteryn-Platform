@@ -124,9 +124,17 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     let oauth_sessions = session_layer.clone();
     // Web MFA proof for OAuth authorize: absent when MFA is not configured.
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
-    let oauth_routes = oteryn_gameauth::oauth::browser_routes(
+    let oauth_config = oteryn_gameauth::oauth::Config::from_env();
+    let oauth_challenge = oteryn_gameauth::oauth::challenge::ChallengeConfig::from_env();
+    let oauth_flags = (
         state.db.clone(),
-        oteryn_gameauth::oauth::Config::from_env(),
+        oauth_config.enabled,
+        oauth_challenge.enabled,
+    );
+    let oauth_routes = oteryn_gameauth::oauth::browser_routes_with(
+        state.db.clone(),
+        oauth_config.clone(),
+        oauth_challenge.clone(),
     )
     .route_layer(axum::middleware::from_fn(
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
@@ -207,80 +215,14 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
         oauth_sessions,
         session::middleware,
     ))
-    .merge(oteryn_gameauth::oauth::token_routes(
+    .merge(oteryn_gameauth::oauth::token_routes_with(
         state.db.clone(),
-        oteryn_gameauth::oauth::Config::from_env(),
+        oauth_config,
+        oauth_challenge,
     ))
     .route_layer(axum::middleware::from_fn_with_state(
-        state.db.clone(),
-        |State(pool): State<PgPool>,
-         request: axum::extract::Request,
-         next: axum::middleware::Next| async move {
-            if matches!(
-                request.uri().path(),
-                "/oauth/authorize" | "/oauth/token" | "/oauth/challenge"
-            ) {
-                if !oteryn_gameauth::oauth::Config::from_env().enabled {
-                    return StatusCode::NOT_FOUND.into_response();
-                }
-                let Some(limiter) = request
-                    .extensions()
-                    .get::<ratelimit::RateLimiter>()
-                    .cloned()
-                else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let Some(peer) = request
-                    .extensions()
-                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let source = match limiter.trusted_proxies.client_ip(peer.0, request.headers()) {
-                    Ok(v) => v,
-                    Err(e) => return e.response(Language::Pl, true),
-                };
-                // OTERYN_NATIVE_LOGIN_CHALLENGE_V1 counts token attempts itself
-                // and challenges past 20 a minute; the hard cap on its token
-                // and challenge routes sits above that, so a challenged client
-                // can still complete the check and retry.
-                let policy = if request.uri().path() != "/oauth/authorize"
-                    && oteryn_gameauth::oauth::challenge::ChallengeConfig::from_env().enabled
-                {
-                    ratelimit::NamedPolicy::OAuthChallengeSource
-                } else {
-                    ratelimit::NamedPolicy::IdentityLoginSource
-                };
-                if let Err(e) = limiter
-                    .check(policy, &[ratelimit::Keys::source(source)])
-                    .await
-                {
-                    if oteryn_gameauth::oauth::audit(&pool, None, "oauth_rate_refused")
-                        .await
-                        .is_err()
-                    {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                    return e.response(Language::Pl, true);
-                }
-            }
-            // The token route's only 403 is the challenge envelope, audited in
-            // the transaction that issued it; an outer audit failure must not
-            // replace it with a 503.
-            let challenge_required = request.uri().path() == "/oauth/token";
-            let response = next.run(request).await;
-            let challenge_required =
-                challenge_required && response.status() == StatusCode::FORBIDDEN;
-            if (response.status().is_client_error() || response.status().is_server_error())
-                && !challenge_required
-                && oteryn_gameauth::oauth::audit(&pool, None, "oauth_http_refused")
-                    .await
-                    .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            response
-        },
+        oauth_flags,
+        oauth_policy,
     ))
     .route_layer(TraceLayer::new_for_http().make_span_with(request_span))
     .route_layer(axum::middleware::from_fn(
@@ -599,6 +541,70 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
         ))
 }
 
+async fn oauth_policy(
+    State((pool, enabled, challenge_enabled)): State<(PgPool, bool, bool)>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if matches!(
+        request.uri().path(),
+        "/oauth/authorize" | "/oauth/token" | "/oauth/challenge"
+    ) {
+        if !enabled {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let Some(limiter) = request
+            .extensions()
+            .get::<ratelimit::RateLimiter>()
+            .cloned()
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Some(peer) = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let source = match limiter.trusted_proxies.client_ip(peer.0, request.headers()) {
+            Ok(v) => v,
+            Err(e) => return e.response(Language::Pl, true),
+        };
+        // OTERYN_NATIVE_LOGIN_CHALLENGE_V1 counts token attempts itself
+        // and challenges past 20 a minute; the hard cap on its token
+        // and challenge routes sits above that, so a challenged client
+        // can still complete the check and retry.
+        let policy = if request.uri().path() != "/oauth/authorize" && challenge_enabled {
+            ratelimit::NamedPolicy::OAuthChallengeSource
+        } else {
+            ratelimit::NamedPolicy::IdentityLoginSource
+        };
+        if let Err(e) = limiter
+            .check(policy, &[ratelimit::Keys::source(source)])
+            .await
+        {
+            // The limiter already accounts for refusals. Only traffic admitted
+            // to an OAuth handler can produce a durable refusal audit event.
+            return e.response(Language::Pl, true);
+        }
+    }
+    // The token route's only 403 is the challenge envelope, audited in
+    // the transaction that issued it; an outer audit failure must not
+    // replace it with a 503.
+    let challenge_required = request.uri().path() == "/oauth/token";
+    let response = next.run(request).await;
+    let challenge_required = challenge_required && response.status() == StatusCode::FORBIDDEN;
+    if (response.status().is_client_error() || response.status().is_server_error())
+        && !challenge_required
+        && oteryn_gameauth::oauth::audit(&pool, None, "oauth_http_refused")
+            .await
+            .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    response
+}
+
 /// Resolves the browser client address once, through the same trusted-proxy
 /// policy as the registration form limiter, for budgets owned by other crates
 /// (`oteryn_identity::abuse`). A malformed forwarding chain from a trusted proxy
@@ -686,6 +692,71 @@ mod tests {
         let status = response.status();
         let body = to_bytes(response.into_body(), 64 * 1024).await?;
         Ok((status, String::from_utf8(body.to_vec())?))
+    }
+
+    #[tokio::test]
+    async fn oauth_source_refusals_do_not_write_audit_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = auth_test_database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let pool = &db.pool;
+        let mut limiter = ratelimit::RateLimiter::new(pool.clone());
+        limiter.trusted_proxies = ratelimit::TrustedProxies::parse("192.0.2.10")?;
+        let peer: std::net::SocketAddr = "192.0.2.10:443".parse()?;
+        let app = oteryn_gameauth::oauth::token_routes_with(
+            pool.clone(),
+            oteryn_gameauth::oauth::Config {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            (pool.clone(), true, false),
+            oauth_policy,
+        ))
+        .layer(axum::Extension(limiter.clone()));
+        let request = |forwarded: &str| {
+            Request::post("/oauth/token")
+                .extension(axum::extract::ConnectInfo(peer))
+                .header("x-forwarded-for", forwarded)
+                .body(Body::empty())
+        };
+        let events = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT event FROM oauth_security_events ORDER BY event",
+            )
+            .fetch_all(pool)
+        };
+        let malformed = app.clone().oneshot(request("malformed")?).await?;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert!(events().await?.is_empty());
+
+        let source = "198.51.100.4";
+        let admitted = app.clone().oneshot(request(source)?).await?;
+        assert_eq!(admitted.status(), StatusCode::BAD_REQUEST);
+        let audited = events().await?;
+        assert!(audited.iter().any(|event| event == "oauth_http_refused"));
+
+        let policy = ratelimit::NamedPolicy::IdentityLoginSource;
+        let keys = [ratelimit::Keys::source(source.parse()?)];
+        for _ in 1..policy.limit() {
+            limiter.check(policy, &keys).await?;
+        }
+        for _ in 0..3 {
+            let response = app.clone().oneshot(request(source)?).await?;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                response.headers()[header::RETRY_AFTER]
+                    .to_str()?
+                    .parse::<u64>()?
+                    > 0
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        assert_eq!(events().await?, audited);
+        db.close().await
     }
 
     #[tokio::test]
