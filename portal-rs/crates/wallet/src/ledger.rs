@@ -39,6 +39,15 @@ struct Operation<'a> {
     reference: Option<Uuid>,
     reason: Option<&'a str>,
 }
+enum TransferChannel<'a> {
+    Other,
+    Browser,
+    AuthorizedBrowser {
+        binding: &'a op_auth::Binding<'a>,
+        session: &'a [u8],
+    },
+}
+
 impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H> {
     pub fn new(pool: PgPool, flags: WalletFlags, accounts: A, blocks: B, audit: H) -> Self {
         Self {
@@ -125,7 +134,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         recipient: Uuid,
         amount: i64,
     ) -> Result<Receipt, Error> {
-        self.transfer_inner(key, sender, recipient, amount, false)
+        self.transfer_inner(key, sender, recipient, amount, TransferChannel::Other)
             .await
     }
 
@@ -137,8 +146,29 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         recipient: Uuid,
         amount: i64,
     ) -> Result<Receipt, Error> {
-        self.transfer_inner(key, sender, recipient, amount, true)
+        self.transfer_inner(key, sender, recipient, amount, TransferChannel::Browser)
             .await
+    }
+
+    pub async fn authorized_browser_transfer(
+        &self,
+        binding: &op_auth::Binding<'_>,
+        session: &[u8],
+    ) -> Result<Receipt, Error> {
+        if !matches!(binding.effect, op_auth::Effect::BrowserTransfer)
+            || !binding.context.is_empty()
+            || session.len() != 32
+        {
+            return Err(Refusal::InvalidIdentifier.into());
+        }
+        self.transfer_inner(
+            binding.operation,
+            binding.sender,
+            binding.recipient,
+            binding.amount,
+            TransferChannel::AuthorizedBrowser { binding, session },
+        )
+        .await
     }
 
     async fn transfer_inner(
@@ -147,7 +177,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         sender: Uuid,
         recipient: Uuid,
         amount: i64,
-        reserve_payment_intents: bool,
+        channel: TransferChannel<'_>,
     ) -> Result<Receipt, Error> {
         self.enabled()?;
         let wire = self.coin_wire_mutation.as_deref();
@@ -173,7 +203,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         for account in lock_order(sender, recipient) {
             lock(&mut tx, account).await?;
         }
-        if reserve_payment_intents {
+        let browser = !matches!(channel, TransferChannel::Other);
+        if browser {
             let reserved: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM payment_intents WHERE id = $1)")
                     .bind(key)
@@ -193,25 +224,57 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             reason: None,
         };
         let replayed = claim(&mut tx, &operation).await?;
-        self.check_wire_claim(&mut tx, key, replayed, !reserve_payment_intents, wire)
+        self.check_wire_claim(&mut tx, key, replayed, !browser, wire)
             .await?;
         if !replayed {
-            check_wire_recovery(&mut tx, sender, Some(amount), wire).await?;
-            crate::debt::check_payer_in(&mut tx, sender).await?;
+            if browser {
+                outgoing::check_browser_transfer(&mut tx, sender, amount, self.coin_maturity)
+                    .await?;
+                crate::debt::check_spendable_balance_in(&mut tx, sender).await?;
+            } else {
+                check_wire_recovery(&mut tx, sender, Some(amount), wire).await?;
+                crate::debt::check_payer_in(&mut tx, sender).await?;
+            }
         }
         self.allowed(&mut tx, sender).await?;
         self.allowed(&mut tx, recipient).await?;
         if replayed {
+            if let TransferChannel::AuthorizedBrowser { session, .. } = channel {
+                op_auth::require_browser_session(&mut tx, sender, session).await?;
+            }
             let result = receipt(&mut tx, key, true).await?;
             tx.commit().await?;
             return Ok(result);
         }
+        match channel {
+            TransferChannel::AuthorizedBrowser { binding, session } => {
+                op_auth::approved_browser_on(&mut tx, binding, session).await?;
+            }
+            TransferChannel::Browser => {
+                op_auth::require_no_browser_proof(&mut tx, key).await?;
+            }
+            TransferChannel::Other => {}
+        }
         let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
+        // The insert consumes the locked proof and checks its live session and
+        // generation. A later debit refusal rolls that consumption back.
+        let inserted = sqlx::query("INSERT INTO wallet_transfers (id, sender_id, recipient_id, amount) VALUES ($1,$2,$3,$4)")
+            .bind(key).bind(sender).bind(recipient).bind(amount).execute(&mut *tx).await;
+        match inserted {
+            Err(error)
+                if browser
+                    && error.as_database_error().and_then(|e| e.code()).as_deref()
+                        == Some("PWA01") =>
+            {
+                return Err(Refusal::TransferStateUnknown.into());
+            }
+            result => {
+                result?;
+            }
+        }
         maturity::allocate(&mut tx, key, sender, amount, Spend::Eligible, as_of).await?;
         entry(&mut tx, key, sender, -amount, 0).await?;
         credit(&mut tx, key, recipient, amount).await?;
-        sqlx::query("INSERT INTO wallet_transfers (id, sender_id, recipient_id, amount) VALUES ($1,$2,$3,$4)")
-            .bind(key).bind(sender).bind(recipient).bind(amount).execute(&mut *tx).await?;
         maturity::snapshot(&mut tx, key, sender, as_of).await?;
         maturity::snapshot(&mut tx, key, recipient, as_of).await?;
         self.commit_wire_receipt(&mut tx, key, sender, wire).await?;
@@ -2972,25 +3035,7 @@ async fn check_wire_recovery(
     };
     let check = crate::outgoing::check(db, account).await;
     if let Err(Error::Refused(Refusal::SensitiveHold { until })) = &check {
-        let as_of = maturity::clock(db).await?;
-        let balance = maturity::balance_at(db, account, Some(as_of)).await?;
-        let mut deadline = *until;
-        if let Some(amount) =
-            amount.filter(|amount| *amount > balance.transferable && *amount <= balance.available)
-        {
-            let matures_at: time::OffsetDateTime = sqlx::query_scalar(
-                "SELECT matures_at FROM (
-                     SELECT matures_at,sum(remaining) OVER (ORDER BY matures_at) AS running
-                     FROM wallet_purchase_lots WHERE account_id=$1 AND matures_at>$2 AND remaining>0
-                 ) dates WHERE running >= $3 ORDER BY matures_at LIMIT 1",
-            )
-            .bind(account)
-            .bind(as_of)
-            .bind(amount - balance.transferable)
-            .fetch_one(db)
-            .await?;
-            deadline = deadline.max(matures_at);
-        }
+        let (balance, deadline) = outgoing::recovery_deadline(db, account, amount, *until).await?;
         let _ = wire.recovery.set((balance.transferable, deadline));
     }
     check

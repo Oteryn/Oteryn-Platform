@@ -253,9 +253,7 @@ pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps
         shop: enabled("OTERYN_SHOP_ENABLED"),
         top_ups: topups.is_some() && enabled("OTERYN_SHOP_TOP_UPS_ENABLED"),
         purchases: false, // Authoritative character ownership is not available in the portal DB.
-        transfers: std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
-            && enabled("OTERYN_SHOP_TEST_PAYMENTS_ENABLED")
-            && enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
+        transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
     let origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -964,7 +962,7 @@ async fn transfer(
             let challenge =
                 match confirm_operation(&s.pool, &binding, &hash, form.proof.as_deref()).await {
                     Ok(challenge) => challenge,
-                    Err(error) => return failure(l, error),
+                    Err(error) => return funding_failure(l, error, s.coin_maturity),
                 };
             if challenge != Challenge::Ready {
                 return operation_confirmation(
@@ -991,18 +989,6 @@ async fn transfer(
     match result {
         Ok(_) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
         Err(Error::InsufficientFunds) if !s.coin_maturity => failure(l, Error::Denied),
-        Err(Error::SensitiveHold(until)) if s.coin_maturity => {
-            // The transfer guard short-circuits on recovery. Explain the balance
-            // gate too, using a fresh Wallet snapshot after the refused operation.
-            let error = match oteryn_wallet::view::read_balance(&s.pool, a).await {
-                Ok(balance) => balance
-                    .transfer_timing(amount, Some(until))
-                    .map(|refusal| Error::from(oteryn_wallet::Error::Refused(refusal)))
-                    .unwrap_or(Error::SensitiveHold(until)),
-                Err(_) => Error::SensitiveHold(until),
-            };
-            funding_failure(l, error, true)
-        }
         Err(e) => funding_failure(l, e, s.coin_maturity),
     }
 }
