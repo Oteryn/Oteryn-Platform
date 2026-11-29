@@ -2,7 +2,12 @@
 //! webhook, the single wallet credit and its single reversal (refund or
 //! chargeback). Identity, character ownership and the wallet are supplied by the
 //! composing binary through `CoinHost`.
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 
 use oteryn_db::outbox::OffsetDateTime;
 use oteryn_wallet::{PurchaseCapture, PurchaseLot, PurchasePolicy, Refusal, coin_maturity_enabled};
@@ -32,10 +37,18 @@ struct MaturityQuote {
     trust_age_days: i32,
     trust_purchases: i64,
     trusted_at_quote: bool,
+    #[serde(default)]
+    trust_methods: BTreeSet<String>,
+    #[serde(default)]
+    stripe_merchant: Option<String>,
 }
 
 impl MaturityQuote {
-    async fn for_payer(db: &mut PgConnection, payer: Uuid) -> Result<Self, CoinError> {
+    async fn for_payer(
+        db: &mut PgConnection,
+        payer: Uuid,
+        stripe_merchant: Option<&str>,
+    ) -> Result<Self, CoinError> {
         let method_holds: BTreeMap<String, i16> = serde_json::from_str(
             &std::env::var("OTERYN_COIN_MATURITY_METHOD_HOLDS").unwrap_or_else(|_| "{}".to_owned()),
         )
@@ -46,6 +59,26 @@ impl MaturityQuote {
                 || !code.bytes().all(|byte| {
                     byte.is_ascii_lowercase() || byte.is_ascii_digit() || b":._-".contains(&byte)
                 })
+        }) {
+            return Err(CoinError::Unavailable);
+        }
+        let trust_methods: BTreeSet<String> = if stripe_merchant.is_some() {
+            serde_json::from_str(
+                &std::env::var("OTERYN_COIN_MATURITY_TRUST_METHODS")
+                    .unwrap_or_else(|_| "[]".to_owned()),
+            )
+            .map_err(|_| CoinError::Unavailable)?
+        } else {
+            BTreeSet::new()
+        };
+        if trust_methods.iter().any(|method| {
+            let Some(market) = method
+                .strip_prefix("stripe:card:")
+                .and_then(|method| method.strip_suffix(":3ds_authenticated"))
+            else {
+                return true;
+            };
+            market.len() != 2 || !market.bytes().all(|byte| byte.is_ascii_lowercase())
         }) {
             return Err(CoinError::Unavailable);
         }
@@ -78,14 +111,22 @@ impl MaturityQuote {
             oteryn_wallet::purchase_trust_in(db, payer, as_of, trust_age_days, trust_purchases)
                 .await
                 .map_err(|_| CoinError::Unavailable)?;
-        let settings = serde_json::to_vec(&(&method_holds, trust_age_days, trust_purchases))
-            .map_err(|_| CoinError::Unavailable)?;
+        let settings = serde_json::to_vec(&(
+            &method_holds,
+            trust_age_days,
+            trust_purchases,
+            &trust_methods,
+            stripe_merchant,
+        ))
+        .map_err(|_| CoinError::Unavailable)?;
         Ok(Self {
             revision: format!("v1:{:x}", Sha256::digest(settings)),
             method_holds,
             trust_age_days,
             trust_purchases,
             trusted_at_quote,
+            trust_methods,
+            stripe_merchant: stripe_merchant.map(str::to_owned),
         })
     }
 
@@ -96,7 +137,7 @@ impl MaturityQuote {
             trust_age_days: self.trust_age_days,
             trust_purchases: self.trust_purchases,
             trusted_at_quote: self.trusted_at_quote,
-            method_allows_trust: false,
+            method_allows_trust: self.trust_methods.contains(method),
         }
     }
 }
@@ -360,6 +401,13 @@ pub(super) enum CoinProvider {
 }
 
 impl CoinProvider {
+    fn merchant(&self) -> Option<&str> {
+        match self {
+            Self::Stripe(provider) => provider.merchant(),
+            Self::Sandbox(_) => None,
+        }
+    }
+
     fn sandbox(&self) -> bool {
         matches!(self, Self::Sandbox(_))
     }
@@ -716,7 +764,7 @@ impl CoinPurchases {
             .execute(&mut *tx)
             .await?;
         let maturity_policy = if maturity_enabled {
-            let policy = MaturityQuote::for_payer(&mut tx, payer).await?;
+            let policy = MaturityQuote::for_payer(&mut tx, payer, self.provider.merchant()).await?;
             Some(serde_json::to_string(&policy).map_err(|_| CoinError::Unavailable)?)
         } else {
             None
@@ -729,10 +777,10 @@ impl CoinPurchases {
             .filter(|package| browser_package.is_none_or(|id| id == package.id))
         {
             let (quote, valid_for_seconds) = if outstanding >= MAX_OUTSTANDING_QUOTES {
-                let existing: Option<(Uuid, i32)> = sqlx::query_as("SELECT id, greatest(1, floor(extract(epoch FROM expires_at-clock_timestamp())))::integer FROM coin_purchase_quotes WHERE payer_account_id=$1 AND character_id IS NOT DISTINCT FROM $2 AND package_id=$3 AND coins=$4 AND minor_units=$5 AND currency=$6 AND exponent=$7 AND environment=$8 AND consumed_at IS NULL AND expires_at>=clock_timestamp()+interval '1 second' AND (NOT $9 OR maturity_policy IS NOT NULL) ORDER BY created_at DESC LIMIT 1")
+                let existing: Option<(Uuid, i32)> = sqlx::query_as("SELECT id, greatest(1, floor(extract(epoch FROM expires_at-clock_timestamp())))::integer FROM coin_purchase_quotes WHERE payer_account_id=$1 AND character_id IS NOT DISTINCT FROM $2 AND package_id=$3 AND coins=$4 AND minor_units=$5 AND currency=$6 AND exponent=$7 AND environment=$8 AND consumed_at IS NULL AND expires_at>=clock_timestamp()+interval '1 second' AND (NOT $9 OR maturity_policy IS NOT NULL) AND (maturity_policy->>'stripe_merchant') IS NOT DISTINCT FROM $10 ORDER BY created_at DESC LIMIT 1")
                     .bind(payer).bind(character).bind(package.id).bind(package.coins)
                     .bind(package.price.minor_units).bind(&package.price.currency).bind(i16::from(package.price.exponent))
-                    .bind(&self.settings.environment).bind(maturity_enabled).fetch_optional(&mut *tx).await?;
+                    .bind(&self.settings.environment).bind(maturity_enabled).bind(self.provider.merchant()).fetch_optional(&mut *tx).await?;
                 let Some((id, seconds)) = existing else {
                     sqlx::query("ROLLBACK TO SAVEPOINT quote_issuance")
                         .execute(&mut *tx)
@@ -1063,7 +1111,8 @@ impl CoinPurchases {
         if let Some(prior) = prior {
             return Ok(Created::Existing(order_row(&prior)?));
         }
-        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
+        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,
+                maturity_policy->>'stripe_merchant' AS stripe_merchant,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
             .bind(request.quote_id).fetch_optional(&mut *tx).await?.ok_or(CoinError::Conflict)?;
         if quote.try_get::<bool, _>("consumed")? {
             tx.rollback().await?;
@@ -1078,6 +1127,11 @@ impl CoinPurchases {
             || quote.try_get::<Uuid, _>("package_id")? != request.package_id
             || quote.try_get::<String, _>("environment")? != self.settings.environment
             || (self.coin_maturity && !quote.try_get::<bool, _>("has_policy")?)
+            || (self.coin_maturity
+                && quote
+                    .try_get::<Option<String>, _>("stripe_merchant")?
+                    .as_deref()
+                    != self.provider.merchant())
         {
             return Err(CoinError::Conflict);
         }
@@ -1552,29 +1606,99 @@ impl CoinPurchases {
             .bind(order.order.order_id)
             .fetch_one(&mut **tx)
             .await?;
-        if policy.is_none() && !self.coin_maturity {
+        let stripe_merchant = self.provider.merchant();
+        if policy.is_none() && !self.coin_maturity && stripe_merchant.is_none() {
             return self.credit_legacy(tx, order).await;
         }
-        let (Some(policy), Some(purchased_at)) = (policy, purchased_at) else {
+        let Some(policy) = policy else {
             return Ok(Some("purchase_capture_or_policy_missing".to_owned()));
         };
         let policy: MaturityQuote =
             serde_json::from_str(&policy).map_err(|_| CoinError::Unavailable)?;
-        let method = if !stripe_environment(&order.environment) {
-            SANDBOX_METHOD
+        let (capture_id, purchased_at, method) = if let Some(merchant) = stripe_merchant {
+            if !self.coin_maturity || policy.stripe_merchant.as_deref() != Some(merchant) {
+                return Ok(Some("purchase_capture_or_policy_missing".to_owned()));
+            }
+            let evidence: Option<(String, OffsetDateTime, String, String, String)> =
+                sqlx::query_as(
+                    "SELECT c.capture_id,c.captured_at,c.method,c.market,c.authentication
+                 FROM stripe_capture_evidence c JOIN stripe_checkouts s USING(order_id)
+                 WHERE c.order_id=$1 AND c.environment=$2 AND c.merchant=$3
+                   AND c.minor_units=$4 AND c.currency=$5 AND s.payment_intent=c.payment_intent",
+                )
+                .bind(order.order.order_id)
+                .bind(&order.environment)
+                .bind(merchant)
+                .bind(order.order.price.minor_units)
+                .bind(&order.order.price.currency)
+                .fetch_optional(&mut **tx)
+                .await?;
+            let Some((id, timestamp, method, market, authentication)) = evidence else {
+                return Ok(Some("purchase_capture_or_policy_missing".to_owned()));
+            };
+            if method == "unknown" || market == "unknown" {
+                return Ok(Some("purchase_capture_method_unverified".to_owned()));
+            }
+            let disputed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM (
+                        SELECT DISTINCT ON(dispute_id) status,capture_id
+                        FROM stripe_dispute_revisions WHERE order_id=$1
+                        ORDER BY dispute_id,provider_time DESC,
+                                 (status IN ('won','lost','withdrawn')) DESC,event_id
+                    ) latest
+                    WHERE status IN ('open','inquiry','lost') OR capture_id<>$2
+                 ) OR EXISTS (
+                    SELECT FROM stripe_verified_events e JOIN stripe_checkouts s ON s.order_id=$1
+                    WHERE e.environment=$3 AND e.merchant=$4 AND e.outcome='pending'
+                      AND e.effect->>'payment_intent'=s.payment_intent
+                      AND (e.effect->'action' ? 'Refund'
+                        OR (e.effect->'action'->'Dispute'->>'status' IN ('open','inquiry','lost')
+                           AND NOT EXISTS (
+                              SELECT FROM stripe_dispute_revisions d
+                              WHERE d.environment=e.environment AND d.merchant=e.merchant
+                                AND d.event_id=e.event_id
+                           )))
+                 )",
+            )
+            .bind(order.order.order_id)
+            .bind(&id)
+            .bind(&order.environment)
+            .bind(merchant)
+            .fetch_one(&mut **tx)
+            .await?;
+            if disputed {
+                return Ok(Some("purchase_capture_disputed".to_owned()));
+            }
+            (
+                id,
+                timestamp,
+                format!(
+                    "stripe:{method}:{}:{authentication}",
+                    market.to_ascii_lowercase()
+                ),
+            )
         } else {
-            STRIPE_METHOD
+            let Some(timestamp) = purchased_at else {
+                return Ok(Some("purchase_capture_or_policy_missing".to_owned()));
+            };
+            let method = if !stripe_environment(&order.environment) {
+                SANDBOX_METHOD
+            } else {
+                STRIPE_METHOD
+            };
+            (capture_id, timestamp, method.to_owned())
         };
         let capture = PurchaseCapture {
             purchase_id: order.order.order_id,
             provider: self.provider.name(),
             capture_id: &capture_id,
-            method_code: method,
+            method_code: &method,
             purchased_at,
             sandbox: order.environment != "stripe:production",
         };
         let lot =
-            match PurchaseLot::decide_in(tx, order.payer, capture, policy.policy(method)).await {
+            match PurchaseLot::decide_in(tx, order.payer, capture, policy.policy(&method)).await {
                 Ok(lot) => lot,
                 Err(oteryn_wallet::Error::Refused(Refusal::PurchaseEvidenceRequired)) => {
                     return Ok(Some("purchase_capture_or_policy_invalid".to_owned()));

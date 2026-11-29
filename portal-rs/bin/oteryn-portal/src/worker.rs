@@ -574,6 +574,13 @@ fn register_security_notifications(
 }
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
     let mut registry = Registry::default();
+    if let Some(recovery) = oteryn_payments::stripe::Recovery::configured(pool.clone()) {
+        registry.cleanup(
+            oteryn_payments::stripe::Recovery::JOB,
+            5,
+            Arc::new(recovery),
+        )?;
+    }
     if std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true")
         && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true")
         && let Some(adapter) = oteryn_admin::commerce::configured_payment_adapter(pool.clone())?
