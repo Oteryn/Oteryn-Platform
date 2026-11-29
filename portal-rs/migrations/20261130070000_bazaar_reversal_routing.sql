@@ -19,12 +19,3 @@ WITH closed AS (
 )
 INSERT INTO bazaar_closed_reversal_waits(order_id, provider_event_id, created_at)
 SELECT order_id, provider_event_id, created_at FROM closed;
-
--- A fully recovered reversal can consist of both a payer debit and seller proceeds.
-ALTER TABLE coin_purchase_reversals
-    DROP CONSTRAINT coin_purchase_reversals_debit_outcome_check,
-    ADD CONSTRAINT coin_purchase_reversals_debit_outcome_check CHECK (
-        (outcome = 'debited' AND debited + bazaar_allocated = coins)
-        OR (outcome = 'held' AND debited >= 0 AND debited < coins)
-        OR (outcome = 'fenced' AND debited = 0)
-    );
