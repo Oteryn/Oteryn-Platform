@@ -789,15 +789,68 @@ async fn r7_logout_revokes_rotated_row() -> TestResult {
         .header(header::COOKIE, cookie)
         .body(Body::empty())?;
     let layer = SessionLayer::new(db.pool.clone());
-    let logout = run(&layer, &mut request).await?;
     let concurrent = run(&layer, &mut request).await?;
     rotate(&concurrent, PrivilegeChange::Reissue).await?;
+    let rotated_token = concurrent
+        .inner
+        .lock()
+        .await
+        .record
+        .as_ref()
+        .ok_or("missing reissued token")?
+        .id
+        .clone();
+    let mut request = HttpRequest::get("/")
+        .header(header::COOKIE, format!("{COOKIE_NAME}={rotated_token}"))
+        .body(Body::empty())?;
+    let logout = run(&layer, &mut request).await?;
     rotate(&logout, PrivilegeChange::Logout).await?;
     let live: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions")
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(live, 0, "rotated session survived logout");
     db.close().await
+}
+
+#[tokio::test]
+async fn h175_stale_logout_preserves_concurrent_sign_in() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (account, generation): (Uuid, i64) = sqlx::query_as(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('h175-signin@example.invalid','test','active',now(),'en')
+         RETURNING id,native_security_generation",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let (cookie, _) = credentials(&app(db.pool.clone())).await?;
+    let mut request = HttpRequest::get("/")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())?;
+    let layer = SessionLayer::new(db.pool.clone());
+    // Both requests resolve the same cookie before the sign-in commits.
+    let logout = run(&layer, &mut request).await?;
+    let signin = run(&layer, &mut request).await?;
+    let old_hash = logout.identity_hash().await.ok_or("missing old token")?;
+    rotate(
+        &signin,
+        PrivilegeChange::AuthorizedLogin(account, generation),
+    )
+    .await?;
+    let new_hash = signin
+        .identity_hash()
+        .await
+        .ok_or("missing sign-in token")?;
+    assert_ne!(old_hash, new_hash);
+    rotate(&logout, PrivilegeChange::Logout).await?;
+    let surviving: Option<(Uuid, i64)> = sqlx::query_as(
+        "SELECT account_id, authorization_generation FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(new_hash)
+    .fetch_optional(&db.pool)
+    .await?;
+    db.close().await?;
+    assert_eq!(surviving, Some((account, generation)));
+    Ok(())
 }
 
 #[tokio::test]

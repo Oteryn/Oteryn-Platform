@@ -355,15 +355,14 @@ impl BrowserSession {
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
     if matches!(change, PrivilegeChange::Logout) {
-        let previous = inner.record.as_ref().map(|record| record.session_id);
-        // Withhold any newly rotated identity even when durable deletion is unavailable.
-        inner.record = None;
+        // Sign-in preserves the stable row ID. Revoke the token this request resolved.
+        let previous_hash = inner.record.take().map(|record| hash(&record.id));
         inner.cookie = Some(format!(
             "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
         ));
-        if let Some(previous) = previous {
-            sqlx::query("DELETE FROM web_sessions WHERE session_id=$1")
-                .bind(previous)
+        if let Some(previous_hash) = previous_hash {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(previous_hash)
                 .execute(&session.pool)
                 .await?;
         }
