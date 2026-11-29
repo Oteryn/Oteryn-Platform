@@ -435,7 +435,7 @@ impl StoredChannel {
                           AND t.after->>'status'=r.status LIMIT 1),
                      CASE WHEN a.target=g.agent_id THEN a.after->>'owner_epoch'
                           ELSE g.owner_epoch::text END) = g.owner_epoch::text))
-             ORDER BY r.issued_at DESC LIMIT 1",
+             ORDER BY r.issued_at DESC, r.created_at DESC, r.request_id DESC LIMIT 1",
         )
         .bind(actor)
         .bind(operation)

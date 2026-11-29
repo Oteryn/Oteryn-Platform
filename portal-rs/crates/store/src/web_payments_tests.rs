@@ -238,11 +238,9 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
             assert_eq!(reversed.status, "checkout-refunded");
         }
     }
-    sqlx::query(
-        "TRUNCATE payment_events, invoices, outbox, store_web_topups, payment_intents CASCADE",
-    )
-    .execute(&pool)
-    .await?;
+    let prior_intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_intents")
+        .fetch_one(&pool)
+        .await?;
     let operation = Uuid::now_v7();
     let first = topups.create(account, operation, "fixture".into()).await;
     assert!(first.is_ok());
@@ -267,7 +265,7 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_intents")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(count, 1);
+    assert_eq!(count, prior_intents + 1);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wallet_entries")
         .fetch_one(&pool)
         .await?;
@@ -310,7 +308,7 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_intents")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(count, 2);
+    assert_eq!(count, prior_intents + 2);
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

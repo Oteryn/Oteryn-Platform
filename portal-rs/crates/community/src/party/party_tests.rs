@@ -996,11 +996,69 @@ async fn delta_party_revocation(revoke: &str) {
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
-        sqlx::query("SELECT id FROM pd_party_posts WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .execute(&mut *blocker)
+        let (moderation_blocker, permission_change) = if revoke == "permission" {
+            use oteryn_admin::rbac::{Authorizer, Change, CheckContext};
+            let manager = Uuid::now_v7();
+            sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'test','active','en',now())")
+                .bind(manager).bind(format!("{manager}@example.invalid")).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+                .bind(manager).execute(&db.pool).await.unwrap();
+            let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            // The role writer locks the affected accounts before their sessions.
+            // Hold its session lock so moderation queues behind the real writer.
+            sqlx::query("SELECT id_hash FROM web_sessions WHERE account_id=$1 FOR UPDATE")
+                .bind(staff)
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            let mut context = CheckContext::new(manager);
+            context.mfa_verified = true;
+            let writer = Authorizer::new(db.pool.clone(), StaffAdapter { mfa: true });
+            let change = tokio::spawn(async move {
+                writer
+                    .change(
+                        context,
+                        Uuid::now_v7(),
+                        Change::SetPermissions {
+                            role,
+                            permissions: &[],
+                        },
+                    )
+                    .await
+            });
+            let writer_pid = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    assert!(
+                        !change.is_finished(),
+                        "role writer must reach its session lock"
+                    );
+                    let waiting = sqlx::query_scalar::<_, i32>(
+                        "SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",
+                    )
+                    .bind(pid)
+                    .fetch_optional(&db.root)
+                    .await
+                    .unwrap();
+                    if let Some(writer_pid) = waiting {
+                        break writer_pid;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
             .unwrap();
+            (writer_pid, Some(change))
+        } else {
+            sqlx::query("SELECT id FROM pd_party_posts WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            (pid, None)
+        };
         let request = Request::post(format!("/admin/en/party/{id}/moderate"))
             .header(header::HOST, "staff.example.test")
             .header(header::ORIGIN, "https://staff.example.test")
@@ -1017,9 +1075,9 @@ async fn delta_party_revocation(revoke: &str) {
         let mutation = tokio::spawn(async move { app.oneshot(request).await });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                assert!(!mutation.is_finished(), "request finished before post wait: {revoke}");
+                assert!(!mutation.is_finished(), "request finished before lock wait: {revoke}");
                 let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
-                    .bind(pid).fetch_one(&db.root).await.unwrap();
+                    .bind(moderation_blocker).fetch_one(&db.root).await.unwrap();
                 if waiting { break; }
                 tokio::task::yield_now().await;
             }
@@ -1039,34 +1097,12 @@ async fn delta_party_revocation(revoke: &str) {
                     .await
                     .unwrap();
             }
-            "permission" => {
-                use oteryn_admin::rbac::{Authorizer, Change, CheckContext};
-                let manager = Uuid::now_v7();
-                sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'test','active','en',now())")
-                    .bind(manager).bind(format!("{manager}@example.invalid")).execute(&db.pool).await.unwrap();
-                sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
-                    .bind(manager).execute(&db.pool).await.unwrap();
-                let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
-                    .fetch_one(&db.pool)
-                    .await
-                    .unwrap();
-                let mut context = CheckContext::new(manager);
-                context.mfa_verified = true;
-                Authorizer::new(db.pool.clone(), StaffAdapter { mfa: true })
-                    .change(
-                        context,
-                        Uuid::now_v7(),
-                        Change::SetPermissions {
-                            role,
-                            permissions: &[],
-                        },
-                    )
-                    .await
-                    .unwrap();
-            }
             _ => {}
         }
         blocker.rollback().await.unwrap();
+        if let Some(change) = permission_change {
+            change.await.unwrap().unwrap();
+        }
         let status = mutation.await.unwrap().unwrap().status();
         let post: String = sqlx::query_scalar("SELECT status FROM pd_party_posts WHERE id=$1")
             .bind(id)
@@ -1110,7 +1146,7 @@ async fn delta_party_revalidates_mfa_after_post_wait() {
     delta_party_revocation("mfa").await;
 }
 #[tokio::test]
-async fn delta_party_revalidates_permission_after_post_wait() {
+async fn delta_party_revalidates_permission_after_role_writer_wait() {
     delta_party_revocation("permission").await;
 }
 

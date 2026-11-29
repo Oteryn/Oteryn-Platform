@@ -45,6 +45,9 @@ async fn expires_only_analytics_access_audit_in_bounded_batches()
         .execute(&root)
         .await?;
     let pool = PgPoolOptions::new()
+        // The prune uses SKIP LOCKED, so let the refused deletes finish on
+        // this connection before asking for a full batch.
+        .max_connections(1)
         .connect_with(
             root.connect_options()
                 .as_ref()

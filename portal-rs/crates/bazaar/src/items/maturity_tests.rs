@@ -117,27 +117,26 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
     let ledger = wallet(&pool)
         .with_coin_maturity(true)
         .with_coin_wire_v2_required(false);
-    let san = Identity::san("coins.test.invalid")?;
+    let peer = "coins.test.invalid";
+    let san = Identity::san(peer)?;
+    let identities = IdentityMap::new(vec![Binding {
+        identity: san.clone(),
+        group: "game-coins".into(),
+    }])?;
     let app = wire::router(
         ledger.clone(),
         wire::Flags {
             transfers: false,
             market: true,
         },
-        IdentityMap::new(vec![Binding {
-            identity: san.clone(),
-            group: "game-coins".into(),
-        }])?,
-    );
-    let offer = Uuid::now_v7();
-    let reserve = |amount| {
-        let body = format!(
-            r#"{{"operation_id":"{offer}","seller_account_id":"{seller}","amount":"{amount}","gold_price":"10"}}"#
-        );
+        identities.clone(),
+    )
+    .merge(ledger.clone().coin_v2_router(true, identities));
+    let submit = |path: &'static str, body: String| {
         let san = san.clone();
         let app = app.clone();
         async move {
-            let mut req = Request::post("/internal/v1/coins/market/offers")
+            let mut req = Request::post(path)
                 .header("content-type", "application/json")
                 .body(Body::from(body))?;
             req.extensions_mut()
@@ -149,7 +148,58 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, body))
         }
     };
-    let (status, body) = reserve(40).await?;
+    let session = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,
+             native_generation,game_generation,expires_at)
+         SELECT $1,id,'game','fixture',native_security_generation,game_auth_generation,
+                now()+interval '1 hour' FROM accounts WHERE id=$2",
+    )
+    .bind(session)
+    .bind(seller)
+    .execute(&pool)
+    .await?;
+    let publisher = [vec![1, peer.len().try_into()?], peer.as_bytes().to_vec()].concat();
+    let approve = |route, operation, intent, account, session: Option<Uuid>, body: String| {
+        let pool = &pool;
+        let publisher = &publisher;
+        async move {
+            sqlx::query(
+                "INSERT INTO wallet_coin_wire_intents(operation_id,intent_id,route,publisher,
+                     account_id,security_generation,session_id,request_digest,expires_at)
+                 SELECT $1,$2,$3,$4,id,native_security_generation,$5,sha256($6),
+                        now()+interval '10 minutes' FROM accounts WHERE id=$7",
+            )
+            .bind(operation)
+            .bind(intent)
+            .bind(route)
+            .bind(publisher)
+            .bind(session)
+            .bind(body.as_bytes())
+            .bind(account)
+            .execute(pool)
+            .await?;
+            Ok::<_, sqlx::Error>(body)
+        }
+    };
+    let reserve = async |operation: Uuid, amount: i64| {
+        let intent = Uuid::now_v7();
+        let body = format!(
+            r#"{{"operation_id":"{operation}","seller_account_id":"{seller}","amount":"{amount}","gold_price":"10","intent_id":"{intent}","session_id":"{session}"}}"#
+        );
+        let body = approve(
+            "market/offers",
+            operation,
+            intent,
+            seller,
+            Some(session),
+            body,
+        )
+        .await?;
+        submit("/internal/v2/coins/market/offers", body).await
+    };
+    let pending = Uuid::now_v7();
+    let (status, body) = reserve(pending, 40).await?;
     assert_eq!(status, StatusCode::CONFLICT);
     let date = (now + Duration::days(30)).format(&time::format_description::well_known::Rfc3339)?;
     let date = date.trim_end_matches('Z');
@@ -159,10 +209,10 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
             r#"{{"result":"coins_pending_maturity","transferable":"0","eligible_at":"{date}.000000000Z"}}"#
         )
     );
-    assert!(ledger.operation(offer).await?.is_none());
+    assert!(ledger.operation(pending).await?.is_none());
 
     credit_purchase(&pool, seller, 40, Some(now - Duration::days(31))).await?;
-    let (status, body) = reserve(41).await?;
+    let (status, body) = reserve(Uuid::now_v7(), 41).await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(
         body,
@@ -170,11 +220,23 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
             r#"{{"result":"coins_pending_maturity","transferable":"40","eligible_at":"{date}.000000000Z"}}"#
         )
     );
-    // The transitional v1 route commits the eligible reserve but cannot
-    // represent the pending balance in its receipt.
-    let (status, body) = reserve(40).await?;
+    let legacy = Uuid::now_v7();
+    let (status, body) = submit(
+        "/internal/v1/coins/market/offers",
+        format!(
+            r#"{{"operation_id":"{legacy}","seller_account_id":"{seller}","amount":"40","gold_price":"10"}}"#
+        ),
+    )
+    .await?;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, r#"{"result":"unavailable"}"#);
+    assert!(ledger.operation(legacy).await?.is_none());
+    let offer = Uuid::now_v7();
+    let (status, body) = reserve(offer, 40).await?;
+    assert_eq!(status, StatusCode::OK);
+    let receipt: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(receipt["result"], "ok");
+    assert_eq!(receipt["receipt"]["operation_id"], offer.to_string());
     assert!(ledger.operation(offer).await?.is_some());
     let split = ledger.maturity_balance(seller).await?;
     assert_eq!(
@@ -182,7 +244,25 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
         (100, 0, 40)
     );
 
-    ledger.settle(Uuid::now_v7(), offer, buyer, 15).await?;
+    let settlement = Uuid::now_v7();
+    let body = format!(
+        r#"{{"operation_id":"{settlement}","reservation_id":"{offer}","buyer_account_id":"{buyer}","amount":"15"}}"#
+    );
+    let body = approve(
+        "market/settlements",
+        settlement,
+        Uuid::now_v7(),
+        seller,
+        None,
+        body,
+    )
+    .await?;
+    assert_eq!(
+        submit("/internal/v2/coins/market/settlements", body)
+            .await?
+            .0,
+        StatusCode::OK
+    );
     let split = ledger.maturity_balance(seller).await?;
     assert_eq!(
         (split.pending, split.transferable, split.reserved),
@@ -190,7 +270,16 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
     );
     let split = ledger.maturity_balance(buyer).await?;
     assert_eq!((split.pending, split.transferable), (0, 15));
-    ledger.release(Uuid::now_v7(), seller, offer).await?;
+    let cancellation = Uuid::now_v7();
+    let body = format!(
+        r#"{{"operation_id":"{cancellation}","seller_account_id":"{seller}","reservation_id":"{offer}"}}"#
+    );
+    assert_eq!(
+        submit("/internal/v2/coins/market/cancellations", body)
+            .await?
+            .0,
+        StatusCode::OK
+    );
     let split = ledger.maturity_balance(seller).await?;
     assert_eq!(
         (split.pending, split.transferable, split.reserved),

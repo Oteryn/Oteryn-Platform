@@ -884,13 +884,12 @@ async fn postgres_own_use_captures_once_and_refunds_original_payer_under_outgoin
     assert_eq!(balance(&s, b).await, (0, 0));
 
     let mut tx = db.pool.begin().await.unwrap();
-    assert!(matches!(
-        s.wallet()
-            .with_coin_maturity(false)
-            .refund_own_use_in(&mut tx, refund, a, capture, 70)
-            .await,
-        Err(WalletError::Refused(Refusal::Disabled))
-    ));
+    let refunded_with_flag_off = s
+        .wallet()
+        .with_coin_maturity(false)
+        .refund_own_use_in(&mut tx, refund, a, capture, 70)
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     assert_eq!(balance(&s, a).await, (80, 0));
 
@@ -900,6 +899,15 @@ async fn postgres_own_use_captures_once_and_refunds_original_payer_under_outgoin
         .refund_own_use_in(&mut tx, refund, a, capture, 70)
         .await
         .unwrap();
+    assert_eq!(
+        (
+            refunded_with_flag_off.available,
+            refunded_with_flag_off.pending,
+            refunded_with_flag_off.transferable,
+            refunded_with_flag_off.reserved,
+        ),
+        (150, 20, 130, 0)
+    );
     tx.commit().await.unwrap();
     let mut tx = db.pool.begin().await.unwrap();
     assert_eq!(

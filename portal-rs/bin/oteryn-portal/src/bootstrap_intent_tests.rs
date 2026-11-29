@@ -532,7 +532,7 @@ async fn cw3_02_postgres_bootstrap_serializes_permission_revocation() -> TestRes
     let serialized = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             if revocation.is_finished() { return Ok::<_, sqlx::Error>(false); }
-            let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query='SELECT pg_advisory_xact_lock(71010)')")
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query IN ('SELECT pg_advisory_xact_lock(71010)', 'SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE'))")
                 .bind(issuance_pid).fetch_one(&db.admin).await?;
             if blocked { return Ok(true); }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

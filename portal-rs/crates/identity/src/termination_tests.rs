@@ -867,10 +867,12 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
         retention.run(1001).await,
         Err(Error::InvalidInput)
     ));
-    let bad_input = sqlx::query("SELECT platform_expire_tax_billing(NULL)")
+    let Err(bad_input) = sqlx::query("SELECT platform_expire_tax_billing(NULL)")
         .execute(&db.pool)
         .await
-        .expect_err("SQL disposal must reject a NULL batch size");
+    else {
+        return Err("SQL disposal must reject a NULL batch size".into());
+    };
     assert_eq!(
         bad_input
             .as_database_error()

@@ -284,6 +284,13 @@ mod flag_boundary {
             &[],
         ),
         (
+            "identity.platform-retention",
+            "no closure disposal or tax expiry is due in this fixture",
+            &[],
+            &[],
+            &[],
+        ),
+        (
             "stats.world-sample-retention",
             "replace raw samples older than 90 days with daily aggregates",
             &["stats_world_samples"],

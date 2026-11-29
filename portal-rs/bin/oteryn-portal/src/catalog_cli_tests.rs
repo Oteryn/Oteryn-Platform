@@ -415,7 +415,7 @@ async fn delta_catalog_activation_serializes_permission_revocation() -> TestResu
     let serialized = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             if revocation.is_finished() { return Ok::<_, sqlx::Error>(false); }
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query='SELECT pg_advisory_xact_lock(71010)')")
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query IN ('SELECT pg_advisory_xact_lock(71010)', 'SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE'))")
                 .bind(activation_pid).fetch_one(&db.admin).await?;
             if waiting { return Ok(true); }
             tokio::task::yield_now().await;

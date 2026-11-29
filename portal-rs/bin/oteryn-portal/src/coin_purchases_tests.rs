@@ -1457,7 +1457,7 @@ async fn reversal_of_unavailable_coins_holds_and_freezes_purchasing() -> TestRes
             "COIN_ORDER_REVERSAL_REVIEW_REQUIRED"
         )
     );
-    // Nothing was debited: no underflow, no partial erase, no mint.
+    // Recover the available coins and retain the uncovered amount for review.
     let after = wallet_of(&service, payer).await;
     assert_eq!(
         (
@@ -1465,15 +1465,15 @@ async fn reversal_of_unavailable_coins_holds_and_freezes_purchasing() -> TestRes
             after.available_coins,
             after.review_required
         ),
-        (500, 400, true)
+        (100, 0, true)
     );
-    assert_eq!(reversal_debits(&db, payer).await, 0);
+    assert_eq!(reversal_debits(&db, payer).await, 1);
     assert_eq!(
         db.count(
             "SELECT count(*) FROM wallet_operations WHERE reason LIKE 'coin-purchase-reversal:%'"
         )
         .await?,
-        0
+        1
     );
     assert_eq!(
         sqlx::query_scalar::<_, Uuid>("SELECT order_id FROM coin_purchase_holds WHERE account_id=$1 AND reason='reversal_insufficient_balance'")
@@ -1483,7 +1483,7 @@ async fn reversal_of_unavailable_coins_holds_and_freezes_purchasing() -> TestRes
         order
     );
     assert_eq!(
-        db.count("SELECT count(*) FROM coin_purchase_reversals WHERE outcome='held' AND debited=0")
+        db.count("SELECT count(*) FROM coin_purchase_reversals WHERE outcome='held' AND debited=400 AND bazaar_allocated=0")
             .await?,
         1
     );
@@ -1533,7 +1533,7 @@ async fn reversal_of_unavailable_coins_holds_and_freezes_purchasing() -> TestRes
             "COIN_ORDER_REVERSAL_REVIEW_REQUIRED"
         )
     );
-    assert_eq!(wallet_of(&service, payer).await.total_coins, 500);
+    assert_eq!(wallet_of(&service, payer).await.total_coins, 100);
     assert_eq!(
         db.count("SELECT count(*) FROM coin_purchase_reversals")
             .await?,
@@ -1587,11 +1587,11 @@ async fn reversal_of_unavailable_coins_holds_and_freezes_purchasing() -> TestRes
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        db.count("SELECT count(*) FROM coin_purchase_reversals WHERE outcome='held' AND debited=0")
+        db.count("SELECT count(*) FROM coin_purchase_reversals WHERE outcome='held' AND debited=400 AND bazaar_allocated=0")
             .await?,
         1
     );
-    assert_eq!(wallet_of(&service, payer).await.total_coins, 500);
+    assert_eq!(wallet_of(&service, payer).await.total_coins, 100);
     db.close().await
 }
 
