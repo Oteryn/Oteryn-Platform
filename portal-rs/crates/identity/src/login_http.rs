@@ -305,7 +305,7 @@ async fn logout(
     if session.account_id().await.is_none() {
         return Ok(redirect(&format!("/{}/login", language.code())));
     }
-    session::rotate(&session, PrivilegeChange::Logout)
+    session::rotate(&session, PrivilegeChange::LogoutUnlessRotated)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(redirect(&format!("/{}/", language.code())))

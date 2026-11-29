@@ -298,6 +298,8 @@ pub enum PrivilegeChange {
     Login(Uuid),
     AuthorizedLogin(Uuid, i64),
     Logout,
+    /// Clears the browser cookie unless the resolved row now has a replacement token.
+    LogoutUnlessRotated,
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
@@ -354,17 +356,35 @@ impl BrowserSession {
 }
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
-    if matches!(change, PrivilegeChange::Logout) {
+    if matches!(
+        change,
+        PrivilegeChange::Logout | PrivilegeChange::LogoutUnlessRotated
+    ) {
         // Sign-in preserves the stable row ID. Revoke the token this request resolved.
-        let previous_hash = inner.record.take().map(|record| hash(&record.id));
+        let previous = inner.record.take();
         inner.cookie = Some(format!(
             "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
         ));
-        if let Some(previous_hash) = previous_hash {
-            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
-                .bind(previous_hash)
-                .execute(&session.pool)
-                .await?;
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        let previous_hash = hash(&previous.id);
+        let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+            .bind(&previous_hash)
+            .execute(&session.pool)
+            .await?;
+        // A fresh snapshot sees a rotation that committed while DELETE waited.
+        if matches!(change, PrivilegeChange::LogoutUnlessRotated)
+            && deleted.rows_affected() == 0
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1 AND id_hash<>$2)",
+            )
+            .bind(previous.session_id)
+            .bind(previous_hash)
+            .fetch_one(&session.pool)
+            .await?
+        {
+            inner.cookie = None;
         }
         return Ok(());
     }
