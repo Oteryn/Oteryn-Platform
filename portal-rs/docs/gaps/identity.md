@@ -34,7 +34,7 @@
 | [IDENTITY-32](#identity-32) | Security activity UI is limited to the latest web-session records | nice-to-have | M | No | Yes | [portal-rs/crates/identity/src/sessions.rs:163](../../../portal-rs/crates/identity/src/sessions.rs#L163) |
 | [IDENTITY-33](#identity-33) | Published legal changes have no existing-player acceptance flow | nice-to-have | M | No | Yes | [portal-rs/crates/identity/src/register.rs:119](../../../portal-rs/crates/identity/src/register.rs#L119) |
 | [IDENTITY-34](#identity-34) | Staff authentication has no phishing-resistant secondary proof option | nice-to-have | L | No | Yes | [portal-rs/crates/identity/src/mfa.rs:719](../../../portal-rs/crates/identity/src/mfa.rs#L719) |
-| [IDENTITY-35](#identity-35) | Fresh PostgreSQL migration blocks qualifying the identity suites | blocker-for-launch | S | No | Yes | [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:8](../../../portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8) |
+| [IDENTITY-35](#identity-35) | Fresh PostgreSQL migration blocks qualifying the identity suites · **DONE** on `093f215b18e781deb160bc413dd69891746990c3` | blocker-for-launch | S | No | Yes | [PostgreSQL 18.6 clean migration](../../crates/db/tests/migrations.rs#L191) |
 | [IDENTITY-36](#identity-36) | Signup character launch needs a joined browser-to-Game qualification | important | M | Yes | Yes | [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:338](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L338) |
 | [IDENTITY-37](#identity-37) | Address-change requests do not share the worker’s mail-readiness check | important | S | No | No | [portal-rs/crates/identity/src/email_change_http.rs:21](../../../portal-rs/crates/identity/src/email_change_http.rs#L21) |
 | [IDENTITY-38](#identity-38) | Player security step-up has no MFA assurance level | important | M | No | Yes | [portal-rs/crates/identity/src/credentials_http.rs:395](../../../portal-rs/crates/identity/src/credentials_http.rs#L395) |
@@ -346,11 +346,7 @@ Evidence. [portal-rs/crates/identity/src/mfa.rs:719](../../../portal-rs/crates/i
 
 ### IDENTITY-35
 
-**Fresh PostgreSQL migration blocks qualifying the identity suites.** A real PostgreSQL 18.6 database rejects shared migration 20261130070000 during isolated-schema setup, with SQLSTATE 42704 for coin_purchase_reversals_debit_outcome_check. Migration 20261130060000 removes that name and installs coin_purchase_reversals_recovery_check. This blocks identity fixture setup and fresh-portal qualification even though ownership sits outside identity.
-
-Evidence. [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:8](../../../portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8) · [portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql:24](../../../portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L24) · [portal-rs/crates/identity/src/login_test_db.rs:34](../../../portal-rs/crates/identity/src/login_test_db.rs#L34) · [portal-rs/crates/notify/tests/notifications.rs:94](../../../portal-rs/crates/notify/tests/notifications.rs#L94)
-
-**Implementation.** Have Wallet, Bazaar and the integration owner reconcile the ordered migration history under the repository’s immutable-migration rule, including a fresh installation and upgrade from both relevant predecessor states. Then rerun actual database-backed auth, notify and browser suites. Owners are Wallet/Bazaar migration maintainers and the integration test gate.
+**DONE.** The SQLx chain passed from an empty PostgreSQL 18.6 database on integration base `093f215b18e781deb160bc413dd69891746990c3`. The upgrade fixture from migration 20261130060000 with existing reversals also passed. [Clean install](../../crates/db/tests/migrations.rs#L191) · [Upgrade](../../crates/db/tests/migrations.rs#L200) · [MONEY-37](money.md#money-37-reversal-migrations-break-clean-install-and-upgrade)
 
 ### IDENTITY-36
 

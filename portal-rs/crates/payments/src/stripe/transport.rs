@@ -51,6 +51,9 @@ impl Transport for HttpTransport {
                 .request(request)
                 .await
                 .map_err(|_| Error::Unavailable)?;
+            if response.status() == axum::http::StatusCode::NOT_FOUND {
+                return Err(Error::NotFound);
+            }
             if !response.status().is_success() {
                 return Err(Error::Unavailable);
             }

@@ -8,6 +8,7 @@ pub mod configured;
 mod effects;
 mod http;
 mod operation_status;
+mod payment_reconciliation;
 mod qualification;
 mod reconcile;
 mod wallet_console;

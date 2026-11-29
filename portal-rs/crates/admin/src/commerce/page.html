@@ -46,6 +46,7 @@
 <p class="op-field"><label>{{reason}} <textarea class="op-input" name="reason" rows="4" cols="24" minlength="10" maxlength="500" required></textarea></label></p>
 <button class="op-button" type="submit">{{submit}}</button></form></section>
 {% endfor %}
+{% if reconciliation %}<nav><a href="/admin/commerce/reconciliation">{{ locale.text("reconciliation-title") }}</a></nav>{% endif %}
 {% if qualification.is_some() %}<nav><a href="#payment-qualification">{{locale.text("qualification-title")}}</a></nav>{% endif %}
 <section class="op-stack"><h2>{{approvals}}</h2>{% if pending.is_empty() %}<p>{{empty}}</p>{% endif %}
 {% for item in pending %}
