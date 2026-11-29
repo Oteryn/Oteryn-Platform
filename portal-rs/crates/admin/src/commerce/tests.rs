@@ -2917,10 +2917,28 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
         .await?;
     let transfer = Uuid::now_v7();
     wallet.transfer(transfer, h.target, recipient, 25).await?;
-    sqlx::query("INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')")
-        .bind(h.target)
-        .execute(&h.pool)
+    let self_transfer = Uuid::now_v7();
+    wallet
+        .adjust(Uuid::now_v7(), h.actor, 10, h.actor, "Fixture funds")
         .await?;
+    wallet.transfer(self_transfer, h.actor, h.second, 5).await?;
+    let recovered_at: time::OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used') RETURNING created_at",
+    )
+    .bind(h.target)
+    .fetch_one(&h.pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO audit_log (actor,action,target,before,after,request_id)
+         VALUES ($1,'wallet.outgoing_lifted',$2,'null',
+                 jsonb_build_object('reason','Earlier wallet review'),$3)",
+    )
+    .bind(h.actor)
+    .bind(h.target.to_string())
+    .bind(Uuid::now_v7())
+    .execute(&h.pool)
+    .await?;
 
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(h.second)
@@ -2958,8 +2976,45 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
     };
     let app = app_for(h.actor);
     let limited = app_for(h.second);
-    let (cookie, csrf) = login(app.clone()).await;
+    let (cookie, _) = login(app.clone()).await;
     let (limited_cookie, limited_csrf) = login(limited.clone()).await;
+    let url = format!("/admin/commerce/wallet?account={}", h.target);
+    let get_wallet = async |router: &axum::Router, session_cookie: &str, url: &str| {
+        router
+            .clone()
+            .oneshot(
+                HttpRequest::get(url)
+                    .header("host", "staff.test")
+                    .header("accept-language", "en")
+                    .header("cookie", session_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let response = get_wallet(&app, &cookie, &url).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 200000).await?.to_vec())?;
+    assert!(html.contains("Account wallet"));
+    assert!(html.contains(&h.target.to_string()));
+    assert!(html.contains("<dd>75</dd>"));
+    assert!(html.contains("Recovery hold"));
+    assert!(html.contains("Outgoing freeze and recovery hold lifted together (legacy)"));
+    assert!(html.contains("Earlier wallet review"));
+    assert!(html.contains("<dd>Active</dd>"));
+    let deadline = (recovered_at + time::Duration::hours(24))
+        .format(&time::format_description::well_known::Rfc3339)?;
+    assert!(html.contains(&format!("<time datetime=\"{deadline}\">")));
+    let self_url = format!("/admin/commerce/wallet?account={}", h.actor);
+    let self_page = get_wallet(&app, &cookie, &self_url).await;
+    assert_eq!(self_page.status(), StatusCode::OK);
+    let self_html = String::from_utf8(to_bytes(self_page.into_body(), 200000).await?.to_vec())?;
+    assert!(!self_html.contains("method=\"post\""));
+    assert_eq!(
+        get_wallet(&limited, &limited_cookie, &url).await.status(),
+        StatusCode::FORBIDDEN,
+    );
     for (route, target, argument, audit_action) in [
         (
             "freeze-outgoing",
@@ -2981,14 +3036,34 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
         ),
         ("reverse-transfer", transfer, "", "wallet.transfer_reversed"),
     ] {
-        let request = Uuid::now_v7();
-        let submit = async |router: &axum::Router,
-                            session_cookie: &str,
-                            token: &str,
-                            target: Uuid,
-                            reason: &str|
-               -> Result<StatusCode, Box<dyn std::error::Error>> {
-            let response = router
+        let action_html = html
+            .split_once(&format!("action=\"/admin/commerce/{route}\">"))
+            .and_then(|(_, form)| form.split_once("</form>"))
+            .map(|(form, _)| form)
+            .ok_or("Missing wallet action form")?;
+        let field = |name: &str| {
+            action_html
+                .split_once(&format!("name=\"{name}\" value=\""))
+                .and_then(|(_, value)| value.split_once('"'))
+                .map(|(value, _)| value)
+                .ok_or("Missing wallet form field")
+        };
+        let request = Uuid::parse_str(field("request_id")?)?;
+        let form_account = Uuid::parse_str(field("wallet_account")?)?;
+        assert_eq!(form_account, h.target);
+        if route != "reverse-transfer" {
+            assert_eq!(Uuid::parse_str(field("target")?)?, target);
+        }
+        let submit =
+            async |router: &axum::Router,
+                   session_cookie: &str,
+                   token: &str,
+                   target: Uuid,
+                   reason: &str,
+                   scope: Option<Uuid>|
+                   -> Result<axum::response::Response, Box<dyn std::error::Error>> {
+                let scope = scope.map_or_else(String::new, |id| format!("&wallet_account={id}"));
+                Ok(router
                 .clone()
                 .oneshot(
                     HttpRequest::post(format!("/admin/commerce/{route}"))
@@ -2997,56 +3072,97 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
                         .header("cookie", session_cookie)
                         .header("content-type", "application/x-www-form-urlencoded")
                         .body(Body::from(format!(
-                            "request_id={request}&target={target}&reason={reason}{argument}{token}"
+                            "request_id={request}&target={target}&reason={reason}{argument}{token}{scope}"
                         )))?,
                 )
-                .await?;
-            Ok(response.status())
-        };
-        let valid_token = format!("&_csrf={csrf}");
+                .await?)
+            };
+        let valid_token = format!("&_csrf={}", field("_csrf")?);
         let limited_token = format!("&_csrf={limited_csrf}");
-        if matches!(route, "lift-recovery-hold" | "unfreeze-outgoing") {
-            assert_eq!(
-                submit(
-                    &app,
-                    &cookie,
-                    &valid_token,
-                    h.actor,
-                    "Reviewed+wallet+request"
-                )
-                .await?,
-                StatusCode::FORBIDDEN,
-                "{route} self-target"
-            );
-            assert_eq!(
-                submit(&app, &cookie, &valid_token, target, "").await?,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{route} missing reason"
-            );
-        }
-        for (router, session_cookie, token, status) in [
+        let self_target = if route == "reverse-transfer" {
+            self_transfer
+        } else {
+            h.actor
+        };
+        assert_eq!(
+            submit(
+                &app,
+                &cookie,
+                &valid_token,
+                self_target,
+                "Reviewed+wallet+request",
+                Some(h.actor),
+            )
+            .await?
+            .status(),
+            StatusCode::FORBIDDEN,
+            "{route} self-target"
+        );
+        assert_eq!(
+            submit(&app, &cookie, &valid_token, target, "", Some(form_account))
+                .await?
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{route} missing reason"
+        );
+        assert_eq!(
+            submit(
+                &app,
+                &cookie,
+                &valid_token,
+                target,
+                "Reviewed+wallet+request",
+                Some(h.second),
+            )
+            .await?
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{route} mismatched account"
+        );
+        for (router, session_cookie, token, scope, status) in [
             (
                 &limited,
                 &limited_cookie,
                 limited_token.as_str(),
+                Some(form_account),
                 StatusCode::FORBIDDEN,
             ),
-            (&app, &cookie, "", StatusCode::FORBIDDEN),
-            (&app, &cookie, valid_token.as_str(), StatusCode::SEE_OTHER),
-            (&app, &cookie, valid_token.as_str(), StatusCode::SEE_OTHER),
+            (&app, &cookie, "", Some(form_account), StatusCode::FORBIDDEN),
+            (
+                &app,
+                &cookie,
+                valid_token.as_str(),
+                Some(form_account),
+                StatusCode::SEE_OTHER,
+            ),
+            (
+                &app,
+                &cookie,
+                valid_token.as_str(),
+                None,
+                StatusCode::SEE_OTHER,
+            ),
         ] {
-            assert_eq!(
-                submit(
-                    router,
-                    session_cookie,
-                    token,
-                    target,
-                    "Reviewed+wallet+request"
-                )
-                .await?,
-                status,
-                "{route}",
-            );
+            let response = submit(
+                router,
+                session_cookie,
+                token,
+                target,
+                "Reviewed+wallet+request",
+                scope,
+            )
+            .await?;
+            assert_eq!(response.status(), status, "{route}");
+            if status == StatusCode::SEE_OTHER {
+                assert_eq!(
+                    response.headers()["location"],
+                    if scope.is_some() {
+                        url.as_str()
+                    } else {
+                        "/admin/commerce"
+                    }
+                );
+            }
         }
         let audit: Vec<Option<String>> = sqlx::query_scalar(
             "SELECT COALESCE(after->>'reason',after->>'freeze_note') FROM audit_log
@@ -3067,6 +3183,14 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
                 Err(wallet::Error::Refused(wallet::Refusal::OutgoingFrozen))
             ));
         }
+        if route == "lift-recovery-hold" {
+            let response = get_wallet(&app, &cookie, &url).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 200000).await?.to_vec())?;
+            assert!(html.contains("Outgoing freeze</dt>\n    <dd>Active</dd>"));
+            assert!(html.contains("Recovery hold</dt>\n    <dd>Inactive</dd>"));
+            assert!(!html.contains("Recovery hold deadline"));
+        }
         if route == "unfreeze-outgoing" {
             wallet
                 .transfer(Uuid::now_v7(), h.target, recipient, 1)
@@ -3075,6 +3199,60 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
     }
     assert_eq!(wallet.balance(h.target).await?.available, 99);
     assert_eq!(wallet.balance(recipient).await?.available, 1);
+
+    wallet.reserve(Uuid::now_v7(), h.target, 5).await?;
+    let purchased_at = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let mut tx = h.pool.begin().await?;
+    for (method_code, quantity) in [("card", 9_i64), ("blik", 11)] {
+        let purchase_id = Uuid::now_v7();
+        sqlx::query(
+            "WITH credit AS (
+                 INSERT INTO wallet_operations(id,kind,account_id,amount)
+                 VALUES ($2,'top_up',$1,$3) RETURNING id,account_id,amount
+             ), entry AS (
+                 INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+                 SELECT uuidv7(),id,account_id,amount,0 FROM credit
+             )
+             INSERT INTO wallet_purchase_lots (
+                 purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,
+                 sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+             SELECT id,account_id,id,'test-provider',id::text,$4,true,$5,
+                    $5::timestamptz+interval '720 hours',30,'fixture',amount,amount FROM credit",
+        )
+        .bind(h.target)
+        .bind(purchase_id)
+        .bind(quantity)
+        .bind(method_code)
+        .bind(purchased_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    let response = get_wallet(&app, &cookie, &url).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 200000).await?.to_vec())?;
+    assert!(html.contains("<dt>Transferable</dt><dd>94</dd>"));
+    assert!(html.contains("<dt>Pending</dt><dd>20</dd>"));
+    assert!(html.contains("<dt>Reserved</dt><dd>5</dd>"));
+    let maturity_date = (purchased_at + time::Duration::days(30)).date();
+    assert_eq!(
+        html.matches(&format!("<h3><time datetime=\"{maturity_date}\">"))
+            .count(),
+        1
+    );
+    assert!(html.contains("9 · test-provider / card"));
+    assert!(html.contains("11 · test-provider / blik"));
+    for action in [
+        "Outgoing coins frozen",
+        "Recovery hold lifted",
+        "Outgoing coins unfrozen",
+        "Coin transfer reversed",
+    ] {
+        assert!(html.contains(&format!("<h3>{action}</h3>")), "{action}");
+    }
+    assert_eq!(html.matches(">Reviewed wallet request</dd>").count(), 4);
+    assert!(html.contains(&transfer.to_string()));
     h.close().await;
     Ok(())
 }

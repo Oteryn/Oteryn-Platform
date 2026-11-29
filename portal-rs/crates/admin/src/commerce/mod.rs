@@ -10,6 +10,7 @@ mod http;
 mod operation_status;
 mod qualification;
 mod reconcile;
+mod wallet_console;
 pub use configured::*;
 pub use effects::*;
 pub use http::{configured_router, router};
