@@ -1523,10 +1523,28 @@ mod catalogue_tests {
         let sale = uid("51");
         let capture = uid("52");
         let seller_lot = uid("53");
-        sqlx::query("INSERT INTO bazaar_settlements
-            (id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
-            VALUES($1,$2,$3,$4,'coins',10000,1000,9000,$2,'maturity-ui',now())")
-            .bind(sale).bind(listing).bind(buyer).bind(seller).execute(&mut *tx).await?;
+        crate::lifecycle::write_coin_sale(
+            &mut tx,
+            &crate::Settlement {
+                id: sale,
+                listing_id: listing,
+                buyer,
+                seller,
+                currency: Currency::Coins,
+                amount: 10000,
+                commission: 1000,
+                seller_net: 9000,
+                reservation: listing,
+            },
+            "maturity-ui",
+        )
+        .await?;
+        crate::lifecycle::write_listing(
+            &mut tx,
+            listing,
+            crate::lifecycle::Event::Listing(State::AwaitingDelivery),
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO wallet_operations(id,kind,account_id,amount)
                     VALUES($1,'settlement',$3,10000),($2,'settlement',$3,3600)",
@@ -1564,6 +1582,13 @@ mod catalogue_tests {
                      (id,sale_id,capture_operation_id,position,purchase_id,seller_lot_id,gross_before,gross,net)
                      VALUES($1,$2,$3,1,$4,$4,0,4000,3600)")
             .bind(uid("54")).bind(sale).bind(capture).bind(seller_lot).execute(&mut *tx).await?;
+        crate::lifecycle::complete_coin_sale(&mut tx, listing).await?;
+        crate::lifecycle::write_listing(
+            &mut tx,
+            listing,
+            crate::lifecycle::Event::Listing(State::Completed),
+        )
+        .await?;
         tx.commit().await?;
 
         for (lang, transferable, pending, date) in [
