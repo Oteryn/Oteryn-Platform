@@ -65,6 +65,7 @@ pub use authority::{
     PINNED_CONTRACT_SHA256, ReceiptResult, RecoveryFence,
 };
 mod coin_ports;
+pub(crate) mod listing_deposit;
 pub use coin_ports::{CoinReservations, PlatformAccounts};
 mod authority_evidence;
 mod authority_exchange;

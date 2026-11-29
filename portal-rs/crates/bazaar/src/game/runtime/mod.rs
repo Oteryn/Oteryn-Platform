@@ -14,7 +14,7 @@ use super::game_wire::{decimal, digest, id, text};
 use super::{
     Authority, CoinReservations, Command, Error, Outbox, PlatformAccounts, PreparedIntent, Settings,
 };
-use crate::{Accounts, Bazaar, Currency, Flags, Form, Kind, Listing, NewListing};
+use crate::{Accounts, Bazaar, Currency, Flags, Form, Kind, Listing, NewListing, Reservations};
 pub use config::{Config, Fence};
 use oteryn_internal_api::canonical::{self, Value};
 use serde::{Deserialize, Serialize};
@@ -349,7 +349,28 @@ impl Runtime {
         };
         listing.validate(now).map_err(core_error)?;
         let listing_id = oteryn_core::new_id();
-        let stored = crate::lifecycle::create_listing(&mut tx, listing_id, &listing)
+        let deposit = if kind == Kind::Character && self.config.listing_deposit_tc > 0 {
+            CoinReservations {
+                authority: self.authority().clone(),
+            }
+            .lock_accounts(&mut tx, &[actor])
+            .await
+            .map_err(core_error)?;
+            Some(
+                super::listing_deposit::charge(
+                    &mut tx,
+                    listing_id,
+                    actor,
+                    self.config.listing_deposit_tc,
+                    self.config.free_first_listing,
+                )
+                .await
+                .map_err(core_error)?,
+            )
+        } else {
+            None
+        };
+        let stored = crate::lifecycle::create_listing(&mut tx, listing_id, &listing, deposit)
             .await
             .map_err(core_error)?;
         sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,definition_key,definition_revision,quantity,publication_consent,input_binding) VALUES($1,$2,$3,$4,$5,$6::text::numeric,$7,$8,$9,$10,true,$11)")

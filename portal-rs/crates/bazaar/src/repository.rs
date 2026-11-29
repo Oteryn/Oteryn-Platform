@@ -112,7 +112,8 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
             input.ends_at = now + Duration::days(14);
         }
         input.validate(now)?;
-        let row = crate::lifecycle::create_listing(&mut tx, oteryn_core::new_id(), &input).await?;
+        let row =
+            crate::lifecycle::create_listing(&mut tx, oteryn_core::new_id(), &input, None).await?;
         tx.commit().await?;
         Ok(row)
     }

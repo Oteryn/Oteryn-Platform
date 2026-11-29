@@ -3602,20 +3602,44 @@ async fn character_status(
     revisions: (&str, &str),
     now: u64,
 ) {
-    let a = db.runtime.authority();
     let snapshot = decode(vector("locked_character_snapshot").as_bytes(), 262144).unwrap();
-    let hash = text(&snapshot, "snapshot_hash").unwrap();
+    publish_character_status(
+        db,
+        tx,
+        (
+            uid("30"),
+            uid("31"),
+            text(&snapshot, "snapshot_hash").unwrap(),
+        ),
+        state,
+        last_operation,
+        revisions,
+        now,
+    )
+    .await;
+}
+
+async fn publish_character_status(
+    db: &BrowserFixture,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (listing, character, hash): (Uuid, Uuid, &str),
+    state: &str,
+    last_operation: Uuid,
+    revisions: (&str, &str),
+    now: u64,
+) {
+    let a = db.runtime.authority();
     let Value::Object(mut status) = decode(vector("delivered_status").as_bytes(), 4096).unwrap()
     else {
         panic!("status")
     };
     for (name, value) in &mut status {
         *value = match name.as_str() {
-            "listing_id" => Value::String(uid("30").to_string()),
+            "listing_id" => Value::String(listing.to_string()),
             "projection_epoch" => Value::String(a.fence.projection_epoch.to_string()),
             "projection_revision" => Value::String(revisions.0.into()),
             "asset_kind" => Value::String("CHARACTER".into()),
-            "asset_id" => Value::String(uid("31").to_string()),
+            "asset_id" => Value::String(character.to_string()),
             "state" => Value::String(state.into()),
             "custody_id" => Value::String(uid("32").to_string()),
             "custody_revision" => Value::String(revisions.1.into()),
@@ -5692,13 +5716,33 @@ async fn delivered_character_sale(currency: &str) -> BrowserFixture {
     db
 }
 async fn finish_character_handoff(db: &BrowserFixture, recipient: Uuid, status: &str) {
+    let snapshot = decode(vector("locked_character_snapshot").as_bytes(), 262144).unwrap();
+    character_handoff(
+        db,
+        uid("30"),
+        text(&snapshot, "snapshot_hash").unwrap(),
+        (uid("40"), recipient),
+        status,
+        "3",
+    )
+    .await;
+}
+
+async fn character_handoff(
+    db: &BrowserFixture,
+    listing: Uuid,
+    hash: &str,
+    parties: (Uuid, Uuid),
+    status: &str,
+    revision: &str,
+) {
     db.runtime.tick().await.unwrap();
-    let bind = newest_intent(db, uid("30"), Command::Bind).await;
+    let bind = newest_intent(db, listing, Command::Bind).await;
     let transfer = id(text(&bind.value, "transfer_operation_id").unwrap()).unwrap();
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
     let data = format!(
-        r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"3","transfer_operation_id":"{transfer}","transfer_binding_digest":"{}"}}"#,
+        r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"{revision}","transfer_operation_id":"{transfer}","transfer_binding_digest":"{}"}}"#,
         uid("31"),
         uid("32"),
         text(&bind.value, "transfer_binding_digest").unwrap()
@@ -5708,8 +5752,17 @@ async fn finish_character_handoff(db: &BrowserFixture, recipient: Uuid, status: 
     db.runtime.tick().await.unwrap();
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
-    character_transfer_receipt(&mut tx, transfer, (uid("40"), recipient), now).await;
-    character_status(db, &mut tx, status, transfer, ("3", "3"), now).await;
+    character_transfer_receipt(&mut tx, transfer, parties, now).await;
+    publish_character_status(
+        db,
+        &mut tx,
+        (listing, uid("31"), hash),
+        status,
+        transfer,
+        (revision, revision),
+        now,
+    )
+    .await;
     tx.commit().await.unwrap();
     db.runtime.tick().await.unwrap();
 }
@@ -6378,3 +6431,6 @@ async fn store12_same_generation_prerequisite_requires_independent_audit_and_no_
     tx.rollback().await.unwrap();
     db.end().await;
 }
+
+#[path = "listing_deposit_tests.rs"]
+mod listing_deposit_tests;

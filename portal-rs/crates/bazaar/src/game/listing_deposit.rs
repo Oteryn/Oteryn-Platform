@@ -1,0 +1,111 @@
+use super::coin_ports::wallet_error;
+use crate::Error;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+/// The runtime holds the issuer lock across replay detection, the history
+/// lookup and the insert. A failed create rolls back the wallet operation too.
+pub(crate) async fn charge(
+    db: &mut PgConnection,
+    listing: Uuid,
+    seller: Uuid,
+    amount: i64,
+    free_first: bool,
+) -> Result<i64, Error> {
+    if free_first
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE owner=$1 AND kind='character')",
+        )
+        .bind(seller)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(0);
+    }
+
+    record_operation(
+        db,
+        listing,
+        listing,
+        seller,
+        -amount,
+        "bazaar-listing-deposit",
+    )
+    .await?;
+    oteryn_wallet::debit_in(db, listing, seller, amount)
+        .await
+        .map_err(wallet_error)?;
+    // Preserve room for a future refund even if the seller tops up before sale.
+    oteryn_wallet::reserve_incoming_in(db, listing, seller, amount)
+        .await
+        .map_err(wallet_error)?;
+    Ok(amount)
+}
+
+pub(crate) async fn finish(db: &mut PgConnection, listing: Uuid, sold: bool) -> Result<(), Error> {
+    // Sale callers have atomically claimed completion. Unsold terminal
+    // transitions consume the same capacity without a wallet credit.
+    let Some((seller, amount)) = sqlx::query_as::<_, (Uuid, i64)>(
+        "SELECT owner,listing_deposit_tc FROM bazaar_listings WHERE id=$1 AND listing_deposit_tc>0",
+    )
+    .bind(listing)
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(());
+    };
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(seller)
+        .fetch_one(&mut *db)
+        .await?;
+    let consumed = sqlx::query(
+        "DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2 AND amount=$3",
+    )
+    .bind(listing)
+    .bind(seller)
+    .bind(amount)
+    .execute(&mut *db)
+    .await?;
+    if consumed.rows_affected() != 1 {
+        return Err(Error::IllegalTransition);
+    }
+
+    if sold {
+        let operation = oteryn_core::new_id();
+        record_operation(
+            db,
+            operation,
+            listing,
+            seller,
+            amount,
+            "bazaar-listing-deposit-refund",
+        )
+        .await?;
+        oteryn_wallet::credit_in(db, operation, seller, amount)
+            .await
+            .map_err(wallet_error)?;
+    }
+    Ok(())
+}
+
+async fn record_operation(
+    db: &mut PgConnection,
+    operation: Uuid,
+    listing: Uuid,
+    seller: Uuid,
+    amount: i64,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'adjustment',$2,$3,$4,$5)",
+    )
+    .bind(operation)
+    .bind(seller)
+    .bind(amount)
+    .bind(listing)
+    .bind(reason)
+    .execute(db)
+    .await?;
+    Ok(())
+}
