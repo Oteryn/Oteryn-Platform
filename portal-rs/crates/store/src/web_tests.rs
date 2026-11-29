@@ -431,6 +431,55 @@ async fn catalog(
     domain.catalog.activate(&revision, actor, &Policy).await?;
     Ok(revision)
 }
+
+#[tokio::test]
+async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let buyer = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'store-buyer@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(buyer)
+    .execute(&db.pool)
+    .await?;
+    let domain = domain(db.pool.clone());
+    let premium = br#"{"contract_version":1,"offers":[{"offer_key":"premium-time","currency":"COINS","unit_price":"25","max_quantity":1,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":5}]}]}"#;
+    let revision = domain.catalog.import(premium, buyer, &Policy).await?;
+    domain.catalog.activate(&revision, buyer, &Policy).await?;
+    domain
+        .wallet
+        .adjust(Uuid::now_v7(), buyer, 50, Uuid::now_v7(), "fixture")
+        .await?;
+    let (cookie, _) = session(&db.pool, buyer).await?;
+
+    for purchase_flag in [None, Some("false"), Some("true")] {
+        let app = configured_router_from_lookup(db.pool.clone(), None, |key| match key {
+            "OTERYN_SHOP_ENABLED" => Some("true".into()),
+            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED" => purchase_flag.map(str::to_owned),
+            _ => None,
+        });
+        let response = app
+            .oneshot(
+                HttpRequest::get("/en/shop")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await?;
+        assert!(html.contains("<h2>premium-time</h2>"));
+        assert_eq!(
+            html.contains("name=\"offer\" value=\"premium-time\""),
+            purchase_flag == Some("true")
+        );
+    }
+    db.close().await
+}
+
 #[tokio::test]
 async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

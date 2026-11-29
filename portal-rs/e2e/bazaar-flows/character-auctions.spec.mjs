@@ -165,9 +165,10 @@ test('the winner pays within 72 hours and the seller sees the charged commission
   await depositLedger(seller, lot, [-deposit, deposit]);
   await seller.page.goto(lot.url);
   await expect(card(seller, lot).getByText(copy[lang].commission)).toBeVisible();
+  await expect(card(seller, lot).getByText(lang === 'pl' ? 'Wpływy netto: 90 Coins' : 'Net proceeds: 90 Coins')).toBeVisible();
 });
 
-test('cancelling before any bid returns the character and refunds the charged deposit', async ({ market }) => {
+test('cancelling before any bid returns the character and retains the charged deposit', async ({ market }) => {
   const { seller, bidder, lang } = market;
   const buyer = await bidder();
   const lot = await chargedListing(seller, buyer);
@@ -178,8 +179,9 @@ test('cancelling before any bid returns the character and refunds the charged de
     .toMatchObject({ owner: seller.id, locked: false });
   await buyer.page.goto(`/${lang}/bazaar`);
   await expect(card(buyer, lot)).toHaveCount(0);
-  await depositLedger(seller, lot, [-deposit, deposit]);
-  await wallet(seller, deposit, 0);
+  // docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:52 refunds the deposit on sale or unpaid-auction annulment.
+  await depositLedger(seller, lot, [-deposit]);
+  await wallet(seller, 0, 0);
 });
 
 test('expiry of the payment window forfeits the reserve and refunds the seller deposit once', async ({ market }) => {
