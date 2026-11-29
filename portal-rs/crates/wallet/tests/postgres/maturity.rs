@@ -536,3 +536,83 @@ async fn maturity_flag_off_preserves_legacy_credit_transfer_and_replay() {
     assert_eq!(counts, (0, 0, 0));
     db.close().await;
 }
+
+#[tokio::test]
+async fn maturity_refund_of_held_reversal_recovers_debt_without_restoring_the_lot() {
+    let Some(db) = maturity_db().await else {
+        return;
+    };
+    let a = id();
+    let ledger = db.ledger(&[a]).with_coin_maturity(true);
+    let purchase = purchase(id(), "chargeback", maturity_clock(&db).await);
+    let credit = seed_purchase(&db, &ledger, a, 100, purchase, purchase_policy(30, false)).await;
+    fund(&ledger, a, 10).await;
+
+    let spend = id();
+    let mut tx = db.pool.begin().await.unwrap();
+    ledger
+        .clone()
+        .with_adjustment_kind(AdjustmentKind::StoreOwnUse)
+        .adjust_in(
+            &mut tx,
+            spend,
+            a,
+            -100,
+            a,
+            &format!("store-purchase:{spend}"),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query(
+        "WITH quote AS (
+            INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,
+                                             currency,exponent,environment,expires_at)
+            VALUES(uuidv7(),$1,uuidv7(),100,300,'EUR',2,'testing',now())
+            RETURNING id,package_id
+         )
+         INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
+             minor_units,currency,exponent,environment,payment_intent_id,state,code,review_required)
+         SELECT $2,$1,uuidv7(),id,package_id,100,300,'EUR',2,'testing',$3,'processing','review',true
+         FROM quote",
+    )
+    .bind(a)
+    .bind(purchase.purchase_id)
+    .bind(credit)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,
+             provider_event_id,coins,debited,outcome)
+         VALUES(uuidv7(),$1,$2,'chargeback','fixture','reversed',100,0,'held')",
+    )
+    .bind(purchase.purchase_id)
+    .bind(a)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for (refund, owed) in [(60, 40), (40, 0)] {
+        let mut tx = db.pool.begin().await.unwrap();
+        let balance = ledger
+            .refund_in(&mut tx, id(), a, spend, refund)
+            .await
+            .unwrap();
+        assert_eq!(
+            (balance.pending, balance.transferable, balance.reserved),
+            (0, 10, 0)
+        );
+        assert_eq!(outstanding_debt(&mut tx, a).await.unwrap(), owed);
+        tx.commit().await.unwrap();
+    }
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT remaining FROM wallet_purchase_lots WHERE credit_operation_id=$1",
+    )
+    .bind(credit)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+    db.close().await;
+}

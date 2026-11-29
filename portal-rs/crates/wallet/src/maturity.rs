@@ -406,10 +406,12 @@ pub(crate) async fn disposition(
              RETURNING position,purchase_id,coins
          )
          SELECT d.purchase_id,d.coins,
-                COALESCE(i.state IN ('refunded','chargeback'),false)
-                OR EXISTS(SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
+                COALESCE(i.state IN ('refunded','chargeback'),false) OR r.id IS NOT NULL,
+                COALESCE(debt.owed,0)
          FROM disposition d LEFT JOIN wallet_purchase_lots l USING (purchase_id)
          LEFT JOIN payment_intents i ON i.id=l.credit_operation_id
+         LEFT JOIN coin_purchase_reversals r ON r.order_id=l.purchase_id
+         LEFT JOIN coin_outstanding_debts debt ON debt.reversal_id=r.id AND debt.owed>0
          ORDER BY l.matures_at>$4 DESC NULLS LAST,d.position",
     )
     .bind(source)
@@ -424,14 +426,14 @@ pub(crate) async fn disposition(
     .bind(source)
     .fetch_one(&mut *db)
     .await?;
-    if has_allocations && rows.iter().map(|(_, amount, _)| amount).sum::<i64>() != coins {
+    if has_allocations && rows.iter().map(|(_, amount, _, _)| amount).sum::<i64>() != coins {
         return Err(Refusal::InsufficientFunds.into());
     }
     Ok(rows)
 }
 
 // The query orders currently immature quantities first for debt recovery.
-pub(crate) type ReturnedLot = (Option<Uuid>, i64, bool);
+pub(crate) type ReturnedLot = (Option<Uuid>, i64, bool, i64);
 
 pub(crate) async fn restore(
     db: &mut PgConnection,
@@ -443,30 +445,40 @@ pub(crate) async fn restore(
     as_of: OffsetDateTime,
 ) -> Result<(), Error> {
     let lots = disposition(db, source, operation, coins, as_of).await?;
-    let blocked: i64 = lots
-        .iter()
-        .filter(|(_, _, reversed)| *reversed)
-        .map(|(_, amount, _)| amount)
-        .sum();
-    let gross = coins - blocked;
-    let mut debt = ledger::credit_deltas(db, operation, account, gross, reserved_delta).await?;
-    for (purchase, amount, reversed) in lots {
-        if reversed {
-            continue;
-        }
-        let recovered = amount.min(debt);
-        debt -= recovered;
+    if lots.is_empty() {
+        ledger::credit_deltas(db, operation, account, coins, reserved_delta).await?;
+        return Ok(());
+    }
+
+    let debt = crate::debt::outstanding_debt(db, account).await?.min(coins);
+    let mut debt_left = debt;
+    let mut gross = 0;
+    for (purchase, amount, reversed, reversal_owed) in lots {
+        // A reversed slice can help recover its outstanding debt, but can
+        // never contribute to the returned balance.
+        let creditable = if reversed {
+            amount.min(reversal_owed).min(debt_left)
+        } else {
+            amount
+        };
+        let recovered = creditable.min(debt_left);
+        debt_left -= recovered;
+        gross += creditable;
         if let Some(purchase) = purchase
-            && amount > recovered
+            && creditable > recovered
         {
             sqlx::query(
                 "UPDATE wallet_purchase_lots SET remaining=remaining+$2 WHERE purchase_id=$1",
             )
             .bind(purchase)
-            .bind(amount - recovered)
+            .bind(creditable - recovered)
             .execute(&mut *db)
             .await?;
         }
+    }
+    let settled = ledger::credit_deltas(db, operation, account, gross, reserved_delta).await?;
+    if settled != debt - debt_left {
+        return Err(Refusal::TransferStateUnknown.into());
     }
     Ok(())
 }
