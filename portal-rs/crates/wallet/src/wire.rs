@@ -417,9 +417,6 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     }
     let key = id(&value, "operation_id", true)?;
     let replay = binding(ledger, &path, key, &value).await?;
-    if path == "market/offers" && ledger.market_maturity_enabled() && !replay {
-        return Ok(failure("unavailable"));
-    }
     if matches!(path.as_str(), "market/settlements" | "market/cancellations") {
         let reservation = id(&value, "reservation_id", true)?;
         if reconciliation_kind(&ledger.pool, reservation)
@@ -444,6 +441,11 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
                 .await?
         }
         "market/offers" => {
+            // Both a SELL and the seller side of taking a BUY open a reserve.
+            // V1 carries no operation proof. Existing reserves can still reconcile.
+            if !replay && (ledger.market_maturity_enabled() || op_auth::enabled()) {
+                return Err(Refusal::TransferStateUnknown.into());
+            }
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
             ledger

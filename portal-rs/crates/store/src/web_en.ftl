@@ -82,6 +82,8 @@ transferable-immediately = Transferable immediately
 transferable-on = Transferable on { $date }
 insufficient-funds = Insufficient funds.
 maturity-refusal = You have { $transferable } transferable now. The requested amount will be transferable on { $date } if your balance and holds stay the same.
+wallet-store-spendable = Spendable in the Store
+checkout-credited-transferable = Transferable since { $date }
 
 op-confirm-title = Confirm coin operation
 op-confirm-detail = { $amount } coins · Recipient { $recipient }

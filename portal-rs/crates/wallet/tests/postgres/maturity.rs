@@ -536,3 +536,316 @@ async fn maturity_flag_off_preserves_legacy_credit_transfer_and_replay() {
     assert_eq!(counts, (0, 0, 0));
     db.close().await;
 }
+
+struct InheritedProceeds {
+    buyer: Uuid,
+    seller: Uuid,
+    purchase: Uuid,
+    allocation: Uuid,
+    lot: Uuid,
+}
+
+const SALE_PRICE: i64 = 100;
+const SALE_PROCEEDS: i64 = 90;
+
+async fn chargeback_order(db: &Database, order: Uuid, payer: Uuid, intent: Uuid, coins: i64) {
+    sqlx::query(
+        "WITH quote AS (
+             INSERT INTO coin_purchase_quotes
+               (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+             VALUES($1,$2,$1,$4,300,'EUR',2,'testing',now()+interval '1 hour') RETURNING id
+         )
+         INSERT INTO coin_purchase_orders
+           (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,
+            exponent,environment,payment_intent_id,state,code)
+         SELECT id,$2,id,id,id,$4,300,'EUR',2,'testing',$3,'processing','fixture' FROM quote",
+    )
+    .bind(order)
+    .bind(payer)
+    .bind(intent)
+    .bind(coins)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+async fn inherited_proceeds(
+    db: &Database,
+    direct_purchase: bool,
+) -> (TestLedger, InheritedProceeds) {
+    let (buyer, seller, order) = (id(), id(), id());
+    let ledger = db.ledger(&[buyer, seller]).with_coin_maturity(true);
+    let today = maturity_clock(db).await;
+    let intent = seed_purchase(
+        db,
+        &ledger,
+        buyer,
+        SALE_PRICE,
+        purchase(order, "bazaar-buyer", today - time::Duration::days(31)),
+        purchase_policy(30, false),
+    )
+    .await;
+    chargeback_order(db, order, buyer, intent, SALE_PRICE).await;
+    if direct_purchase {
+        seed_purchase(
+            db,
+            &ledger,
+            seller,
+            SALE_PRICE,
+            purchase(id(), "seller-direct", today - time::Duration::days(32)),
+            purchase_policy(30, false),
+        )
+        .await;
+    } else {
+        sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+            .bind(seller)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    let (listing, sale, reservation, capture) = (id(), id(), id(), id());
+    ledger
+        .reserve(reservation, buyer, SALE_PRICE)
+        .await
+        .unwrap();
+    ledger.capture(capture, buyer, reservation).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(seller)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH listing AS (
+             INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+             VALUES($1,$2,'character','auction','coins',$6,false,'completed',now()) RETURNING id
+         )
+         INSERT INTO bazaar_settlements
+           (id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,
+            idempotency_key,completed_at)
+         SELECT $3,id,$4,$2,'coins',$6,$6-$7,$7,$5,$3::text,now() FROM listing",
+    )
+    .bind(listing)
+    .bind(seller)
+    .bind(sale)
+    .bind(buyer)
+    .bind(reservation)
+    .bind(SALE_PRICE)
+    .bind(SALE_PROCEEDS)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    bazaar_funding::credit_sale_in(&mut tx, capture, sale, seller, SALE_PRICE, SALE_PROCEEDS)
+        .await
+        .unwrap();
+    let (allocation, lot) = sqlx::query_as(
+        "SELECT id,seller_lot_id FROM wallet_bazaar_sale_allocations WHERE sale_id=$1",
+    )
+    .bind(sale)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let transferable = SALE_PROCEEDS + if direct_purchase { SALE_PRICE } else { 0 };
+    assert_eq!(maturity_split(&ledger, seller).await, (0, transferable, 0));
+    (
+        ledger,
+        InheritedProceeds {
+            buyer,
+            seller,
+            purchase: order,
+            allocation,
+            lot,
+        },
+    )
+}
+
+async fn charge_back_sale(db: &Database, proceeds: &InheritedProceeds) -> (i64, Uuid) {
+    let (reversal, liability, debit) = (id(), id(), id());
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=ANY($1) ORDER BY account_id FOR UPDATE")
+        .bind(&[proceeds.buyer, proceeds.seller][..]).fetch_all(&mut *tx).await.unwrap();
+    sqlx::query(
+        "UPDATE payment_intents SET state='chargeback'
+         WHERE id=(SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1)",
+    )
+    .bind(proceeds.purchase)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let debited = bazaar_funding::claw_back_in(
+        &mut tx,
+        debit,
+        proceeds.seller,
+        Some(proceeds.lot),
+        SALE_PROCEEDS,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO coin_purchase_reversals
+           (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,bazaar_allocated,outcome)
+         VALUES($1,$2,$3,'chargeback','fixture',$1::text,$4,0,$4,'held')",
+    )
+    .bind(reversal)
+    .bind(proceeds.purchase)
+    .bind(proceeds.buyer)
+    .bind(SALE_PRICE)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bazaar_chargeback_allocations
+           (id,reversal_id,sale_allocation_id,seller,gross,net,commission,debited,debit_operation_id)
+         VALUES($1,$2,$3,$4,$5,$6,$5-$6,$7,$8)",
+    )
+    .bind(liability)
+    .bind(reversal)
+    .bind(proceeds.allocation)
+    .bind(proceeds.seller)
+    .bind(SALE_PRICE)
+    .bind(SALE_PROCEEDS)
+    .bind(debited)
+    .bind((debited > 0).then_some(debit))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    (debited, liability)
+}
+
+async fn sell_offer(app: &axum::Router, seller: Uuid) -> Uuid {
+    let reservation = id();
+    let request = format!(
+        r#"{{"operation_id":"{reservation}","seller_account_id":"{seller}","amount":"{SALE_PROCEEDS}","gold_price":"1"}}"#
+    );
+    let (status, body) = super::coin_http::call(
+        app.clone(),
+        "/internal/v1/coins/market/offers",
+        Some(request.into_bytes()),
+        true,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+    reservation
+}
+
+#[tokio::test]
+async fn game_offer_reserves_inherited_proceeds_before_older_direct_lots() {
+    let db = maturity_db().await.expect("real PostgreSQL required");
+    let (ledger, proceeds) = inherited_proceeds(&db, true).await;
+    let app = super::coin_http::app(ledger.clone(), super::coin_http::enabled());
+    sell_offer(&app, proceeds.seller).await;
+
+    let (debited, _) = charge_back_sale(&db, &proceeds).await;
+    assert_eq!(
+        debited, 0,
+        "the market offer already reserved these proceeds"
+    );
+    assert_eq!(
+        maturity_split(&ledger, proceeds.seller).await,
+        (0, SALE_PRICE, SALE_PROCEEDS)
+    );
+    let mut conn = db.pool.acquire().await.unwrap();
+    assert_eq!(
+        outstanding_debt(&mut conn, proceeds.seller).await.unwrap(),
+        SALE_PROCEEDS
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn store_debit_spends_inherited_proceeds_before_older_direct_lots() {
+    let db = maturity_db().await.expect("real PostgreSQL required");
+    let (ledger, proceeds) = inherited_proceeds(&db, true).await;
+    let debit = id();
+    let mut tx = db.pool.begin().await.unwrap();
+    ledger
+        .clone()
+        .with_adjustment_kind(AdjustmentKind::StorePurchase)
+        .adjust_in(
+            &mut tx,
+            debit,
+            proceeds.seller,
+            -SALE_PROCEEDS,
+            proceeds.seller,
+            &format!("store-purchase:{debit}"),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let (debited, _) = charge_back_sale(&db, &proceeds).await;
+    assert_eq!(debited, 0, "the Store debit already spent these proceeds");
+    assert_eq!(
+        maturity_split(&ledger, proceeds.seller).await,
+        (0, SALE_PRICE, 0)
+    );
+    let mut conn = db.pool.acquire().await.unwrap();
+    assert_eq!(
+        outstanding_debt(&mut conn, proceeds.seller).await.unwrap(),
+        SALE_PROCEEDS
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn game_cancellation_repays_linked_seller_liability_before_older_debt() {
+    let db = maturity_db().await.expect("real PostgreSQL required");
+    let (ledger, proceeds) = inherited_proceeds(&db, false).await;
+    let app = super::coin_http::app(ledger.clone(), super::coin_http::enabled());
+    let reservation = sell_offer(&app, proceeds.seller).await;
+
+    let (order, older_debt) = (id(), id());
+    chargeback_order(&db, order, proceeds.seller, id(), SALE_PROCEEDS).await;
+    sqlx::query(
+        "INSERT INTO coin_purchase_reversals
+           (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,created_at)
+         VALUES($1,$2,$3,'chargeback','fixture',$1::text,$4,0,'held',clock_timestamp()-interval '1 day')",
+    )
+    .bind(older_debt)
+    .bind(order)
+    .bind(proceeds.seller)
+    .bind(SALE_PROCEEDS)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (debited, liability) = charge_back_sale(&db, &proceeds).await;
+    assert_eq!(debited, 0, "the inherited tranche is still reserved");
+
+    let cancel = id();
+    let seller = proceeds.seller;
+    let body = format!(
+        r#"{{"operation_id":"{cancel}","seller_account_id":"{seller}","reservation_id":"{reservation}"}}"#
+    ).into_bytes();
+    let path = "/internal/v1/coins/market/cancellations";
+    let receipt = super::coin_http::call(app.clone(), path, Some(body.clone()), true).await;
+    assert_eq!(receipt.0, axum::http::StatusCode::OK, "{receipt:?}");
+    let settlements: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT reversal_id,coins FROM coin_debt_settlements WHERE credit_operation_id=$1",
+    )
+    .bind(cancel)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(settlements, [(liability, SALE_PROCEEDS)]);
+    let debts: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT reversal_id,owed FROM coin_outstanding_debts WHERE account_id=$1 AND owed>0",
+    )
+    .bind(seller)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(debts, [(older_debt, SALE_PROCEEDS)]);
+    assert_eq!(maturity_split(&ledger, seller).await, (0, 0, 0));
+    let receipt_bytes = receipt.1.strip_prefix(br#"{"result":"ok","#).unwrap();
+    let expected_replay = [br#"{"result":"replay","#.as_slice(), receipt_bytes].concat();
+    assert_eq!(
+        super::coin_http::call(app, path, Some(body), true).await,
+        (receipt.0, expected_replay)
+    );
+    db.close().await;
+}
