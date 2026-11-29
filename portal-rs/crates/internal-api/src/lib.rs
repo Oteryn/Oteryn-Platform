@@ -15,3 +15,5 @@ pub mod playerdata;
 pub mod proxy;
 
 pub mod identity_config;
+
+pub mod coins_v2;

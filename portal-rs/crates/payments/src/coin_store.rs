@@ -756,7 +756,6 @@ impl CoinPurchases {
         .bind(payer)
         .fetch_one(&mut *tx)
         .await?;
-        tx.commit().await?;
         let revision = wallet
             .revision
             .checked_add(purchase_revision)
@@ -767,16 +766,31 @@ impl CoinPurchases {
         if !consistent {
             return Err(CoinError::Unavailable);
         }
-        Ok(CoinBalance {
+        let balance = CoinBalance {
             version: VERSION,
             revision,
             total_coins: wallet.total,
             available_coins: wallet.available,
-            // One coin class: OTERYN_COIN_PURCHASE_V1 keeps the member and
-            // every available coin is transferable.
-            transferable_coins: wallet.available,
+            transferable_coins: if oteryn_wallet::coin_maturity_enabled() {
+                let pending: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(sum(remaining),0)::bigint FROM wallet_purchase_lots
+                     WHERE account_id=$1 AND remaining>0 AND matures_at>statement_timestamp()",
+                )
+                .bind(payer)
+                .fetch_one(&mut *tx)
+                .await?;
+                wallet
+                    .available
+                    .checked_sub(pending)
+                    .filter(|n| *n >= 0)
+                    .ok_or(CoinError::Unavailable)?
+            } else {
+                wallet.available
+            },
             review_required,
-        })
+        };
+        tx.commit().await?;
+        Ok(balance)
     }
 
     async fn find(&self, payer: Uuid, request: Uuid) -> Result<Option<OrderRow>, CoinError> {

@@ -282,11 +282,14 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             if reconciliation_kind(&ledger.pool, key).await?.is_none() {
                 return Err(Refusal::UnknownAccount.into());
             }
-            return ledger
+            if !ledger.legacy_wire_receipt_visible(key).await? {
+                return Err(Refusal::UnknownAccount.into());
+            }
+            let r = ledger
                 .operation(key)
                 .await?
-                .map(receipt)
-                .ok_or(Refusal::UnknownAccount.into());
+                .ok_or(Refusal::UnknownAccount)?;
+            return legacy_receipt(ledger, r).await;
         }
         if parts.len() != 3 || parts[0] != "accounts" {
             return Err(Refusal::InvalidIdentifier.into());
@@ -297,14 +300,16 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             if req.uri().query().is_some() {
                 return Err(Refusal::InvalidPage.into());
             }
-            let b = ledger.balance(account).await?;
+            let b = ledger.maturity_balance(account).await?;
+            if b.pending != 0 {
+                return Ok(failure("unavailable"));
+            }
             return Ok(response(
                 StatusCode::OK,
                 obj(vec![
                     ("result", text("ok")),
                     ("account_id", text(account)),
-                    // One coin class: the whole balance is transferable.
-                    ("transferable", text(b.available)),
+                    ("transferable", text(b.transferable)),
                     ("non_transferable", text(0)),
                     ("reserved", text(b.reserved)),
                 ]),
@@ -483,6 +488,19 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
                 .await?
         }
     };
+    legacy_receipt(ledger, r).await
+}
+
+async fn legacy_receipt<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
+    ledger: &Ledger<A, B, H>,
+    r: Receipt,
+) -> Result<Response, Error> {
+    if ledger
+        .legacy_wire_receipt_unavailable(r.operation_id)
+        .await?
+    {
+        return Ok(failure("unavailable"));
+    }
     Ok(receipt(r))
 }
 
