@@ -393,18 +393,8 @@ async fn outgoing_freeze_blocks_a_paid_listing_deposit() -> Result<(), Box<dyn s
 }
 
 async fn tibia_fixture(enabled: bool, charged: bool) -> (BrowserFixture, Uuid, String) {
-    tibia_fixture_with_maturity(enabled, charged, false).await
-}
-
-async fn tibia_fixture_with_maturity(
-    enabled: bool,
-    charged: bool,
-    mature: bool,
-) -> (BrowserFixture, Uuid, String) {
     let mut db = fixture(100).await;
-    let config = std::sync::Arc::make_mut(&mut db.runtime.config);
-    config.tibia_funding = enabled;
-    config.coin_maturity = mature;
+    std::sync::Arc::make_mut(&mut db.runtime.config).tibia_funding = enabled;
     if charged {
         create(&db, auction(uid("61"))).await.unwrap();
     }
@@ -970,9 +960,44 @@ async fn purchase_lot(db: &BrowserFixture, account: Uuid, amount: i64, hold: i16
 }
 
 #[tokio::test]
+async fn postgres_character_browser_bid_on_legacy_listing_respects_retained_lots() {
+    use axum::http::StatusCode;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    let request = Uuid::now_v7();
+    let pending = purchase_lot(&db, buyer, 150, 30).await;
+    assert_eq!(
+        db.bid_on(listing, 121, request).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(portfolio(&db, buyer).await, (150, 0));
+    assert_eq!(lot_remaining(&db, pending).await, 150);
+
+    let mature = purchase_lot(&db, buyer, 13, 0).await;
+    assert_eq!(
+        db.bid_on(listing, 121, request).await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        db.bid_on(listing, 121, request).await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        db.bid_on(listing, 131, Uuid::now_v7()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(portfolio(&db, buyer).await, (150, 13));
+    assert_eq!(lot_remaining(&db, mature).await, 0);
+    assert_eq!(lot_remaining(&db, pending).await, 150);
+    db.end().await;
+}
+
+#[tokio::test]
 async fn tibia_maturity_refuses_pending_bid() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let (db, listing, _) = tibia_fixture_with_maturity(true, false, true).await;
+    let (db, listing, _) = tibia_fixture(true, false).await;
     let buyer = uid("13");
     purchase_lot(&db, buyer, 150, 30).await;
     assert!(matches!(
@@ -985,8 +1010,10 @@ async fn tibia_maturity_refuses_pending_bid() {
 
 #[tokio::test]
 async fn tibia_maturity_close_uses_only_mature_lots() {
+    // Existing listings use the supported handoff wire and fund new coins
+    // from retained lots. New maturity listings need a different peer codec.
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let (db, listing, hash) = tibia_fixture_with_maturity(true, false, true).await;
+    let (db, listing, hash) = tibia_fixture(true, false).await;
     let buyer = uid("13");
     let pending = purchase_lot(&db, buyer, 150, 30).await;
     let mature = purchase_lot(&db, buyer, 100, 0).await;
@@ -1136,23 +1163,12 @@ async fn review_payment_request_cannot_be_reused_for_another_auction() {
 #[tokio::test]
 async fn review_deposit_refund_restores_lots_and_uses_stable_uuidv7() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let (db, listing, _) = tibia_fixture(false, true).await;
+    let db = fixture(100).await;
     let seller = uid("11");
+    create(&db, auction(uid("61"))).await.unwrap();
     let purchase = purchase_lot(&db, seller, 50, 0).await;
-    sqlx::query("UPDATE wallet_purchase_lots SET remaining=0 WHERE purchase_id=$1")
-        .bind(purchase)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
-                 VALUES($1,1,$2,50,false)",
-    )
-    .bind(listing)
-    .bind(purchase)
-    .execute(&db.pool)
-    .await
-    .unwrap();
+    let listing = create(&db, auction(uid("31"))).await.unwrap();
+    assert_eq!(lot_remaining(&db, purchase).await, 0);
     let mut tx = db.pool.begin().await.unwrap();
     let refund = super::super::listing_deposit::refund(&mut tx, listing)
         .await
@@ -1266,7 +1282,7 @@ async fn lot_remaining(db: &BrowserFixture, lot: Uuid) -> i64 {
 #[tokio::test]
 async fn tibia_maturity_manual_payment_waits_for_eligible_funds_and_forfeit_uses_original_lot() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let (db, listing, _) = tibia_fixture_with_maturity(true, false, true).await;
+    let (db, listing, _) = tibia_fixture(true, false).await;
     let buyer = uid("13");
     let mature = purchase_lot(&db, buyer, 13, 0).await;
     let pending = purchase_lot(&db, buyer, 100, 30).await;
@@ -1297,7 +1313,7 @@ async fn tibia_maturity_manual_payment_waits_for_eligible_funds_and_forfeit_uses
 #[tokio::test]
 async fn tibia_maturity_trusted_zero_hold_purchase_funds_bid() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let (db, listing, _) = tibia_fixture_with_maturity(true, false, true).await;
+    let (db, listing, _) = tibia_fixture(true, false).await;
     let buyer = uid("13");
     authorize_buyer(&db).await;
     let mut tx = db.pool.begin().await.unwrap();
@@ -1364,17 +1380,20 @@ async fn tibia_maturity_trusted_zero_hold_purchase_funds_bid() {
     )
     .await
     .unwrap();
+    // Seed the gross purchase credit so recording the lot owns the receipt.
     sqlx::query(
-        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,100)",
+        "WITH credit AS (
+             INSERT INTO wallet_operations(id,kind,account_id,amount)
+             VALUES($1,'top_up',$2,100) RETURNING id,account_id,amount
+         )
+         INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+         SELECT uuidv7(),id,account_id,amount,0 FROM credit",
     )
     .bind(id)
     .bind(buyer)
     .execute(&mut *tx)
     .await
     .unwrap();
-    oteryn_wallet::credit_in(&mut tx, id, buyer, 100)
-        .await
-        .unwrap();
     lot.record_in(&mut tx, id).await.unwrap();
     tx.commit().await.unwrap();
     let hold_days: i16 =
@@ -1501,7 +1520,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     let bid = Uuid::now_v7();
     assert!(
         db.runtime
-            .bid_with_authorization(buyer, listing, 121, character, bid, true)
+            .bid_with_session(buyer, listing, 121, character, bid, Some(&hash))
             .await
             .is_err()
     );
@@ -1526,10 +1545,16 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     .await?;
     assert!(
         db.runtime
-            .bid_with_authorization(buyer, listing, 122, character, bid, true)
+            .bid_with_session(buyer, listing, 122, character, bid, Some(&hash))
             .await
             .is_err()
     );
+    assert!(matches!(
+        db.runtime.bid(buyer, listing, 121, character, bid).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(portfolio(&db, buyer).await, (13, 0));
+
     let other_token = "a".repeat(64);
     use sha2::{Digest, Sha256};
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
@@ -1538,6 +1563,24 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     let bid_form = format!("request_id={bid}&maximum=121&buyer_character_id={character}");
     let wrong_session = post(&db, &bid_path, &other_token, &bid_form).await?;
     let wrong_session_balance = portfolio(&db, buyer).await;
+    let invalid_form = format!(
+        "request_id={}&maximum=121&buyer_character_id={character}",
+        Uuid::nil()
+    );
+    assert_eq!(
+        post(&db, &bid_path, BUYER_SESSION_TOKEN, &invalid_form).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (consumed, recorded): (bool, bool) = sqlx::query_as(
+        "SELECT consumed_at IS NOT NULL,
+                EXISTS(SELECT FROM bazaar_authority_bid_requests WHERE request_id=$1)
+         FROM wallet_op_authorizations WHERE operation_id=$1",
+    )
+    .bind(bid)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((consumed, recorded), (false, false));
+    assert_eq!(portfolio(&db, buyer).await, (13, 0));
     assert_eq!(
         post(&db, &bid_path, BUYER_SESSION_TOKEN, &bid_form).await?,
         StatusCode::SEE_OTHER
@@ -1546,9 +1589,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         post(&db, &bid_path, &other_token, &bid_form).await?,
         StatusCode::SEE_OTHER
     );
-    db.runtime
-        .bid_with_authorization(buyer, listing, 121, character, bid, true)
-        .await?;
+    db.runtime.bid(buyer, listing, 121, character, bid).await?;
     assert_eq!(portfolio(&db, buyer).await, (0, 13));
     let recorded: Uuid = sqlx::query_scalar(
         "SELECT funding_authorization FROM bazaar_authority_bid_requests WHERE request_id=$1",
@@ -1557,6 +1598,12 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(recorded, bid);
+    let changed_form = format!("request_id={bid}&maximum=122&buyer_character_id={character}");
+    assert_eq!(
+        post(&db, &bid_path, &other_token, &changed_form).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(portfolio(&db, buyer).await, (0, 13));
 
     close(&db, listing, 1).await;
     assert!(awaiting_payment(&db, listing).await);

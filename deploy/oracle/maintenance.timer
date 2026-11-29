@@ -1,0 +1,10 @@
+[Unit]
+Description=Open the Portal deploy window at 04:00 Europe/Warsaw
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 Europe/Warsaw
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

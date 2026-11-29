@@ -21,6 +21,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             secret: String::new(),
             codes: vec![],
             devices: vec![],
+            turnstile: Widget::default(),
         };
         let rendered = page.render()?;
         assert!(rendered.contains(&format!(

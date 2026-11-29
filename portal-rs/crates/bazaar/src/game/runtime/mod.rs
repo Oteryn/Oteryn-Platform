@@ -408,6 +408,8 @@ impl Runtime {
         tx.commit().await?;
         Ok(listing_id)
     }
+    /// Submit without browser session evidence. Fresh scoped coin bids need
+    /// the session-aware path, while committed retries use normal authorization.
     pub async fn bid(
         &self,
         actor: Uuid,
@@ -416,25 +418,18 @@ impl Runtime {
         buyer_character: Uuid,
         key: Uuid,
     ) -> Result<(), Error> {
-        self.bid_with_authorization(
-            actor,
-            listing,
-            maximum,
-            buyer_character,
-            key,
-            oteryn_wallet::op_auth::enabled(),
-        )
-        .await
+        self.bid_with_session(actor, listing, maximum, buyer_character, key, None)
+            .await
     }
 
-    pub(in crate::game) async fn bid_with_authorization(
+    pub(in crate::game) async fn bid_with_session(
         &self,
         actor: Uuid,
         listing: Uuid,
         maximum: i64,
         buyer_character: Uuid,
         key: Uuid,
-        scoped: bool,
+        session_hash: Option<&[u8]>,
     ) -> Result<(), Error> {
         self.config.current()?;
         id(&key.to_string())?;
@@ -529,7 +524,9 @@ impl Runtime {
         {
             return Err(Error::Unavailable);
         }
+        let scoped = oteryn_wallet::op_auth::enabled();
         if scoped {
+            let session_hash = session_hash.ok_or(Error::Denied)?;
             let mut buyers = vec![actor];
             buyers.extend(row.leader);
             buyers.sort_unstable();
@@ -542,7 +539,13 @@ impl Runtime {
             .map_err(core_error)?;
             let context = format!("{listing}:{buyer_character}");
             super::coin_ports::consume_bid_authorization(
-                &mut tx, key, actor, row.owner, maximum, &context,
+                &mut tx,
+                key,
+                actor,
+                row.owner,
+                maximum,
+                &context,
+                session_hash,
             )
             .await
             .map_err(core_error)?;

@@ -840,12 +840,16 @@ impl CoinPurchases {
         if !consistent {
             return Err(CoinError::Unavailable);
         }
+        let has_lots: bool =
+            sqlx::query_scalar("SELECT to_regclass('wallet_purchase_lots') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?;
         let balance = CoinBalance {
             version: VERSION,
             revision,
             total_coins: wallet.total,
             available_coins: wallet.available,
-            transferable_coins: if oteryn_wallet::coin_maturity_enabled() {
+            transferable_coins: if self.coin_maturity || has_lots {
                 let pending: i64 = sqlx::query_scalar(
                     "SELECT COALESCE(sum(remaining),0)::bigint FROM wallet_purchase_lots
                      WHERE account_id=$1 AND remaining>0 AND matures_at>statement_timestamp()",
@@ -2116,6 +2120,51 @@ pub(super) mod cutover_tests {
                 character_id: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn balance_keeps_pending_coins_nontransferable_with_issuance_off() -> TestResult {
+        let mut fixture = Fixture::open().await?;
+        fixture.service.coin_maturity = false;
+        let payer = fixture.payer;
+        let credit = Uuid::now_v7();
+        Host(fixture.pool.clone())
+            .ledger()
+            .adjust(credit, payer, 100, payer, "test funds")
+            .await?;
+        assert_eq!(
+            fixture.service.balance(payer).await?.transferable_coins,
+            100
+        );
+        sqlx::query(
+            "INSERT INTO wallet_purchase_lots (
+                purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,
+                sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+             SELECT $1,$2,$1,'test','capture','test:sandbox',true,t,t+interval '30 days',30,
+                    'test',120,60 FROM (SELECT clock_timestamp() AS t) clock",
+        )
+        .bind(credit)
+        .bind(payer)
+        .execute(&fixture.pool)
+        .await?;
+        let balance = fixture.service.balance(payer).await?;
+        assert_eq!(
+            (balance.available_coins, balance.transferable_coins),
+            (100, 40)
+        );
+        assert!(matches!(
+            fixture.service.balance(Uuid::nil()).await,
+            Err(CoinError::Unavailable)
+        ));
+        sqlx::query("UPDATE wallet_purchase_lots SET remaining=101 WHERE purchase_id=$1")
+            .bind(credit)
+            .execute(&fixture.pool)
+            .await?;
+        assert!(matches!(
+            fixture.service.balance(payer).await,
+            Err(CoinError::Unavailable)
+        ));
+        fixture.close().await
     }
 
     #[tokio::test]

@@ -90,6 +90,20 @@ pub async fn unspent_purchase_coins_in(
     Ok(remaining.unwrap_or(0))
 }
 
+impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::AuditHook>
+    crate::Ledger<A, B, H>
+{
+    /// Check retained inventory under the caller's Wallet lock when issuance is off.
+    pub async fn retained_maturity_in(
+        &self,
+        db: &mut PgConnection,
+        account: Uuid,
+    ) -> Result<bool, Error> {
+        self.balance_in(db, account).await?;
+        Ok(clock_if(db, false).await?.is_some())
+    }
+}
+
 /// Read account trust under the caller's identity and wallet locks. The payment
 /// intent and reversal records include chargebacks even after a prior refund.
 pub async fn purchase_trust_in(

@@ -44,7 +44,7 @@ async fn operator_grant_checks_account_and_role_and_audits_once() {
         "missing@example.invalid",
     ] {
         assert!(matches!(
-            staff::operator_grant(&db.pool, email, "platform_admin").await,
+            staff::operator_grant(&db.pool, email, "support").await,
             Err(Error::Denied)
         ));
     }
@@ -56,16 +56,49 @@ async fn operator_grant_checks_account_and_role_and_audits_once() {
         staff::operator_grant(&db.pool, "active@example.invalid", "unknown_role").await,
         Err(Error::RoleNotFound)
     ));
+    assert!(matches!(
+        staff::operator_grant(&db.pool, "active@example.invalid", "bad role").await,
+        Err(Error::InvalidInput)
+    ));
+    let custom_role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles (key) VALUES ('custom_role_manager') RETURNING id")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permissions (role_id,permission) VALUES ($1,'admin.roles.manage')",
+    )
+    .bind(custom_role)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for role in ["platform_admin", "custom_role_manager"] {
+        assert!(
+            matches!(
+                staff::operator_grant(&db.pool, "active@example.invalid", role).await,
+                Err(Error::Denied)
+            ),
+            "protected role {role}"
+        );
+    }
     assert!(
-        staff::operator_grant(&db.pool, " ACTIVE@example.invalid ", "platform_admin")
+        staff::operator_grant(&db.pool, " ACTIVE@example.invalid ", "support")
             .await
             .unwrap()
     );
     assert!(
-        !staff::operator_grant(&db.pool, "active@example.invalid", "platform_admin")
+        !staff::operator_grant(&db.pool, "active@example.invalid", "support")
             .await
             .unwrap()
     );
+    let roles: Vec<String> = sqlx::query_scalar(
+        "SELECT r.key FROM account_roles ar JOIN roles r ON r.id=ar.role_id WHERE ar.account_id=$1",
+    )
+    .bind(active)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(roles, vec!["support"]);
     let audits: Vec<(Option<Uuid>, String)> = sqlx::query_as(
         "SELECT actor,actor_source FROM audit_log WHERE action='rbac.role.granted' AND target=$1",
     )
@@ -91,10 +124,15 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     let admin_role = db.role("platform_admin").await;
     let support = db.role("support").await;
     let key = InvitationKey::from_secret(&"12".repeat(32)).unwrap();
-    assert!(
-        staff::operator_grant(pool, "admin@example.invalid", "platform_admin")
+    assert_eq!(
+        sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$2)")
+            .bind(admin)
+            .bind(admin_role)
+            .execute(pool)
             .await
             .unwrap()
+            .rows_affected(),
+        1
     );
     assert!(
         staff::operator_grant(pool, "restricted@example.invalid", "support")

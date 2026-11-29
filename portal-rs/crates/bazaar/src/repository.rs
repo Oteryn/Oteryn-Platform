@@ -200,6 +200,7 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
                 tx,
                 Reservation {
                     id,
+                    listing_id: listing.id,
                     account,
                     currency: listing.currency,
                     amount,
@@ -379,6 +380,7 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
                     &mut tx,
                     Reservation {
                         id: offer_id,
+                        listing_id: listing.id,
                         account,
                         currency: listing.currency,
                         amount,
@@ -470,6 +472,7 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
                             &mut tx,
                             Reservation {
                                 id: offer_id,
+                                listing_id: listing.id,
                                 account: owner,
                                 currency: listing.currency,
                                 amount: selected.amount,

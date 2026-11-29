@@ -1,5 +1,7 @@
 //! Owner-only JSON export. T08 integration seam: existing browser sessions with sudo.
-//! Only explicitly selected fields are exported; credentials and session data never are.
+//! Explicit projections omit authentication material and private session state.
+#[path = "export_records.rs"]
+mod records;
 #[doc(hidden)]
 pub use crate::navigation;
 use axum::http::StatusCode;
@@ -333,7 +335,7 @@ async fn prepare_download(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let id = authorized_account(&mut *tx, session).await?;
-    let account: Value = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'email',email,'email_verified_at',email_verified_at,'status',status,'display_name',display_name,'locale',locale,'mail_locale',mail_locale,'public_account_association',public_account_association,'public_status_visible',public_status_visible,'created_at',created_at,'updated_at',updated_at) FROM accounts WHERE id=$1")
+    let account: Value = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'email',email,'email_verified_at',email_verified_at,'status',status,'display_name',display_name,'locale',locale,'mail_locale',mail_locale,'character_profiles_hidden',character_profiles_hidden,'journal_opted_out',journal_opted_out,'login_mfa_required',login_mfa_required,'public_account_association',public_account_association,'public_status_visible',public_status_visible,'created_at',created_at,'updated_at',updated_at) FROM accounts WHERE id=$1")
         .bind(id).fetch_one(&mut *tx).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
     let errors = sender.clone();
@@ -347,7 +349,7 @@ async fn prepare_download(
             for (key, query) in [
                 (
                     "consents",
-                    "SELECT jsonb_build_object('document_kind',document_kind,'document_version',document_version,'granted',granted,'accepted_at',accepted_at,'actor',actor,'source',source,'ip',host(ip)) FROM account_consents WHERE account_id=$1 ORDER BY document_kind,document_version,accepted_at,id",
+                    "SELECT jsonb_build_object('document_kind',document_kind,'document_version',document_version,'granted',granted,'accepted_at',accepted_at,'actor',CASE WHEN actor=$1 THEN actor END,'source',source,'ip',host(ip),'legal_page_id',legal_page_id,'legal_locale',legal_locale) FROM account_consents WHERE account_id=$1 ORDER BY document_kind,document_version,accepted_at,id",
                 ),
                 (
                     "sessions",
@@ -361,7 +363,10 @@ async fn prepare_download(
                     "notifications",
                     "SELECT jsonb_build_object('id',id,'category',category,'subject',subject,'body',body,'read_at',read_at,'created_at',created_at) FROM notifications WHERE account_id=$1 ORDER BY created_at,id",
                 ),
-            ] {
+            ]
+            .into_iter()
+            .chain(records::RECORDS.iter().copied())
+            {
                 if sender
                     .send(Ok(format!(",\"{key}\":[").into_bytes()))
                     .await
@@ -377,11 +382,16 @@ async fn prepare_download(
                 .execute(&mut *tx)
                 .await?;
                 let mut first = true;
+                let (batch_size, fetch) = if key == "ticket_screenshots" {
+                    (1, "FETCH FORWARD 1 FROM export_rows")
+                } else {
+                    (64, "FETCH FORWARD 64 FROM export_rows")
+                };
                 loop {
-                    let rows: Vec<Value> = sqlx::query_scalar("FETCH FORWARD 64 FROM export_rows")
+                    let rows: Vec<Value> = sqlx::query_scalar(fetch)
                         .fetch_all(&mut *tx)
                         .await?;
-                    let done = rows.len() < 64;
+                    let done = rows.len() < batch_size;
                     for row in rows {
                         let chunk = format!("{}{row}", if first { "" } else { "," });
                         first = false;

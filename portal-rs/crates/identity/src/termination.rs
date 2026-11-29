@@ -5,6 +5,7 @@
 //! Blocker checks must serialize with email changes, bazaar activity and wallet reserves.
 //! Unknown state must return a refusal. No production adapter is assumed here.
 pub mod game_closure;
+pub mod retention;
 pub mod status;
 
 use crate::{AccountId, accounts::Account, password};
@@ -353,6 +354,20 @@ impl Terminations {
         self.boundary.check_blockers(&mut tx, account).await?;
         check_role_survivors(&mut tx, account).await?;
         self.boundary.revoke(&mut tx, account, true).await?;
+        // Retain only the verified address digests needed to dispose of
+        // invitations whose recipient is an address rather than an account ID.
+        sqlx::query(
+            "UPDATE account_terminations SET disposal_addresses = ARRAY(
+                SELECT sha256(convert_to(lower(email), 'UTF8')) FROM accounts WHERE id = $2
+                UNION
+                SELECT sha256(convert_to(lower(email), 'UTF8')) FROM account_backup_emails
+                WHERE account_id = $2
+             ) WHERE id = $1",
+        )
+        .bind(termination.id)
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM account_backup_emails WHERE account_id=$1")
             .bind(account)
             .execute(&mut *tx)
