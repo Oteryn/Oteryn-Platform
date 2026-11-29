@@ -82,3 +82,10 @@ transferable-immediately = Transferable immediately
 transferable-on = Transferable on { $date }
 insufficient-funds = Insufficient funds.
 maturity-refusal = You have { $transferable } transferable now. The requested amount will be transferable on { $date } if your balance and holds stay the same.
+
+op-confirm-title = Confirm coin operation
+op-confirm-detail = { $amount } coins · Recipient { $recipient }
+op-email-code = Enter the code sent to your verified email address
+op-totp-code = Enter the code from your authenticator
+op-invalid-code = The code was refused. Check the current code and try again.
+op-confirm-submit = Confirm

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Evidence, Reservation, State, lifecycle::Event};
+use oteryn_wallet::op_auth::{self, Binding, Effect};
 use sqlx::{Acquire, Postgres, Transaction};
 
 #[derive(sqlx::FromRow)]
@@ -54,6 +55,35 @@ async fn deadline_elapsed(
         .bind(deadline)
         .fetch_one(db)
         .await
+}
+
+async fn automatic_funding_permitted(
+    db: &mut PgConnection,
+    listing: &Listing,
+    buyer: Uuid,
+) -> Result<bool, sqlx::Error> {
+    // The latest accepted maximum for the winner determines the intent.
+    // Existing funded bids predate the proof table and keep their terms.
+    let permitted: Option<bool> = sqlx::query_scalar(
+        "SELECT r.funding_authorization IS NULL OR (p.effect='bazaar_bid' AND p.consumed_at IS NOT NULL
+                  AND p.sender_id=$2 AND p.recipient_id=$3 AND p.amount=b.maximum AND p.amount >= $4
+                  AND p.context=concat(b.listing_id,':',r.character_id)
+                  AND p.security_generation=a.native_security_generation)
+         FROM bazaar_bids b
+         JOIN accounts a ON a.id=b.account
+         LEFT JOIN bazaar_authority_bid_requests r ON r.listing_id=b.listing_id
+              AND r.request_id::text=b.idempotency_key AND r.buyer=b.account
+         LEFT JOIN wallet_op_authorizations p ON p.operation_id=r.funding_authorization
+         WHERE b.listing_id=$1 AND b.account=$2
+         ORDER BY b.id DESC LIMIT 1",
+    )
+    .bind(listing.id)
+    .bind(buyer)
+    .bind(listing.owner)
+    .bind(listing.price)
+    .fetch_optional(db)
+    .await?;
+    Ok(permitted.unwrap_or(true))
 }
 
 impl Runtime {
@@ -121,6 +151,12 @@ impl Runtime {
                 .await?;
             return Ok(());
         }
+        if op_auth::enabled()
+            && original_reserve < listing.price
+            && !automatic_funding_permitted(tx, listing, buyer).await?
+        {
+            return Ok(());
+        }
         let mut attempt = tx.begin().await?;
         match self
             .secure_auction_price(&mut attempt, listing, buyer, reservation)
@@ -171,6 +207,18 @@ impl Runtime {
         id: Uuid,
         request: Uuid,
     ) -> Result<(), Error> {
+        self.pay_auction_with_authorization(actor, hash, id, request, op_auth::enabled())
+            .await
+    }
+
+    pub(in crate::game) async fn pay_auction_with_authorization(
+        &self,
+        actor: Uuid,
+        hash: [u8; 32],
+        id: Uuid,
+        request: Uuid,
+        scoped: bool,
+    ) -> Result<(), Error> {
         self.config.current()?;
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
@@ -216,14 +264,17 @@ impl Runtime {
             return if exact { Ok(()) } else { Err(Error::Conflict) };
         }
         if matches!(listing.state, State::AwaitingDelivery | State::Completed) {
-            return Ok(());
+            return if scoped { Err(Error::Conflict) } else { Ok(()) };
         }
         if listing.state != State::Active {
             return Err(Error::Denied);
         }
         wallet_locks(&mut tx, actor, listing.owner).await?;
-        if deadline_elapsed(&mut tx, window.deadline).await?
-            || !self
+        if deadline_elapsed(&mut tx, window.deadline).await? {
+            return Err(Error::Denied);
+        }
+        if !scoped
+            && !self
                 .accounts(Some(hash))
                 .state(&mut tx, actor)
                 .await
@@ -232,11 +283,34 @@ impl Runtime {
         {
             return Err(Error::Denied);
         }
+        if scoped {
+            if !oteryn_wallet::value_eligible_in(&mut tx, actor).await? {
+                return Err(Error::Denied);
+            }
+            let context = format!("{id}:{}:{}", window.reservation, window.price);
+            let binding = Binding {
+                operation: request,
+                effect: Effect::BazaarPayment,
+                sender: actor,
+                recipient: listing.owner,
+                amount: window.price - window.original_reserve.min(window.price),
+                context: &context,
+            };
+            op_auth::consume_in(&mut tx, &binding, &hash)
+                .await
+                .map_err(super::super::coin_ports::wallet_error)
+                .map_err(core_error)?;
+        }
         if let Some(problem) = self
             .payment_problem(&mut tx, &listing)
             .await
             .map_err(core_error)?
         {
+            if scoped {
+                // The worker owns this disposition. A refused payment must
+                // roll back the authorization with any other attempted work.
+                return Err(Error::Unavailable);
+            }
             self.fail_funding(&mut tx, &listing, window.deadline, problem)
                 .await
                 .map_err(core_error)?;
