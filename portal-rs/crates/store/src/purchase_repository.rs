@@ -29,6 +29,7 @@ pub struct Purchases<A, B, H, C> {
     pool: PgPool,
     settings: Settings,
     wallet: Ledger<A, B, H>,
+    own_use_wallet: Option<Ledger<A, B, H>>,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
@@ -43,11 +44,46 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         wallet: Ledger<A, B, H>,
         accounts: C,
         premium: crate::premium::repository::Ledger,
-    ) -> Self {
+    ) -> Self
+    where
+        A: Clone,
+        B: Clone,
+        H: Clone,
+    {
+        Self::new_with_maturity(
+            pool,
+            settings,
+            wallet,
+            accounts,
+            premium,
+            oteryn_wallet::coin_maturity_enabled(),
+        )
+    }
+
+    pub(super) fn new_with_maturity(
+        pool: PgPool,
+        settings: Settings,
+        wallet: Ledger<A, B, H>,
+        accounts: C,
+        premium: crate::premium::repository::Ledger,
+        coin_maturity: bool,
+    ) -> Self
+    where
+        A: Clone,
+        B: Clone,
+        H: Clone,
+    {
+        let wallet = wallet.with_coin_maturity(coin_maturity);
+        let own_use_wallet = coin_maturity.then(|| {
+            wallet
+                .clone()
+                .with_adjustment_kind(AdjustmentKind::StoreOwnUse)
+        });
         Self {
             pool,
             settings,
             wallet: wallet.with_adjustment_kind(AdjustmentKind::StorePurchase),
+            own_use_wallet,
             accounts,
             premium,
         }
@@ -139,6 +175,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         Ok(tx)
     }
     pub async fn purchase(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
+        self.purchase_for(raw, false).await
+    }
+
+    pub(crate) async fn purchase_browser(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
+        self.purchase_for(raw, true).await
+    }
+
+    async fn purchase_for(&self, raw: &[u8], browser: bool) -> Result<Vec<u8>, Error> {
         self.enabled()?;
         self.source_head(raw, 1024, "PurchaseStoreOfferV1")?;
         let request = PurchaseRequest::decode(raw)?;
@@ -150,7 +194,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             self.settings.purchases_per_account_per_minute,
         )
         .await?;
-        oteryn_db::retry::transaction(|| self.purchase_attempt(raw, &request, account, key)).await
+        oteryn_db::retry::transaction(|| {
+            self.purchase_attempt(raw, &request, account, key, browser)
+        })
+        .await
     }
     async fn purchase_attempt(
         &self,
@@ -158,6 +205,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         request: &PurchaseRequest,
         account: Uuid,
         key: Uuid,
+        browser: bool,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
         let mut tx = self.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
@@ -259,6 +307,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         let total = total.ok_or(Error::Unavailable)?;
+        let own_use = self
+            .own_use_wallet
+            .as_ref()
+            .filter(|_| offer.allows_pending_coins());
         let mut units = offer.units;
         units.sort_by(|a, b| {
             a.product_id
@@ -282,19 +334,40 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .execute(&mut *tx)
             .await?;
         let reason = format!("store-purchase:{key}");
-        match self
-            .wallet
-            .adjust_in(&mut tx, key, account, -total, account, &reason)
-            .await
-        {
+        let wallet = own_use.unwrap_or(&self.wallet);
+        let preflight = if self.own_use_wallet.is_some() && own_use.is_none() {
+            wallet
+                .check_store_purchase_in(&mut tx, account, total)
+                .await
+        } else {
+            Ok(())
+        };
+        let debit = match preflight {
+            Ok(()) => {
+                wallet
+                    .adjust_in(&mut tx, key, account, -total, account, &reason)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match debit {
             Ok(receipt) if !receipt.replayed => (),
             Ok(_) => {
                 tracing::warn!("products_entitlements.store_wallet_idempotency_conflict");
                 return Err(Error::Unavailable.into());
             }
             Err(oteryn_wallet::Error::Refused(
-                reason @ (Refusal::InsufficientFunds | Refusal::DebtOutstanding),
+                reason @ (Refusal::InsufficientFunds
+                | Refusal::DebtOutstanding
+                | Refusal::CoinsPendingMaturity { .. }
+                | Refusal::SensitiveHold { .. }
+                | Refusal::OutgoingFrozen),
             )) => {
+                // The browser can retry a funding refusal after maturity or an
+                // account hold expires. The Game's legacy answer stays canonical.
+                if browser && self.own_use_wallet.is_some() && reason != Refusal::DebtOutstanding {
+                    return Err(Error::Funding(reason).into());
+                }
                 sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
                     .execute(&mut *tx)
                     .await?;
@@ -302,10 +375,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     tx,
                     request,
                     raw,
-                    if reason == Refusal::DebtOutstanding {
-                        "ACCOUNT_RESTRICTED"
-                    } else {
-                        "INSUFFICIENT_BALANCE"
+                    match reason {
+                        Refusal::InsufficientFunds | Refusal::CoinsPendingMaturity { .. } => {
+                            "INSUFFICIENT_BALANCE"
+                        }
+                        _ => "ACCOUNT_RESTRICTED",
                     },
                     vec![],
                 )

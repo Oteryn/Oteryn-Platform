@@ -1,12 +1,20 @@
 //! Browser checkout delegates all settlement to the verified provider boundary.
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+pub enum CheckoutTransferability {
+    Immediate,
+    On(time::OffsetDateTime),
+}
+
 #[derive(Debug)]
 pub struct Checkout {
     pub package: Package,
     /// Fluent status key, derived from persisted payment state.
     pub status: String,
     pub pending: bool,
+    /// The payment adapter supplies the server-side quote for the selected method.
+    pub transferability: CheckoutTransferability,
 }
 #[derive(Default, Deserialize)]
 pub(super) struct CheckoutStatus {
@@ -42,6 +50,16 @@ pub(super) async fn checkout_page(
             p.message = l.text(&c.status);
             p.enabled = c.pending;
             p.checkout_price = l.currency(c.package.minor_units, &c.package.currency);
+            if s.coin_maturity && c.pending {
+                p.checkout_quote = match c.transferability {
+                    CheckoutTransferability::Immediate => l.text("transferable-immediately"),
+                    CheckoutTransferability::On(date) => {
+                        let mut args = FluentArgs::new();
+                        args.set("date", l.maturity_date(date));
+                        l.text_args("transferable-on", Some(&args))
+                    }
+                };
+            }
             p.checkout = Some(c);
             p.operation = intent;
             oteryn_web::render(&p)

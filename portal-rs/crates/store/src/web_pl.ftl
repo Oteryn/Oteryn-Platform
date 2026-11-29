@@ -77,3 +77,11 @@ game-gold = Rozliczenie złota w grze
 
 outgoing-frozen = Wysyłanie monet z tego konta jest zablokowane. Skontaktuj się z pomocą.
 outgoing-held = Wysyłanie monet jest wstrzymane do { $until }.
+
+wallet-transferable = Do przekazania
+wallet-pending = Oczekujące
+wallet-next-maturity = Najbliższe odblokowanie
+transferable-immediately = Można przekazać natychmiast
+transferable-on = Można przekazać od { $date }
+insufficient-funds = Niewystarczające środki.
+maturity-refusal = Obecnie możesz przekazać { $transferable }. Jeśli saldo i rezerwacje się nie zmienią, żądaną kwotę będzie można przekazać od { $date }.
