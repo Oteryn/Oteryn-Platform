@@ -193,6 +193,9 @@ struct Harness {
 }
 impl Harness {
     async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        Self::with_pool_size(8).await
+    }
+    async fn with_pool_size(size: u32) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!(
                 "SKIPPED PostgreSQL provider webhook test: PORTAL_TEST_DATABASE_URL is unset"
@@ -209,7 +212,7 @@ impl Harness {
             .await?;
         let search_path = format!("SET search_path TO {schema}");
         let pool = PgPoolOptions::new()
-            .max_connections(8)
+            .max_connections(size)
             .after_connect(move |conn, _| {
                 let statement = search_path.clone();
                 Box::pin(async move {
@@ -1451,6 +1454,365 @@ async fn second_full_refund_before_credit_is_refused() -> TestResult {
         h.count("SELECT count(*) FROM coin_purchase_reversals")
             .await,
         1
+    );
+    h.finish().await
+}
+
+struct Handoff {
+    payer: Uuid,
+    seller: Uuid,
+    purchase: Uuid,
+    reference: String,
+    listing: Uuid,
+}
+
+impl Handoff {
+    async fn new(h: &Harness, reserved: bool) -> Self {
+        let (payer, order, reference) = h.unpaid_order().await;
+        let intent = sqlx::query_scalar(
+            "UPDATE coin_purchase_orders SET sandbox_captured_at=now()-interval '181 days'
+             WHERE id=$1 RETURNING payment_intent_id",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let (body, signature) = coin_event(h, intent, &reference, "succeeded");
+        h.coins(true).webhook(&body, &signature).await.unwrap();
+        // With the flag off this represents a lot from a previous deployment.
+        sqlx::query(
+            "INSERT INTO wallet_purchase_lots
+             (purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,
+              sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+             VALUES($1,$2,$3,'fixture',$4,'fixture',true,now(),now(),0,'fixture',500,500)
+             ON CONFLICT(purchase_id) DO NOTHING",
+        )
+        .bind(order.order_id)
+        .bind(payer)
+        .bind(intent)
+        .bind(&reference)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let seller = Uuid::now_v7();
+        let listing = Uuid::now_v7();
+        let mut tx = h.pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+            .bind(seller)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO bazaar_listings
+             (id,owner,kind,form,currency,price,accept_offers,state,ends_at,leader,leader_max,
+              reservation,mature_coin_funding)
+             VALUES($1,$2,'character','auction','coins',500,false,'awaiting_delivery',
+                    now(),$3,500,$1,true)",
+        )
+        .bind(listing)
+        .bind(seller)
+        .bind(payer)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        if reserved {
+            Self::hold(&mut tx, listing, payer).await;
+        }
+        sqlx::query(
+            r#"INSERT INTO bazaar_game_outbox
+             (operation_id,issuance_key,listing_id,actor_id,command,source_revision,intent,
+              binding_digest,projection_epoch,recovery_generation)
+             VALUES($1,'fixture',$2,$3,'BindBazaarCharacterTransfer',1,
+                    '{"purpose":"BAZAAR_SETTLEMENT"}',repeat('0',64),1,1)"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(listing)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        Self {
+            payer,
+            seller,
+            purchase: order.order_id,
+            reference,
+            listing,
+        }
+    }
+
+    async fn hold(db: &mut PgConnection, listing: Uuid, payer: Uuid) {
+        sqlx::query("INSERT INTO bazaar_coin_holds(id,account_id,amount) VALUES($1,$2,500)")
+            .bind(listing)
+            .bind(payer)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        Self::reserve(db, listing, payer, 500).await.unwrap();
+    }
+
+    async fn reserve(
+        db: &mut PgConnection,
+        listing: Uuid,
+        payer: Uuid,
+        coins: i64,
+    ) -> Result<(), oteryn_wallet::Error> {
+        let operation = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'reserve',$2,$3)",
+        )
+        .bind(operation)
+        .bind(payer)
+        .bind(coins)
+        .execute(&mut *db)
+        .await?;
+        oteryn_wallet::bazaar_funding::reserve_in(db, operation, (listing, payer), coins).await
+    }
+
+    async fn capture(&self, db: &mut PgConnection, reserve_first: bool) {
+        let capture = Uuid::now_v7();
+        let sale = Uuid::now_v7();
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(64002)")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id IN ($1,$2) ORDER BY account_id FOR UPDATE")
+            .bind(self.payer).bind(self.seller).fetch_all(&mut *db).await.unwrap();
+        if reserve_first {
+            Self::hold(db, self.listing, self.payer).await;
+        }
+        sqlx::query(
+            "INSERT INTO bazaar_settlements
+             (id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,
+              idempotency_key,completed_at)
+             VALUES($1,$2,$3,$4,'coins',500,50,450,$2,'fixture',now())",
+        )
+        .bind(sale)
+        .bind(self.listing)
+        .bind(self.payer)
+        .bind(self.seller)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount,reference_id)
+                     VALUES($1,'capture',$2,$3,500,$4)",
+        )
+        .bind(capture)
+        .bind(self.payer)
+        .bind(self.seller)
+        .bind(sale)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+             VALUES($1,$2,$3,0,-500)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(capture)
+        .bind(self.payer)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+        oteryn_wallet::bazaar_funding::dispose_in(
+            db,
+            capture,
+            (self.listing, self.payer),
+            500,
+            false,
+        )
+        .await
+        .unwrap();
+        oteryn_wallet::bazaar_funding::credit_sale_in(db, capture, sale, self.seller, 500, 450)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE bazaar_coin_holds SET amount=0,completed=true,settlement_id=$2 WHERE id=$1",
+        )
+        .bind(self.listing)
+        .bind(sale)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    fn event(&self, id: &str, kind: &str) -> Vec<u8> {
+        event(id, kind, &self.reference, 499)
+    }
+}
+
+#[tokio::test]
+async fn reversal_routes_after_concurrent_bazaar_capture() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await?.ok_or("PostgreSQL is required")?;
+    // Start with no visible funding for the purchase. Stage both the hold and
+    // capture under the shared gate, as one still-uncommitted transaction.
+    let handoff = Handoff::new(&h, false).await;
+    let mut capture = h.pool.begin().await?;
+    handoff.capture(&mut capture, true).await;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *capture)
+        .await?;
+    let app = h.app();
+    let body = handoff.event("evt_capture_race", "chargeback");
+    let delivery = tokio::spawn(async move { deliver(&app, &body).await });
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&h.admin)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    capture.commit().await?;
+    assert_eq!(delivery.await?.0, StatusCode::OK);
+    assert_eq!(h.balance(handoff.seller).await, 0);
+    assert_eq!(
+        h.count("SELECT count(*) FROM coin_outstanding_debts WHERE owed>0")
+            .await,
+        0
+    );
+    h.finish().await
+}
+
+#[tokio::test]
+async fn ambiguous_reversal_commits_wait_with_one_pool_connection() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::with_pool_size(1)
+        .await?
+        .ok_or("PostgreSQL is required")?;
+    let handoff = Handoff::new(&h, true).await;
+    let app = h.app();
+    let body = handoff.event("evt_ambiguous_one_connection", "refund");
+    assert_eq!(
+        send(&app, signed(&body, SECRET, now())).await,
+        (StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+    );
+    assert_eq!(
+        h.count("SELECT count(*) FROM bazaar_reversal_waits").await,
+        1
+    );
+    assert_eq!(
+        h.outcome("evt_ambiguous_one_connection").await.as_deref(),
+        Some("pending")
+    );
+    assert_eq!(
+        deliver(&app, &body).await,
+        (StatusCode::SERVICE_UNAVAILABLE, Value::Null)
+    );
+    assert_eq!(
+        h.count("SELECT count(*) FROM coin_purchase_reversals")
+            .await,
+        0
+    );
+    h.finish().await
+}
+
+#[tokio::test]
+async fn terminal_reversal_releases_fence_for_all_waiting_events() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await?.ok_or("PostgreSQL is required")?;
+    let handoff = Handoff::new(&h, true).await;
+    let app = h.app();
+    let refund = handoff.event("evt_waiting_refund", "refund");
+    let chargeback = handoff.event("evt_waiting_chargeback", "chargeback");
+    assert_eq!(
+        deliver(&app, &refund).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        deliver(&app, &chargeback).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        h.count("SELECT count(*) FROM bazaar_reversal_waits").await,
+        2
+    );
+    let mut capture = h.pool.begin().await?;
+    handoff.capture(&mut capture, false).await;
+    capture.commit().await?;
+    // Model a seller who spent part of the settled proceeds before the retry.
+    let mut tx = h.pool.begin().await?;
+    h.host()
+        .ledger()
+        .with_coin_maturity(true)
+        .adjust_in(
+            &mut tx,
+            Uuid::now_v7(),
+            handoff.seller,
+            -1,
+            handoff.seller,
+            "seller-spend-fixture",
+        )
+        .await?;
+    tx.commit().await?;
+    assert_eq!(deliver(&app, &refund).await.0, StatusCode::OK);
+    // The chargeback has not retried. Another mature reserve must already work.
+    let mut tx = h.pool.begin().await?;
+    h.host()
+        .credit_in(&mut tx, Uuid::now_v7(), handoff.payer, 50)
+        .await?;
+    Handoff::reserve(&mut tx, Uuid::now_v7(), handoff.payer, 50).await?;
+    tx.commit().await?;
+    assert_eq!(
+        h.count("SELECT count(*) FROM bazaar_reversal_waits").await,
+        0
+    );
+
+    assert_eq!(
+        h.count("SELECT count(*) FROM bazaar_closed_reversal_waits")
+            .await,
+        2
+    );
+    let changed_chargeback = event(
+        "evt_waiting_chargeback",
+        "chargeback",
+        &handoff.reference,
+        498,
+    );
+    assert_eq!(
+        deliver(&app, &changed_chargeback).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        deliver(&app, &chargeback).await,
+        (
+            StatusCode::OK,
+            json!({"version":1,"event_id":"evt_waiting_chargeback","outcome":"applied","replay":false})
+        )
+    );
+    assert_eq!(
+        deliver(&app, &chargeback).await,
+        (
+            StatusCode::OK,
+            json!({"version":1,"event_id":"evt_waiting_chargeback","outcome":"applied","replay":true})
+        )
+    );
+    assert_eq!(
+        h.count("SELECT count(*) FROM coin_purchase_reversals")
+            .await,
+        1
+    );
+    assert_eq!(
+        h.count("SELECT count(*) FROM bazaar_chargeback_allocations")
+            .await,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM coin_purchase_orders WHERE id=$1")
+            .bind(handoff.purchase)
+            .fetch_one(&h.pool)
+            .await?,
+        "chargeback"
     );
     h.finish().await
 }

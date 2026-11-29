@@ -87,45 +87,24 @@ impl CoinPurchases {
             return self.native.webhook(body, signature).await;
         };
         let mut tx = self.pool.begin().await?;
-        if !self.bazaar_reversals && !tracked_purchase(&mut tx, event.intent_id).await? {
-            tx.rollback().await?;
-            return self.native.webhook(body, signature).await;
-        }
-        let outcome = self.apply_in(&mut tx, body, signature, &event, true).await;
+        let outcome = self.apply_in(&mut tx, body, signature, &event).await;
         if matches!(outcome, Ok(_) | Err(Error::InvalidInput)) {
             tx.commit().await?;
         }
         outcome?.ok_or(Error::Unavailable)
     }
 
+    /// A verified wait returns `None`; the caller commits it before answering 503.
     pub async fn webhook_in(
         &self,
         tx: &mut Transaction<'static, Postgres>,
         body: &[u8],
         signature: &[u8],
-    ) -> Result<WebhookOutcome, Error> {
+    ) -> Result<Option<WebhookOutcome>, Error> {
         let Some(event) = self.reversal(body, signature)? else {
-            return self.native.webhook_in(tx, body, signature).await;
+            return self.native.webhook_in(tx, body, signature).await.map(Some);
         };
-        if !self.bazaar_reversals && !tracked_purchase(tx, event.intent_id).await? {
-            return self.native.webhook_in(tx, body, signature).await;
-        }
-        if let Some(outcome) = self.apply_in(tx, body, signature, &event, false).await? {
-            return Ok(outcome);
-        }
-        // The generic ingress rolls back when it returns 503. Record only the
-        // verified wait in a short transaction after releasing the savepoint
-        // locks. Money effects still commit with the caller's provider journal.
-        let mut evidence = self.pool.begin().await?;
-        if matches!(
-            self.apply(&mut evidence, &event, true).await?,
-            Disposition::Done(None)
-        ) {
-            evidence.commit().await?;
-        } else {
-            evidence.rollback().await?;
-        }
-        Err(Error::Unavailable)
+        self.apply_in(tx, body, signature, &event).await
     }
 
     async fn apply_in(
@@ -134,13 +113,12 @@ impl CoinPurchases {
         body: &[u8],
         signature: &[u8],
         event: &CoinEvent,
-        retain_wait: bool,
     ) -> Result<Option<WebhookOutcome>, Error> {
         let mut attempt = tx.begin().await?;
-        match self.apply(&mut attempt, event, false).await {
+        match self.apply(&mut attempt, event).await {
             Ok(Disposition::Native) => {
-                // Retain the order lock across delegation so a pre-credit
-                // fence cannot race a credit into the old reversal branch.
+                // Retain the routing locks across the native reversal, including
+                // the order lock for a purchase that has yet to be credited.
                 attempt.commit().await?;
                 self.native.webhook_in(tx, body, signature).await.map(Some)
             }
@@ -149,11 +127,7 @@ impl CoinPurchases {
                 self.native.webhook_in(tx, body, signature).await.map(Some)
             }
             Ok(Disposition::Done(outcome)) => {
-                if outcome.is_some() || retain_wait {
-                    attempt.commit().await?;
-                } else {
-                    attempt.rollback().await?;
-                }
+                attempt.commit().await?;
                 Ok(outcome)
             }
             Err(error) => {
@@ -163,12 +137,7 @@ impl CoinPurchases {
         }
     }
 
-    async fn apply(
-        &self,
-        db: &mut PgConnection,
-        event: &CoinEvent,
-        only_wait: bool,
-    ) -> Result<Disposition, Error> {
+    async fn apply(&self, db: &mut PgConnection, event: &CoinEvent) -> Result<Disposition, Error> {
         lock_gate(db).await?;
         let provider = self.provider.name();
         let payer = crate::storage::prepare_intent_account(db, event.intent_id, provider).await?;
@@ -197,12 +166,18 @@ impl CoinPurchases {
         {
             return Err(Error::InvalidInput);
         }
+        lock_wallets(db, order.id, payer).await?;
+        let is_waiting = waiting(db, order.id, &event.event_id).await?;
+        // Flag-off instances must still reverse funding committed by an
+        // enabled instance or by a listing enrolled before a flag change.
+        if !self.bazaar_reversals && !is_waiting && !tracked_purchase(db, order.id).await? {
+            return Ok(Disposition::Native);
+        }
         let first: Option<String> =
             sqlx::query_scalar("SELECT outcome FROM coin_purchase_reversals WHERE order_id=$1")
                 .bind(order.id)
                 .fetch_optional(&mut *db)
                 .await?;
-        let is_waiting = waiting(db, order.id, &event.event_id).await?;
         if first.is_some() && !is_waiting {
             // Native advances refund to chargeback using the recorded outcome.
             return Ok(Disposition::Native);
@@ -231,7 +206,6 @@ impl CoinPurchases {
                 || order.intent_state == event.state.as_str()
                 || order.intent_state == "chargeback"
             {
-                clear_wait(db, order.id, &event.event_id).await?;
                 return Ok(Disposition::Done(Some(WebhookOutcome::Replay)));
             }
         }
@@ -248,9 +222,6 @@ impl CoinPurchases {
         }
         if first.is_none() && awaiting_game(db, &order, event).await? {
             return Ok(Disposition::Done(None));
-        }
-        if only_wait {
-            return Ok(Disposition::Native);
         }
 
         let review = if let Some(first) = first {
@@ -280,7 +251,7 @@ impl CoinPurchases {
                          "bazaar_allocated":recovered.allocated,"event_id":event.event_id,"payer_account_id":payer})).await?;
             review
         };
-        clear_wait(db, order.id, &event.event_id).await?;
+        close_waits(db, order.id).await?;
         sqlx::query("UPDATE payment_intents SET state=$2,updated_at=now() WHERE id=$1")
             .bind(event.intent_id)
             .bind(event.state.as_str())
@@ -310,14 +281,13 @@ enum Disposition {
     Done(Option<WebhookOutcome>),
 }
 
-async fn tracked_purchase(db: &mut PgConnection, intent: Uuid) -> Result<bool, Error> {
+async fn tracked_purchase(db: &mut PgConnection, purchase: Uuid) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.payment_intent_id=$1 AND (
-                  EXISTS(SELECT 1 FROM wallet_bazaar_sale_allocations a WHERE a.purchase_id=o.id)
-                  OR EXISTS(SELECT 1 FROM bazaar_live_funding f WHERE f.purchase_id=o.id)
-                  OR EXISTS(SELECT 1 FROM bazaar_reversal_waits w WHERE w.order_id=o.id)))",
+        "SELECT EXISTS(SELECT 1 FROM wallet_bazaar_sale_allocations WHERE purchase_id=$1)
+             OR EXISTS(SELECT 1 FROM bazaar_live_funding WHERE purchase_id=$1)
+             OR EXISTS(SELECT 1 FROM bazaar_reversal_waits WHERE order_id=$1)",
     )
-    .bind(intent)
+    .bind(purchase)
     .fetch_one(db)
     .await?)
 }
@@ -377,6 +347,24 @@ async fn lock_gate(db: &mut PgConnection) -> Result<(), Error> {
     Ok(())
 }
 
+/// Discover sellers under the exclusive gate and lock them with the payer in
+/// Wallet account order. Hold these locks through route selection and recovery.
+async fn lock_wallets(db: &mut PgConnection, purchase: Uuid, payer: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "SELECT account_id FROM wallet_accounts
+         WHERE account_id=$2 OR account_id IN (
+             SELECT s.seller FROM wallet_bazaar_sale_allocations a
+             JOIN bazaar_settlements s ON s.id=a.sale_id
+             WHERE a.purchase_id=$1 AND s.buyer=$2 AND s.completed_at IS NOT NULL
+         ) ORDER BY account_id FOR UPDATE",
+    )
+    .bind(purchase)
+    .bind(payer)
+    .fetch_all(db)
+    .await?;
+    Ok(())
+}
+
 async fn awaiting_game(
     db: &mut PgConnection,
     order: &ReversalOrder,
@@ -415,7 +403,8 @@ async fn awaiting_game(
 
 async fn waiting(db: &mut PgConnection, purchase: Uuid, event: &str) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM bazaar_reversal_waits WHERE order_id=$1 AND provider_event_id=$2)",
+        "SELECT EXISTS(SELECT 1 FROM bazaar_reversal_waits WHERE order_id=$1 AND provider_event_id=$2)
+             OR EXISTS(SELECT 1 FROM bazaar_closed_reversal_waits WHERE order_id=$1 AND provider_event_id=$2)",
     )
     .bind(purchase)
     .bind(event)
@@ -423,12 +412,17 @@ async fn waiting(db: &mut PgConnection, purchase: Uuid, event: &str) -> Result<b
     .await?)
 }
 
-async fn clear_wait(db: &mut PgConnection, purchase: Uuid, event: &str) -> Result<(), Error> {
-    sqlx::query("DELETE FROM bazaar_reversal_waits WHERE order_id=$1 AND provider_event_id=$2")
-        .bind(purchase)
-        .bind(event)
-        .execute(db)
-        .await?;
+async fn close_waits(db: &mut PgConnection, purchase: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "WITH closed AS (
+             DELETE FROM bazaar_reversal_waits WHERE order_id=$1
+             RETURNING order_id,provider_event_id,created_at
+         ) INSERT INTO bazaar_closed_reversal_waits(order_id,provider_event_id,created_at)
+           SELECT order_id,provider_event_id,created_at FROM closed",
+    )
+    .bind(purchase)
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -476,15 +470,6 @@ async fn recover(
             },
         )
         .collect();
-
-    let mut accounts: Vec<_> = allocations.iter().map(|a| a.seller).collect();
-    accounts.push(order.payer);
-    accounts.sort_unstable();
-    accounts.dedup();
-    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=ANY($1) ORDER BY account_id FOR UPDATE")
-        .bind(&accounts)
-        .fetch_all(&mut *db)
-        .await?;
 
     for hold in holds {
         let listing: Uuid = hold.try_get("id")?;
