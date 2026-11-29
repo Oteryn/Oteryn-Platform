@@ -53,6 +53,9 @@ impl Database {
             include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
             include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
             include_str!("../../../../migrations/20261105190100_t19_native_admissions.sql"),
+            include_str!(
+                "../../../../migrations/20261128120400_gap_id_5_admission_replay_generation.sql"
+            ),
             include_str!("../../../../migrations/20261105220235_t34_sanctions.sql"),
             include_str!("../../../../migrations/20261105231600_support_sanction_revisions.sql"),
             include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),

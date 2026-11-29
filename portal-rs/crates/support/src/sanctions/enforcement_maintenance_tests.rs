@@ -49,10 +49,22 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        for migration in oteryn_db::MIGRATOR
-            .iter()
-            .filter(|entry| matches!(entry.version, 20261105170000 | 20261115100001))
-        {
+        // The current receipt writer needs the restore fence and result epochs.
+        // Keep maintenance separate so tests can exercise its legacy backfill.
+        for migration in oteryn_db::MIGRATOR.iter().filter(|entry| {
+            matches!(
+                entry.version,
+                20261105160001
+                    | 20261105160020
+                    | 20261105170000
+                    | 20261115100001
+                    | 20261128130659
+                    | 20261128130700
+                    | 20261128130701
+                    | 20261128134200
+                    | 20261128134801
+            )
+        }) {
             sqlx::raw_sql(migration.sql.as_ref()).execute(&pool).await?;
         }
         Ok(Some(Self {

@@ -843,15 +843,17 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
     let Some(db) = Database::open().await else {
         return;
     };
-    for kind in ["items", "creatures"] {
-        db.entity(
-            kind,
+    for (kind, key, encoded_key, selector) in [
+        ("items", "oteryn:item.ore", "oteryn%3Aitem.ore", "item"),
+        (
+            "creatures",
             "test:key/with space",
-            json!({"name":"Visible entity"}),
-            true,
-            true,
-        )
-        .await;
+            "test%3Akey%2Fwith%20space",
+            "creature",
+        ),
+    ] {
+        db.entity(kind, key, json!({"name":"Visible entity"}), true, true)
+            .await;
         let mut state = EntityState::new(db.pool.clone(), true);
         state.delivery = true;
         let app = mount(crate::web::public_router(db.pool.clone()), state).merge(
@@ -861,7 +863,7 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 WorldOptions { enabled: true },
             ),
         );
-        let uri = format!("/en/wiki/{kind}/test%3Akey%2Fwith%20space");
+        let uri = format!("/en/wiki/{kind}/{encoded_key}");
         let response = app
             .clone()
             .oneshot(
@@ -882,8 +884,8 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 .to_vec(),
         )
         .unwrap();
-        let link =
-            oteryn_atlas::delivery::wiki_map_link("en", kind, "test:key/with space").unwrap();
+        let link = oteryn_atlas::delivery::wiki_map_link("en", kind, key).unwrap();
+        assert_eq!(link, format!("/en/atlas/delivery?{selector}={encoded_key}"));
         assert!(
             html.contains(&format!("href=\"{link}\"")),
             "missing map action"
@@ -900,9 +902,8 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 .to_vec(),
         )
         .unwrap();
-        let selector = if kind == "items" { "item" } else { "creature" };
         assert!(html.contains(&format!("name=\"{selector}\"")));
-        assert!(html.contains("value=\"test:key/with space\""));
+        assert!(html.contains(&format!("value=\"{key}\"")));
         // Default-off state does not expose a map action.
         let (_, html) = db.get(&uri, true).await;
         assert!(!html.contains("Show on map"));

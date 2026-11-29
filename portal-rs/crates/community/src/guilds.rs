@@ -118,7 +118,7 @@ async fn handle(
     )
     .await
     {
-        return response;
+        return *response;
     }
     match apply(&state.db, &publication).await {
         Ok(result) => {

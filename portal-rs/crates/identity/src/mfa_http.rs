@@ -392,7 +392,7 @@ async fn disable(
     )
     .await
     {
-        return Ok(response);
+        return Ok(*response);
     }
     let Ok(Form(input)) = form else {
         return refusal(language, &session, DISABLE_PATH).await;
@@ -454,14 +454,14 @@ async fn charge(
     language: Language,
     scopes: (Option<String>, Option<String>, Option<String>),
     policies: &[NamedPolicy],
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(Denial::Unavailable.response(language, false));
+        return Err(Box::new(Denial::Unavailable.response(language, false)));
     };
     let source = limiter
         .trusted_proxies
         .client_ip(peer, headers)
-        .map_err(|e| e.response(language, false))?;
+        .map_err(|e| Box::new(e.response(language, false)))?;
     let (account, pending, email) = scopes;
     let mut keys = Keys::source(source);
     keys.account = account;
@@ -471,7 +471,7 @@ async fn charge(
         limiter
             .check(*policy, &[keys.clone()])
             .await
-            .map_err(|e| e.response(language, false))?;
+            .map_err(|e| Box::new(e.response(language, false)))?;
     }
     Ok(())
 }
@@ -692,7 +692,7 @@ async fn challenge(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
         return Ok(redirect(language, "/login"));
@@ -716,7 +716,7 @@ async fn challenge(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(auth) = context
@@ -758,7 +758,7 @@ async fn email(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
         return Ok(redirect(language, "/login"));
@@ -782,7 +782,7 @@ async fn email(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     // SMTP must be configured before creating a fallback code; no browser response contains it.
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -890,7 +890,7 @@ async fn enroll(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(enrollment) = context
@@ -946,7 +946,7 @@ async fn confirm(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(codes) = context
@@ -1006,7 +1006,7 @@ async fn remove_device(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     if !session_satisfied(&context.mfa, &session).await {
         return Err(StatusCode::FORBIDDEN);

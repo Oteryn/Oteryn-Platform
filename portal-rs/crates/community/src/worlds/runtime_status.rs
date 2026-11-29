@@ -53,8 +53,8 @@ impl StatusSource for RuntimeStatus {
 
 impl RuntimeStatus {
     async fn read_snapshot(&self, worlds: &[Uuid]) -> Result<Evidence, sqlx::Error> {
-        let mut tx = self.db.begin().await?;
         // GameAuth must see ownership changes committed while its fence waits.
+        let mut tx = self.db.begin().await?;
         sqlx::raw_sql(
             "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
              SET LOCAL lock_timeout = '500ms';

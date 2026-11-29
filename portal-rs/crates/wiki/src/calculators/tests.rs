@@ -462,7 +462,11 @@ fn configured_world_aliases_drive_calculators() -> TestResult {
             )
             .env("PORTAL_CALCULATORS_ENABLED", "true")
             .env("OTERYN_ATLAS_ENABLED", "true")
-            .env("OTERYN_ATLAS_DIRECTORY", "/tmp/a313-no-atlas-artifacts")
+            .env(
+                "OTERYN_ATLAS_DIRECTORY",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-support/staging-atlas"),
+            )
             .env(
                 "PORTAL_CALCULATORS_EXPERIENCE_SOURCE",
                 "test_policy|experience",
@@ -516,7 +520,7 @@ async fn configured_world_alias_child() -> TestResult {
     assert_eq!(
         status,
         if mode == "enabled" {
-            StatusCode::NOT_FOUND
+            StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         }

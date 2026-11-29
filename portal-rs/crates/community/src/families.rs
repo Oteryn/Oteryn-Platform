@@ -229,7 +229,7 @@ async fn handle(
             )
             .await
             {
-                return response;
+                return *response;
             }
             let body = match family {
                 Family::Skills => serde_json::to_value(&snapshot.skills),
@@ -279,7 +279,7 @@ async fn handle(
             )
             .await
             {
-                return response;
+                return *response;
             }
             let Ok(through) =
                 wire::decimal(&mark.complete_through, 0, i64::MAX as u64).map(|n| n as i64)

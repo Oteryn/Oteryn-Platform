@@ -208,8 +208,9 @@ async fn limit(
     headers: &HeaderMap,
     account: Option<Uuid>,
     token: Option<&str>,
-) -> Result<(), Response> {
-    let mut keys = source_keys(limiter, peer, headers).map_err(|error| error.response(l, false))?;
+) -> Result<(), Box<Response>> {
+    let mut keys =
+        source_keys(limiter, peer, headers).map_err(|error| Box::new(error.response(l, false)))?;
     keys.account = account.map(|id| id.to_string());
     keys.token = token.map(|v| format!("{:x}", sha2::Sha256::digest(v.as_bytes())));
     limiter
@@ -222,7 +223,7 @@ async fn limit(
             &[keys],
         )
         .await
-        .map_err(|e| e.response(l, false))
+        .map_err(|e| Box::new(e.response(l, false)))
 }
 fn redirect(path: &str) -> Response {
     let mut r = Redirect::to(path).into_response();
@@ -265,7 +266,7 @@ async fn request(
         return Ok(redirect(&format!("/{}/login", l.code())));
     };
     if let Err(r) = limit(l, &limiter, peer, &headers, Some(account), None).await {
-        return Ok(r);
+        return Ok(*r);
     }
     let (outcome, recovery) = match form {
         Ok(Form(input)) => {
@@ -379,7 +380,7 @@ macro_rules! token_handler {
             Path(token): Path<String>,
         ) -> Result<Response, StatusCode> {
             if let Err(r) = limit(l, &limiter, peer, &headers, None, Some(&token)).await {
-                return Ok(r);
+                return Ok(*r);
             }
             if !valid_token(&token) {
                 return finish(

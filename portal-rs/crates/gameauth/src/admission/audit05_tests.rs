@@ -336,7 +336,16 @@ async fn audit05_04_replay_waits_for_account_before_attempt() -> TestResult {
     writer.commit().await?;
     assert_eq!(
         task.await?.err().map(|r| r.error),
-        Some(Error::TicketRejected)
+        Some(Error::GrantExpired)
+    );
+    let expires_at_ms: i64 =
+        sqlx::query_scalar("SELECT expires_at_ms FROM native_admissions WHERE attempt_ref=$1")
+            .bind(f.request.attempt_ref)
+            .fetch_one(&f.db.pool)
+            .await?;
+    assert_eq!(
+        expires_at_ms, 0,
+        "credential rotation must expire the retained attempt"
     );
     f.close().await
 }

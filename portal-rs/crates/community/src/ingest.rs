@@ -178,7 +178,7 @@ async fn handle(
     if let Err(response) =
         budget::check(&state.db, &publisher, &route, budget::configured_limit()).await
     {
-        return response;
+        return *response;
     }
     match apply(&state.db, &publication).await {
         Ok(result) => {

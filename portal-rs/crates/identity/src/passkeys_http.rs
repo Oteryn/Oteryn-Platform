@@ -185,30 +185,30 @@ async fn charge(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
     lang: Language,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(Denial::Unavailable.response(lang, true));
+        return Err(Box::new(Denial::Unavailable.response(lang, true)));
     };
     let ip = limiter
         .trusted_proxies
         .client_ip(peer, headers)
-        .map_err(|e| e.response(lang, true))?;
+        .map_err(|e| Box::new(e.response(lang, true)))?;
     let mut keys = Keys::source(ip);
     limiter
         .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
         .await
-        .map_err(|e| e.response(lang, true))?;
+        .map_err(|e| Box::new(e.response(lang, true)))?;
     if let Some(account) = session.account_id().await {
         keys.account = Some(account.to_string());
         limiter
             .check(NamedPolicy::IdentitySecurityMutation, &[keys])
             .await
-            .map_err(|e| e.response(lang, true))?;
+            .map_err(|e| Box::new(e.response(lang, true)))?;
     }
     service
         .audit(session.account_id().await, "passkey.attempt")
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+        .map_err(|_| Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()))?;
     Ok(())
 }
 async fn refused(
@@ -274,7 +274,7 @@ macro_rules! endpoint {
             };
             if let Err(response) = charge(&service, &limiter, &session, peer, &headers, lang).await
             {
-                return response;
+                return *response;
             }
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
@@ -388,7 +388,7 @@ async fn remove(
     };
     if let Err(response) = charge(&service, &limiter, &session, peer, request.headers(), lang).await
     {
-        return response;
+        return *response;
     }
     let browser_form = request
         .headers()
