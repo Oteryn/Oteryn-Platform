@@ -211,6 +211,7 @@ impl Runtime {
                 &mut tx,
                 Reservation {
                     id: l.id,
+                    listing_id: l.id,
                     account: buyer,
                     currency: Currency::Gold,
                     amount: maximum,

@@ -46,6 +46,16 @@ fn legal_install_requires_an_explicit_disposable_profile() {
 #[tokio::main]
 async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("check-readiness") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        return match readiness::command(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("readiness failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arg.as_deref() == Some("check-image") {
         let directory = std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "/app/static".into());
         return if std::fs::metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
@@ -231,6 +241,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tokio::signal::ctrl_c().await?;
         }
         Role::Serve => {
+            let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
             let catalog_db = db.clone();
@@ -555,6 +566,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = registration_delivery::admission(app, db.clone());
             let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
+            let app = match turnstile {
+                Some(verifier) => app.layer(axum::Extension(verifier)),
+                None => app,
+            };
             let (public_app, app) =
                 coin_listener_apps(app, oteryn_wallet::wire::configured_router(db.clone()));
             let public_app = oteryn_minigames::with_browser_deadlines(public_app);
@@ -582,6 +597,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                     .await;
             #[cfg(test)]
             record_route_registrations("internal", &app)?;
+            let public_app = public_app.merge(readiness::worker_route(db.clone()));
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
@@ -873,6 +889,7 @@ mod gateway;
 mod internal_tls;
 mod operator_routes;
 mod owner_surfaces;
+mod readiness;
 mod seed;
 mod wallet_topup;
 mod worker;

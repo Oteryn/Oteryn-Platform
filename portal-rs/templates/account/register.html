@@ -51,5 +51,5 @@
 </div>
 </fieldset>
 {% endif %}
-<button class="op-button op-button--primary" type="submit">{{ self.text("register-title") }}</button>
+{% include "account/turnstile.html" %}<button class="op-button op-button--primary" type="submit">{{ self.text("register-title") }}</button>
 </form>{% endblock %}

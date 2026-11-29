@@ -241,6 +241,14 @@ pub async fn start_admission_listener(
         &projection,
         |key| std::env::var(key).ok(),
     )?;
+    let readiness = crate::readiness::issuer_routes(
+        pool.clone(),
+        &issuance,
+        &projection,
+        protocol3.as_ref(),
+        recovery.as_ref(),
+        |key| std::env::var(key).ok(),
+    );
     let app = admission::configured_router(
         pool,
         Arc::new(admission_accounts()),
@@ -248,7 +256,8 @@ pub async fn start_admission_listener(
         signer,
         protocol3,
         recovery,
-    )?;
+    )?
+    .merge(readiness);
     #[cfg(test)]
     crate::record_route_registrations("admission", &app)?;
     admission::start_private_listener(app).await

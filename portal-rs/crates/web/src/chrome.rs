@@ -18,6 +18,46 @@ pub struct Shell {
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+/// Marks a rendered form that includes the Turnstile widget.
+#[derive(Clone, Debug)]
+pub struct TurnstileCsp(String);
+
+impl TurnstileCsp {
+    pub fn mark(response: &mut Response, widget: &oteryn_identity::abuse::turnstile::Widget) {
+        if !widget.site_key.is_empty() {
+            response.extensions_mut().insert(Self(widget.nonce.clone()));
+        }
+    }
+
+    pub fn extend(&self, policy: &str) -> String {
+        const ORIGIN: &str = "https://challenges.cloudflare.com";
+        let mut directives = Vec::new();
+        let mut script = false;
+        for directive in policy.split("; ") {
+            if directive.starts_with("script-src ") {
+                script = true;
+                directives.push(format!("{directive} {ORIGIN}"));
+            } else if directive.starts_with("connect-src ") {
+                directives.push(format!("{directive} {ORIGIN}"));
+            } else {
+                directives.push(directive.to_owned());
+            }
+        }
+        if !script {
+            let mut directive = format!("script-src 'self' {ORIGIN}");
+            if !self.0.is_empty() {
+                directive.push_str(&format!(" 'nonce-{}'", self.0));
+            }
+            directives.push(directive);
+            directives.push(format!("connect-src 'self' {ORIGIN}"));
+            directives.push(format!("frame-src {ORIGIN} 'self'"));
+        } else {
+            directives.push(format!("frame-src {ORIGIN}"));
+        }
+        directives.join("; ")
+    }
+}
+
 /// Install as the outermost application middleware so every module can extract Chrome.
 /// Session validation and mutation authorization remain in their existing route layers.
 pub async fn middleware(State(shell): State<Shell>, request: Request, next: Next) -> Response {

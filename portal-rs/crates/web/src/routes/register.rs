@@ -1,6 +1,7 @@
 //! Localized registration forms; session middleware enforces CSRF before extraction.
 use crate::{
-    AppState, Language,
+    AppState, CspNonce, Language,
+    chrome::TurnstileCsp,
     session::{self, BrowserSession, PrivilegeChange},
 };
 use askama::Template;
@@ -16,6 +17,7 @@ use oteryn_characters::{
     create_web::{Creation, Settings, World},
 };
 use oteryn_identity::{
+    abuse::turnstile::{Rejection, Verifier, Widget},
     consents::ConsentConfig,
     register::{self, Registration},
 };
@@ -44,6 +46,7 @@ struct RegisterPage {
     errors: BTreeMap<&'static str, String>,
     character: Option<CharacterPage>,
     character_invalid: bool,
+    turnstile: Widget,
 }
 impl RegisterPage {
     fn text(&self, key: &str) -> String {
@@ -132,8 +135,27 @@ async fn show(
     Extension(session): Extension<BrowserSession>,
     value: Option<Extension<ConsentConfig>>,
     settings: Option<Extension<Settings>>,
+    nonce: Option<Extension<CspNonce>>,
+    verifier: Option<Extension<Verifier>>,
 ) -> Result<Response, StatusCode> {
-    if session.account_id().await.is_some() {
+    let turnstile = Widget::new(
+        verifier.as_deref(),
+        nonce.as_deref().map(|nonce| nonce.0.as_str()),
+        false,
+        language.code(),
+    );
+    show_form(state, language, session, value, settings, turnstile).await
+}
+
+async fn show_form(
+    state: AppState,
+    language: Language,
+    session: BrowserSession,
+    value: Option<Extension<ConsentConfig>>,
+    settings: Option<Extension<Settings>>,
+    turnstile: Widget,
+) -> Result<Response, StatusCode> {
+    if turnstile.error.is_empty() && session.account_id().await.is_some() {
         return Ok(Redirect::to("/account").into_response());
     }
     let config = value.map(|Extension(config)| config).unwrap_or_default();
@@ -172,24 +194,52 @@ async fn show(
         errors: BTreeMap::new(),
         character,
         character_invalid: false,
+        turnstile,
     };
-    Ok(crate::render(&page))
+    let mut response = render_form(&page);
+    if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
 }
+
+fn render_form(page: &RegisterPage) -> Response {
+    let mut response = crate::render(page);
+    TurnstileCsp::mark(&mut response, &page.turnstile);
+    response
+}
+type TurnstileForm = (
+    Option<Extension<CspNonce>>,
+    Option<Extension<Verifier>>,
+    Option<Extension<Rejection>>,
+);
+
 async fn submit(
     State(state): State<AppState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    (limiter, headers): (
+    (limiter, headers, peer): (
         Extension<crate::ratelimit::RateLimiter>,
         axum::http::HeaderMap,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
     (value, settings): (
         Option<Extension<ConsentConfig>>,
         Option<Extension<Settings>>,
     ),
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    (nonce, verifier, rejection): TurnstileForm,
     form: Result<RawForm, RawFormRejection>,
 ) -> Result<Response, StatusCode> {
+    let rejected = rejection.is_some();
+    let turnstile = Widget::new(
+        verifier.as_deref(),
+        nonce.as_deref().map(|nonce| nonce.0.as_str()),
+        rejected,
+        language.code(),
+    );
+    if rejected {
+        return show_form(state, language, session, value, settings, turnstile).await;
+    }
     // Registration starts an identity; it must never replace an authenticated
     // identity or reuse that account's authorization generation for a new one.
     if session.account_id().await.is_some() {
@@ -248,6 +298,7 @@ async fn submit(
         config,
         character,
         character_invalid: false,
+        turnstile,
     };
 
     if page.errors.is_empty() {
@@ -299,7 +350,7 @@ async fn submit(
         character.fields.character_name =
             character.fields.character_name.chars().take(29).collect();
     }
-    let mut response = crate::render(&page);
+    let mut response = render_form(&page);
     if response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     }

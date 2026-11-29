@@ -12,6 +12,7 @@ pub mod verify;
 pub use accounts::AccountId;
 pub mod abuse;
 pub mod breach;
+mod http_client;
 
 pub mod credentials;
 #[cfg(test)]

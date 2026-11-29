@@ -1220,45 +1220,15 @@ async fn bid(
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
-    if oteryn_wallet::op_auth::enabled() {
-        if super::id(&input.request_id.to_string()).is_err()
-            || super::id(&input.buyer_character_id.to_string()).is_err()
-        {
-            return failure(&lang, Error::Invalid);
-        }
-        let Some(hash) = session.identity_hash().await else {
-            return failure(&lang, Error::Denied);
-        };
-        // Proof preparation never changes the bound session of an operation.
-        // The bid transaction checks that binding's liveness and consumes it.
-        let allowed: Result<Option<bool>, _> = sqlx::query_scalar(
-            "SELECT currency='gold'
-                OR EXISTS (SELECT FROM bazaar_authority_bid_requests WHERE request_id=$2)
-                OR EXISTS (SELECT FROM wallet_op_authorizations
-                           WHERE operation_id=$2 AND effect='bazaar_bid'
-                             AND sender_id=$3 AND session_hash=$4)
-             FROM bazaar_listings WHERE id=$1",
-        )
-        .bind(id)
-        .bind(input.request_id)
-        .bind(actor)
-        .bind(hash)
-        .fetch_optional(&runtime.pool)
-        .await;
-        match allowed {
-            Ok(Some(true)) => {}
-            Ok(Some(false)) => return failure(&lang, Error::Denied),
-            Ok(None) => return failure(&lang, Error::NotFound),
-            Err(error) => return failure(&lang, Error::Database(error)),
-        }
-    }
+    let session_hash = session.identity_hash().await;
     match runtime
-        .bid(
+        .bid_with_session(
             actor,
             id,
             input.maximum,
             input.buyer_character_id,
             input.request_id,
+            session_hash.as_deref(),
         )
         .await
     {

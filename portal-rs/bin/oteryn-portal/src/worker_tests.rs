@@ -302,7 +302,6 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    db.enqueue("gated", "key", 5).await?;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let shutdown = tokio::sync::Notify::new();
@@ -318,32 +317,41 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
     let subscriber = tracing_subscriber::registry().with(ObserveDrain(draining.clone()));
     let worker = run_until(db.pool.clone(), registry, shutdown.notified(), Duration::from_millis(50)).with_subscriber(subscriber);
     let control = async {
-        started.notified().await;
-        // Keep delivery blocked until two distinct heartbeats have committed.
+        // Observe two distinct completed cycles before starting the gated job.
         let mut previous = None;
-        loop {
+        let completed = loop {
             let seen: Option<OffsetDateTime> =
                 query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
                     .fetch_optional(&db.pool)
                     .await?;
-            if previous.is_some() && seen > previous {
-                break;
+            if let Some(seen) = seen
+                && previous.is_some_and(|previous| seen > previous)
+            {
+                break seen;
             }
             previous = seen;
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        };
+        db.enqueue("gated", "key", 5).await?;
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await.map_err(|_| "gated handler did not start")?;
+        let blocked: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
+            .fetch_one(&db.pool).await?;
+        assert!(blocked >= completed);
         shutdown.notify_one();
-        draining.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), draining.notified())
+            .await.map_err(|_| "worker did not emit drain event")?;
         assert_eq!(outbox::counts(&db.pool).await?.running, 1);
+        let draining: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
+            .fetch_one(&db.pool).await?;
+        assert_eq!(draining, blocked);
         release.notify_one();
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let (result, control_result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(worker, control)
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(worker, control)
     })
-    .await?;
-    result?;
-    control_result?;
+    .await??;
     assert_eq!(outbox::counts(&db.pool).await?.done, 1);
     db.close().await
 }

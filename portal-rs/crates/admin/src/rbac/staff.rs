@@ -96,7 +96,8 @@ fn email_address(email: &str) -> Result<String, Error> {
 }
 
 /// Uses local operator authority and the canonical RBAC writer lock. Existing
-/// membership is a successful no-op, including its audit and session effects.
+/// ordinary membership is a successful no-op, including its audit and session
+/// effects. Protected grants require independent approval in the role panel.
 pub async fn operator_grant(pool: &PgPool, email: &str, role: &str) -> Result<bool, Error> {
     let email = email_address(email)?;
     super::storage::validate_key(role)?;
@@ -124,6 +125,9 @@ pub async fn operator_grant(pool: &PgPool, email: &str, role: &str) -> Result<bo
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::RoleNotFound)?;
+    if super::storage::is_protected_role(&mut tx, role).await? {
+        return Err(Error::Denied);
+    }
     let granted = super::storage::grant(&mut tx, account, role).await?;
     if granted {
         audit::append_operator_cli(

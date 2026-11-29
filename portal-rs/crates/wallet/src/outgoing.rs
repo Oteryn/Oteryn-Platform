@@ -1,4 +1,4 @@
-use crate::{Error, Refusal, ledger};
+use crate::{Error, MaturityBalance, Refusal, ledger, maturity};
 use sqlx::{PgConnection, Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -33,6 +33,60 @@ pub(crate) async fn check(connection: &mut PgConnection, account: Uuid) -> Resul
         }
     }
     Ok(())
+}
+
+/// Explain a recovery refusal using the balance under the same Wallet lock.
+pub(crate) async fn recovery_deadline(
+    db: &mut PgConnection,
+    account: Uuid,
+    amount: Option<i64>,
+    until: OffsetDateTime,
+) -> Result<(MaturityBalance, OffsetDateTime), Error> {
+    let as_of = maturity::clock(db).await?;
+    let balance = maturity::balance_at(db, account, Some(as_of)).await?;
+    let mut deadline = until;
+    if let Some(amount) =
+        amount.filter(|amount| *amount > balance.transferable && *amount <= balance.available)
+    {
+        let matures_at: OffsetDateTime = sqlx::query_scalar(
+            "SELECT matures_at FROM (
+                 SELECT matures_at,sum(remaining) OVER (ORDER BY matures_at) AS running
+                 FROM wallet_purchase_lots WHERE account_id=$1 AND matures_at>$2 AND remaining>0
+             ) dates WHERE running >= $3 ORDER BY matures_at LIMIT 1",
+        )
+        .bind(account)
+        .bind(as_of)
+        .bind(amount - balance.transferable)
+        .fetch_one(db)
+        .await?;
+        deadline = deadline.max(matures_at);
+    }
+    Ok((balance, deadline))
+}
+
+pub(crate) async fn check_browser_transfer(
+    db: &mut PgConnection,
+    sender: Uuid,
+    amount: i64,
+    coin_maturity: bool,
+) -> Result<(), Error> {
+    let check = check(db, sender).await;
+    if let Err(Error::Refused(Refusal::SensitiveHold { until })) = &check
+        && coin_maturity
+    {
+        let (balance, eligible_at) = recovery_deadline(db, sender, Some(amount), *until).await?;
+        if amount > balance.available {
+            return Err(Refusal::InsufficientFunds.into());
+        }
+        if amount > balance.transferable {
+            return Err(Refusal::CoinsPendingMaturity {
+                transferable: balance.transferable,
+                eligible_at,
+            }
+            .into());
+        }
+    }
+    check
 }
 
 fn validate_reason(reason: &str) -> Result<(), Error> {

@@ -141,6 +141,8 @@ impl Database {
             },
             Audit(true),
         )
+        .with_coin_maturity(false)
+        .with_coin_wire_v2_required(false)
     }
     async fn close(self) {
         self.pool.close().await;
@@ -562,7 +564,8 @@ async fn blocks_and_unknown_accounts_fail_closed() {
                 unknown: false,
             },
             Audit(true),
-        );
+        )
+        .with_coin_wire_v2_required(false);
         refused(
             denied.transfer(id(), a, b, 1).await,
             Refusal::TransferBlocked,
@@ -577,7 +580,8 @@ async fn blocks_and_unknown_accounts_fail_closed() {
             unknown: true,
         },
         Audit(true),
-    );
+    )
+    .with_coin_wire_v2_required(false);
     refused(
         unknown.transfer(id(), a, b, 1).await,
         Refusal::TransferStateUnknown,
@@ -601,7 +605,8 @@ async fn blocks_and_unknown_accounts_fail_closed() {
             unknown: false,
         },
         Audit(true),
-    );
+    )
+    .with_coin_wire_v2_required(false);
     refused(
         inactive.transfer(id(), a, b, 1).await,
         Refusal::AccountDenied,

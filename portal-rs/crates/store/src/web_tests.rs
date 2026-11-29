@@ -1165,8 +1165,10 @@ async fn postgres_maturity_shop_displays_balance_and_gift_refusals() -> TestResu
         )
         .await?;
     let html = body(response).await?;
-    assert!(html.contains("Available coins</dt><dd>175"));
-    assert!(!html.contains("Next maturity"));
+    assert!(html.contains("Transferable</dt><dd>50"));
+    assert!(html.contains("Pending</dt><dd>125"));
+    assert!(html.contains("Reserved coins</dt><dd>20"));
+    assert!(html.contains("Next maturity</dt><dd>Jan 1, 2090, 10:15:00 UTC"));
     let response = app
         .clone()
         .oneshot(

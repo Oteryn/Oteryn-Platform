@@ -47,9 +47,7 @@ fn failure(error: Error, lang: &str) -> Response {
         Error::InvalidInput | Error::Overflow => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::NotFound => (StatusCode::NOT_FOUND, "missing"),
         Error::Denied | Error::InsufficientFunds => (StatusCode::FORBIDDEN, "denied"),
-        Error::CoinsPendingMaturity if oteryn_wallet::coin_maturity_enabled() => {
-            (StatusCode::CONFLICT, "coins-pending-maturity")
-        }
+        Error::CoinsPendingMaturity => (StatusCode::CONFLICT, "coins-pending-maturity"),
         Error::IdempotencyConflict | Error::IllegalTransition => (StatusCode::CONFLICT, "conflict"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };

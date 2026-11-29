@@ -45,7 +45,14 @@ pub fn router(pool: PgPool, service: Service) -> Router {
     let page = match service {
         Some(service) => Router::new()
             .route(&path, get(page).post(act))
-            .route(browser::PATH, get(browser::page).post(browser::submit))
+            .route(
+                browser::PATH,
+                if service.sandbox_enabled() {
+                    get(browser::page).post(browser::submit)
+                } else {
+                    get(unavailable).post(unavailable)
+                },
+            )
             .route_layer(middleware::from_fn_with_state(
                 SessionLayer::new(pool),
                 oteryn_web::session::middleware,
@@ -236,6 +243,7 @@ struct CheckoutPage {
     price: String,
     state: String,
     awaiting: bool,
+    sandbox: bool,
 }
 
 #[derive(Deserialize)]
@@ -246,6 +254,7 @@ struct Decision {
 #[derive(Deserialize)]
 struct CheckoutQuery {
     lang: Option<String>,
+    stripe_return: Option<String>,
 }
 impl CheckoutQuery {
     fn locale(&self) -> Result<Locale, StatusCode> {
@@ -283,23 +292,41 @@ async fn page(
         return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
             .into_response();
     };
-    let order = match service.checkout(account, order).await {
+    let stripe = !service.sandbox_enabled();
+    let returned = stripe && matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
+    let result = if returned {
+        // A browser return only displays the local state. Stripe's signed
+        // webhook is the authority for both payment and failure.
+        service.checkout_status(account, order).await
+    } else {
+        service.checkout(account, order).await
+    };
+    let order = match result {
         Ok(order) => order,
         Err(error) => return refusal(error),
     };
+    if stripe
+        && !returned
+        && let Some(url) = &order.checkout_url
+    {
+        // checkout() returns a validated Stripe URL only for an awaiting order.
+        return Redirect::to(url).into_response();
+    }
     let Ok(csrf) = session.csrf_token().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let sandbox = !stripe && order.sandbox;
     oteryn_web::render(&CheckoutPage {
         locale,
-        browser: order.character_id.is_none(),
+        browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
         csrf,
         order_id: order.order_id,
         coins: order.coins,
         price: order.price.display(),
         state: locale.text(order.state.as_str()),
-        awaiting: order.state == OrderState::AwaitingPayment,
+        awaiting: sandbox && order.state == OrderState::AwaitingPayment,
+        sandbox,
     })
 }
 

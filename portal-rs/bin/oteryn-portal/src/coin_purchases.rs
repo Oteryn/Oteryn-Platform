@@ -1,11 +1,11 @@
-//! Composition of native coin purchases (sandbox, OTERYN_COIN_PURCHASE_V1):
+//! Composition of native coin purchases (OTERYN_COIN_PURCHASE_V1):
 //! `game:account-services` OAuth tokens name the payer, the LCFA projection
 //! checks character ownership (as `GET /api/v1/game-auth/native-characters`
 //! does) and the wallet ledger credits the one coin balance through the top-up
 //! adjustment; a refund or chargeback debits it back through a keyed reversal
 //! adjustment that never goes below zero. Off unless
 //! `PORTAL_COIN_PURCHASES_ENABLED=true` with `OTERYN_ENV` testing or preprod;
-//! the sandbox HMAC key is generated per process.
+//! the sandbox HMAC key is generated per process. Stripe has its own opt-in.
 use axum::Router;
 use oteryn_characters::{lcfa, overview};
 use oteryn_gameauth::oauth;
@@ -17,6 +17,7 @@ use oteryn_payments::{
         CoinError, CoinHost, CoinPurchases, Debit, HostFuture, Ownership, WalletSnapshot,
     },
     provider_webhook,
+    stripe::StripeProvider,
 };
 use oteryn_wallet::{self as wallet, AdjustmentKind, Ledger, Refusal, WalletFlags};
 use serde_json::json;
@@ -43,6 +44,17 @@ pub fn configured_router(pool: PgPool) -> Router {
             ));
             (coins, provider)
         })
+    } else if let Some((settings, provider)) =
+        StripeProvider::configured(pool.clone(), |key| std::env::var(key).ok())
+    {
+        let coins = Arc::new(CoinPurchases::with_stripe(
+            pool.clone(),
+            settings,
+            provider.clone(),
+            Arc::new(host),
+        ));
+        let webhook = provider_webhook::stripe_router(coins.clone(), provider);
+        return coin_http::router(pool, Some(coins)).merge(webhook);
     } else {
         None
     };
