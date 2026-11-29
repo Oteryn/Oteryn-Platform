@@ -41,16 +41,16 @@ fn map() -> IdentityMap {
     }])
     .unwrap()
 }
-fn app(ledger: TestLedger, flags: Flags) -> Router {
+pub(super) fn app(ledger: TestLedger, flags: Flags) -> Router {
     wire::router(ledger, flags, map())
 }
-fn enabled() -> Flags {
+pub(super) fn enabled() -> Flags {
     Flags {
         transfers: true,
         market: true,
     }
 }
-async fn call(
+pub(super) async fn call(
     app: Router,
     path: &str,
     body: Option<Vec<u8>>,
