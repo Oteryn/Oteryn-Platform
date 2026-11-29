@@ -196,6 +196,45 @@ impl BrowserSession {
             .as_ref()
             .and_then(|r| r.account_id)
     }
+    /// Revalidate an authenticated browser on the mutation's transaction.
+    /// Retain the account and session locks until that transaction ends.
+    pub async fn live_in(&self, connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+        let (hash, account) = {
+            let inner = self.inner.lock().await;
+            let Some(record) = &inner.record else {
+                return Ok(false);
+            };
+            let Some(account) = record.account_id else {
+                return Ok(false);
+            };
+            (hash(&record.id), account)
+        };
+        let generation: Option<i64> = sqlx::query_scalar(
+            "SELECT native_security_generation FROM accounts WHERE id=$1 FOR SHARE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some(generation) = generation else {
+            return Ok(false);
+        };
+        // Evaluate the expiry against the locked row, including any time spent waiting.
+        sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED (
+                 SELECT account_id, authorization_generation, idle_expires_at, absolute_expires_at
+                 FROM web_sessions WHERE id_hash=$1 FOR SHARE
+             )
+             SELECT EXISTS(SELECT 1 FROM locked WHERE account_id=$2
+                 AND authorization_generation=$3
+                 AND idle_expires_at>clock_timestamp()
+                 AND absolute_expires_at>clock_timestamp())",
+        )
+        .bind(hash)
+        .bind(account)
+        .bind(generation)
+        .fetch_one(connection)
+        .await
+    }
     pub async fn get<T: DeserializeOwned>(
         &self,
         key: SessionKey<T>,
@@ -603,15 +642,31 @@ pub(crate) async fn chrome_account(
     }
 }
 
-/// Bounded cleanup batches can be called repeatedly by the worker.
+/// Drain expired sessions in batches under the enclosing worker deadline.
 #[derive(Debug, Clone)]
 pub struct SessionCleanup {
     pub pool: PgPool,
 }
 impl SessionCleanup {
     pub async fn clean(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM web_sessions WHERE id_hash IN (SELECT id_hash FROM web_sessions WHERE idle_expires_at<=now() OR absolute_expires_at<=now() LIMIT 1000 FOR UPDATE SKIP LOCKED)").execute(&self.pool).await?;
-        Ok(())
+        let cutoff: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?;
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM web_sessions WHERE id_hash IN (
+                     SELECT id_hash FROM web_sessions
+                     WHERE idle_expires_at<=$1 OR absolute_expires_at<=$1
+                     LIMIT 1000 FOR UPDATE SKIP LOCKED
+                 )",
+            )
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+            if deleted.rows_affected() < 1000 {
+                return Ok(());
+            }
+        }
     }
 }
 

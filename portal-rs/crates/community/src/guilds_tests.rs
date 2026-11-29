@@ -143,6 +143,14 @@ async fn postgres_guild_ingest_privacy_replay_and_fence() -> TestResult {
     ))
     .execute(&db)
     .await?;
+    sqlx::raw_sql(
+        include_str!("../../../migrations/20261129200000_integration_bl_community.sql")
+            .split("-- Delivered or queued submissions")
+            .next()
+            .ok_or("missing name evidence migration")?,
+    )
+    .execute(&db)
+    .await?;
     sqlx::raw_sql(include_str!(
         "../../../migrations/20261115120019_fix_a2-l8_projection_conflicts.sql"
     ))

@@ -201,7 +201,7 @@ impl Database {
     async fn session(&self, account: Uuid) -> (String, String) {
         let token = "a".repeat(64);
         let csrf = "b".repeat(64);
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3)")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,(SELECT native_security_generation FROM accounts WHERE id=$2))")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf).execute(&self.pool).await.unwrap();
         (token, csrf)
     }
@@ -514,6 +514,8 @@ async fn db_http_csrf_locales_and_escaped_content() {
         return;
     };
     eprintln!("T83 PostgreSQL: http_csrf_locales_and_escaped_content");
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'party-browser@example.invalid','test','active','en',now())")
+        .bind(db.trusted.owner).execute(&db.pool).await.unwrap();
     let (token, csrf) = db.session(db.trusted.owner).await;
     let app = router(db.board.clone(), true);
     let draft = db.draft().await;
@@ -1571,4 +1573,102 @@ async fn r7_moderation_preserves_reports_filed_after_page_load() {
     assert_eq!(statuses[0].1, "open", "late report was closed unseen");
     assert_eq!(statuses[1].1, "resolved");
     assert_eq!(rendered_ids, Some(shown.to_string().as_str()));
+}
+
+#[tokio::test]
+async fn db_party_create_revalidates_session_after_lock_wait() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let owner = db.trusted.owner;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'party-session@example.invalid','test','active','en',now())")
+        .bind(owner).execute(&db.pool).await.unwrap();
+    let app = router(db.board.clone(), true);
+    for (invalidate, status, count) in [
+        (
+            "UPDATE web_sessions SET idle_expires_at=clock_timestamp()",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        (
+            "UPDATE web_sessions SET absolute_expires_at=clock_timestamp()",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        ("DELETE FROM web_sessions", StatusCode::FORBIDDEN, 0),
+        (
+            "UPDATE accounts SET native_security_generation=native_security_generation+1",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        (
+            "UPDATE web_sessions SET account_id=NULL",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        (
+            "UPDATE web_sessions SET authorization_generation=NULL",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        ("SELECT 1", StatusCode::SEE_OTHER, 1),
+    ] {
+        sqlx::query("DELETE FROM web_sessions")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let (token, csrf) = db.session(owner).await;
+        let draft = db.draft().await;
+        let request = Request::post("/en/party")
+            .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+            .header("x-csrf-token", csrf)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "character={}&purpose=hunt&min_level=80&max_level=180&profession=knight&starts_at={}&expires_at={}&note=Team",
+                draft.character, draft.starts_at, draft.expires_at
+            )))
+            .unwrap();
+        let mut blocker = db.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        sqlx::query("LOCK TABLE pd_party_posts IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let pending = tokio::spawn(app.clone().oneshot(request));
+        wait_party_blocked(&db.pool, pid).await;
+        sqlx::query(invalidate).execute(&db.pool).await.unwrap();
+        blocker.commit().await.unwrap();
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(response.status(), status, "{invalidate}");
+        let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_party_posts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(committed, count, "{invalidate}");
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn db_session_cleanup_drains_multiple_batches() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    sqlx::query("INSERT INTO web_sessions(id_hash, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at)
+                 SELECT sha256(i::text::bytea),repeat('a',64),'test',now()-interval '1 day',now()+interval '1 day'
+                 FROM generate_series(1,1001) AS i")
+        .execute(&db.pool).await.unwrap();
+    db.session(db.trusted.owner).await;
+    oteryn_web::session::SessionCleanup {
+        pool: db.pool.clone(),
+    }
+    .clean()
+    .await
+    .unwrap();
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT encode(id_hash,'hex') FROM web_sessions")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, [format!("{:x}", Sha256::digest("a".repeat(64)))]);
+    db.close().await;
 }

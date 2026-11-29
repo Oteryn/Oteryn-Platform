@@ -74,6 +74,10 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
             include_str!("../../../migrations/20261115120019_fix_a2-l8_projection_conflicts.sql")
         ),
         include_str!("../../../migrations/20261115110016_fix_w2a_ingest_budget.sql"),
+        include_str!("../../../migrations/20261129200000_integration_bl_community.sql")
+            .split("-- Delivered or queued submissions")
+            .next()
+            .ok_or("missing name evidence migration")?,
     ] {
         sqlx::raw_sql(sql).execute(&db).await?;
     }
@@ -135,7 +139,7 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
     push(ingest.clone(),"character-profile",format!(r#"{{"contract_version":1,"operation":"PublishCharacterProfileV1","source_authority":"privacy-test","character_id":"{character}","projection_epoch":"1","projection_revision":"1","source_observed_at":"{now}","profile":[{{"world_id":"{world}","name":"Aldric","vocation":4,"level":"412","guild":[],"guild_visible":false}}]}}"#)).await?;
     push(ingest.clone(),"watermark",format!(r#"{{"contract_version":1,"operation":"PublishPublicProjectionWatermarkV1","source_authority":"privacy-test","family":"character_profile","projection_epoch":"1","complete_through":"{now}","observed_at":"{now}"}}"#)).await?;
     push(ingest.clone(),"world-online",format!(r#"{{"contract_version":1,"operation":"PublishWorldOnlineV1","source_authority":"privacy-test","world_id":"{world}","projection_epoch":"1","projection_revision":"1","source_observed_at":"{now}","characters":[{{"name":"Aldric","vocation":4,"level":"412"}},{{"name":"Unknown","vocation":4,"level":"500"}}]}}"#)).await?;
-    push(ingest,"watermark",format!(r#"{{"contract_version":1,"operation":"PublishPublicProjectionWatermarkV1","source_authority":"privacy-test","family":"world_online","projection_epoch":"1","complete_through":"{now}","observed_at":"{now}"}}"#)).await?;
+    push(ingest.clone(),"watermark",format!(r#"{{"contract_version":1,"operation":"PublishPublicProjectionWatermarkV1","source_authority":"privacy-test","family":"world_online","projection_epoch":"1","complete_through":"{now}","observed_at":"{now}"}}"#)).await?;
     assert!(!page(app.clone()).await?.contains("Aldric")); // no saved privacy state
     let mut p = Preferences {
         hidden: false,
@@ -154,6 +158,21 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
     assert!(html.contains("Aldric"));
     assert!(!html.contains("Unknown"));
     assert!(!html.contains(&owner.to_string()));
+    let updated_profile = |revision: u8, name: &str| {
+        let observed_at = now + 1;
+        format!(
+            r#"{{"contract_version":1,"operation":"PublishCharacterProfileV1","source_authority":"privacy-test","character_id":"{character}","projection_epoch":"1","projection_revision":"{revision}","source_observed_at":"{observed_at}","profile":[{{"world_id":"{world}","name":"{name}","vocation":4,"level":"413","guild":[],"guild_visible":false}}]}}"#
+        )
+    };
+    for revision in [2, 3] {
+        push(
+            ingest.clone(),
+            "character-profile",
+            updated_profile(revision, "Aldric"),
+        )
+        .await?;
+        assert!(page(app.clone()).await?.contains("Aldric"));
+    }
     p.show_status = false;
     service
         .update(owner, "Aldric", p.clone(), now)
@@ -187,6 +206,15 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
         .bind(foreign)
         .execute(&db)
         .await?;
+    // A later reassignment cannot use the earlier roster's evidence.
+    push(
+        ingest.clone(),
+        "character-profile",
+        updated_profile(4, "Renamed"),
+    )
+    .await?;
+    push(ingest, "character-profile", updated_profile(5, "Aldric")).await?;
+    assert!(!page(app.clone()).await?.contains("Aldric"));
     sqlx::query("DROP TABLE character_profiles")
         .execute(&db)
         .await?;

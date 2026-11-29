@@ -288,6 +288,10 @@ impl Database {
         let db = PgPool::connect_with(options).await?;
         for migration in [
             include_str!("../../../../migrations/20261105180000_t24_public_snapshots.sql"),
+            include_str!("../../../../migrations/20261129200000_integration_bl_community.sql")
+                .split("-- Delivered or queued submissions")
+                .next()
+                .ok_or("missing name evidence migration")?,
             include_str!(
                 "../../../../migrations/20261115120019_fix_a2-l8_projection_conflicts.sql"
             ),
