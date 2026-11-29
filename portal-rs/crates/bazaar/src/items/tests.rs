@@ -1,3 +1,6 @@
+#[path = "maturity_tests.rs"]
+mod maturity;
+
 use super::*;
 use crate::{AccountState, Reservation, Settlement};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
@@ -146,32 +149,9 @@ struct Harness {
 }
 impl Harness {
     async fn new() -> Result<Option<Self>> {
-        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
-            eprintln!("SKIPPED item PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        let Some((admin, pool, schema)) = open_schema().await? else {
             return Ok(None);
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await?;
-        let schema = format!("items_test_{}", Uuid::now_v7().simple());
-        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let path = schema.clone();
-        let pool = PgPoolOptions::new()
-            .max_connections(6)
-            .after_connect(move |db, _| {
-                let path = path.clone();
-                Box::pin(async move {
-                    sqlx::query(AssertSqlSafe(format!("SET search_path TO {path}")))
-                        .execute(db)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&url)
-            .await?;
         sqlx::raw_sql(include_str!(
             "../../../../migrations/20261105152830_t57_bazaar_core.sql"
         ))
@@ -224,16 +204,45 @@ impl Harness {
         )
     }
     async fn finish(self) -> Result {
-        self.pool.close().await;
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await?;
-        self.admin.close().await;
-        Ok(())
+        close_schema(self.admin, self.pool, self.schema).await
     }
+}
+async fn open_schema() -> Result<Option<(PgPool, PgPool, String)>> {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED item PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(None);
+    };
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await?;
+    let schema = format!("items_test_{}", Uuid::now_v7().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(6)
+        .after_connect(move |db, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query(AssertSqlSafe(format!("SET search_path TO {path}")))
+                    .execute(db)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    Ok(Some((admin, pool, schema)))
+}
+async fn close_schema(admin: PgPool, pool: PgPool, schema: String) -> Result {
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
 }
 fn input(mode: Mode) -> CreateItem {
     CreateItem {

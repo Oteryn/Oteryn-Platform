@@ -435,14 +435,30 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         "market/offers" => {
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
-            ledger
+            match ledger
                 .reserve_offer(
                     key,
                     a,
                     amount(&value, "amount")?,
                     amount(&value, "gold_price")?,
                 )
-                .await?
+                .await
+            {
+                Err(Error::Refused(Refusal::CoinsPendingMaturity {
+                    transferable,
+                    eligible_at,
+                })) if ledger.market_maturity_enabled() => {
+                    return Ok(response(
+                        StatusCode::CONFLICT,
+                        obj(vec![
+                            ("result", text("coins_pending_maturity")),
+                            ("transferable", text(transferable)),
+                            ("eligible_at", text(timestamp(eligible_at))),
+                        ]),
+                    ));
+                }
+                result => result?,
+            }
         }
         "market/settlements" => {
             let b = id(&value, "buyer_account_id", false)?;

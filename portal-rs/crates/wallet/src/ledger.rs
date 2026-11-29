@@ -1181,6 +1181,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         tx.commit().await?;
         Ok(result)
     }
+    pub(crate) fn market_maturity_enabled(&self) -> bool {
+        self.coin_maturity
+    }
+
     /// SELL price is part of the operation binding; gold remains Game-owned.
     /// A reservation without a price uses the same eligible funding order.
     pub async fn reserve_offer(
