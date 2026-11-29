@@ -1607,3 +1607,57 @@ async fn postgres_result_authority_and_operation_policy() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn backlog_pg_local_timeout_records_first_signed_expiry() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = app(db.pool.clone(), true);
+    assert_eq!(
+        post(
+            app.clone(),
+            "hello",
+            game_hello(2, json!([{"operation":"admin.policy.get","version":1}])),
+            true
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let sent = request();
+    let queued = request();
+    db.store().enqueue(&sent).await.unwrap();
+    assert_eq!(
+        post(app.clone(), "channel", game_poll(2, 0), true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    db.store().enqueue(&queued).await.unwrap();
+    sqlx::query("UPDATE admin_control_requests SET expires_at=clock_timestamp()-interval '1 millisecond' WHERE request_id IN ($1,$2)")
+        .bind(sent.request_id).bind(queued.request_id).execute(&db.pool).await.unwrap();
+    assert_eq!(db.store().expire_due().await.unwrap(), 2);
+    let unsent = signed_result(&queued, "expired", Value::Null, Value::Null);
+    assert_eq!(
+        post(app.clone(), "results", unsent, true).await.status(),
+        StatusCode::CONFLICT
+    );
+    let expiry = signed_result(&sent, "expired", Value::Null, Value::Null);
+    let mut changed = expiry.clone();
+    changed["agent_build"] = json!("another-build");
+    let changed = sign_envelope(changed);
+    for payload in [expiry.clone(), expiry.clone()] {
+        assert_eq!(
+            post(app.clone(), "results", payload, true).await.status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        post(app, "results", changed, true).await.status(),
+        StatusCode::CONFLICT
+    );
+    let results = db.store().results(sent.request_id, 10).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].payload, expiry);
+    db.close().await;
+}

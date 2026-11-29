@@ -82,18 +82,33 @@ impl<A: AccountStateReader> Authorizer<A> {
         self.validate_account(context).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
-        let target = match &change {
-            Change::Grant { account, .. } | Change::Revoke { account, .. } => *account,
-            _ => context.account,
+        let members = match &change {
+            Change::SetPermissions { role, .. } => role_holders(&mut tx, *role).await?,
+            Change::Grant { account, .. } | Change::Revoke { account, .. } => vec![*account],
+            Change::CreateRole { .. } => Vec::new(),
         };
-        super::authorize_mutation(
+        super::authorize_mutation_with_resources(
             &mut tx,
-            &[context.account, target],
+            &members,
+            |connection| {
+                let affected = members.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT id_hash FROM web_sessions WHERE account_id=ANY($1) ORDER BY account_id,id_hash FOR UPDATE")
+                        .bind(affected).execute(connection).await?;
+                    Ok(())
+                })
+            },
             self,
             context,
             &[Permission::ManageRoles],
         )
         .await?;
+        if let Change::SetPermissions { role, .. } = &change
+            && role_holders(&mut tx, *role).await? != members
+        {
+            // A concurrent grant or revoke changed the required account lock set.
+            return Err(Error::Conflict);
+        }
         self.check_in(&mut tx, context, Permission::ManageRoles)
             .await?;
         if panel {
@@ -122,11 +137,13 @@ impl<A: AccountStateReader> Authorizer<A> {
                 validate_key(key)?;
                 validate_permissions(permissions)?;
                 restrict_analytics(key, false, permissions)?;
-                let role: Uuid =
-                    sqlx::query_scalar("INSERT INTO roles (key) VALUES ($1) RETURNING id")
-                        .bind(key)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                let role: Uuid = sqlx::query_scalar(
+                    "INSERT INTO roles (key) VALUES ($1) ON CONFLICT (key) DO NOTHING RETURNING id",
+                )
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::Conflict)?;
                 write_permissions(&mut tx, role, permissions).await?;
                 (
                     "rbac.role.created",
@@ -391,4 +408,14 @@ fn restrict_analytics(key: &str, built_in: bool, permissions: &[Permission]) -> 
         return Err(Error::Denied);
     }
     Ok(())
+}
+
+async fn role_holders(
+    connection: &mut sqlx::PgConnection,
+    role: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT account_id FROM account_roles WHERE role_id=$1 ORDER BY account_id")
+        .bind(role)
+        .fetch_all(connection)
+        .await
 }

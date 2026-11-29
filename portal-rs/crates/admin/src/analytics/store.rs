@@ -78,6 +78,10 @@ impl Store {
         let family = family(f)?;
         let world = Uuid::parse_str(world).map_err(|_| Error::Invalid)?;
         let epoch_number = wire::uint(&epoch)?;
+        if !policy_matches {
+            return Err(Error::Unavailable);
+        }
+        self.charge(now).await?;
         let mut tx = self.pool.begin().await?;
         // Global serialization also enforces the four-exchange ceiling across processes.
         sqlx::query("SET LOCAL statement_timeout = '3s'")
@@ -89,26 +93,15 @@ impl Store {
         sqlx::query("SELECT pg_advisory_xact_lock(71140001)")
             .execute(&mut *tx)
             .await?;
-        let fence=sqlx::query("SELECT epoch::text,privacy_floor,rate_window,rate_count FROM admin_analytics.fence WHERE authority=$1 FOR UPDATE")
+        let fence=sqlx::query("SELECT epoch::text,privacy_floor FROM admin_analytics.fence WHERE authority=$1 FOR UPDATE")
             .bind(&authority).fetch_optional(&mut *tx).await?.ok_or(Error::Unavailable)?;
         let high = wire::uint(&fence.try_get::<String, _>("epoch")?)?;
         let floor_matches = fence.try_get::<String, _>("privacy_floor")? == self.privacy;
-        let window = i64::try_from(now / 60).map_err(|_| Error::Invalid)?;
-        let count = if fence.try_get::<i64, _>("rate_window")? == window {
-            fence.try_get::<i32, _>("rate_count")?
-        } else {
-            0
-        };
-        if !policy_matches || !floor_matches {
+        if !floor_matches {
             return Err(Error::Unavailable);
         }
-        if i64::from(count) >= i64::from(self.rate) {
-            return Err(Error::Rate);
-        }
-        // Tentative fence/rate updates commit only with an accepted operation or
-        // contract-defined conflict; every refusal rolls the transaction back.
-        sqlx::query("UPDATE admin_analytics.fence SET rate_window=$2,rate_count=$3,epoch=GREATEST(epoch,$4::text::numeric),active_generation=CASE WHEN epoch<$4::text::numeric THEN NULL ELSE active_generation END WHERE authority=$1")
-            .bind(&authority).bind(window).bind(count+1).bind(&epoch).execute(&mut *tx).await?;
+        sqlx::query("UPDATE admin_analytics.fence SET epoch=GREATEST(epoch,$2::text::numeric),active_generation=CASE WHEN epoch<$2::text::numeric THEN NULL ELSE active_generation END WHERE authority=$1")
+            .bind(&authority).bind(&epoch).execute(&mut *tx).await?;
         if epoch_number < high {
             let conflict = self
                 .remember_fenced(&mut tx, &family, world, &message, raw)
@@ -172,6 +165,42 @@ impl Store {
             Ok(result)
         }
     }
+    // An admitted attempt consumes quota even when snapshot staging rolls back.
+    async fn charge(&self, now: u64) -> Result<(), Error> {
+        let window = i64::try_from(now / 60).map_err(|_| Error::Invalid)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '3s'")
+            .execute(&mut *tx)
+            .await?;
+        let (stored_window, stored_count): (i64, i32) = sqlx::query_as(
+            "SELECT rate_window,rate_count FROM admin_analytics.fence
+             WHERE authority=$1 AND privacy_floor=$2 FOR UPDATE",
+        )
+        .bind(&self.authority)
+        .bind(&self.privacy)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Unavailable)?;
+        let count = if stored_window < window {
+            0
+        } else {
+            stored_count
+        };
+        if i64::from(count) >= i64::from(self.rate) {
+            return Err(Error::Rate);
+        }
+        sqlx::query(
+            "UPDATE admin_analytics.fence SET rate_window=$2,rate_count=$3 WHERE authority=$1",
+        )
+        .bind(&self.authority)
+        .bind(window.max(stored_window))
+        .bind(count + 1)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn remember_fenced(
         &self,
         tx: &mut Transaction<'_, Postgres>,

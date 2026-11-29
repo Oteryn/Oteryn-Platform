@@ -278,6 +278,15 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
         .await?,
         StatusCode::SEE_OTHER
     );
+    for (key, expected) in [
+        ("panel_editor", StatusCode::CONFLICT),
+        ("invalid%20key", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            post(&db, &cookie, &csrf, format!("action=create&key={key}")).await?,
+            expected
+        );
+    }
     let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='panel_editor'")
         .fetch_one(&db.pool)
         .await?;
@@ -1242,5 +1251,38 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(count, 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(4).await?;
+    insert_account(&db, db.actor.account, "active").await?;
+    let holder = Uuid::now_v7();
+    insert_account(&db, holder, "active").await?;
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('test_editable') RETURNING id")
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(holder)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let routes = app(&db);
+    let edit = Request::post("/admin/roles")
+        .header("host", "staff.test")
+        .header("origin", "https://staff.test")
+        .header("cookie", cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "_csrf={csrf}&action=set-permissions&role={role}&permissions=admin.access"
+        )))?;
+    let response =
+        crate::test_staff::race_account_before_fence(&db.pool, holder, routes.oneshot(edit))
+            .await??;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
     db.close().await
 }

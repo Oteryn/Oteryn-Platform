@@ -620,16 +620,20 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-        crate::rbac::authorize_mutation_with_resources(
+        crate::rbac::authorize_mutation_with_resources_domain(
             &mut tx,
             &[context.account, target],
             move |connection| {
                 Box::pin(async move {
-                    sqlx::query("SELECT id FROM tickets WHERE id=$1 FOR UPDATE")
-                        .bind(ticket)
-                        .execute(connection)
-                        .await?;
-                    Ok(())
+                    sqlx::query_scalar::<_, Uuid>(
+                        "SELECT id FROM tickets WHERE id=$1 AND account_id=$2 AND category='account' FOR UPDATE",
+                    )
+                    .bind(ticket)
+                    .bind(target)
+                    .fetch_optional(connection)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                    Ok::<(), Error>(())
                 })
             },
             &self.auth,
@@ -789,8 +793,13 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         self.check_in(&mut tx, context, Permission::ManageRoles)
             .await?;
+        // The reset adapter locked and consumed the authoritative evidence.
+        // Consumption does not extend its deadline.
         let unexpired: bool = sqlx::query_scalar(
-            "SELECT expires_at>clock_timestamp() FROM player_mfa_reset_requests WHERE id=$1",
+            "SELECT r.expires_at > clock_timestamp() AND NOT EXISTS (
+                SELECT 1 FROM support_mfa_reset_evidence e
+                WHERE e.id=r.evidence AND e.expires_at<=clock_timestamp()
+             ) FROM player_mfa_reset_requests r WHERE r.id=$1",
         )
         .bind(request)
         .fetch_one(&mut *tx)

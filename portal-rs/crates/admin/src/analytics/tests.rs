@@ -902,6 +902,19 @@ async fn postgres_refused_messages_preserve_epoch_and_active_generation() {
         .execute(&pool)
         .await
         .unwrap();
+    let mut limited = s.clone();
+    limited.rate = 1;
+    assert!(matches!(
+        apply(&limited, &commit(&higher)).await,
+        Err(store::Error::Unavailable)
+    ));
+    let limited_result = apply(&limited, &commit(&higher)).await;
+    sqlx::query("UPDATE admin_analytics.fence SET rate_count=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(limited_result, Err(store::Error::Rate)));
+
     // A dependency/capacity refusal must roll back the tentative fence too.
     assert!(matches!(
         apply(&s, &commit(&higher)).await,
@@ -1244,7 +1257,7 @@ async fn economy_watermark(s: &store::Store, p: &wire::Page) {
         world_id: p.world_id.clone(),
         analytics_epoch: p.analytics_epoch.clone(),
         privacy_policy_revision: p.privacy_policy_revision.clone(),
-        complete_through: current.to_string(),
+        complete_through: p.bucket_end.clone(),
         observed_at: current.to_string(),
     };
     let raw = serde_json::to_vec(&w).unwrap();
@@ -1401,7 +1414,8 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(before, after);
+    assert_eq!(after, (before.0, before.1, before.2 + 1, before.3));
+    let before = after;
     // Every malformed page must fail HTTP before it can affect the fence.
     let identities = Arc::new(
         guard::IdentityMap::new(vec![guard::Binding {
@@ -1871,4 +1885,70 @@ async fn committed_pages_release_staging_budget() {
         "next page returned {outcome:?}"
     );
     clean(pool, root, name).await;
+}
+
+#[tokio::test]
+async fn backlog_analytics_empty_page_matches_data_state() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, root, name) = database().await.expect("PostgreSQL required");
+    let s = store(pool.clone()).await;
+    let admin = staff(&pool, "platform_admin").await;
+    let mut p = page();
+    let current = now();
+    let end = (current / 86400 - 2) * 86400;
+    p.bucket_start = (end - 86400).to_string();
+    p.bucket_end = end.to_string();
+    p.source_observed_at = (end + 86400).to_string();
+    p.rows.clear();
+    let raw = serde_json::to_vec(&p).unwrap();
+    s.ingest(wire::parse("page", &raw, current).unwrap(), &raw, current)
+        .await
+        .unwrap();
+    let raw = serde_json::to_vec(&commit(&p)).unwrap();
+    s.ingest(wire::parse("commit", &raw, current).unwrap(), &raw, current)
+        .await
+        .unwrap();
+    accept_test_baseline(&pool).await;
+    let w = wire::Watermark {
+        contract_version: 1,
+        operation: "PublishAdminAnalyticsWatermarkV1".into(),
+        source_authority: p.source_authority.clone(),
+        family: p.family,
+        world_id: p.world_id.clone(),
+        analytics_epoch: p.analytics_epoch.clone(),
+        privacy_policy_revision: p.privacy_policy_revision.clone(),
+        complete_through: current.to_string(),
+        observed_at: current.to_string(),
+    };
+    let raw = serde_json::to_vec(&w).unwrap();
+    s.ingest(
+        wire::parse("watermark", &raw, current).unwrap(),
+        &raw,
+        current,
+    )
+    .await
+    .unwrap();
+    let query = format!(
+        "?world={}&family=creature_kills_daily&start={}&end={}",
+        p.world_id, p.bucket_start, p.bucket_end
+    );
+    let app = panel(pool.clone(), Some(admin), true);
+    let response = get(
+        app.clone(),
+        &format!("/admin/analytics/creatures/data{query}"),
+    )
+    .await;
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200000).await.unwrap()).unwrap();
+    assert_eq!(data, serde_json::json!({"state":"available","cells":[]}));
+    let response = get(app, &format!("/admin/analytics/creatures{query}")).await;
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 200000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    clean(pool, root, name).await;
+    assert!(html.contains("role=\"status\" data-state=\"available\""));
 }

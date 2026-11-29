@@ -1257,6 +1257,7 @@ async fn change<I: StaffSession, A: AccountStateReader>(
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
         Err(Error::InvalidInput | Error::RoleNotFound) => StatusCode::BAD_REQUEST.into_response(),
+        Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
