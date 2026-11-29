@@ -1,69 +1,10 @@
 //! Lot accounting for the mature-only Bazaar coin rail.
 use crate::{
     Error, Refusal, ledger,
-    maturity::{Spend, allocate, balance_at, clock, snapshot},
+    maturity::{ReturnedLot, Spend, allocate, clock, return_lots, snapshot},
 };
 use sqlx::PgConnection;
-use time::OffsetDateTime;
 use uuid::Uuid;
-
-// Both Bazaar funding and payer reversals use the eligible allocation order.
-// Only a reversal can draw pending coins, starting with its own purchase.
-async fn allocate_lots(
-    db: &mut PgConnection,
-    operation: Uuid,
-    account: Uuid,
-    coins: i64,
-    as_of: OffsetDateTime,
-    reversed: Option<Uuid>,
-) -> Result<(), Error> {
-    let balance = balance_at(db, account, Some(as_of)).await?;
-    if coins > balance.available {
-        return Err(Refusal::InsufficientFunds.into());
-    }
-    if reversed.is_none() && coins > balance.transferable {
-        // Use the standard refusal, including the next sufficient maturity
-        // date. The allocator returns before writing in this case.
-        return allocate(db, operation, account, coins, Spend::Eligible, Some(as_of)).await;
-    }
-    sqlx::query(
-        "WITH inventory AS (
-            SELECT l.purchase_id,l.remaining,l.matures_at>$4 AS pending,
-                   row_number() OVER (ORDER BY
-                       (l.matures_at>$4) DESC,
-                       (l.matures_at>$4 AND l.purchase_id=$5) DESC NULLS LAST,
-                       (l.matures_at<=$4 AND a.id IS NOT NULL) DESC,
-                       CASE WHEN l.matures_at<=$4 THEN l.matures_at END,
-                       l.purchased_at,COALESCE(a.purchase_id,l.purchase_id),a.id) AS position
-            FROM wallet_purchase_lots l
-            LEFT JOIN wallet_bazaar_sale_allocations a ON a.seller_lot_id=l.purchase_id
-            WHERE l.account_id=$2 AND l.remaining>0
-                AND ($5 IS NOT NULL OR (l.matures_at<=$4 AND NOT EXISTS (
-                    SELECT 1 FROM bazaar_reversal_waits w WHERE w.order_id=l.purchase_id)))
-        ), prefix AS (
-            SELECT *,COALESCE(sum(remaining) OVER (
-                ORDER BY position ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-            ),0)::bigint AS prior FROM inventory
-        ), debited AS (
-            UPDATE wallet_purchase_lots l SET remaining=l.remaining-least(p.remaining,$3-p.prior)
-            FROM prefix p WHERE l.purchase_id=p.purchase_id AND p.prior<$3
-            RETURNING l.purchase_id,least(p.remaining,$3-p.prior) AS coins,p.pending,p.position
-        ), totals AS (
-            SELECT $3-COALESCE(sum(coins),0)::bigint AS untracked,count(*)+1 AS last FROM debited
-        )
-        INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
-        SELECT $1,position,purchase_id,coins,pending FROM debited
-        UNION ALL SELECT $1,last,NULL,untracked,false FROM totals WHERE untracked>0",
-    )
-    .bind(operation)
-    .bind(account)
-    .bind(coins)
-    .bind(as_of)
-    .bind(reversed)
-    .execute(db)
-    .await?;
-    Ok(())
-}
 
 /// Increase the existing hold by exactly this amount.
 pub async fn reserve_in(
@@ -83,7 +24,15 @@ pub async fn reserve_in(
     if fenced {
         return Err(Refusal::TransferStateUnknown.into());
     }
-    allocate_lots(db, operation, account, coins, as_of, None).await?;
+    allocate(
+        db,
+        operation,
+        account,
+        coins,
+        Spend::BazaarFunding,
+        Some(as_of),
+    )
+    .await?;
     ledger::entry(db, operation, account, -coins, coins).await?;
     sqlx::query(
         "INSERT INTO wallet_bazaar_reserve_sources(operation_id,reservation,account_id)
@@ -107,7 +56,7 @@ pub async fn dispose_in(
     release: bool,
 ) -> Result<(), Error> {
     let as_of = clock(db).await?;
-    let lots: Vec<(Option<Uuid>, i64)> = sqlx::query_as(
+    let lots: Vec<ReturnedLot> = sqlx::query_as(
         "WITH inventory AS (
             SELECT a.operation_id,a.position,a.purchase_id,a.coins-COALESCE((
                 SELECT sum(d.coins)::bigint FROM wallet_lot_allocations d
@@ -128,7 +77,8 @@ pub async fn dispose_in(
             SELECT $3,priority,purchase_id,least(unused,$4-prior),false,operation_id,position
             FROM prefix WHERE prior<$4 RETURNING position,purchase_id,coins
         )
-        SELECT purchase_id,coins FROM taken ORDER BY position",
+        SELECT purchase_id,coins,false AS reversed,false AS recovery_recorded
+        FROM taken ORDER BY position",
     )
     .bind(reservation)
     .bind(account)
@@ -137,121 +87,14 @@ pub async fn dispose_in(
     .bind(release)
     .fetch_all(&mut *db)
     .await?;
-    if lots.iter().map(|&(_, n)| n).sum::<i64>() != coins {
+    if lots.iter().map(|lot| lot.coins).sum::<i64>() != coins {
         return Err(Refusal::TransferStateUnknown.into());
     }
     if release {
-        return_lots(db, operation, account, coins, lots).await?;
+        // Bazaar releases funding before the payer reversal claws it back.
+        return_lots(db, account, operation, coins, -coins, lots, None).await?;
     }
     snapshot(db, operation, account, Some(as_of)).await
-}
-
-/// Prefer the debt attached to an encumbered tranche before using its return
-/// to pay unrelated debt. All remaining proceeds follow the normal debt order.
-async fn return_lots(
-    db: &mut PgConnection,
-    operation: Uuid,
-    account: Uuid,
-    gross: i64,
-    mut lots: Vec<(Option<Uuid>, i64)>,
-) -> Result<(), Error> {
-    let purchases: Vec<_> = lots.iter().filter_map(|(purchase, _)| *purchase).collect();
-    let linked: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
-        "SELECT a.seller_lot_id,d.reversal_id,d.owed
-         FROM wallet_bazaar_sale_allocations a
-         JOIN bazaar_chargeback_allocations c ON c.sale_allocation_id=a.id
-         JOIN coin_outstanding_debts d ON d.reversal_id=c.id
-         WHERE a.seller_lot_id=ANY($1) AND d.account_id=$2 AND d.owed>0
-         ORDER BY d.created_at,d.reversal_id",
-    )
-    .bind(purchases)
-    .bind(account)
-    .fetch_all(&mut *db)
-    .await?;
-    let mut remaining = gross;
-    let mut payments = std::collections::BTreeMap::new();
-    for (purchase, id, owed) in linked {
-        let mut repaid = 0;
-        for (_, coins) in lots.iter_mut().filter(|(lot, _)| *lot == Some(purchase)) {
-            let applied = (*coins).min(owed - repaid);
-            *coins -= applied;
-            repaid += applied;
-        }
-        if repaid > 0 {
-            payments.insert(id, (None, owed, repaid));
-            remaining -= repaid;
-        }
-    }
-    let mut other_debt = if payments.is_empty() {
-        ledger::credit_deltas(db, operation, account, gross, -gross).await?
-    } else {
-        let surplus = remaining;
-        for (id, order, owed) in crate::debt::repayable_debts(db, account, remaining).await? {
-            let payment = payments.entry(id).or_insert((order, owed, 0));
-            let applied = remaining.min(owed - payment.2);
-            payment.2 += applied;
-            remaining -= applied;
-            if remaining == 0 {
-                break;
-            }
-        }
-        ledger::entry(db, operation, account, gross, -gross).await?;
-        let settlement = Uuid::now_v7();
-        let total = gross - remaining;
-        sqlx::query(
-            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id)
-             VALUES($1,'debt_settlement',$2,$3,$4)",
-        )
-        .bind(settlement)
-        .bind(account)
-        .bind(total)
-        .bind(operation)
-        .execute(&mut *db)
-        .await?;
-        ledger::entry(db, settlement, account, -total, 0).await?;
-        for (id, (order, owed, coins)) in payments {
-            if coins == 0 {
-                continue;
-            }
-            sqlx::query(
-                "INSERT INTO coin_debt_settlements
-                 (id,reversal_id,account_id,credit_operation_id,settlement_operation_id,coins,owed_before)
-                 VALUES($1,$2,$3,$4,$5,$6,$7)",
-            ).bind(Uuid::now_v7()).bind(id).bind(account).bind(operation).bind(settlement)
-             .bind(coins).bind(owed).execute(&mut *db).await?;
-            sqlx::query(
-                "INSERT INTO audit_log(actor,action,target,before,after,request_id)
-                 VALUES(NULL,'wallet.coin_debt_settled',$1,jsonb_build_object('owed',$2::bigint),
-                   jsonb_build_object('owed',$2::bigint-$3::bigint,'applied',$3::bigint,
-                     'account_id',$4::uuid,'order_id',$5::uuid,'credit_operation_id',$6::uuid,
-                     'settlement_operation_id',$7::uuid),$6)",
-            )
-            .bind(id.to_string())
-            .bind(owed)
-            .bind(coins)
-            .bind(account)
-            .bind(order)
-            .bind(operation)
-            .bind(settlement)
-            .execute(&mut *db)
-            .await?;
-        }
-        surplus - remaining
-    };
-    for (purchase, coins) in lots {
-        let repaid = coins.min(other_debt);
-        other_debt -= repaid;
-        if let Some(purchase) = purchase.filter(|_| coins > repaid) {
-            sqlx::query(
-                "UPDATE wallet_purchase_lots SET remaining=remaining+$2 WHERE purchase_id=$1",
-            )
-            .bind(purchase)
-            .bind(coins - repaid)
-            .execute(&mut *db)
-            .await?;
-        }
-    }
-    Ok(())
 }
 
 /// Credit settled proceeds and retain directly funded seller tranches for
@@ -394,7 +237,15 @@ pub async fn reverse_purchase_in(
         .bind(purchase)
         .execute(&mut *db)
         .await?;
-        allocate_lots(db, operation, account, debited, as_of, Some(purchase)).await?;
+        allocate(
+            db,
+            operation,
+            account,
+            debited,
+            Spend::PurchaseReversal(Some(purchase)),
+            Some(as_of),
+        )
+        .await?;
         ledger::entry(db, operation, account, -debited, 0).await?;
         snapshot(db, operation, account, Some(as_of)).await?;
     }
