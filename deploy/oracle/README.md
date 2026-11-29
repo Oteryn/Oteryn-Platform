@@ -1,7 +1,7 @@
 # Oracle ARM64 qualification
 
-Governed by Platform issue #1639 and PR #1640. The owner authorized the complete
-existing-state migration and direct oteryn.com DNS/HTTPS on Oracle, without Tunnel.
+The historical Oracle qualification and existing-state migration were governed by
+Platform issue #1639 and PR #1640. The current HTTP edge uses Cloudflare.
 
 ## Historical qualification inputs
 
@@ -115,76 +115,90 @@ retained custody coherently, then validate them through the shipped read-only
 observation and signing self-check. Never manufacture a fresh trust profile,
 replace canonical source identities or reset independent floors.
 
-## Direct public edge
+## Cloudflare public edge
 
-Apply `public-platform.compose.yml` with the pinned Platform Compose contract,
-and `edge.compose.yml` with `Caddyfile`. Only Caddy publishes 80/443; database,
-PHP and internal proxy listeners remain private. The trusted edge and internal
-proxy have exact addresses 172.18.0.10 and 172.18.0.5. Canonical APP_URL is
-https://oteryn.com with Secure cookies. Certificates persist in named volumes.
-Apex DNS is a proxied CNAME to the Cloudflare Tunnel (below); www, gateway, login
-and game use DNS-only records for 158.180.58.90. Existing mail records are preserved.
+Apply `public-platform.compose.yml` with the pinned Platform Compose contract
+and `edge.compose.yml` with `Caddyfile`. Public HTTP and HTTPS on ports 80 and
+443 require a direct peer in Cloudflare's published IPv4 or IPv6 ranges.
+Caddy uses `CF-Connecting-IP` from those peers to resolve the visitor address.
+Point the proxied records for `www.oteryn.com`, `gateway.oteryn.com`,
+`login.oteryn.com`, and `api.oteryn.com` at the Oracle origin. Use Full (strict)
+TLS and allow HTTP-01 validation to reach Caddy through Cloudflare. The Compose
+file publishes the IPv4 origin. Any additional IPv6 publishing must preserve the
+actual connecting peer address for Caddy to enforce the IPv6 allowlist.
+Certificates persist in named volumes.
 
-Native Game shares :443. The edge image (`edge.Dockerfile`: stock Caddy 2.11.7
-plus caddy-l4 v0.1.3, both pinned) runs a layer4 listener wrapper ahead of TLS:
-a connection whose ClientHello names SNI `game.oteryn.com` and offers ALPN
-`oteryn-game/1` is relayed as raw TCP to the Game node at 172.18.0.11:7172 on
-the private network. The edge does not terminate it and sends no PROXY header,
-so the node sees the edge address, not the client's. Everything else reaches the
-HTTP app unchanged. The Game listener is not published on the host. The route
-the Platform publishes is host `game.oteryn.com`, port 443, TLS name
-`game.oteryn.com`. The HTTPS response for that host is not gameplay readiness.
-
-Build the edge image on the host before switching:
-`docker build -f deploy/oracle/edge.Dockerfile -t oteryn-edge:2.11.7-l4-0.1.3 deploy/oracle`,
-then `docker compose -f edge.compose.yml up -d`. Rollback: set the edge image back
-to the stock `caddy:2-alpine@sha256:d8542f48d34a9cf4e4c11a478865229840e87e4c96ea3f439101f31a5d35f75f`,
-remove the `listener_wrappers` block from `Caddyfile` and recreate the edge. The
-stock image rejects that block, so change both together.
+Native gameplay keeps the DNS-only `game.oteryn.com` record. On TCP 443,
+the pinned edge image relays a ClientHello with SNI `game.oteryn.com` and
+ALPN `oteryn-game/1` as raw TLS to the Game node at `172.18.0.11:7172`.
+The node sees the edge address. Caddy renews the Game certificate with
+TLS-ALPN-01 on the same public TCP port. Direct TLS handshakes can still check the origin certificates with
+`edge-certificates.py`. Gameplay readiness is checked through the native route.
 
 ### Cloudflare Tunnel
 
-`oteryn.com` reaches the edge only through the Cloudflare Tunnel `oteryn-portal`.
-`tunnel.compose.yml` runs the pinned `cloudflared` at the fixed private address
-172.18.0.20; it opens outbound connections to Cloudflare and forwards to
-`https://172.18.0.10:443` with origin server name `oteryn.com`. The `Caddyfile`
-trusts forwarding only from 172.18.0.20 and the apex site imports `tunnel_only`,
-which aborts any other peer, so a direct request to 158.180.58.90 for oteryn.com is
-dropped. www, gateway, login and game stay DNS-only and are unaffected.
+The apex uses a private origin on port 8443. Follow the connector configuration
+and cutover in [Oracle production tunnel](EDGE_TUNNEL.md#oracle-production-tunnel).
 
-Host files, never committed: `/opt/oteryn-oracle/tunnel/` (mode 700, owner 65532)
-holds `config.yml` (tunnel id, `credentials-file`; ingress first sends path
-`^/\.well-known/acme-challenge/` to `http://172.18.0.10:80`, then `oteryn.com` ->
-`https://172.18.0.10:443` with `originRequest.originServerName: oteryn.com`, then
-`http_status:404`) and the tunnel credentials JSON. The account `cert.pem` from
-`cloudflared tunnel login` stays in a separate root-only directory and is mounted
-only into one-off `cloudflared tunnel ... route dns` runs. Start with
-`docker compose -f tunnel.compose.yml up -d` and wait for four registered
-connections in its log before changing DNS. The apex record must be a proxied
-CNAME to `<tunnel id>.cfargotunnel.com`; `route dns --overwrite-dns` replaces only
-a CNAME, so an existing apex A record is changed to that CNAME in place.
+### Install and refresh the Cloudflare ranges
 
-The ACME path rule makes certificate issuance and renewal independent of the
-current origin certificate: Let's Encrypt validates HTTP-01 through Cloudflare and
-the tunnel to Caddy's port 80 (TLS-ALPN-01 cannot pass the proxy). Verified on
-2026-11-21 by issuing a staging certificate for a temporary tunnel-only host; the
-TLS hop to `:443` alone answered 502 to the validation while that host had no
-certificate.
+Install `Caddyfile`, `edge.compose.yml`, and `cloudflare-ips.py` together from
+the reviewed revision. From that directory, fetch the ranges before starting
+the edge. The script writes `cloudflare/ips.caddy`, and Caddy requires that
+file to start. The generated snippet stays on the host.
 
-Rollback: change the apex back to a proxied A record for 158.180.58.90, then in the
-`Caddyfile` put the Cloudflare ranges back in `trusted_proxies` and in the
-`tunnel_only` matcher (or drop the import), and reload the edge.
+```sh
+python3 cloudflare-ips.py
+```
+
+Build the edge image on the host from the same reviewed checkout.
+
+```sh
+docker build -f deploy/oracle/edge.Dockerfile -t oteryn-edge:2.11.7-l4-0.1.3 deploy/oracle
+```
+
+From the installed edge configuration directory, install the new Compose
+configuration and switch the tunnel origin to port 8443 in the same maintenance
+window. See [Oracle production tunnel](EDGE_TUNNEL.md#oracle-production-tunnel).
+
+```sh
+docker run --rm --network none \
+  -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+  -v "$PWD/cloudflare:/etc/caddy/cloudflare:ro" \
+  oteryn-edge:2.11.7-l4-0.1.3 caddy validate --config /etc/caddy/Caddyfile
+docker compose -f edge.compose.yml up -d
+curl --fail http://127.0.0.1:8082/healthz
+```
+
+On later refreshes, run the following from the same directory. An unsuccessful
+download, invalid CIDR, or implausible list leaves the previous snippet in
+place. The directory mount makes the atomic replacement visible in the running
+container. Validation and reload run only after a successful refresh.
+
+```sh
+python3 cloudflare-ips.py &&
+  docker compose -f edge.compose.yml exec -T edge caddy validate --config /etc/caddy/Caddyfile &&
+  docker compose -f edge.compose.yml exec -T edge caddy reload --config /etc/caddy/Caddyfile
+```
+
+Health checks use `GET /healthz` on the host at `127.0.0.1:8082` or from the
+private Docker network at `172.18.0.10:8082`. They check Caddy itself. Portal
+readiness uses the separate upstream `/readyz` check described below.
+
+The former stock rollback image,
+`caddy:2-alpine@sha256:d8542f48d34a9cf4e4c11a478865229840e87e4c96ea3f439101f31a5d35f75f`,
+predates the layer4 configuration. Restore the configuration, image and
+tunnel target together if rolling back a full edge release.
 
 ### Machine API host
 
-`api.oteryn.com` is a DNS-only A record for 158.180.58.90 with its own ACME
-certificate. It serves native clients without Cloudflare in the path, so zone bot
-protection (Bot Fight Mode, challenges) never answers a non-browser client. The
-site passes only `/v1/game-auth/tickets` (rewritten as on the apex),
-`/oauth/token`, `/api/v1/*` and `/updates/*` to the portal and answers 404 for
-everything else; browser steps such as `/oauth/authorize` stay on `oteryn.com`.
-Protection there is the portal's own authentication and rate limits. The same paths
-keep working on `oteryn.com` until every native client uses the api host.
+`api.oteryn.com` uses a proxied record so native HTTPS reaches the Cloudflare-only
+origin. Configure Cloudflare to allow native API requests without interactive
+browser challenges on the machine paths. The site passes
+`/v1/game-auth/tickets` (rewritten as on the apex), `/oauth/token`, `/api/v1/*`,
+`/v1/client/directory`, `/v1/client/channel-probes`, and `/updates/*` to the
+portal. Browser steps such as `/oauth/authorize` stay on `oteryn.com`. The
+portal applies its authentication and rate limits.
 
 Recreating `portal` also requires recreating `portal-gateway`, which shares its
 network namespace; otherwise the gateway keeps a stale namespace and answers 502.
@@ -514,11 +528,10 @@ TLS configuration and read-only certificates. The client shell expands the URL
 inside the container, keeping it out of host-side Docker arguments and logs.
 Failure prevents disruption. No automatic schema rollback is attempted.
 
-Caddy forwards its already-resolved `{client_ip}` as a single `X-Forwarded-For`
-value. Its strict trust policy accepts forwarding only from cloudflared at
-`172.18.0.20` and rejects spoofed forwarding from other peers, while Rust trusts
-only the Caddy container at `172.18.0.10`; the tunnel hop cannot accidentally
-become the registration budget key.
+Caddy forwards its resolved `{client_ip}` as one `X-Forwarded-For` value.
+The public listeners resolve it via `CF-Connecting-IP` from a Cloudflare peer.
+The private apex listener applies the same header policy to cloudflared at
+`172.18.0.20`. Rust trusts the Caddy container at `172.18.0.10`.
 
 Registration requires mail delivery in both `serve` and `worker`. Supply
 `OTERYN_SMTP_HOST`, `OTERYN_SMTP_USERNAME`, `OTERYN_SMTP_PASSWORD`, and
