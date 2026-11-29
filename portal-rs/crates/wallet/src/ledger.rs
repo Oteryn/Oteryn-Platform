@@ -27,6 +27,7 @@ pub struct Ledger<A, B, H> {
     adjustment_kind: AdjustmentKind,
     coin_maturity: bool,
     legacy_coin_wire: bool,
+    coin_wire_mutation: Option<Arc<CoinWireMutation>>,
 }
 #[derive(Debug)]
 struct Operation<'a> {
@@ -49,6 +50,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             adjustment_kind: AdjustmentKind::Operator,
             coin_maturity: coin_maturity_enabled(),
             legacy_coin_wire: coins_v2_enabled() || coin_maturity_enabled(),
+            coin_wire_mutation: None,
         }
     }
     /// Set the deployment's maturity flag explicitly when configuration is injected.
@@ -147,26 +149,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         amount: i64,
         reserve_payment_intents: bool,
     ) -> Result<Receipt, Error> {
-        self.transfer_bound(
-            key,
-            sender,
-            recipient,
-            amount,
-            reserve_payment_intents,
-            None,
-        )
-        .await
-    }
-    async fn transfer_bound(
-        &self,
-        key: Uuid,
-        sender: Uuid,
-        recipient: Uuid,
-        amount: i64,
-        reserve_payment_intents: bool,
-        wire: Option<&CoinWireMutation<'_>>,
-    ) -> Result<Receipt, Error> {
         self.enabled()?;
+        let wire = self.coin_wire_mutation.as_deref();
         valid_key(key)?;
         valid_id(sender)?;
         valid_id(recipient)?;
@@ -497,18 +481,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         reservation: Uuid,
         capture: bool,
     ) -> Result<Receipt, Error> {
-        self.finish_reservation_bound(key, account, reservation, capture, None)
-            .await
-    }
-    async fn finish_reservation_bound(
-        &self,
-        key: Uuid,
-        account: Uuid,
-        reservation: Uuid,
-        capture: bool,
-        wire: Option<&CoinWireMutation<'_>>,
-    ) -> Result<Receipt, Error> {
         self.enabled()?;
+        let wire = self.coin_wire_mutation.as_deref();
         valid_key(key)?;
         valid_id(account)?;
         valid_key(reservation)?;
@@ -1242,18 +1216,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         amount: i64,
         gold_price: impl Into<Option<i64>>,
     ) -> Result<Receipt, Error> {
-        self.reserve_offer_bound(key, account, amount, gold_price, None)
-            .await
-    }
-    async fn reserve_offer_bound(
-        &self,
-        key: Uuid,
-        account: Uuid,
-        amount: i64,
-        gold_price: impl Into<Option<i64>>,
-        wire: Option<&CoinWireMutation<'_>>,
-    ) -> Result<Receipt, Error> {
         self.enabled()?;
+        let wire = self.coin_wire_mutation.as_deref();
         valid_key(key)?;
         valid_id(account)?;
         positive(amount)?;
@@ -1313,18 +1277,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         buyer: Uuid,
         amount: i64,
     ) -> Result<Receipt, Error> {
-        self.settle_bound(trade, reservation, buyer, amount, None)
-            .await
-    }
-    async fn settle_bound(
-        &self,
-        trade: Uuid,
-        reservation: Uuid,
-        buyer: Uuid,
-        amount: i64,
-        wire: Option<&CoinWireMutation<'_>>,
-    ) -> Result<Receipt, Error> {
         self.enabled()?;
+        let wire = self.coin_wire_mutation.as_deref();
         valid_key(trade)?;
         valid_key(reservation)?;
         valid_id(buyer)?;
@@ -2515,11 +2469,20 @@ mod coin_wire_tests {
     }
 }
 
-struct CoinWireMutation<'a> {
+struct CoinWireMutation {
     route: Mutation,
-    call: &'a Call,
+    call: Arc<Call>,
     authorization: Option<(Uuid, Uuid)>,
     recovery: std::sync::OnceLock<(i64, time::OffsetDateTime)>,
+}
+
+impl std::fmt::Debug for CoinWireMutation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CoinWireMutation")
+            .field("route", &self.route)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H> {
@@ -2529,7 +2492,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         key: Uuid,
         replayed: bool,
         outbound: bool,
-        wire: Option<&CoinWireMutation<'_>>,
+        wire: Option<&CoinWireMutation>,
     ) -> Result<(), Error> {
         if replayed {
             if let Some(wire) = wire {
@@ -2548,7 +2511,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         tx: &mut Transaction<'_, Postgres>,
         key: Uuid,
         account: Uuid,
-        wire: Option<&CoinWireMutation<'_>>,
+        wire: Option<&CoinWireMutation>,
     ) -> Result<(), Error> {
         let Some(wire) = wire else {
             if self.coin_maturity {
@@ -2644,7 +2607,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         .fetch_one(&mut *connection)
         .await?)
     }
+}
 
+impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook + Clone>
+    Ledger<A, B, H>
+{
     pub fn coin_v2_router(self, enabled: bool, identities: IdentityMap) -> Router
     where
         A: 'static,
@@ -2665,7 +2632,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
 
     async fn execute_coin_v2(&self, call: Call) -> Result<Response, Error> {
         let reply = match call.route {
-            Route::Mutation(kind) => return self.mutate_coin_v2(kind, &call).await,
+            Route::Mutation(kind) => return self.mutate_coin_v2(kind, call).await,
             Route::Operation => {
                 let key = wire_id(call.suffix.trim_start_matches("operations/"), true)?;
                 let bytes: Option<Vec<u8>> = sqlx::query_scalar(
@@ -2738,7 +2705,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         Ok(v2::response(StatusCode::OK, &reply, false))
     }
 
-    async fn mutate_coin_v2(&self, route: Mutation, call: &Call) -> Result<Response, Error> {
+    async fn mutate_coin_v2(&self, route: Mutation, call: Call) -> Result<Response, Error> {
+        let call = Arc::new(call);
         let id = |name, key| wire_id(wire_member(&call.value, name)?, key);
         let authorization = match route {
             Mutation::Transfer | Mutation::Offer => {
@@ -2746,12 +2714,16 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             }
             Mutation::Settlement | Mutation::Cancel => None,
         };
-        let wire = CoinWireMutation {
+        let wire = Arc::new(CoinWireMutation {
             route,
-            call,
+            call: Arc::clone(&call),
             authorization,
             recovery: std::sync::OnceLock::new(),
-        };
+        });
+        // Scope the request binding to this Ledger instance. Browser and
+        // legacy callers use the same transactions without a v2 binding.
+        let mut ledger = self.clone();
+        ledger.coin_wire_mutation = Some(Arc::clone(&wire));
         let key = id("operation_id", true)?;
         {
             let mut db = self.pool.acquire().await?;
@@ -2768,34 +2740,26 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 let recipient = id("recipient_account_id", false)?;
                 self.coin_account(sender).await?;
                 self.coin_account(recipient).await?;
-                self.transfer_bound(key, sender, recipient, amount, false, Some(&wire))
-                    .await
+                ledger.transfer(key, sender, recipient, amount).await
             }
             Mutation::Offer => {
                 let seller = id("seller_account_id", false)?;
                 let price = wire_amount(&call.value, "gold_price")?;
                 self.coin_account(seller).await?;
-                self.reserve_offer_bound(key, seller, amount, price, Some(&wire))
-                    .await
+                ledger.reserve_offer(key, seller, amount, price).await
             }
             Mutation::Settlement => {
                 let reservation = id("reservation_id", true)?;
                 let buyer = id("buyer_account_id", false)?;
                 self.coin_account(buyer).await?;
-                self.settle_bound(key, reservation, buyer, amount, Some(&wire))
-                    .await
+                ledger.settle(key, reservation, buyer, amount).await
             }
             Mutation::Cancel => {
                 let seller = id("seller_account_id", false)?;
                 self.coin_return_account(seller).await?;
-                self.finish_reservation_bound(
-                    key,
-                    seller,
-                    id("reservation_id", true)?,
-                    false,
-                    Some(&wire),
-                )
-                .await
+                ledger
+                    .release(key, seller, id("reservation_id", true)?)
+                    .await
             }
         };
         if let Some(&(transferable, date)) = wire.recovery.get() {
@@ -2852,7 +2816,7 @@ async fn versioned_wire_operation(db: &mut PgConnection, key: Uuid) -> Result<bo
 async fn check_wire_binding(
     db: &mut PgConnection,
     key: Uuid,
-    wire: &CoinWireMutation<'_>,
+    wire: &CoinWireMutation,
 ) -> Result<(), Error> {
     let same: Option<bool> = sqlx::query_scalar(
         "SELECT COALESCE(w.version=2 AND w.route=$2 AND w.publisher=$3 AND w.request_digest=sha256($4),false)
@@ -2874,7 +2838,7 @@ async fn check_wire_binding(
 async fn check_wire_reservation(
     db: &mut PgConnection,
     reservation: Uuid,
-    wire: Option<&CoinWireMutation<'_>>,
+    wire: Option<&CoinWireMutation>,
 ) -> Result<(), Error> {
     let compatible = if let Some(wire) = wire {
         sqlx::query_scalar(
@@ -2900,7 +2864,7 @@ async fn check_wire_recovery(
     db: &mut PgConnection,
     account: Uuid,
     amount: Option<i64>,
-    wire: Option<&CoinWireMutation<'_>>,
+    wire: Option<&CoinWireMutation>,
 ) -> Result<(), Error> {
     let Some(wire) = wire else {
         return Ok(());
@@ -2935,7 +2899,7 @@ async fn consume_coin_wire_intent(
     db: &mut PgConnection,
     key: Uuid,
     account: Uuid,
-    wire: &CoinWireMutation<'_>,
+    wire: &CoinWireMutation,
 ) -> Result<(), Error> {
     let (intent, session) = wire.authorization.unzip();
     let consumed = sqlx::query(
