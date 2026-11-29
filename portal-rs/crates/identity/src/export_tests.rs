@@ -72,6 +72,20 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
         .bind(Sha256::digest("b".repeat(64).as_bytes()).to_vec()).bind("d".repeat(64)).execute(&pool).await?;
     sqlx::query("INSERT INTO account_consents(account_id,document_kind,document_version) VALUES ($1,'terms','v1')").bind(id).execute(&pool).await?;
     sqlx::query("INSERT INTO account_consents(account_id,document_kind,document_version) SELECT $1,'privacy','batch-' || n FROM generate_series(1,193) n").bind(id).execute(&pool).await?;
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES ($1,'owner-backup@example.invalid',now())")
+        .bind(id).execute(&pool).await?;
+    sqlx::query("INSERT INTO security_events(account_id,kind,device,ip) VALUES($1,'login_succeeded','owner security device','192.0.2.17')")
+        .bind(id).execute(&pool).await?;
+    let ticket: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,uuidv7(),'account','my ticket') RETURNING id")
+        .bind(id).fetch_one(&pool).await?;
+    sqlx::query("INSERT INTO ticket_messages(ticket_id,author_account_id,author_kind,internal,body)
+                 SELECT $1,a.id,'staff',v.internal,v.body FROM accounts a
+                 CROSS JOIN (VALUES (false,'visible staff reply'),(true,'private staff evidence')) v(internal,body)
+                 WHERE a.email='other@example.invalid'")
+        .bind(ticket).execute(&pool).await?;
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES(uuidv7(),$1,'fixture','owner payment reference',123,'EUR','succeeded')")
+        .bind(id).execute(&pool).await?;
     let config = ExportConfig { enabled: true };
     assert_eq!(confirmation_access(&pool, &config, &token).await, Ok(true));
     assert_eq!(
@@ -106,6 +120,19 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     let data: Value = serde_json::from_slice(&axum::body::to_bytes(body, usize::MAX).await?)?;
     assert_eq!(data["account"]["id"], id.to_string());
     assert_eq!(data["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        data["account_backup_emails"][0]["email"],
+        "owner-backup@example.invalid"
+    );
+    assert_eq!(
+        data["security_events"][0]["device"],
+        "owner security device"
+    );
+    assert_eq!(data["tickets"][0]["subject"], "my ticket");
+    assert_eq!(data["ticket_messages"].as_array().map(Vec::len), Some(1));
+    assert_eq!(data["ticket_messages"][0]["body"], "visible staff reply");
+    assert_eq!(data["payment_intents"][0]["amount"], 123);
+
     use tower::ServiceExt;
     let app = router(pool.clone(), config.clone());
     for locale in ["pl", "en"] {
@@ -174,6 +201,7 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     assert!(include_str!("export.rs").contains("FETCH FORWARD 64"));
     let encoded = data.to_string();
     for forbidden in [
+        "private staff evidence",
         "private-password-hash",
         "other@example.invalid",
         "private-session-state",
