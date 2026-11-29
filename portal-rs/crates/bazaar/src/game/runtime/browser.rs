@@ -33,6 +33,14 @@ struct Card {
     completed: bool,
     cancelled: bool,
     payment: Option<Payment>,
+    bid_reserve: Option<i64>,
+    proceeds: Option<Proceeds>,
+}
+#[derive(Debug)]
+struct Proceeds {
+    transferable: i64,
+    pending: i64,
+    pending_by_maturity: Vec<(OffsetDateTime, i64)>,
 }
 #[derive(Debug)]
 struct Payment {
@@ -85,6 +93,9 @@ struct Page<'a> {
     next: String,
 }
 fn translated(lang: &str, key: &str) -> String {
+    translated_args(lang, key, None)
+}
+fn translated_args(lang: &str, key: &str, args: Option<&fluent_bundle::FluentArgs<'_>>) -> String {
     let Ok(id) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
     };
@@ -103,7 +114,7 @@ fn translated(lang: &str, key: &str) -> String {
     bundle
         .get_message(key)
         .and_then(|m| m.value())
-        .map(|v| bundle.format_pattern(v, None, &mut vec![]).into_owned())
+        .map(|v| bundle.format_pattern(v, args, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
 impl<'a> Page<'a> {
@@ -116,6 +127,9 @@ impl<'a> Page<'a> {
     }
     fn progress(&self, bps: &u16) -> String {
         format!("{}.{:02}%", bps / 100, bps % 100)
+    }
+    fn maturity_date(&self, date: &OffsetDateTime) -> String {
+        oteryn_wallet::view::utc_date(self.lang, *date)
     }
     fn timestamp(&self, value: &u64) -> String {
         i64::try_from(*value)
@@ -367,6 +381,30 @@ impl Runtime {
                     },
                 )
             };
+            let bid_reserve = if self.config.coin_maturity
+                && listing.is_some()
+                && eligible
+                && row.currency == Currency::Coins
+                && row.leader.is_some()
+                && row.leader == actor
+            {
+                sqlx::query_scalar(
+                    "SELECT amount FROM bazaar_coin_holds
+                     WHERE id=$1 AND account_id=$2 AND NOT completed AND settlement_id IS NULL",
+                )
+                .bind(row.reservation)
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
+            let proceeds = if self.config.coin_maturity && owner && row.currency == Currency::Coins
+            {
+                seller_proceeds(&mut tx, row.id, row.owner).await?
+            } else {
+                None
+            };
             tx.commit().await?;
             cards.push(Card {
                 snapshot,
@@ -401,12 +439,170 @@ impl Runtime {
                 completed,
                 cancelled: row.state == State::Cancelled,
                 payment,
+                bid_reserve,
+                proceeds,
             });
         }
         if listing.is_some() && cards.is_empty() {
             return Err(Error::NotFound);
         }
         Ok((cards, next))
+    }
+}
+async fn seller_proceeds(
+    db: &mut PgConnection,
+    listing: Uuid,
+    seller: Uuid,
+) -> Result<Option<Proceeds>, Error> {
+    // This is the net sale credit by maturity, independent of subsequent spending.
+    let rows: Vec<(i64, Option<OffsetDateTime>, i64)> = sqlx::query_as(
+        "SELECT s.seller_net,l.matures_at,
+                COALESCE(sum(a.net) FILTER (WHERE l.matures_at IS NOT NULL),0)::bigint
+         FROM bazaar_settlements s
+         LEFT JOIN wallet_bazaar_sale_allocations a ON a.sale_id=s.id
+         LEFT JOIN wallet_purchase_lots l ON l.purchase_id=a.seller_lot_id AND l.account_id=s.seller
+             AND l.matures_at>statement_timestamp()
+         WHERE s.listing_id=$1 AND s.seller=$2 AND s.completed_at IS NOT NULL
+             AND s.currency='coins'
+         GROUP BY s.seller_net,l.matures_at ORDER BY l.matures_at",
+    )
+    .bind(listing)
+    .bind(seller)
+    .fetch_all(db)
+    .await?;
+    let Some(&(net, _, _)) = rows.first() else {
+        return Ok(None);
+    };
+    let pending_by_maturity: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(_, date, amount)| date.map(|date| (date, amount)))
+        .collect();
+    let pending: i64 = pending_by_maturity.iter().map(|(_, amount)| amount).sum();
+    if pending > net {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(Proceeds {
+        transferable: net - pending,
+        pending,
+        pending_by_maturity,
+    }))
+}
+
+enum FundingRequest {
+    Deposit(i64),
+    Bid { listing: Uuid, maximum: i64 },
+    Pay { listing: Uuid },
+}
+
+impl Runtime {
+    async fn funding_timing(
+        &self,
+        actor: Uuid,
+        request: FundingRequest,
+        recovery: Option<OffsetDateTime>,
+    ) -> Result<Option<oteryn_wallet::Refusal>, Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let amount = match request {
+            FundingRequest::Deposit(amount) => Some(amount),
+            FundingRequest::Bid { listing, maximum } => {
+                let bid: Option<(bool, bool, i64)> = sqlx::query_as(
+                    "SELECT l.tibia_funding, (l.kind='item' OR l.mature_coin_funding),
+                            COALESCE(h.amount,0)
+                     FROM bazaar_listings l LEFT JOIN bazaar_coin_holds h
+                         ON h.id=l.id AND h.account_id=$2 AND NOT h.completed
+                         AND h.settlement_id IS NULL
+                     WHERE l.id=$1 AND l.currency='coins'",
+                )
+                .bind(listing)
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?;
+                // This is the increase the existing reserve path tried to fund.
+                let Some((tibia, mature, held)) = bid else {
+                    return Ok(None);
+                };
+                if !mature {
+                    return Ok(None);
+                }
+                let required = if tibia {
+                    maximum / 10 + i64::from(maximum % 10 != 0)
+                } else {
+                    maximum
+                };
+                Some(required.saturating_sub(held))
+            }
+            FundingRequest::Pay { listing } => {
+                sqlx::query_scalar(
+                    "SELECT p.price-h.amount
+                 FROM bazaar_auction_payment_windows p
+                 JOIN bazaar_listings l ON l.id=p.listing_id AND l.mature_coin_funding
+                 JOIN bazaar_coin_holds h ON h.id=p.reservation AND h.account_id=p.buyer
+                     AND h.settlement_id IS NULL AND NOT h.completed
+                 WHERE p.listing_id=$1 AND p.buyer=$2",
+                )
+                .bind(listing)
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+        };
+        let Some(amount) = amount.filter(|amount| *amount > 0) else {
+            return Ok(None);
+        };
+        let snapshot = oteryn_wallet::view::read_balance(&mut *tx, actor)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        tx.commit().await?;
+        Ok(snapshot.transfer_timing(amount, recovery))
+    }
+
+    async fn funding_failure(
+        &self,
+        lang: &str,
+        error: Error,
+        actor: Uuid,
+        request: FundingRequest,
+    ) -> Response {
+        use oteryn_wallet::Refusal;
+        if !self.config.coin_maturity {
+            return failure(lang, error);
+        }
+        let recovery = match error {
+            Error::CoinsPendingMaturity => None,
+            Error::OutgoingGuard(Refusal::SensitiveHold { until }) => Some(until),
+            _ => return failure(lang, error),
+        };
+        let timing = self.funding_timing(actor, request, recovery).await;
+        let refusal = match timing {
+            Ok(Some(refusal)) => refusal,
+            _ => match recovery {
+                Some(until) => Refusal::SensitiveHold { until },
+                None => return failure(lang, error),
+            },
+        };
+        let mut args = fluent_bundle::FluentArgs::new();
+        let key = match refusal {
+            Refusal::InsufficientFunds => "insufficient-funds",
+            Refusal::SensitiveHold { until } => {
+                args.set("date", oteryn_wallet::view::utc_date(lang, until));
+                "outgoing-hold-deadline"
+            }
+            Refusal::CoinsPendingMaturity {
+                transferable,
+                eligible_at,
+            } => {
+                args.set("transferable", transferable);
+                args.set("date", oteryn_wallet::view::utc_date(lang, eligible_at));
+                "maturity-deadline"
+            }
+            _ => return failure(lang, error),
+        };
+        let mut page = Page::new(lang);
+        page.message = translated_args(lang, key, Some(&args));
+        answer(page, StatusCode::FORBIDDEN)
     }
 }
 #[derive(Default, Deserialize)]
@@ -964,7 +1160,16 @@ async fn create(
     };
     match runtime.create(actor, hash, input).await {
         Ok(id) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
-        Err(e) => failure(&lang, e),
+        Err(e) => {
+            runtime
+                .funding_failure(
+                    &lang,
+                    e,
+                    actor,
+                    FundingRequest::Deposit(runtime.config.listing_deposit_tc),
+                )
+                .await
+        }
     }
 }
 #[derive(Deserialize)]
@@ -999,7 +1204,19 @@ async fn bid(
         .await
     {
         Ok(()) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
-        Err(e) => failure(&lang, e),
+        Err(e) => {
+            runtime
+                .funding_failure(
+                    &lang,
+                    e,
+                    actor,
+                    FundingRequest::Bid {
+                        listing: id,
+                        maximum: input.maximum,
+                    },
+                )
+                .await
+        }
     }
 }
 fn session_hash(headers: &HeaderMap) -> Result<[u8; 32], Error> {
@@ -1095,6 +1312,11 @@ async fn control(
         .await
     {
         Ok(()) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
+        Err(e) if input.action == "pay" => {
+            runtime
+                .funding_failure(&lang, e, actor, FundingRequest::Pay { listing: id })
+                .await
+        }
         Err(e) => failure(&lang, e),
     }
 }
@@ -1211,6 +1433,205 @@ mod catalogue_tests {
         sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(actor).bind(csrf).execute(&db.pool).await?;
         Ok(format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+    }
+
+    #[tokio::test]
+    async fn postgres_auction_maturity_displays_private_reserve_and_proceeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let mut db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let seller = uid("11");
+        let buyer = uid("13");
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1),($2)")
+            .bind(seller)
+            .bind(buyer)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE bazaar_listings SET leader=$2,leader_max=15000,reservation=id WHERE id=$1",
+        )
+        .bind(listing)
+        .bind(buyer)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO bazaar_coin_holds(id,account_id,amount) VALUES($1,$2,1500)")
+            .bind(listing)
+            .bind(buyer)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let render = async |db: &BrowserFixture, actor, lang| {
+            let mut page = Page::new(lang);
+            page.detail = true;
+            page.request = uid("50");
+            page.cards = db.runtime.cards(actor, Some(listing), false, None).await?.0;
+            Ok::<_, Box<dyn std::error::Error>>(page.render()?)
+        };
+        let (off_en, off_pl) = (
+            render(&db, Some(buyer), "en").await?,
+            render(&db, Some(buyer), "pl").await?,
+        );
+        Arc::make_mut(&mut db.runtime.config).coin_maturity = true;
+        for (lang, label, off) in [
+            ("en", "Bid reserve", off_en),
+            ("pl", "Rezerwacja oferty", off_pl),
+        ] {
+            let html = render(&db, Some(buyer), lang).await?;
+            assert!(html.contains(&format!("<dt>{label}</dt><dd>1500 Coins</dd>")));
+            assert!(!off.contains(label));
+            assert!(!render(&db, Some(seller), lang).await?.contains(label));
+            assert!(!render(&db, None, lang).await?.contains(label));
+        }
+
+        // Existing payment-window fields render for the winner in both locales.
+        sqlx::query(
+            "INSERT INTO bazaar_auction_payment_windows
+             (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+             VALUES($1,$2,$1,10000,1500,'2090-01-03 12:30 UTC',$3)",
+        )
+        .bind(listing)
+        .bind(buyer)
+        .bind(uid("55"))
+        .execute(&db.pool)
+        .await?;
+        for (lang, applied, due, deadline) in [
+            (
+                "en",
+                "Bid reserve applied",
+                "Amount due",
+                "Payment deadline (UTC)",
+            ),
+            (
+                "pl",
+                "Wykorzystana rezerwa licytacji",
+                "Kwota do zapłaty",
+                "Termin płatności (UTC)",
+            ),
+        ] {
+            let html = render(&db, Some(buyer), lang).await?;
+            assert!(html.contains(&format!("<dt>{applied}</dt>\n  <dd>1500 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{due}</dt>\n  <dd>8500 Coins</dd>")));
+            assert!(html.contains(deadline));
+            assert!(html.contains(r#"datetime="2090-01-03T12:30:00Z""#));
+            assert!(!render(&db, Some(seller), lang).await?.contains(deadline));
+        }
+
+        let mut tx = db.pool.begin().await?;
+        let sale = uid("51");
+        let capture = uid("52");
+        let seller_lot = uid("53");
+        sqlx::query("INSERT INTO bazaar_settlements
+            (id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
+            VALUES($1,$2,$3,$4,'coins',10000,1000,9000,$2,'maturity-ui',now())")
+            .bind(sale).bind(listing).bind(buyer).bind(seller).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount)
+                    VALUES($1,'settlement',$3,10000),($2,'settlement',$3,3600)",
+        )
+        .bind(capture)
+        .bind(seller_lot)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+             VALUES($1,$2,$3,9000,0)",
+        )
+        .bind(uid("56"))
+        .bind(capture)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO wallet_purchase_lots
+            (purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,
+             sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+             VALUES($1,$2,$1,'fixture',$1::uuid::text,'test:sandbox',true,
+                    '2090-01-01 10:15 UTC'::timestamptz-interval '30 days',
+                    '2090-01-01 10:15 UTC',30,'test',3600,3600)",
+        )
+        .bind(seller_lot)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
+                     VALUES($1,1,$2,4000,true)")
+            .bind(capture).bind(seller_lot).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO wallet_bazaar_sale_allocations
+                     (id,sale_id,capture_operation_id,position,purchase_id,seller_lot_id,gross_before,gross,net)
+                     VALUES($1,$2,$3,1,$4,$4,0,4000,3600)")
+            .bind(uid("54")).bind(sale).bind(capture).bind(seller_lot).execute(&mut *tx).await?;
+        tx.commit().await?;
+
+        for (lang, transferable, pending, date) in [
+            (
+                "en",
+                "Transferable proceeds",
+                "Pending proceeds",
+                "Jan 1, 2090, 10:15:00 UTC",
+            ),
+            (
+                "pl",
+                "Wpływy do przekazania",
+                "Oczekujące wpływy",
+                "01.01.2090, 10:15:00 UTC",
+            ),
+        ] {
+            let html = render(&db, Some(seller), lang).await?;
+            assert!(html.contains(&format!("<dt>{transferable}</dt><dd>5400 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{pending}</dt><dd>3600 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{date}</dt><dd>3600 Coins</dd>")));
+            assert!(!render(&db, Some(buyer), lang).await?.contains(pending));
+            assert!(matches!(
+                render(&db, None, lang).await,
+                Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::NotFound))
+            ));
+        }
+        for (lang, maturity, recovery, insufficient, lot_date, recovery_date) in [
+            (
+                "en",
+                "5400 transferable",
+                "Outgoing coins are on hold until",
+                "Insufficient funds.",
+                "Jan 1, 2090, 10:15:00 UTC",
+                "Jan 2, 2090, 12:30:00 UTC",
+            ),
+            (
+                "pl",
+                "Obecnie możesz przekazać 5400",
+                "Wysyłanie monet jest wstrzymane do",
+                "Niewystarczające środki.",
+                "01.01.2090, 10:15:00 UTC",
+                "02.01.2090, 12:30:00 UTC",
+            ),
+        ] {
+            let until = time::macros::datetime!(2090-01-02 12:30 UTC);
+            let hold = || Error::OutgoingGuard(oteryn_wallet::Refusal::SensitiveHold { until });
+            for (amount, error, message, date) in [
+                (5401, Error::CoinsPendingMaturity, maturity, Some(lot_date)),
+                (5400, hold(), recovery, Some(recovery_date)),
+                (5401, hold(), maturity, Some(recovery_date)),
+                (9001, hold(), insufficient, None),
+            ] {
+                let response = db
+                    .runtime
+                    .funding_failure(lang, error, seller, FundingRequest::Deposit(amount))
+                    .await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024).await?;
+                let html = std::str::from_utf8(&bytes)?.replace(['\u{2068}', '\u{2069}'], "");
+                assert!(html.contains(message), "{html}");
+                match date {
+                    Some(date) => assert!(html.contains(date), "{html}"),
+                    None => assert!(!html.contains("2090"), "{html}"),
+                }
+            }
+        }
+        db.end().await;
+        Ok(())
     }
 
     #[tokio::test]
