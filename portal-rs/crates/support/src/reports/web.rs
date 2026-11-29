@@ -182,11 +182,26 @@ impl Page {
 fn redirect(location: &str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
 }
-async fn owner(session: &BrowserSession, locale: Locale) -> Result<AccountId, Response> {
+
+struct Rejection(Box<Response>);
+
+impl Rejection {
+    fn new(response: impl IntoResponse) -> Self {
+        Self(Box::new(response.into_response()))
+    }
+}
+
+impl IntoResponse for Rejection {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
+async fn owner(session: &BrowserSession, locale: Locale) -> Result<AccountId, Rejection> {
     session
         .account_id()
         .await
-        .ok_or_else(|| redirect(&format!("/{}/login", locale.0)))
+        .ok_or_else(|| Rejection::new(redirect(&format!("/{}/login", locale.0))))
 }
 fn status(error: Error) -> StatusCode {
     match error {
@@ -211,38 +226,38 @@ async fn index(
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
     Query(paging): Query<Paging>,
-) -> Result<Response, Response> {
-    let locale = Locale::parse(&lang).map_err(IntoResponse::into_response)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
     let mut page = Page::new(locale);
     page.page = paging.page;
     (page.reports, page.has_next) = service
         .history_page(owner, paging.page)
         .await
-        .map_err(|e| status(e).into_response())?;
-    page.render().map_err(IntoResponse::into_response)
+        .map_err(|e| Rejection::new(status(e)))?;
+    page.render().map_err(Rejection::new)
 }
 async fn create(
     State(service): State<Reports>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
-) -> Result<Response, Response> {
-    let locale = Locale::parse(&lang).map_err(IntoResponse::into_response)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
     service
         .list(owner, 1)
         .await
-        .map_err(|e| status(e).into_response())?;
+        .map_err(|e| Rejection::new(status(e)))?;
     let mut page = Page::new(locale);
     page.form = true;
     page.csrf = session
         .csrf_token()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(flash) = session
         .get(FLASH)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?
         .flatten()
     {
         page.input = flash.input;
@@ -252,15 +267,15 @@ async fn create(
         page.input.report_type = "player".to_owned();
         page.input.category = "harassment".to_owned();
     }
-    page.render().map_err(IntoResponse::into_response)
+    page.render().map_err(Rejection::new)
 }
 async fn store(
     State(service): State<Reports>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
     input: Result<Form<Input>, axum::extract::rejection::FormRejection>,
-) -> Result<Response, Response> {
-    let locale = Locale::parse(&lang).map_err(IntoResponse::into_response)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
     let input = input.map(|Form(input)| input).unwrap_or_default();
     let request_key = input.request_key.parse().unwrap_or(Uuid::nil());
@@ -281,18 +296,21 @@ async fn store(
     match result {
         Ok(report) => {
             sqlx::query("UPDATE web_sessions SET data=data-'support.reports.flash' WHERE id_hash=$1 AND data #>> '{support.reports.flash,input,request_key}'=$2")
-                .bind(session.identity_hash().await).bind(&input.request_key).execute(&service.pool).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+                .bind(session.identity_hash().await)
+                .bind(&input.request_key)
+                .execute(&service.pool)
+                .await
+                .map_err(|_| Rejection::new(StatusCode::SERVICE_UNAVAILABLE))?;
             Ok(redirect(&format!(
                 "/{}/support/reports/{}",
                 locale.0, report.id
             )))
         }
-        Err(Error::RateLimited) => Err((
+        Err(Error::RateLimited) => Err(Rejection::new((
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "60")],
             locale.text("rate-limited"),
-        )
-            .into_response()),
+        ))),
         Err(error @ (Error::Invalid | Error::PendingLimit | Error::UnjustifiedLimit)) => {
             let key = match error {
                 Error::PendingLimit => "pending-limit",
@@ -322,31 +340,31 @@ async fn store(
                     }),
                 )
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+                .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?;
             Ok(redirect(&format!("/{}/support/reports/create", locale.0)))
         }
-        Err(e) => Err(status(e).into_response()),
+        Err(e) => Err(Rejection::new(status(e))),
     }
 }
 async fn show(
     State(service): State<Reports>,
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
-) -> Result<Response, Response> {
-    let locale = Locale::parse(&lang).map_err(IntoResponse::into_response)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
     let id = id
         .parse()
-        .map_err(|_| StatusCode::NOT_FOUND.into_response())?;
+        .map_err(|_| Rejection::new(StatusCode::NOT_FOUND))?;
     let mut page = Page::new(locale);
     page.detail = true;
     page.reports = vec![
         service
             .get(owner, id)
             .await
-            .map_err(|e| status(e).into_response())?,
+            .map_err(|e| Rejection::new(status(e)))?,
     ];
-    page.render().map_err(IntoResponse::into_response)
+    page.render().map_err(Rejection::new)
 }
 async fn private_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
