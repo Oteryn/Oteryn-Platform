@@ -1,5 +1,5 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
-use crate::login_http::{record_password_submission, submission_source};
+use crate::login_http::{TurnstileForm, record_password_submission, submission_source};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -11,12 +11,14 @@ use axum::{
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
+    abuse::turnstile::{Verifier, Widget},
     login::Credentials,
     mfa::{Authenticated, Mfa},
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
     Language,
+    chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
@@ -91,6 +93,9 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
             && host.parse::<axum::http::uri::Authority>().is_ok()
     });
     let routes = routes
+        .route_layer(axum::middleware::from_fn(
+            crate::login_http::turnstile_submission,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.clone(),
             audit_account_refusal,
@@ -142,6 +147,7 @@ async fn audit_account_refusal(
     let response = next.run(request).await;
     let status = response.status();
     if let Some(account) = account
+        && response.extensions().get::<TurnstileCsp>().is_none()
         && status != StatusCode::TOO_MANY_REQUESTS
         && (status.is_client_error() || status.is_server_error())
     {
@@ -154,6 +160,12 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     let security_request =
         request.uri().path().contains("/mfa") || request.uri().path().ends_with("/login");
     let path = request.uri().path();
+    if request.extensions().get::<Verifier>().is_some()
+        && matches!(path, "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login")
+    {
+        // The MFA password entry is an alias of the protected browser login.
+        return Redirect::temporary(&path.replace("/mfa/login", "/login")).into_response();
+    }
     let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
         && !recovery_enabled(request.extensions().get::<FeatureFlags>());
     if ["/login", "/pl/login", "/en/login"].contains(&path) {
@@ -172,12 +184,16 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, private"),
         );
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-            ),
-        );
+        const CSP: &str =
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+        let policy = response
+            .extensions()
+            .get::<TurnstileCsp>()
+            .and_then(|turnstile| HeaderValue::from_str(&turnstile.extend(CSP)).ok())
+            .unwrap_or_else(|| HeaderValue::from_static(CSP));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
     }
     response
 }
@@ -224,6 +240,7 @@ struct Page {
     secret: String,
     codes: Vec<String>,
     devices: Vec<String>,
+    turnstile: Widget,
 }
 impl Page {
     fn overview_enabled(&self) -> bool {
@@ -276,6 +293,7 @@ async fn page(
             secret,
             codes,
             devices,
+            turnstile: Widget::default(),
         },
         session,
     )
@@ -287,19 +305,26 @@ async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Respons
         "disable" => DISABLE_FAILED,
         _ => FAILED,
     };
-    page.failed = page.failed
-        || session
-            .get(failed_key)
-            .await
-            .map_err(unavailable)?
-            .unwrap_or(false);
-    if page.failed {
-        session.set(failed_key, &false).await.map_err(unavailable)?;
+    if page.turnstile.error.is_empty() {
+        page.failed = page.failed
+            || session
+                .get(failed_key)
+                .await
+                .map_err(unavailable)?
+                .unwrap_or(false);
+        if page.failed {
+            session.set(failed_key, &false).await.map_err(unavailable)?;
+        }
     }
     if page.mode != "codes" {
         page.csrf = session.csrf_token().await.map_err(unavailable)?;
     }
-    Ok(oteryn_web::render(&page))
+    let mut response = oteryn_web::render(&page);
+    TurnstileCsp::mark(&mut response, &page.turnstile);
+    if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
 }
 async fn show_login(
     Extension(language): Extension<Language>,
@@ -307,7 +332,9 @@ async fn show_login(
     OriginalUri(uri): OriginalUri,
     flags: Option<Extension<FeatureFlags>>,
     headers: HeaderMap,
+    (Extension(nonce), verifier, rejection): TurnstileForm,
 ) -> Result<Response, StatusCode> {
+    let rejected = rejection.is_some();
     render_page(
         Page {
             lang: language.code(),
@@ -315,12 +342,22 @@ async fn show_login(
             csrf: String::new(),
             mode: "login",
             failed: false,
-            recovery_notice: crate::login_http::take_recovery_notice(&session, language).await?,
+            recovery_notice: if rejected {
+                String::new()
+            } else {
+                crate::login_http::take_recovery_notice(&session, language).await?
+            },
             passkeys_enabled: crate::passkeys_http::sign_in_available(&uri, &headers),
             recovery_enabled: recovery_enabled(flags.as_deref()),
             secret: String::new(),
             codes: vec![],
             devices: vec![],
+            turnstile: Widget::new(
+                verifier.as_deref(),
+                Some(&nonce.0),
+                rejected,
+                language.code(),
+            ),
         },
         &session,
     )
@@ -554,13 +591,27 @@ async fn establish(
 }
 async fn login(
     State(context): State<Context>,
-    supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    (supplied, peer): (
+        Option<Extension<RateLimiter>>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+    ),
+    (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
+    turnstile: TurnstileForm,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    if turnstile.2.is_some() {
+        return show_login(
+            Extension(language),
+            Extension(session),
+            uri,
+            flags,
+            headers,
+            turnstile,
+        )
+        .await;
+    }
     let limiter = supplied
         .map(|v| v.0)
         .unwrap_or_else(|| context.limiter.clone());
@@ -805,6 +856,7 @@ async fn email(
         secret: String::new(),
         codes: vec![],
         devices: vec![],
+        turnstile: Widget::default(),
     };
     let subject = text.text("mfa-email-subject");
     let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
@@ -988,6 +1040,7 @@ async fn confirm(
             secret: String::new(),
             codes,
             devices: vec![],
+            turnstile: Widget::default(),
         });
         response.headers_mut().append(
             header::SET_COOKIE,

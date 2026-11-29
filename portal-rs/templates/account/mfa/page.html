@@ -8,7 +8,7 @@
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <div class="op-field"><label for="email">{{ self.text("register-email") }}</label><input class="op-input" id="email" name="email" type="email" autocomplete="username" maxlength="254" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 <div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
-<button class="op-button op-button--primary">{{ self.text("shell-login") }}</button></form>
+{% include "account/turnstile.html" %}<button class="op-button op-button--primary">{{ self.text("shell-login") }}</button></form>
 {% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys">{{ self.text("mfa-passkey") }}</a></p>{% endif %}
 {% if recovery_enabled %}<p><a href="/{{ lang }}/mfa/disable">{{ self.text("mfa-disable-title") }}</a></p>{% endif %}
 <p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register">{{ self.text("register-title") }}</a></p>

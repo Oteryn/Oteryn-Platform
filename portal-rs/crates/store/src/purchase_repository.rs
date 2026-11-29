@@ -30,7 +30,8 @@ pub struct Purchases<A, B, H, C> {
     pool: PgPool,
     settings: Settings,
     wallet: Ledger<A, B, H>,
-    own_use_wallet: Option<Ledger<A, B, H>>,
+    own_use_wallet: Ledger<A, B, H>,
+    coin_maturity: bool,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
@@ -75,16 +76,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         H: Clone,
     {
         let wallet = wallet.with_coin_maturity(coin_maturity);
-        let own_use_wallet = coin_maturity.then(|| {
-            wallet
-                .clone()
-                .with_adjustment_kind(AdjustmentKind::StoreOwnUse)
-        });
+        let own_use_wallet = wallet
+            .clone()
+            .with_adjustment_kind(AdjustmentKind::StoreOwnUse);
         Self {
             pool,
             settings,
             wallet: wallet.with_adjustment_kind(AdjustmentKind::StorePurchase),
             own_use_wallet,
+            coin_maturity,
             accounts,
             premium,
         }
@@ -309,7 +309,6 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let total = total.ok_or(Error::Unavailable)?;
         let allows_pending = offer.allows_pending_coins();
-        let own_use = self.own_use_wallet.as_ref().filter(|_| allows_pending);
         let checkout = if op_auth::enabled() && !allows_pending {
             if !browser {
                 return Err(Error::Unavailable.into());
@@ -348,19 +347,29 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .execute(&mut *tx)
             .await?;
         let reason = format!("store-purchase:{key}");
-        let wallet = own_use.unwrap_or(&self.wallet);
-        let preflight = if self.own_use_wallet.is_some() && own_use.is_none() {
-            wallet
-                .check_store_purchase_in(&mut tx, account, total)
-                .await
+        let wallet = if allows_pending {
+            &self.own_use_wallet
         } else {
-            Ok(())
+            &self.wallet
+        };
+        let maturity_accounting = if self.coin_maturity || allows_pending {
+            Ok(self.coin_maturity)
+        } else {
+            wallet.retained_maturity_in(&mut tx, account).await
+        };
+        let report_funding = matches!(maturity_accounting, Ok(true));
+        let preflight = match maturity_accounting {
+            Ok(true) if !allows_pending => {
+                wallet
+                    .check_store_purchase_in(&mut tx, account, total)
+                    .await
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
         };
         let debit = match preflight {
             Ok(()) => {
-                if let Some((session, context)) = &checkout
-                    && self.own_use_wallet.is_some()
-                {
+                if let Some((session, context)) = &checkout {
                     op_auth::bind_store_grant_in(&mut tx, context, session).await?;
                 }
                 wallet
@@ -384,7 +393,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )) => {
                 // The browser can retry a funding refusal after maturity or an
                 // account hold expires. The Game's legacy answer stays canonical.
-                if browser && self.own_use_wallet.is_some() && reason != Refusal::DebtOutstanding {
+                if browser && report_funding && reason != Refusal::DebtOutstanding {
                     return Err(Error::Funding(reason).into());
                 }
                 sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
@@ -416,10 +425,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             }
         }
         if let Some((session, context)) = &checkout
-            && self.own_use_wallet.is_none()
+            && oteryn_wallet::purchase_maturity_receipt_in(&mut tx, key, account)
+                .await
+                .map_err(Error::from)?
+                .is_none()
         {
-            // With maturity disabled, adjust_in still locks the payer and Wallet.
-            // Consume under those locks before the checkout transaction commits.
+            // A debit outside maturity accounting has no receipt and has not
+            // consumed its checkout proof. Consume it under the same locks.
             let binding = Binding {
                 operation: key,
                 effect: Effect::StoreGrant,

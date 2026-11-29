@@ -1,16 +1,16 @@
 | ID | Gap | Severity | Effort | Oteryn-Game | Owner decision |
 | --- | --- | --- | --- | --- | --- |
 | [MONEY-01](#money-01-production-payment-provider) | Production payment provider | blocker-for-launch | L | Native qualification | Yes, provider and rails |
-| [MONEY-02](#money-02-authoritative-capture-and-dispute-evidence) | Authoritative capture and dispute evidence | blocker-for-launch | L | No | No, once rails selected |
-| [MONEY-03](#money-03-durable-provider-intent-recovery) | Durable provider intent recovery | blocker-for-launch | L | No | No |
-| [MONEY-04](#money-04-live-webhook-routing-and-event-recovery) | Live webhook routing and event recovery | blocker-for-launch | L | No | No |
+| [MONEY-02](#money-02-authoritative-capture-and-dispute-evidence) | Authoritative capture and dispute evidence<br>DONE 25fd8db5df71e50267a79e63c774e95ae2cbcba5 · `portal-rs/crates/payments/src/stripe/inbox.rs:659`, `portal-rs/crates/payments/src/coin_store.rs:1579`, `portal-rs/crates/wallet/src/maturity.rs:75`, `portal-rs/crates/payments/src/stripe/tests.rs:1107` | blocker-for-launch | L | No | No, once rails selected |
+| [MONEY-03](#money-03-durable-provider-intent-recovery) | Durable provider intent recovery<br>DONE 25fd8db5df71e50267a79e63c774e95ae2cbcba5 · `portal-rs/crates/payments/src/stripe/recovery.rs:36`, `portal-rs/bin/oteryn-portal/src/worker.rs:577`, `portal-rs/crates/payments/src/stripe/tests.rs:816` | blocker-for-launch | L | No | No |
+| [MONEY-04](#money-04-live-webhook-routing-and-event-recovery) | Live webhook routing and event recovery<br>DONE 25fd8db5df71e50267a79e63c774e95ae2cbcba5 · `portal-rs/crates/payments/src/stripe/inbox.rs:310`, `portal-rs/crates/payments/src/stripe/inbox.rs:365`, `portal-rs/crates/payments/src/stripe/tests.rs:882`, `portal-rs/crates/payments/src/stripe/tests.rs:1006` | blocker-for-launch | L | No | No |
 | [MONEY-05](#money-05-cumulative-partial-reversals) | Cumulative partial reversals | blocker-for-launch | L | No | No |
 | [MONEY-06](#money-06-delivered-top-up-reversal-and-staff-refund) | Delivered top-up reversal and staff refund | blocker-for-launch | L | No | No |
 | [MONEY-07](#money-07-provider-and-payout-reconciliation) | Provider and payout reconciliation | blocker-for-launch | L | No | Yes, settlement ownership |
 | [MONEY-08](#money-08-native-quote-and-checkout-maturity) | Native quote and checkout maturity | blocker-for-launch | L | Yes | No |
 | [MONEY-09](#money-09-cancel-or-recover-an-unpaid-order) | Cancel or recover an unpaid order | important | M | Native UX | Yes, cancellation terms |
 | [MONEY-10](#money-10-browser-store-purchase-composition) | Browser Store purchase composition | blocker-for-launch | L | Yes, targeted grants | No |
-| [MONEY-11](#money-11-browser-transfer-production-composition) | Browser transfer production composition | blocker-for-launch | M | No | No |
+| [MONEY-11](#money-11-browser-transfer-production-composition) | Browser transfer production composition<br>DONE 194a38c0 ([configured flag](../../crates/store/src/web.rs#L256), [Wallet caller](../../crates/store/src/web_backend.rs#L174), [browser PG cases](../../crates/store/src/web_tests.rs#L188)) | blocker-for-launch | M | No | No |
 | [MONEY-12](#money-12-store-v2-and-revision-bound-funding) | Store v2 and revision-bound funding | blocker-for-launch | L | Yes | No |
 | [MONEY-13](#money-13-native-step-up-issuance) | Native step-up issuance | blocker-for-launch | L | Yes | No |
 | [MONEY-14](#money-14-legacy-market-recovery-fence) | Legacy market recovery fence | blocker-for-launch | M | Yes | No |
@@ -37,11 +37,11 @@
 | [MONEY-35](#money-35-store-restore-and-reversal-contract-drift) | Store restore and reversal contract drift | important | S | Yes, amend shared contract | No |
 | [MONEY-36](#money-36-payment-readme-drift) | Payment README drift | important | S | No | No |
 | [MONEY-37](#money-37-reversal-migrations-break-clean-install-and-upgrade) | Reversal migrations break clean install and upgrade | blocker-for-launch | S | No | No |
-| [MONEY-38](#money-38-browser-transfer-recovery-guard) | Browser transfer recovery guard | blocker-for-launch | M | No | No |
+| [MONEY-38](#money-38-browser-transfer-recovery-guard) | Browser transfer recovery guard<br>DONE 194a38c0 ([locked guard and proof](../../crates/wallet/src/ledger.rs#L229), [shared deadline](../../crates/wallet/src/outgoing.rs#L39), [browser refusal](../../crates/store/src/web.rs#L989), [proof PG case](../../crates/wallet/src/op_auth.rs#L464), [deadline PG case](../../crates/wallet/tests/debt.rs#L834)) | blocker-for-launch | M | No | No |
 | [MONEY-39](#money-39-browser-held-payment-recovery) | Browser held payment recovery | important | M | No | No |
 | [MONEY-40](#money-40-premium-grant-product-validation) | Premium grant product validation | important | S | For catalogue qualification | No |
 | [MONEY-41](#money-41-premium-renewal-and-provider-managed-subscriptions) | Premium renewal and provider-managed subscriptions | nice-to-have | L | No | Yes, subscription model |
-| [MONEY-42](#money-42-store-maturity-rollback-classification-and-regression) | Store maturity rollback classification and regression | blocker-for-launch | M | No | No |
+| [MONEY-42](#money-42-store-maturity-rollback-classification-and-regression) | Store maturity rollback classification and regression · DONE 1d77ce2be7f348999ad5cf7ab46d78b79f3b1a1e (`crates/store/src/purchase_repository.rs:350`, `crates/store/src/web.rs:711`, `crates/payments/src/coin_store.rs:852`, `crates/store/src/purchase_tests.rs:2446`) | blocker-for-launch | M | No | No |
 
 The audit covers Platform commit `c55771ec0968cb8965cdd9b7716745838993a65f`. Evidence paths and line numbers refer to that commit. Launch severity applies to the affected money feature. S is a localized change, M spans a flow, and L spans a ledger, provider or cross-repository boundary. Game dependencies come from Platform-side code, contracts and fixtures.
 

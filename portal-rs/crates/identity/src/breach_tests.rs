@@ -1,5 +1,8 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Private PostgreSQL schema per test, dropped on close.
 struct Database {

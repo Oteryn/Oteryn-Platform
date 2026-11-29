@@ -241,6 +241,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tokio::signal::ctrl_c().await?;
         }
         Role::Serve => {
+            let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
             let catalog_db = db.clone();
@@ -565,6 +566,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = registration_delivery::admission(app, db.clone());
             let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
+            let app = match turnstile {
+                Some(verifier) => app.layer(axum::Extension(verifier)),
+                None => app,
+            };
             let (public_app, app) =
                 coin_listener_apps(app, oteryn_wallet::wire::configured_router(db.clone()));
             let public_app = oteryn_minigames::with_browser_deadlines(public_app);

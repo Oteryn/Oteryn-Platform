@@ -24,6 +24,8 @@ import traceback
 import urllib.request
 import zipfile
 
+import maintenance
+
 ROOT = Path('/opt/oteryn-oracle')
 STATE = ROOT / 'state/actions'
 BUILD = Path('/opt/oteryn-build')
@@ -215,6 +217,8 @@ PORTAL_CONTAINERS = {'portal': 'oteryn-portal-portal-1', 'portal-worker': 'otery
                      'portal-gateway': 'oteryn-portal-portal-gateway-1', 'portal-pg': 'oteryn-portal-portal-pg-1'}
 PORTAL_APPS = ('portal', 'portal-worker', 'portal-gateway')
 REVISION = 'org.opencontainers.image.revision'
+PORTAL_IMAGE_LINE = r'(?m)^([ \t]+image:[ \t]+)(oteryn-portal:[A-Za-z0-9_.-]+)[ \t]*$'
+PORTAL_MIGRATION = 'oteryn-portal-maintenance-migrate'
 
 
 def portal_compose():
@@ -233,7 +237,7 @@ def portal_texts(sha):
     """
     compose_path = PORTAL / 'compose.yml'
     before = compose_path.read_text()
-    after, count = re.subn(r'(?m)^([ \t]+image:[ \t]+)oteryn-portal:[A-Za-z0-9_.-]+[ \t]*$',
+    after, count = re.subn(PORTAL_IMAGE_LINE,
                            lambda match: match[1] + portal_image(sha), before)
     if count != 2:
         raise ValueError('expected exactly the portal anchor and gateway image declarations')
@@ -263,27 +267,6 @@ def rewrite(path, data):
         os.fchmod(stream.fileno(), info.st_mode & 0o7777)
         os.fsync(stream.fileno())
     durable_replace(temporary, path)
-
-
-def backup_platform(sha):
-    # The dump runs inside the live database container with its own local
-    # credentials; no URL or password reaches Docker's host-side arguments.
-    database = PORTAL_CONTAINERS['portal-pg']
-    path = STATE / (sha + '-platform.dump')
-    with tempfile.TemporaryDirectory(prefix=path.name + '-', dir=STATE) as attempt:
-        staged = Path(attempt) / 'archive'
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as archive:
-            subprocess.run(['docker', 'exec', database, 'sh', '-c',
-                            'pg_dump -U "$POSTGRES_USER" -d "${POSTGRES_DB:-$POSTGRES_USER}" -Fc'],
-                           check=True, stdout=archive, stderr=subprocess.DEVNULL, timeout=1800)
-            archive.flush()
-            os.fsync(archive.fileno())
-        with staged.open('rb') as archive:
-            subprocess.run(['docker', 'exec', '-i', database, 'pg_restore', '--list'],
-                           check=True, stdin=archive, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=120)
-        durable_replace(staged, path)
 
 
 def portal_ready(*, signup=False):
@@ -317,9 +300,10 @@ def inspect_platform(kind, name, deadline):
                           output=True, timeout=remaining(deadline)))[0]
 
 
-def portal_containers(deadline):
+def portal_containers(deadline, services=PORTAL_CONTAINERS):
     containers = {}
-    for service, name in PORTAL_CONTAINERS.items():
+    for service in services:
+        name = PORTAL_CONTAINERS[service]
         info = inspect_platform('container', name, deadline)
         state = info['State']
         health = state.get('Health')
@@ -354,32 +338,54 @@ def http_ready(address, port, path, deadline):
         raise ValueError('HTTP readiness probe failed: ' + path)
 
 
-def release_probes(containers, deadline):
-    networks = containers['portal']['NetworkSettings']['Networks']
+def portal_address(portal):
+    networks = portal['NetworkSettings']['Networks']
     try:
-        address = ipaddress.IPv4Address(networks.get(PORTAL_NETWORK, {}).get('IPAddress', ''))
+        return ipaddress.IPv4Address(networks.get(PORTAL_NETWORK, {}).get('IPAddress', ''))
     except ipaddress.AddressValueError as error:
         raise ValueError('portal has no valid address on the private network') from error
-    started = containers['portal-worker']['State'].get('StartedAt')
-    if not isinstance(started, str) or not started:
-        raise ValueError('worker start timestamp is missing')
+
+
+def release_probes(containers, deadline, *, with_worker=True):
+    address = portal_address(containers['portal'])
+    started = None
+    if with_worker:
+        started = containers['portal-worker']['State'].get('StartedAt')
+        if not isinstance(started, str) or not started:
+            raise ValueError('worker start timestamp is missing')
     role_ready('portal', deadline)
     for path in ('/readyz', '/en/register', '/pl/register'):
         http_ready(address, PORTAL_HTTP_PORT, path, deadline)
-    role_ready('portal-worker', deadline, started)
+    if with_worker:
+        role_ready('portal-worker', deadline, started)
     http_ready(address, GATEWAY_HTTP_PORT, '/health', deadline)
     role_ready('portal-gateway', deadline)
 
 
-def platform_status(allow_pending, deadline=None, *, image_id=None):
+def platform_sample(roles):
+    return [(info['Id'], info['RestartCount'], info['State']['StartedAt']) for info in roles]
+
+
+def predecessor_sample(image_id, deadline):
+    # A restored predecessor may predate both the receipt and the probe CLI.
+    containers = portal_containers(deadline)
+    roles = [containers[name] for name in PORTAL_APPS]
+    if any(info['Image'] != image_id for info in roles):
+        raise ValueError('running image differs from retained predecessor')
+    http_ready(portal_address(containers['portal']), PORTAL_HTTP_PORT, '/readyz', deadline)
+    return platform_sample(roles)
+
+
+def platform_status(allow_pending, deadline=None, *, image_id=None, with_worker=True):
     deadline = time.monotonic() + RELEASE_TIMEOUT if deadline is None else deadline
     pending = STATE / 'platform-pending.json'
     record = pending if allow_pending and pending.exists() else STATE / 'platform-current.json'
     if not record.exists():
         raise ValueError('no runner-deployed portal release is recorded')
     sha = json.loads(record.read_text())['sha']
-    containers = portal_containers(deadline)
-    roles = [containers[name] for name in PORTAL_APPS]
+    services = PORTAL_APPS if with_worker else ('portal', 'portal-gateway')
+    containers = portal_containers(deadline, (*services, 'portal-pg'))
+    roles = [containers[name] for name in services]
     images = {info['Image'] for info in roles}
     if len(images) != 1:
         raise ValueError('portal roles run different images')
@@ -389,20 +395,23 @@ def platform_status(allow_pending, deadline=None, *, image_id=None):
     labels = inspect_platform('image', image, deadline)['Config'].get('Labels') or {}
     if labels.get(REVISION) != sha:
         raise ValueError('running portal differs from the recorded release')
-    release_probes(containers, deadline)
+    release_probes(containers, deadline, with_worker=with_worker)
     remaining(deadline)
-    return [(info['Id'], info['RestartCount'], info['State']['StartedAt']) for info in roles]
+    return platform_sample(roles)
 
 
-def wait_platform(image_id):
-    # A passing sample covers all roles. Their incarnations must stay stable
-    # across two samples inside the same absolute deadline.
+def wait_platform(image_id, *, predecessor=False, with_worker=True):
+    # Each maintenance phase gets one deadline for two stable samples.
     deadline = time.monotonic() + RELEASE_TIMEOUT
     previous = None
     last_error = None
     while time.monotonic() < deadline:
         try:
-            sample = platform_status(True, deadline, image_id=image_id)
+            if predecessor:
+                sample = predecessor_sample(image_id, deadline)
+            else:
+                sample = platform_status(True, deadline, image_id=image_id, with_worker=with_worker)
+            remaining(deadline)
             if sample == previous:
                 return
             previous = sample
@@ -415,6 +424,40 @@ def wait_platform(image_id):
     raise ValueError('deployment readiness deadline exceeded') from last_error
 
 
+def stop_platform(compose):
+    run(compose + ['stop', '--timeout', '45', *PORTAL_APPS], timeout=75)
+    for service in PORTAL_APPS:
+        state = inspect(PORTAL_CONTAINERS[service])['State']
+        if state['Running'] or state.get('Restarting'):
+            raise ValueError('Portal role is still running: ' + service)
+
+
+def migration_container():
+    return run(['docker', 'ps', '-aq', '--filter', 'name=^/' + PORTAL_MIGRATION + '$'],
+               output=True, timeout=15).strip()
+
+
+def rollback_platform(sha, compose, texts, previous_image, database, backup):
+    stop_platform(compose)
+    leftover = migration_container()
+    if leftover:
+        run(['docker', 'rm', '-f', leftover], timeout=30)
+    journal('platform', sha, 'recovering')
+    if backup is not None:
+        database.restore(backup, run, inspect)
+        journal('platform', sha, 'database_restored', restore_required=False)
+    for path, before, _ in texts:
+        rewrite(path, before)
+    # Verify the retained tags before Compose can launch any predecessor role.
+    for _, image in re.findall(PORTAL_IMAGE_LINE, texts[0][1]):
+        if inspect_image(image)['Id'] != previous_image:
+            raise ValueError('predecessor tag no longer points to the retained image')
+    run(compose + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *PORTAL_APPS], timeout=120)
+    wait_platform(previous_image, predecessor=True)
+    journal('platform', sha, 'rolled_back')
+    maintenance.edge_maintenance(run, False)
+
+
 def platform_deploy(directory, sha, run_id, attempt):
     image = portal_image(sha)
     schema = contract(directory)
@@ -425,43 +468,82 @@ def platform_deploy(directory, sha, run_id, attempt):
         raise ValueError('portal image provenance differs')
     run(['docker', 'run', '--rm', '--network', 'none', image, 'check-image'], timeout=120)
     texts = portal_texts(sha)
-    # Prove the readiness probe works against the running release before any
-    # effect, so a host that cannot be probed never rolls back a good release.
-    portal_containers(time.monotonic() + RELEASE_TIMEOUT)
+    deadline = time.monotonic() + RELEASE_TIMEOUT
+    containers = portal_containers(deadline)
+    images = {containers[name]['Image'] for name in PORTAL_APPS}
+    if len(images) != 1:
+        raise ValueError('predecessor Portal roles run different images')
+    previous_image = images.pop()
+    for _, tag in re.findall(PORTAL_IMAGE_LINE, texts[0][1]):
+        if inspect_image(tag)['Id'] != previous_image:
+            raise ValueError('predecessor tag no longer points to the retained image')
     portal_ready()
     reauthorize('platform', sha, run_id, attempt)
     current = portal_compose()
     signup_check = ['run', '--rm', '-T', '--no-deps', 'portal', 'check-signup-legal']
-    # Check the qualified image with the live portal's configuration while the
-    # existing services and composition files are still untouched.
+    # Check the qualified image with the live configuration before the outage.
     with tempfile.TemporaryDirectory(prefix='portal-signup-', dir=STATE) as temporary:
         override = Path(temporary) / 'candidate.json'
         atomic(override, json.dumps({'services': {'portal': {'image': image}}}))
         run(current + ['-f', str(override)] + signup_check, timeout=120)
-    backup_platform(sha)
+
+    maintenance.await_window()
+    maintenance.edge_preflight(run)
+    database = maintenance.PostgresRestorePoint(inspect(PORTAL_CONTAINERS['portal-pg']))
+    database.preflight(run)
+    for service in PORTAL_CONTAINERS:
+        policy = inspect(PORTAL_CONTAINERS[service])['HostConfig']['RestartPolicy']['Name']
+        if policy == 'always':
+            raise ValueError('Portal role could restart during maintenance: ' + service)
+    if migration_container():
+        raise ValueError('retained migration container requires reconciliation')
     reauthorize('platform', sha, run_id, attempt)
-    journal('platform', sha, 'prepared', schema=schema,
-            previous_image=inspect(PORTAL_CONTAINERS['portal'])['Image'], platform_image=info['Id'])
+    if not maintenance.window_open():
+        raise ValueError('Platform maintenance window closed before deployment could start')
+
+    backup = STATE / (sha + '-platform.base.tar')
     for path, before, _ in texts:
         atomic(STATE / (sha + '-portal.' + path.name.split('.')[0] + '.before'), before)
+    journal('platform', sha, 'prepared', schema=schema, previous_image=previous_image,
+            platform_image=info['Id'], database=database.container, backup=backup.name,
+            restore_required=False)
+    maintenance.edge_maintenance(run, True)
+    restore_required = False
     try:
+        stop_platform(current)
+        journal('platform', sha, 'writers_stopped')
+        database.backup(backup, durable_replace)
+        journal('platform', sha, 'backed_up')
+        reauthorize('platform', sha, run_id, attempt)
         for path, _, after in texts:
             rewrite(path, after)
-        reauthorize('platform', sha, run_id, attempt)
-        journal('platform', sha, 'schema_unknown')
-        run(current + ['run', '--rm', '-T', 'portal', 'migrate'])
-        journal('platform', sha, 'schema_known')
+        journal('platform', sha, 'migrating', restore_required=True)
+        restore_required = True
+        run(current + ['run', '--rm', '-T', '--no-deps', '--name', PORTAL_MIGRATION,
+                       'portal', 'migrate'], timeout=300)
+        journal('platform', sha, 'migrated')
         run(current + signup_check, timeout=120)
-        run(current + ['up', '-d', *PORTAL_APPS])
+        up = current + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never']
+        run(up + ['portal', 'portal-gateway'], timeout=120)
+        wait_platform(info['Id'], with_worker=False)
+        reauthorize('platform', sha, run_id, attempt)
+        run(up + ['portal-worker'], timeout=120)
         wait_platform(info['Id'])
+        journal('platform', sha, 'activating')
     except BaseException:
-        # Return the previous image to service. The pending marker stays, so
-        # status reports reconciliation; the database is never dropped or restored.
-        for path, before, _ in texts:
-            rewrite(path, before)
-        run(current + ['up', '-d', *PORTAL_APPS])
+        rollback_platform(sha, current, texts, previous_image, database,
+                          backup if restore_required else None)
         raise
-    return {PORTAL_CONTAINERS[name]: info['Id'] for name in PORTAL_APPS}
+
+    # Edge activation can admit live writes even if Docker loses the reply.
+    # After the durable activating phase, recovery must complete forward.
+    maintenance.edge_maintenance(run, False)
+    journal('platform', sha, 'ready', restore_required=False)
+    pending = STATE / 'platform-pending.json'
+    atomic(STATE / 'platform-current.json', pending.read_text())
+    atomic(STATE / (sha + '-platform.json'), json.dumps({'component': 'platform', 'sha': sha, 'ready': True}))
+    pending.unlink()
+    print('platform_ready=true', flush=True)
 
 
 def inspect_image(image):
@@ -608,30 +690,30 @@ def main():
                 # Recheck after a long build/source transfer before accepting effects.
                 qualify(component, sha)
                 platform_deploy(directory, sha, run_id, attempt)
+                return
             else:
                 # game_deploy re-qualifies after the transfer, before any effect.
                 images = game_deploy(sha, run_id, attempt, artifact, sys.stdin.buffer)
-                for _ in range(90):
-                    try:
-                        status(component, allow_pending=True)
-                        if any(inspect(name)['Image'] != identity for name, identity in images.items()):
-                            raise ValueError('running image differs from qualified build')
+            for _ in range(90):
+                try:
+                    status(component, allow_pending=True)
+                    if any(inspect(name)['Image'] != identity for name, identity in images.items()):
+                        raise ValueError('running image differs from qualified build')
+                    if component == 'game':
                         before = json.loads((STATE / 'game-pending.json').read_text())
                         after = json.loads((ROOT / 'state/game-controller/current.json').read_text())
                         if before['previous_cycle'] == after['cycle']:
                             raise ValueError('Game incarnation did not advance')
-                        break
-                    except (ValueError, subprocess.SubprocessError):
-                        time.sleep(2)
-                else:
-                    raise ValueError('deployment readiness deadline exceeded')
+                    break
+                except (ValueError, subprocess.SubprocessError):
+                    time.sleep(2)
+            else:
+                raise ValueError('deployment readiness deadline exceeded')
             journal(component, sha, 'ready')
             pending = STATE / (component + '-pending.json')
             atomic(STATE / (component + '-current.json'), pending.read_text())
             atomic(STATE / (sha + '-' + component + '.json'), json.dumps({'component': component, 'sha': sha, 'ready': True}))
             pending.unlink()
-            if component == 'platform':
-                print('platform_ready=true', flush=True)
         else:
             status(component)
 
@@ -647,5 +729,6 @@ if __name__ == '__main__':
                 traceback.print_exc(file=log)
                 if isinstance(error, subprocess.CalledProcessError):
                     log.write(error.stdout or '')
+                    log.write(error.stderr or '')
         print('oracle_operation_failed=' + type(error).__name__, file=sys.stderr)
         sys.exit(1)

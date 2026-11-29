@@ -13,7 +13,7 @@ import stat
 import tarfile
 from threading import Thread
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location('oracle_deploy', Path(__file__).with_name('actions-deploy.py'))
 deploy = importlib.util.module_from_spec(spec)
@@ -233,35 +233,97 @@ class LivePortalDeployment(unittest.TestCase):
         state.mkdir()
         return portal, state
 
-    def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None):
+    def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
+               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False):
         calls = []
+        running = True
         compose = ['docker', 'compose', '-p', 'oteryn-portal', '-f', str(portal / 'compose.yml')]
+
         def command(args, **kwargs):
+            nonlocal running
             calls.append((args, kwargs))
+            if args[:len(compose)] == compose:
+                if 'stop' in args:
+                    running = False
+                if 'up' in args:
+                    running = True
             if fail and args[-len(fail):] == fail:
                 raise subprocess.CalledProcessError(1, args)
+            if kwargs.get('output'):
+                return ''
+
+        def container(name):
+            return {'Image': 'old-id', 'State': {'Running': running},
+                    'HostConfig': {'RestartPolicy': {'Name': 'unless-stopped'}}}
+
+        def backup(path, publish):
+            calls.append((['backup'], {}))
+            self.assertFalse(running, 'physical backup started with writers running')
+            if fail_backup:
+                raise ValueError('backup failed')
+
+        def restore(path, run, inspect):
+            calls.append((['restore', path.name], {}))
+            self.assertFalse(running, 'database restore started with writers running')
+            if fail_restore:
+                raise ValueError('restore failed')
+
+        def edge(run, enabled):
+            calls.append((['edge', enabled], {}))
+            if not enabled and fail_activation:
+                raise ValueError('edge activation failed')
+
         image = {'Architecture': 'arm64', 'Id': 'new-id',
                  'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}
+        database = Mock(container='postgres-id')
+        database.backup.side_effect = backup
+        database.restore.side_effect = restore
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
-             patch.object(deploy, 'inspect', return_value={'Image': 'old-id', 'State': {'Running': True}}), \
-             patch.object(deploy, 'inspect_platform', return_value={'Image': 'old-id', 'State': {'Running': True}}), \
-             patch.object(deploy, 'inspect_image', return_value=image), \
+             patch.object(deploy, 'inspect', side_effect=container), \
+             patch.object(deploy, 'inspect_platform', side_effect=lambda kind, name, deadline: container(name)), \
+             patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
+                          else {'Id': 'old-id'}), \
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
              patch.object(deploy, 'contract', return_value='portal-rs-1'), \
-             patch.object(deploy, 'backup_platform', side_effect=lambda sha: calls.append((['backup'], {}))), \
+             patch.object(deploy.maintenance, 'PostgresRestorePoint', return_value=database), \
+             patch.object(deploy.maintenance, 'edge_preflight'), \
+             patch.object(deploy.maintenance, 'edge_maintenance', side_effect=edge), \
+             patch.object(deploy.maintenance, 'await_window'), \
+             patch.object(deploy.maintenance, 'window_open', return_value=True), \
+             patch.object(deploy, 'migration_container', wraps=deploy.migration_container,
+                          side_effect=['', leftover] if leftover else None), \
              patch.object(deploy, 'reauthorize', side_effect=reauthorize), \
-             patch.object(deploy, 'wait_platform', side_effect=ready or (lambda image_id: calls.append((['ready', image_id], {})))):
+             patch.object(deploy, 'wait_platform', side_effect=ready or (
+                 lambda image_id, **kwargs: calls.append((['ready', image_id], kwargs)))):
             try:
-                return deploy.platform_deploy(Path('/archive'), self.sha, 100, 1), calls, compose
+                if through_main:
+                    self.run_main()
+                else:
+                    deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
             except BaseException as error:
                 error.calls = calls
                 raise
+        return calls, compose
+
+    def run_main(self):
+        with patch.object(deploy.os, 'geteuid', return_value=0), \
+             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': f'deploy {self.sha} 100 1'}), \
+             patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'platform']), \
+             patch.object(deploy, 'qualify'), \
+             patch.object(deploy, 'source', return_value=Path('/archive')):
+            deploy.main()
+
+    def migrate(self, compose):
+        return compose + ['run', '--rm', '-T', '--no-deps', '--name', deploy.PORTAL_MIGRATION, 'portal', 'migrate']
+
+    def up(self, compose, *roles):
+        return compose + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *roles]
 
     def test_release_rewrites_both_image_lines_then_migrates_and_starts_the_roles(self):
         with tempfile.TemporaryDirectory() as temporary:
             portal, state = self.host(temporary)
-            images, calls, compose = self.deploy(portal, state)
+            calls, compose = self.deploy(portal, state)
             argv = [args for args, _ in calls]
             build, build_kwargs = calls[0]
             self.assertEqual(build, ['docker', 'build', '--label', 'org.opencontainers.image.revision=' + self.sha,
@@ -269,8 +331,12 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual(build_kwargs, {'cwd': Path('/archive'), 'timeout': 7200})
             self.assertEqual(argv[1], ['docker', 'run', '--rm', '--network', 'none',
                                       'oteryn-portal:fedcba98-arm64', 'check-image'])
-            migrate = argv.index(compose + ['run', '--rm', '-T', 'portal', 'migrate'])
-            up = argv.index(compose + ['up', '-d', 'portal', 'portal-worker', 'portal-gateway'])
+            migrate = argv.index(self.migrate(compose))
+            up = argv.index(self.up(compose, 'portal', 'portal-gateway'))
+            worker = argv.index(self.up(compose, 'portal-worker'))
+            stopped = argv.index(compose + ['stop', '--timeout', '45', *deploy.PORTAL_APPS])
+            self.assertLess(argv.index(['edge', True]), stopped)
+            self.assertLess(stopped, argv.index(['backup']))
             check = ['run', '--rm', '-T', '--no-deps', 'portal', 'check-signup-legal']
             checks = [index for index, args in enumerate(argv) if args[-len(check):] == check]
             self.assertEqual(len(checks), 2)
@@ -281,8 +347,12 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertLess(argv.index(['probe']), argv.index(['backup']))
             self.assertLess(argv.index(['backup']), migrate)
             self.assertLess(migrate, up)
-            self.assertLess(up, argv.index(['ready', 'new-id']))
-            self.assertEqual(len([a for a in argv if 'up' in a]), 1)
+            self.assertLess(up, calls.index((['ready', 'new-id'], {'with_worker': False})))
+            self.assertLess(calls.index((['ready', 'new-id'], {'with_worker': False})), worker)
+            self.assertLess(worker, calls.index((['ready', 'new-id'], {})))
+            self.assertLess(calls.index((['ready', 'new-id'], {})), argv.index(['edge', False]))
+            self.assertEqual(len([a for a in argv if 'up' in a]), 2)
+            self.assertFalse(any(a[0] == 'restore' for a in argv))
             self.assertNotIn(str(portal / 'src'), ' '.join(' '.join(map(str, a)) for a in argv))
             compose_text = (portal / 'compose.yml').read_text()
             self.assertEqual(compose_text, LIVE_COMPOSE.replace('oteryn-portal:0123abcd-arm64', 'oteryn-portal:fedcba98-arm64'))
@@ -292,11 +362,14 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((portal / 'gateway.env').stat().st_mode), 0o600)
             self.assertEqual((state / (self.sha + '-portal.compose.before')).read_text(), LIVE_COMPOSE)
             self.assertEqual((state / (self.sha + '-portal.gateway.before')).read_text(), LIVE_GATEWAY)
-            pending = json.loads((state / 'platform-pending.json').read_text())
-            self.assertEqual(pending, {'component': 'platform', 'sha': self.sha, 'phase': 'schema_known',
-                                       'schema': 'portal-rs-1', 'previous_image': 'old-id', 'platform_image': 'new-id'})
-            self.assertEqual(images, {'oteryn-portal-portal-1': 'new-id', 'oteryn-portal-portal-worker-1': 'new-id',
-                                      'oteryn-portal-portal-gateway-1': 'new-id'})
+            self.assertFalse((state / 'platform-pending.json').exists())
+            current = json.loads((state / 'platform-current.json').read_text())
+            self.assertEqual(current, {'component': 'platform', 'sha': self.sha, 'phase': 'ready',
+                                       'schema': 'portal-rs-1', 'previous_image': 'old-id', 'platform_image': 'new-id',
+                                       'database': 'postgres-id', 'backup': self.sha + '-platform.base.tar',
+                                       'restore_required': False})
+            self.assertEqual(json.loads((state / (self.sha + '-platform.json')).read_text()),
+                             {'component': 'platform', 'sha': self.sha, 'ready': True})
             self.assertEqual(sorted(p.name for p in portal.iterdir()), ['compose.yml', 'gateway.env'])
 
     def test_candidate_with_unstaged_legal_editions_cannot_replace_the_running_release(self):
@@ -329,16 +402,21 @@ class LivePortalDeployment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             portal, state = self.host(temporary)
             with self.assertRaises(subprocess.CalledProcessError) as raised:
-                self.deploy(portal, state, fail=['run', '--rm', '-T', 'portal', 'migrate'])
+                self.deploy(portal, state, fail=['portal', 'migrate'])
             argv = [args for args, _ in raised.exception.calls]
+            compose = deploy.portal_compose()
+            compose[-1] = str(portal / 'compose.yml')
             self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
             self.assertEqual((portal / 'gateway.env').read_text(), LIVE_GATEWAY)
             self.assertEqual(stat.S_IMODE((portal / 'compose.yml').stat().st_mode), 0o640)
-            # The previous image returns to service; the database is never touched.
-            self.assertEqual(argv[-2][-5:], ['run', '--rm', '-T', 'portal', 'migrate'])
-            self.assertEqual(argv[-1][-5:], ['up', '-d', 'portal', 'portal-worker', 'portal-gateway'])
+            migration = argv.index(self.migrate(compose))
+            restore = argv.index(['restore', self.sha + '-platform.base.tar'])
+            restart = argv.index(self.up(compose, *deploy.PORTAL_APPS))
+            self.assertLess(migration, restore)
+            self.assertLess(restore, restart)
+            self.assertEqual(argv[restart + 1:], [['ready', 'old-id'], ['edge', False]])
             self.assertFalse(any('pg_restore' in a or 'dropdb' in a or 'down' in a for a in argv))
-            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'schema_unknown')
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
             self.assertFalse((state / 'platform-current.json').exists())
             with patch.object(deploy, 'STATE', state), self.assertRaisesRegex(ValueError, 'reconciliation'):
                 deploy.status('platform')
@@ -346,24 +424,63 @@ class LivePortalDeployment(unittest.TestCase):
     def test_failed_readiness_restores_the_previous_release(self):
         with tempfile.TemporaryDirectory() as temporary:
             portal, state = self.host(temporary)
-            def unready(image_id):
-                raise ValueError('deployment readiness deadline exceeded')
-            with self.assertRaisesRegex(ValueError, 'deadline'):
-                self.deploy(portal, state, ready=unready)
+
+            def unready(image_id, **kwargs):
+                if image_id == 'new-id' and not kwargs:
+                    raise ValueError('deployment readiness deadline exceeded')
+
+            with self.assertRaisesRegex(ValueError, 'deadline') as raised:
+                self.deploy(portal, state, ready=unready, leftover='timed-out-migration')
+            argv = [args for args, _ in raised.exception.calls]
+            restore = argv.index(['restore', self.sha + '-platform.base.tar'])
+            self.assertEqual(argv[restore - 1], ['docker', 'rm', '-f', 'timed-out-migration'])
+            self.assertIn('stop', argv[restore - 2])
             self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
             self.assertEqual((portal / 'gateway.env').read_text(), LIVE_GATEWAY)
-            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'schema_known')
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
 
-    def test_canceled_workflow_after_backup_changes_nothing_live(self):
+    def test_canceled_workflow_after_backup_changes_neither_schema_nor_release(self):
         with tempfile.TemporaryDirectory() as temporary:
             portal, state = self.host(temporary)
             with self.assertRaisesRegex(ValueError, 'canceled') as raised:
-                self.deploy(portal, state, reauthorize=[None, ValueError('workflow canceled')])
+                self.deploy(portal, state, reauthorize=[None, None, ValueError('workflow canceled')])
             argv = [args for args, _ in raised.exception.calls]
             self.assertIn(['backup'], argv)
-            self.assertFalse(any('migrate' in a or 'up' in a for a in argv))
+            self.assertFalse(any('migrate' in a or 'restore' in a for a in argv))
+            self.assertEqual(argv[-2:], [['ready', 'old-id'], ['edge', False]])
             self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
-            self.assertFalse((state / 'platform-pending.json').exists())
+            self.assertFalse((state / 'platform-current.json').exists())
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
+
+    def test_failed_backup_refuses_migration_and_restarts_the_unmodified_predecessor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with self.assertRaisesRegex(ValueError, 'backup failed') as raised:
+                self.deploy(portal, state, fail_backup=True)
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertFalse(any('migrate' in a or 'restore' in a for a in argv))
+            self.assertEqual(argv[-2:], [['ready', 'old-id'], ['edge', False]])
+
+    def test_failed_restore_leaves_writers_stopped_and_maintenance_enabled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with self.assertRaisesRegex(ValueError, 'restore failed') as raised:
+                self.deploy(portal, state, fail=['portal', 'migrate'], fail_restore=True)
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertFalse(any('up' in a for a in argv))
+            self.assertNotIn(['edge', False], argv)
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'recovering')
+
+    def test_uncertain_edge_activation_requires_forward_reconciliation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with self.assertRaisesRegex(ValueError, 'activation failed') as raised:
+                self.deploy(portal, state, fail_activation=True)
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertFalse(any('restore' in a for a in argv))
+            self.assertEqual(argv[-2:], [['ready', 'new-id'], ['edge', False]])
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'activating')
+            self.assertFalse((state / 'platform-current.json').exists())
 
     def test_unexpected_live_layout_is_refused_before_backup(self):
         layouts = [(LIVE_COMPOSE.replace('    image: oteryn-portal:0123abcd-arm64\n', '    image: other:1\n'), LIVE_GATEWAY),
@@ -409,7 +526,7 @@ class LivePortalDeployment(unittest.TestCase):
                  patch.object(deploy, 'run', side_effect=lambda args, **kw: calls.append(args)), \
                  patch.object(deploy, 'inspect_image', return_value=image), \
                  patch.object(deploy, 'contract', return_value='portal-rs-1'), \
-                 patch.object(deploy, 'backup_platform') as backup, patch.object(deploy, 'reauthorize'):
+                 patch.object(deploy.maintenance, 'PostgresRestorePoint') as backup, patch.object(deploy, 'reauthorize'):
                 with self.assertRaisesRegex(ValueError, 'provenance'):
                     deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
             backup.assert_not_called()
@@ -520,7 +637,7 @@ class LivePortalDeployment(unittest.TestCase):
             deploy.wait_platform('new-id')
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(status.call_count, 3)
-        self.assertTrue(all(call.kwargs == {'image_id': 'new-id'} for call in status.call_args_list))
+        self.assertTrue(all(call.kwargs == {'image_id': 'new-id', 'with_worker': True} for call in status.call_args_list))
         self.assertEqual(len({call.args[1] for call in status.call_args_list}), 1)
 
         now = 0
@@ -538,21 +655,49 @@ class LivePortalDeployment(unittest.TestCase):
 
     def test_release_receipt_uses_the_bounded_platform_probe_without_another_retry_loop(self):
         with tempfile.TemporaryDirectory() as temporary:
-            state = Path(temporary)
-            def qualified(directory, sha, run_id, attempt):
-                deploy.journal('platform', sha, 'schema_known')
-            with patch.object(deploy, 'STATE', state), patch.object(deploy.os, 'geteuid', return_value=0), \
-                 patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': f'deploy {self.sha} 100 1'}), \
-                 patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'platform']), \
-                 patch.object(deploy, 'reauthorize'), patch.object(deploy, 'qualify'), \
-                 patch.object(deploy, 'source', return_value=Path('/candidate')), \
-                 patch.object(deploy, 'platform_deploy', side_effect=qualified) as release, \
-                 patch.object(deploy, 'status') as status:
-                deploy.main()
-            release.assert_called_once_with(Path('/candidate'), self.sha, 100, 1)
+            portal, state = self.host(temporary)
+            with patch.object(deploy, 'status') as status:
+                calls, _ = self.deploy(portal, state, through_main=True)
             status.assert_not_called()
+            self.assertEqual([(args, options) for args, options in calls if args[0] == 'ready'], [
+                (['ready', 'new-id'], {'with_worker': False}),
+                (['ready', 'new-id'], {}),
+            ])
             self.assertEqual(json.loads((state / 'platform-current.json').read_text())['phase'], 'ready')
             self.assertFalse((state / 'platform-pending.json').exists())
+
+    def test_maintenance_probes_candidate_before_worker_and_restored_predecessor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            (state / 'platform-pending.json').write_text(json.dumps({'sha': self.sha}))
+            labels = {'Config': {'Labels': {deploy.REVISION: self.sha}}}
+            inspect_container = self.containers()
+            calls = []
+            def inspect_platform(kind, name, deadline):
+                calls.append(('inspect', kind, name))
+                return labels if kind == 'image' else inspect_container(name)
+
+            def command(args, **kwargs):
+                calls.append(tuple(args))
+                if args[0] == 'curl':
+                    return '200'
+
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+                 patch.object(deploy, 'run', side_effect=command), patch.object(deploy.time, 'sleep'):
+                deploy.wait_platform('new-id', with_worker=False)
+                self.assertFalse(any(deploy.PORTAL_CONTAINERS['portal-worker'] in call for call in calls))
+                for role in ('serve', 'gateway'):
+                    self.assertEqual(sum(call[-1] == role for call in calls), 2)
+
+                calls.clear()
+                (state / 'platform-pending.json').unlink()
+                deploy.wait_platform('new-id', predecessor=True)
+                self.assertEqual(sum(call == ('inspect', 'container', deploy.PORTAL_CONTAINERS['portal-worker'])
+                                     for call in calls), 2)
+                self.assertFalse(any('check-readiness' in call for call in calls))
+                self.assertEqual([call[-1] for call in calls if call[0] == 'curl'], [
+                    'http://172.18.0.42:8080/readyz', 'http://172.18.0.42:8080/readyz',
+                ])
 
     def test_receipt_compares_every_portal_role_with_the_retained_image(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -566,53 +711,6 @@ class LivePortalDeployment(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'runtime images'):
                     deploy.verify_current_release('platform', self.sha)
             self.assertIn('oteryn-portal-portal-gateway-1', seen)
-
-    def test_backup_dumps_inside_the_live_database_container(self):
-        calls = []
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            def command(args, **kwargs):
-                calls.append(args)
-                if len(calls) == 1:
-                    kwargs['stdout'].write(b'PGDMP-fixture-archive')
-                else:
-                    self.assertEqual(kwargs['stdin'].read(), b'PGDMP-fixture-archive')
-            previous = os.umask(0o077)
-            try:
-                with patch.object(deploy, 'STATE', root), patch.object(deploy.subprocess, 'run', side_effect=command):
-                    deploy.backup_platform(self.sha)
-                self.assertEqual(stat.S_IMODE((root / (self.sha + '-platform.dump')).stat().st_mode), 0o600)
-            finally:
-                os.umask(previous)
-        self.assertEqual(calls[0], ['docker', 'exec', 'oteryn-portal-portal-pg-1', 'sh', '-c',
-                                    'pg_dump -U "$POSTGRES_USER" -d "${POSTGRES_DB:-$POSTGRES_USER}" -Fc'])
-        self.assertEqual(calls[1], ['docker', 'exec', '-i', 'oteryn-portal-portal-pg-1', 'pg_restore', '--list'])
-
-    def test_failed_backup_leaves_no_final_archive_and_same_sha_can_retry(self):
-        for failure in ('pg_dump', 'pg_restore'):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                path = root / (self.sha + '-platform.dump')
-                failing = True
-
-                def command(args, **kwargs):
-                    operation = 'pg_restore' if 'pg_restore' in args else 'pg_dump'
-                    if operation == 'pg_dump':
-                        kwargs['stdout'].write(b'PGDMP-fixture-archive')
-                    else:
-                        self.assertFalse(path.exists(), 'archive published before validation')
-                        self.assertEqual(kwargs['stdin'].read(), b'PGDMP-fixture-archive')
-                    if failing and operation == failure:
-                        raise subprocess.CalledProcessError(1, args)
-
-                with patch.object(deploy, 'STATE', root), patch.object(deploy.subprocess, 'run', side_effect=command):
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        deploy.backup_platform(self.sha)
-                    self.assertEqual(list(root.iterdir()), [])
-                    failing = False
-                    deploy.backup_platform(self.sha)
-                self.assertEqual(path.read_bytes(), b'PGDMP-fixture-archive')
-                self.assertEqual(list(root.iterdir()), [path])
 
     def test_portal_image_recipe_matches_the_live_runtime_and_its_inputs_exist(self):
         checkout = Path(__file__).resolve().parents[2]
@@ -788,7 +886,7 @@ class GameBranchUnchanged(unittest.TestCase):
         'receive_artifact': '041463e1f1e59d9411472ccbf4f404335c87adb33d1ee372c8de6e3bb6a4d112',
         'unpack_image': 'f6bb96fea3a0d6cfdebf78ba98614a0d7f2dec9908f216ba79c468e0185116b7',
         'load_image': '1d5a8dfa54f6706ebcbc4ff1e3cc97cdc7adcdb584754b97b89aa7b8e3d565e3',
-        'main': 'c162af4eb2373ba0cdfa7268e60927e14fb2b9420fd97f2b6631cdc50fe8a5ec',
+        'main': 'f7cc1cd40c5549febb3beaf453911e292f1479af87ef3edf2bf8a2039338d696',
     }
 
     def test_shared_and_game_functions_are_unchanged(self):

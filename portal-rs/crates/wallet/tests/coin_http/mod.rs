@@ -297,7 +297,8 @@ async fn refusal_fixtures_and_invalid_inputs_use_exact_bodies() {
             unknown: false,
         },
         Audit(true),
-    );
+    )
+    .with_coin_wire_v2_required(false);
     let (s, r) = call(
         wire::router(inactive, enabled(), map()),
         path,
@@ -324,7 +325,8 @@ async fn refusal_fixtures_and_invalid_inputs_use_exact_bodies() {
             unknown: false,
         },
         Audit(true),
-    );
+    )
+    .with_coin_wire_v2_required(false);
     let (s, r) = call(app(blocked, enabled()), path, Some(raw.clone()), true).await;
     check("transfer_blocked", s, r);
     let router = app(db.ledger(&[a, b]), enabled());
@@ -837,6 +839,7 @@ async fn production_wallet(
         wire::DatabasePolicy,
         wire::DatabasePolicy,
     )
+    .with_coin_wire_v2_required(false)
 }
 
 #[tokio::test]
@@ -998,7 +1001,8 @@ async fn sw3_02_suspended_seller_cancels_through_coin_router() {
         wire::DatabasePolicy,
         wire::DatabasePolicy,
         wire::DatabasePolicy,
-    );
+    )
+    .with_coin_wire_v2_required(false);
     let reservation = id();
     ledger
         .reserve_offer(reservation, seller, 200, 100)

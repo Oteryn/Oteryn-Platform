@@ -139,6 +139,7 @@ impl Runtime {
                     tx,
                     Reservation {
                         id: reservation,
+                        listing_id: listing.id,
                         account: buyer,
                         currency: Currency::Coins,
                         amount: listing.price,
@@ -188,6 +189,7 @@ impl Runtime {
                 db,
                 Reservation {
                     id: reservation,
+                    listing_id: listing.id,
                     account: buyer,
                     currency: Currency::Coins,
                     amount: listing.price,
@@ -473,7 +475,7 @@ impl Runtime {
         if forfeited != window.original_reserve.min(window.price) {
             return Err(Error::Conflict);
         }
-        if super::super::coin_ports::mature_funding(tx, listing.id).await? {
+        if super::super::coin_ports::tracked_hold(tx, window.reservation, window.buyer).await? {
             oteryn_wallet::bazaar_funding::dispose_in(
                 tx,
                 window.forfeit_key,

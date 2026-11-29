@@ -1,0 +1,4 @@
+{% if !turnstile.site_key.is_empty() %}{% if !turnstile.error.is_empty() %}<p class="op-error" role="alert" tabindex="-1" autofocus>{{ turnstile.error }}</p>{% endif %}
+<script{% if !turnstile.nonce.is_empty() %} nonce="{{ turnstile.nonce }}"{% endif %} src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+<div class="cf-turnstile" data-sitekey="{{ turnstile.site_key }}" data-response-field-name="cf-turnstile-response" data-language="{{ lang }}"></div>
+{% endif %}

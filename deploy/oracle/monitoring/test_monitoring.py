@@ -185,7 +185,8 @@ class Monitoring(unittest.TestCase):
                            ).replace('172.18.0.20', '127.0.0.1').replace(
                                '\noteryn.com {', f'\nhttp://{public} {{').replace(
                                'http://:9080', f'http://{private}').replace(
-                               'platform:8080', f'127.0.0.1:{origin.server_port}')
+                               'platform:8080', f'127.0.0.1:{origin.server_port}').replace(
+                               'root /config', f'root {root}')
             (root / 'Caddyfile').write_text(edge_config)
             edge_process = stack.enter_context(daemon(
                 root, 'caddy', 'run', '--config', root / 'Caddyfile', '--adapter', 'caddyfile'))
@@ -206,6 +207,12 @@ class Monitoring(unittest.TestCase):
                 self.assertEqual(edge_get(private, '/metrics', METRICS_TOKEN), 200)
                 self.assertEqual(edge_get(private, '/release/worker'), 200)
                 self.assertEqual(edge_get(private, '/healthz'), 404)
+                marker = root / 'portal-maintenance'
+                marker.touch()
+                self.assertEqual(edge_get(public, '/healthz'), 503)
+                self.assertEqual(edge_get(private, '/metrics', METRICS_TOKEN), 200)
+                self.assertEqual(edge_get(private, '/release/worker'), 200)
+                marker.unlink()
             smtp = stack.enter_context(server(SmtpFixture, socketserver.ThreadingTCPServer))
             certificate, key = root / 'cert.pem', root / 'key.pem'
             subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
