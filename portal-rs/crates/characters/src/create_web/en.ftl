@@ -22,6 +22,7 @@ supported = Choose your character's sex and vocation. Both are part of the creat
 refresh = Refresh status
 unavailable = Character creation is temporarily unavailable.
 name-invalid = Check the name rules and choose a valid world, sex and vocation before submitting again.
+submission-conflict = This form was already submitted with different details. Check your changes and submit again.
 reserved = This character name is reserved. Choose another name.
 denied = Your account is not eligible for character creation.
 missing = Request not found.

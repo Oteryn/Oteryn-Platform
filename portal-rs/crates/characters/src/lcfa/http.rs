@@ -1,4 +1,4 @@
-use super::{Error, Outcome, Projection, Snapshot, Watermark, wire};
+use super::{Error, Outcome, Projection, Snapshot, Watermark, unix_seconds, wire};
 use axum::{
     Router,
     body::Bytes,
@@ -12,10 +12,7 @@ use oteryn_core::Environment;
 use oteryn_internal_api::guard::{self, IdentityMap, JsonRule, RoutePolicy, VerifiedClient};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 pub const GROUP: &str = "native-account-characters";
 pub const SNAPSHOT_PATH: &str = "/internal/v1/game-auth/native-account-characters";
@@ -90,6 +87,9 @@ pub fn router(projection: Projection, identities: Arc<IdentityMap>) -> Router {
 }
 async fn no_cache(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        response = guard::failure(StatusCode::BAD_REQUEST);
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-cache, must-revalidate, private"),
@@ -144,13 +144,6 @@ async fn normalize_transport(mut request: Request, next: Next) -> Response {
     }
     next.run(request).await
 }
-fn now() -> Result<i64, Error> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .ok_or(Error::Unavailable)
-}
 async fn bounds_and_rate(
     State(projection): State<Projection>,
     request: Request,
@@ -162,7 +155,7 @@ async fn bounds_and_rate(
         // This opaque bucket key grants no authority: T15 already authenticated
         // the complete verified client. Never log the representation or digest.
         let key = Sha256::digest(format!("{client:?}").as_bytes()).to_vec();
-        let now = now()?;
+        let now = unix_seconds()?;
         let row = sqlx::query("INSERT INTO account_character_publisher_limits (peer_key, reset_at, requests) VALUES ($1,$2 + 60,1) ON CONFLICT (peer_key) DO UPDATE SET reset_at = CASE WHEN account_character_publisher_limits.reset_at <= $2 THEN $2 + 60 ELSE account_character_publisher_limits.reset_at END, requests = CASE WHEN account_character_publisher_limits.reset_at <= $2 THEN 1 ELSE LEAST(account_character_publisher_limits.requests + 1, 601) END RETURNING requests, reset_at")
             .bind(key).bind(now).fetch_one(&projection.pool).await?;
         if row.try_get::<i32, _>("requests")? > i32::from(projection.settings.requests_per_minute) {
@@ -200,7 +193,7 @@ async fn publish(State(projection): State<Projection>, request: Request) -> Resp
         if length.is_some_and(|length| length != bytes.len()) {
             return Err(Error::BadInput);
         }
-        let now = now()?;
+        let now = unix_seconds()?;
         if watermark {
             projection.watermark(Watermark::decode(&bytes)?, now).await
         } else {

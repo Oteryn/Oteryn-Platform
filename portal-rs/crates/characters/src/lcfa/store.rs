@@ -176,6 +176,7 @@ impl Projection {
         if !self.settings.available() || now < 0 {
             return Ok(AccountView::empty(ReadState::Unavailable));
         }
+        let started_at = super::unix_seconds()?;
         if self.accounts.state(account).await != AccountState::Active {
             return Ok(AccountView::empty(ReadState::Denied));
         }
@@ -185,6 +186,8 @@ impl Projection {
         let Some(feed) = locked_feed(&mut tx).await? else {
             return Ok(AccountView::empty(ReadState::Unavailable));
         };
+        // Advance the caller's time by the seconds crossed during account and feed lookup.
+        let now = now.saturating_add(super::unix_seconds()?.saturating_sub(started_at).max(0));
         let cut = self.verified_cut(&feed, now)?;
         let Some((highest, _)) = cut
             .as_ref()
@@ -260,6 +263,7 @@ impl Projection {
         if !self.settings.available() || now < 0 {
             return Err(Error::Unavailable);
         }
+        let started_at = super::unix_seconds()?;
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
             return Err(Error::BadInput);
         }
@@ -275,6 +279,7 @@ impl Projection {
             .execute(&mut *tx)
             .await?;
         let feed = locked_feed(&mut tx).await?.ok_or(Error::Unavailable)?;
+        let now = now.saturating_add(super::unix_seconds()?.saturating_sub(started_at).max(0));
         let epoch = self.live_epoch(&feed, now)?.ok_or(Error::Unavailable)?;
         let candidates: Vec<uuid::Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT c.account_id FROM account_characters c

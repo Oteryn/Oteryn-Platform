@@ -22,6 +22,7 @@ supported = Wybierz płeć i profesję postaci. Obie są częścią prośby o ut
 refresh = Odśwież status
 unavailable = Tworzenie postaci jest chwilowo niedostępne.
 name-invalid = Sprawdź reguły imion i wybierz prawidłowy świat, płeć oraz profesję przed ponownym wysłaniem.
+submission-conflict = Ten formularz został już wysłany z innymi danymi. Sprawdź zmiany i wyślij go ponownie.
 reserved = To imię jest zastrzeżone. Wybierz inne.
 denied = Twoje konto nie może teraz tworzyć postaci.
 missing = Nie znaleziono prośby.

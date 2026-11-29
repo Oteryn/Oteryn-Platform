@@ -261,7 +261,11 @@ where
             let flash = Flash {
                 name: input.name.chars().take(255).collect(),
                 world: input.world.chars().take(36).collect(),
-                submission: input.submission.chars().take(36).collect(),
+                submission: if matches!(error, Error::SubmissionConflict) {
+                    String::new()
+                } else {
+                    input.submission.chars().take(36).collect()
+                },
                 error: error_key(&error).into(),
                 sex: input.sex.chars().take(16).collect(),
                 vocation: input.vocation.chars().take(16).collect(),
@@ -360,6 +364,7 @@ fn canonical_uuid(raw: &str) -> Result<Uuid, Error> {
 fn error_key(error: &Error) -> &'static str {
     match error {
         Error::Invalid => "name-invalid",
+        Error::SubmissionConflict => "submission-conflict",
         Error::Reserved => "reserved",
         Error::Duplicate => "name-unavailable",
         Error::Unavailable => "unavailable",
@@ -371,6 +376,7 @@ fn error_key(error: &Error) -> &'static str {
 fn failure(lang: &str, error: Error) -> Response {
     let status = match error {
         Error::Invalid | Error::Reserved | Error::Duplicate => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::SubmissionConflict => StatusCode::CONFLICT,
         Error::Denied => StatusCode::FORBIDDEN,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Limited => StatusCode::TOO_MANY_REQUESTS,

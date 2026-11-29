@@ -97,10 +97,11 @@ fn bad(reason: &str) -> IssueError {
 }
 
 /// Checks every field before any transaction or source-revision allocation.
-fn validate(input: &IssueInput) -> Result<AccountId, IssueError> {
+fn validate(input: &IssueInput) -> Result<(AccountId, Uuid), IssueError> {
     let identity = AccountId::parse(&input.identity_id)
         .map_err(|_| bad("identityId must be a lower-case UUIDv7"))?;
-    wire::uuid(&input.operation_id).map_err(|_| bad("operationId must be a lower-case UUID"))?;
+    let operation = wire::operation_id(&input.operation_id)
+        .map_err(|_| bad("operationId must be a lower-case RFC UUIDv7"))?;
     wire::uuid(&input.target_world_id)
         .map_err(|_| bad("targetWorldId must be a lower-case UUID"))?;
     if !wire::name(&input.requested_name) {
@@ -126,7 +127,7 @@ fn validate(input: &IssueInput) -> Result<AccountId, IssueError> {
     if !(1..=MAX_TTL_SECONDS).contains(&input.ttl_seconds) {
         return Err(bad("ttl must be an integer in 1..=300 seconds"));
     }
-    Ok(identity)
+    Ok((identity, operation))
 }
 
 /// Issues one intent, or returns the stored decision for an exact retry.
@@ -135,9 +136,7 @@ fn validate(input: &IssueInput) -> Result<AccountId, IssueError> {
 /// the authority high water, or at it with another decision identity, means the
 /// authority was rolled back: issuance fails closed.
 pub async fn issue(pool: &PgPool, input: IssueInput, actor: Actor) -> Result<Issued, IssueError> {
-    let identity = validate(&input)?;
-    let operation = Uuid::parse_str(&input.operation_id)
-        .map_err(|_| bad("operationId must be a lower-case UUID"))?;
+    let (identity, operation) = validate(&input)?;
     let mut tx = pool.begin().await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     // Prepare both account locks before the RBAC fence. Sorting also prevents

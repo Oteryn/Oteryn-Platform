@@ -376,9 +376,13 @@ impl Service {
         reference: Option<(&str, &str)>,
     ) -> Result<Preferences, Error> {
         let mut tx = self.begin().await?;
-        // Candidate owners are locked before the feed, in account order.
+        oteryn_db::mutation_budget(&mut tx).await?;
+        // Lock candidate accounts, then the transfer fence and feed, as in saves.
         let candidates = sqlx::query_scalar::<_, Uuid>("SELECT a.id FROM accounts a WHERE a.status='active' AND EXISTS(SELECT 1 FROM account_characters c WHERE c.account_id=a.id AND c.character_id=$1) ORDER BY a.id LIMIT 8 FOR SHARE OF a")
             .bind(character).fetch_all(&mut *tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+            .execute(&mut *tx)
+            .await?;
         Self::share_feed(&mut tx).await?;
         let highest = self.feed(&mut tx, now).await?;
         // Invalid current snapshots remain unknown, even when another owner is valid.
@@ -404,6 +408,35 @@ impl Service {
         // locking it now would take the account after the feed.
         if !candidates.contains(&owners[0]) {
             return Err(Error::Unavailable);
+        }
+        // A fresh feed may still contain an account snapshot older than the
+        // latest committed transfer. Only a buyer snapshot covering it can serve.
+        let behind_transfer: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM (
+                    SELECT target_account_id,
+                           (receipt_json::jsonb->>'projection_epoch')::numeric AS epoch,
+                           (receipt_json::jsonb->>'to_projection_revision')::numeric AS revision
+                    FROM character_commands
+                    WHERE command='TransferCharacterOwnership' AND state='TERMINAL'
+                      AND binding_json::jsonb->>'character_id'=$1
+                      AND receipt_json::jsonb->>'outcome'='COMMITTED'
+                    ORDER BY epoch DESC,
+                             (receipt_json::jsonb->>'character_revision')::numeric DESC
+                    LIMIT 1
+                ) transfer
+                JOIN account_character_snapshots s ON s.account_id=$2
+                WHERE transfer.target_account_id IS DISTINCT FROM s.account_id
+                   OR ((s.projection_epoch::numeric,s.projection_revision::numeric)
+                       >= (transfer.epoch,transfer.revision)) IS NOT TRUE
+            )",
+        )
+        .bind(character.to_string())
+        .bind(owners[0])
+        .fetch_one(&mut *tx)
+        .await?;
+        if behind_transfer {
+            return Err(Error::NotFound);
         }
         let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_profiles WHERE account_id=$1 AND character_id=$2)").bind(owners[0]).bind(character).fetch_one(&mut *tx).await?;
         if !saved {

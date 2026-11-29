@@ -178,6 +178,14 @@ fn every_field_is_validated_before_any_transaction() {
             "operation upper case",
             Box::new(|i| i.operation_id = OP.to_uppercase()),
         ),
+        (
+            "operation not v7",
+            Box::new(|i| i.operation_id = OP.replace("-7000-", "-4000-")),
+        ),
+        (
+            "operation not RFC variant",
+            Box::new(|i| i.operation_id = OP.replace("-8000-", "-c000-")),
+        ),
         ("world", Box::new(|i| i.target_world_id = String::new())),
         ("name short", Box::new(|i| i.requested_name = "A".into())),
         ("name digit", Box::new(|i| i.requested_name = "Al1".into())),
