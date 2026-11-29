@@ -416,7 +416,10 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         return Err(Refusal::InvalidIdentifier.into());
     }
     let key = id(&value, "operation_id", true)?;
-    binding(ledger, &path, key, &value).await?;
+    let replay = binding(ledger, &path, key, &value).await?;
+    if path == "market/offers" && ledger.market_maturity_enabled() && !replay {
+        return Ok(failure("unavailable"));
+    }
     if matches!(path.as_str(), "market/settlements" | "market/cancellations") {
         let reservation = id(&value, "reservation_id", true)?;
         if reconciliation_kind(&ledger.pool, reservation)
@@ -443,30 +446,14 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         "market/offers" => {
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
-            match ledger
+            ledger
                 .reserve_offer(
                     key,
                     a,
                     amount(&value, "amount")?,
                     amount(&value, "gold_price")?,
                 )
-                .await
-            {
-                Err(Error::Refused(Refusal::CoinsPendingMaturity {
-                    transferable,
-                    eligible_at,
-                })) if ledger.market_maturity_enabled() => {
-                    return Ok(response(
-                        StatusCode::CONFLICT,
-                        obj(vec![
-                            ("result", text("coins_pending_maturity")),
-                            ("transferable", text(transferable)),
-                            ("eligible_at", text(timestamp(eligible_at))),
-                        ]),
-                    ));
-                }
-                result => result?,
-            }
+                .await?
         }
         "market/settlements" => {
             let b = id(&value, "buyer_account_id", false)?;
@@ -532,7 +519,7 @@ async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     path: &str,
     key: uuid::Uuid,
     value: &Value,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let kind = match path {
         "transfers" => "transfer",
         "market/offers" => "reserve",
@@ -572,7 +559,7 @@ async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     if same == Some(false) {
         return Err(Refusal::IdempotencyConflict.into());
     }
-    Ok(())
+    Ok(same == Some(true))
 }
 
 /// Production adapters deny on missing or failed authoritative state. Grants are
@@ -625,6 +612,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
     };
     let config = identities(std::env::vars().collect());
     let valid = config.is_ok();
+    let v2 = Ledger::configured_coin_v2_router(pool.clone());
     let ledger = Ledger::new(
         pool,
         WalletFlags {
@@ -639,6 +627,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
         if valid { flags } else { Flags::default() },
         config.unwrap_or_default(),
     )
+    .merge(v2)
 }
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
     let mut bindings = Vec::new();
