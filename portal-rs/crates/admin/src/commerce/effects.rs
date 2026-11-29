@@ -55,7 +55,7 @@ impl<
                     .ok_or(Error::Conflict)?;
                 Ok(json!({"before":balance.available,"after":after,"amount":amount}))
             }
-            Command::Refund | Command::Reconcile => {
+            Command::Refund | Command::RefundCoins { .. } | Command::Reconcile => {
                 self.payments.inspect(connection, request).await
             }
             _ => Ok(json!(null)),
@@ -182,7 +182,9 @@ impl<
                 .map_err(wallet_action_error)?;
                 Ok(json!({"operation":receipt.operation_id}))
             }
-            Command::Reconcile | Command::Refund => self.payments.apply(tx, request).await,
+            Command::Reconcile | Command::Refund | Command::RefundCoins { .. } => {
+                self.payments.apply(tx, request).await
+            }
         }
     }
 }

@@ -235,6 +235,47 @@ impl StripeProvider {
         serde_json::from_slice(&result).map_err(|_| Error::Unavailable)
     }
 
+    /// A completed Checkout can still settle asynchronously. An expired,
+    /// unpaid session is the only provider response that authorizes cancellation.
+    pub(crate) async fn expire_session(&self, session: &str) -> Result<bool, Error> {
+        if !webhook::stripe_id(session, "cs_") {
+            return Err(Error::InvalidInput);
+        }
+        if let Some(merchant) = &self.merchant {
+            self.verify_merchant(merchant).await?;
+        }
+        #[derive(Deserialize)]
+        struct Expiry {
+            id: String,
+            livemode: bool,
+            status: String,
+            payment_status: String,
+        }
+        let resource = format!("checkout/sessions/{session}");
+        let expiry: Expiry = match self
+            .post(
+                &format!("{resource}/expire"),
+                &format!("expire:{session}"),
+                String::new(),
+            )
+            .await
+        {
+            Ok(expiry) => expiry,
+            // Stripe rejects expire on a session that has already closed.
+            // Retrieve its authoritative state after a rejection or timeout.
+            Err(_) => self.get(&resource).await?,
+        };
+        match (
+            expiry.id == session && expiry.livemode == self.live,
+            expiry.status.as_str(),
+            expiry.payment_status.as_str(),
+        ) {
+            (true, "expired", "unpaid") => Ok(true),
+            (true, "complete", _) => Ok(false),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
     pub(crate) async fn checkout_url(&self, order: Uuid) -> Result<String, Error> {
         sqlx::query_scalar(
             "SELECT s.checkout_url FROM stripe_checkouts s WHERE order_id=$1 AND checkout_url IS NOT NULL
@@ -323,16 +364,39 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
+        match self.refund_outcome(intent_id, amount).await? {
+            RefundOutcome::Paid(reference) => Ok(reference),
+            RefundOutcome::Refused(_) => Err(Error::IllegalTransition),
+        }
+    }
+}
+
+pub(crate) enum RefundOutcome {
+    Paid(String),
+    Refused(String),
+}
+
+impl StripeProvider {
+    pub(crate) async fn refund_outcome(
+        &self,
+        intent_id: Uuid,
+        amount: &Amount,
+    ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
             "SELECT s.payment_intent FROM stripe_checkouts s
              JOIN coin_purchase_orders o ON s.order_id=o.id
              JOIN payment_intents i ON i.id=o.payment_intent_id
-             WHERE i.id=$1 AND i.provider='stripe' AND i.amount=$2 AND i.currency=$3
+             JOIN wallet_lot_allocations a ON a.purchase_id=o.id
+             JOIN wallet_operations w ON w.id=a.operation_id AND w.reference_id=o.id
+                AND w.account_id=o.payer_account_id AND w.reason='coin-purchase-refund'
+             WHERE i.id=$1 AND i.provider='stripe' AND i.currency=$3
+               AND floor(i.amount::numeric * (-w.amount) / o.coins)=$2
                AND o.environment=$4 AND s.captured_at IS NOT NULL
                AND ($5::text IS NULL OR EXISTS (
                    SELECT 1 FROM stripe_capture_evidence c WHERE c.order_id=o.id
                        AND c.environment=$4 AND c.merchant=$5 AND c.payment_intent=s.payment_intent
+                       AND c.minor_units=i.amount AND c.currency=i.currency
                ))",
         )
         .bind(intent_id)
@@ -354,15 +418,34 @@ impl PaymentProvider for StripeProvider {
         struct Refund {
             id: String,
             status: String,
+            amount: i64,
+            currency: String,
+            payment_intent: String,
         }
         let refund: Refund = self
             .post("refunds", &format!("refund:{intent_id}"), body)
             .await?;
-        identifier(&refund.id)?;
-        if refund.status != "succeeded" || !refund.id.starts_with("re_") {
+        if !webhook::stripe_id(&refund.id, "re_") {
             return Err(Error::Unavailable);
         }
-        Ok(refund.id)
+        let id = refund.id.clone();
+        let refund = if matches!(refund.status.as_str(), "pending" | "requires_action") {
+            self.get(&format!("refunds/{id}")).await?
+        } else {
+            refund
+        };
+        if refund.id != id
+            || refund.amount != amount.minor_units
+            || !refund.currency.eq_ignore_ascii_case(&amount.currency)
+            || refund.payment_intent != intent
+        {
+            return Err(Error::Unavailable);
+        }
+        match refund.status.as_str() {
+            "succeeded" => Ok(RefundOutcome::Paid(refund.id)),
+            "failed" | "canceled" => Ok(RefundOutcome::Refused(refund.id)),
+            _ => Err(Error::Unavailable),
+        }
     }
 }
 

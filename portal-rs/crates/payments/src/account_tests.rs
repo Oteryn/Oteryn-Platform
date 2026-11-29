@@ -124,6 +124,7 @@ async fn database() -> Result<Option<Database>, Box<dyn std::error::Error>> {
         include_str!("../../../migrations/20261105220215_t16_oauth.sql"),
         include_str!("../../../migrations/20261112100005_coin_native_orders.sql"),
         include_str!("../../../migrations/20261112100010_coin_native_reversals.sql"),
+        include_str!("../../../migrations/20261130160000_order_expiry.sql"),
         include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
         include_str!("../../../migrations/20261105151420_t26_wallet.sql"),
         include_str!("../../../migrations/20261105220208_t29_wallet_wire.sql"),
@@ -613,5 +614,37 @@ async fn pending_payments_are_listed_as_payments() -> TestResult {
         assert!(html.contains(&intent.to_string()));
         assert!(!html.contains("/payments/receipts/"));
     }
+    pool.finish().await
+}
+
+#[tokio::test]
+async fn cancelled_coin_order_is_labelled_in_payment_history() -> TestResult {
+    let pool = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL must be set")?;
+    let account = Uuid::now_v7();
+    let cookie = cookie(&pool, account).await?;
+    sqlx::query(
+        "WITH intent AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES(uuidv7(),$1,'test','expiry-history',1234,'PLN','failed') RETURNING id
+         ), quote AS (
+             INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+             VALUES(uuidv7(),$1,uuidv7(),100,1234,'PLN',2,'testing',now()) RETURNING id,package_id
+         )
+         INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,
+             currency,exponent,environment,payment_intent_id,state,code,cancelled_at)
+         SELECT uuidv7(),$1,uuidv7(),quote.id,quote.package_id,100,1234,
+             'PLN',2,'testing',intent.id,'failed','COIN_ORDER_CANCELLED',now()
+         FROM quote CROSS JOIN intent",
+    )
+    .bind(account)
+    .execute(&*pool)
+    .await?;
+
+    let response = request(&pool, &cookie, "/en/panel/payments").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("Cancelled after 24 hours without payment"));
     pool.finish().await
 }

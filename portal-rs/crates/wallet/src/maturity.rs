@@ -69,6 +69,97 @@ pub(crate) async fn clock_if(
     Ok(Some(clock(db).await?))
 }
 
+/// Read the unallocated coins from this payer's purchase under the wallet lock.
+/// A missing lot has no provably refundable coins, including legacy credits.
+pub async fn unspent_purchase_coins_in(
+    db: &mut PgConnection,
+    payer: Uuid,
+    purchase: Uuid,
+    credit: Uuid,
+) -> Result<i64, Error> {
+    ledger::lock(db, payer).await?;
+    let remaining = sqlx::query_scalar(
+        "SELECT remaining FROM wallet_purchase_lots
+         WHERE account_id=$1 AND purchase_id=$2 AND credit_operation_id=$3",
+    )
+    .bind(payer)
+    .bind(purchase)
+    .bind(credit)
+    .fetch_optional(db)
+    .await?;
+    Ok(remaining.unwrap_or(0))
+}
+
+/// Debit exactly this purchase's free inventory. A refused debit must roll back
+/// with the caller's transaction.
+pub async fn debit_purchase_refund_in(
+    db: &mut PgConnection,
+    operation: Uuid,
+    payer: Uuid,
+    purchase: Uuid,
+    credit: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 || unspent_purchase_coins_in(db, payer, purchase, credit).await? < coins {
+        return Err(Refusal::InsufficientFunds.into());
+    }
+    if crate::bazaar_funding::debit_lot_in(
+        db,
+        operation,
+        payer,
+        purchase,
+        coins,
+        "coin-purchase-refund",
+    )
+    .await?
+        != coins
+    {
+        return Err(Refusal::InsufficientFunds.into());
+    }
+    ledger::reserve_incoming_in(db, operation, payer, coins).await
+}
+
+/// Settle the capacity reserved by a purchase refund. A verified refusal
+/// returns the original allocation through the ordinary Wallet debt policy.
+pub async fn finish_purchase_refund_in(
+    db: &mut PgConnection,
+    payer: Uuid,
+    source: Uuid,
+    coins: i64,
+    refused: bool,
+) -> Result<(), Error> {
+    ledger::lock(db, payer).await?;
+    let released = sqlx::query(
+        "DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2 AND amount=$3",
+    )
+    .bind(source)
+    .bind(payer)
+    .bind(coins)
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if released != 1 {
+        return Err(Refusal::TransferStateUnknown.into());
+    }
+    if refused {
+        let operation = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+             VALUES($1,'adjustment',$2,$3,$4,'coin-purchase-refund-return')",
+        )
+        .bind(operation)
+        .bind(payer)
+        .bind(coins)
+        .bind(source)
+        .execute(&mut *db)
+        .await?;
+        let as_of = clock(db).await?;
+        restore(db, payer, operation, source, coins, 0, as_of).await?;
+        snapshot(db, operation, payer, Some(as_of)).await?;
+    }
+    Ok(())
+}
+
 impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::AuditHook>
     crate::Ledger<A, B, H>
 {

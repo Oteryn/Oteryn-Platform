@@ -64,6 +64,14 @@ impl TestProvider {
         Hmac::<Sha256>::new_from_slice(&self.secret).map_err(|_| Error::InvalidInput)
     }
 
+    pub(crate) fn refund_reference(intent: Uuid, amount: &Amount) -> Result<String, Error> {
+        amount.validate()?;
+        if intent.is_nil() {
+            return Err(Error::InvalidInput);
+        }
+        Ok(format!("refund:{intent}"))
+    }
+
     /// Raw 32-byte HMAC-SHA256 over the exact request body.
     pub fn sign(&self, body: &[u8]) -> Result<Vec<u8>, Error> {
         let mut mac = self.mac()?;
@@ -98,7 +106,6 @@ impl PaymentProvider for TestProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        self.create_intent(intent_id, amount).await?;
-        Ok(format!("refund:{intent_id}"))
+        Self::refund_reference(intent_id, amount)
     }
 }

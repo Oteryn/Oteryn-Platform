@@ -116,6 +116,7 @@ struct Page {
     amount_label: String,
     date_label: String,
     receipt_label: String,
+    refund_details_label: String,
     empty_label: String,
     previous_label: String,
     next_label: String,
@@ -140,6 +141,7 @@ impl Page {
             amount_label: locale.text("amount"),
             date_label: locale.text("date"),
             receipt_label: locale.text("receipt"),
+            refund_details_label: locale.text("coin-refund-details"),
             empty_label: locale.text("empty"),
             previous_label: locale.text("previous"),
             next_label: locale.text("next"),
@@ -344,6 +346,7 @@ struct Entry {
     date: String,
     receipt: Option<Uuid>,
     payment: Option<Uuid>,
+    refund_checkout: Option<String>,
 }
 async fn entries(
     pool: &PgPool,
@@ -351,7 +354,18 @@ async fn entries(
     page: u32,
     locale: Locale,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows = sqlx::query("SELECT p.id,p.amount,p.currency,p.state,p.created_at,i.id AS receipt FROM payment_intents p LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
+    let show_refunds = std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true");
+    let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
+        CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
+             WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
+             WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
+             WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
+             ELSE p.state END AS state,p.created_at,i.id AS receipt,
+        CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
+             THEN o.id END AS refund_order
+        FROM payment_intents p
+        LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
+        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
         .bind(account).bind(i64::from(page - 1) * 20).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
@@ -367,6 +381,12 @@ async fn entries(
                 date: row.try_get::<OffsetDateTime, _>("created_at")?.to_string(),
                 receipt: row.try_get("receipt")?,
                 payment: None,
+                refund_checkout: if show_refunds {
+                    row.try_get::<Option<Uuid>, _>("refund_order")?
+                        .map(crate::coin::checkout_path)
+                } else {
+                    None
+                },
             })
         })
         .collect()
@@ -424,6 +444,7 @@ async fn receipt_entry(
             date: row.try_get::<OffsetDateTime, _>("created_at")?.to_string(),
             receipt: None,
             payment: Some(row.try_get("intent_id")?),
+            refund_checkout: None,
         })
     })
     .transpose()

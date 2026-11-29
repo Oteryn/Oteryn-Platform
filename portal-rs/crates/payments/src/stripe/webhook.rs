@@ -467,17 +467,17 @@ impl Service {
             .as_deref()
             .or(session)
             .ok_or(Error::Unavailable)?;
-        let reversal = matches!(effect.state, EventState::Refunded | EventState::Chargeback);
+        let refund = effect.state == EventState::Refunded;
+        let dispute = effect.state == EventState::Chargeback;
+        let reversal = refund || dispute;
         let incremental = reversal && !self.provider.live && self.coins.capture_reversals_enabled();
-        if reversal && !incremental && binding.charge_id.is_some() {
-            // Disabling incremental recovery cannot reapply the legacy whole debit.
-            return Err(Error::Disabled);
-        }
-        if (if incremental {
-            !(1..=binding.minor_units).contains(&effect.amount.minor_units)
+        let amount_matches = if reversal {
+            (1..=binding.minor_units).contains(&effect.amount.minor_units)
         } else {
-            binding.minor_units != effect.amount.minor_units
-        }) || binding.currency != effect.amount.currency
+            binding.minor_units == effect.amount.minor_units
+        };
+        if !amount_matches
+            || binding.currency != effect.amount.currency
             || effect
                 .charge_amount
                 .is_some_and(|amount| amount != binding.minor_units)
@@ -586,6 +586,41 @@ impl Service {
             .execute(&mut **tx)
             .await?;
         }
+        if reversal {
+            let returned =
+                crate::refund_policy::stripe_refunded_minor_in(tx, binding.id, binding.intent)
+                    .await?;
+            if refund && returned == effect.amount.minor_units {
+                return Ok(Some(Outcome::Ignored));
+            }
+            if !incremental && binding.charge_id.is_some() {
+                // Disabling incremental recovery cannot reapply the legacy whole debit.
+                return Err(Error::Disabled);
+            }
+            if effect.amount.minor_units != binding.minor_units
+                && (!dispute || effect.amount.minor_units != binding.minor_units - returned)
+            {
+                audit(tx, event, Some(binding.id), "unbound_partial_reversal").await?;
+                return Ok(Some(Outcome::Rejected));
+            }
+        }
+        if event.kind == "checkout.session.expired" {
+            let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut **tx)
+                .await?;
+            if crate::order_expiry::cancel_in(
+                tx,
+                binding.id,
+                binding.intent,
+                &self.provider.environment,
+                now,
+                true,
+            )
+            .await?
+            {
+                return Ok(Some(Outcome::Applied));
+            }
+        }
         if effect.won {
             sqlx::query("UPDATE stripe_events SET won_dispute=$2 WHERE event_id=$1")
                 .bind(&event.id)
@@ -626,7 +661,12 @@ impl Service {
             event_id: event.id.clone(),
             intent_id: binding.intent,
             provider_reference: reference.to_owned(),
-            amount: effect.amount.clone(),
+            // The legacy reversal service binds to the original capture and
+            // subtracts the already returned coins when it books the recovery.
+            amount: Amount {
+                minor_units: binding.minor_units,
+                currency: binding.currency,
+            },
             state: effect.state,
         };
         match self.coins.verified_webhook_in(tx, &coin_event).await {

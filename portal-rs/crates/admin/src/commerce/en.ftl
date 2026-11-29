@@ -159,3 +159,10 @@ wallet-audit-hold-lifted = Recovery hold lifted
 wallet-audit-reversed = Coin transfer reversed
 wallet-audit-adjusted = Wallet balance adjusted
 wallet-audit-legacy-lift = Outgoing freeze and recovery hold lifted together (legacy)
+
+refund-coins = Refund coins from a purchase
+refund-coin-quantity = Unspent coins to refund
+refund-spent = The refund exceeds the unspent coins from this purchase.
+refund-already-requested = A refund has already been requested for this purchase.
+refund-unavailable = This purchase is unavailable for refund.
+refund-below-minor-unit = The refund is below one currency minor unit.

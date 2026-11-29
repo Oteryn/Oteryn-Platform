@@ -549,6 +549,7 @@ impl Service {
         }
         let partial = effect.amount.minor_units < binding.minor_units;
         let increment_enabled = !self.provider.live && self.coins.capture_reversals_enabled();
+        let incremental = increment_enabled && binding.delivered;
         let mut missing_capture = false;
         let state = match &effect.action {
             Action::Checkout { session, state, .. } => {
@@ -563,6 +564,23 @@ impl Service {
                     self.review_event(tx, merchant, event, "payment_intent_conflict")
                         .await?;
                     return Ok((Some(Outcome::Rejected), false));
+                }
+                if event.kind == "checkout.session.expired" {
+                    let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                        .fetch_one(&mut **tx)
+                        .await?;
+                    if crate::order_expiry::cancel_in(
+                        tx,
+                        binding.order_id,
+                        binding.intent,
+                        environment,
+                        now,
+                        true,
+                    )
+                    .await?
+                    {
+                        return Ok((Some(Outcome::Applied), false));
+                    }
                 }
                 if *state == EventState::Succeeded {
                     let has_capture: bool = sqlx::query_scalar(
@@ -619,15 +637,21 @@ impl Service {
                     Some(false) => return Ok((Some(Outcome::Ignored), false)),
                     None => return Ok((None, false)),
                 }
-                if partial && !increment_enabled {
-                    self.review_event(
-                        tx,
-                        merchant,
-                        event,
-                        "partial_dispute_requires_reconciliation",
-                    )
-                    .await?;
-                    return Ok((Some(Outcome::Rejected), false));
+                if !increment_enabled {
+                    let Some(returned) = refund_minor_or_pending(tx, &binding).await? else {
+                        return Ok((None, false));
+                    };
+                    let disputed = effect.amount.minor_units;
+                    if partial && disputed != binding.minor_units - returned {
+                        self.review_event(
+                            tx,
+                            merchant,
+                            event,
+                            "partial_dispute_requires_reconciliation",
+                        )
+                        .await?;
+                        return Ok((Some(Outcome::Rejected), false));
+                    }
                 }
                 EventState::Chargeback
             }
@@ -635,7 +659,7 @@ impl Service {
                 capture,
                 charge_amount,
             } => {
-                if *charge_amount != binding.minor_units || (partial && !increment_enabled) {
+                if *charge_amount != binding.minor_units {
                     self.review_event(tx, merchant, event, "refund_amount_mismatch")
                         .await?;
                     return Ok((Some(Outcome::Rejected), false));
@@ -654,21 +678,42 @@ impl Service {
                         .await?;
                     return Ok((Some(Outcome::Rejected), false));
                 }
+                if !increment_enabled {
+                    let Some(returned) = refund_minor_or_pending(tx, &binding).await? else {
+                        return Ok((None, false));
+                    };
+                    if effect.amount.minor_units == returned {
+                        return Ok((Some(Outcome::Ignored), false));
+                    }
+                    if partial {
+                        self.review_event(tx, merchant, event, "refund_amount_mismatch")
+                            .await?;
+                        return Ok((Some(Outcome::Rejected), false));
+                    }
+                }
                 EventState::Refunded
             }
         };
         if state == EventState::Pending {
             return Ok((Some(Outcome::Ignored), false));
         }
+        let reversal = matches!(state, EventState::Refunded | EventState::Chargeback);
         let coin_event = CoinEvent {
             event_id: scoped_event_id(environment, merchant, &event.event_id)?,
             intent_id: binding.intent,
             provider_reference: binding.session,
-            amount: effect.amount.clone(),
+            amount: Amount {
+                minor_units: if incremental && reversal {
+                    effect.amount.minor_units
+                } else {
+                    binding.minor_units
+                },
+                currency: binding.currency,
+            },
             state,
         };
-        if matches!(state, EventState::Refunded | EventState::Chargeback) {
-            if increment_enabled && binding.delivered {
+        if reversal {
+            if incremental {
                 let phase = match &effect.action {
                     Action::Refund { .. } => CapturePhase::Refund,
                     Action::Dispute(dispute) => {
@@ -680,7 +725,7 @@ impl Service {
                     .apply_capture_reversal(tx, merchant, event, &coin_event, phase)
                     .await;
             }
-            if partial {
+            if partial && increment_enabled {
                 // Await credit, or an exact whole-capture reversal that fences it.
                 return Ok((None, false));
             }
@@ -953,6 +998,19 @@ impl Service {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+// Keep verified evidence in the inbox while a voluntary payout is unsettled.
+async fn refund_minor_or_pending(
+    db: &mut PgConnection,
+    binding: &Binding,
+) -> Result<Option<i64>, Error> {
+    match crate::refund_policy::stripe_refunded_minor_in(db, binding.order_id, binding.intent).await
+    {
+        Ok(minor_units) => Ok(Some(minor_units)),
+        Err(Error::Unavailable) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

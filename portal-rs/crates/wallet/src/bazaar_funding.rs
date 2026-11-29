@@ -180,12 +180,31 @@ pub async fn claw_back_in(
     coins: i64,
 ) -> Result<i64, Error> {
     let Some(lot) = lot else { return Ok(0) };
+    debit_lot_in(
+        db,
+        operation,
+        seller,
+        lot,
+        coins,
+        "bazaar-seller-chargeback",
+    )
+    .await
+}
+
+pub(crate) async fn debit_lot_in(
+    db: &mut PgConnection,
+    operation: Uuid,
+    account: Uuid,
+    lot: Uuid,
+    coins: i64,
+    reason: &str,
+) -> Result<i64, Error> {
     let as_of = clock(db).await?;
     let remaining: i64 = sqlx::query_scalar(
         "SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1 AND account_id=$2",
     )
     .bind(lot)
-    .bind(seller)
+    .bind(account)
     .fetch_one(&mut *db)
     .await?;
     let debited = remaining.min(coins);
@@ -197,12 +216,13 @@ pub async fn claw_back_in(
             .await?;
         sqlx::query(
             "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
-             VALUES($1,'adjustment',$2,-$3::bigint,$4,'bazaar-seller-chargeback')",
+             VALUES($1,'adjustment',$2,-$3::bigint,$4,$5)",
         )
         .bind(operation)
-        .bind(seller)
+        .bind(account)
         .bind(debited)
         .bind(lot)
+        .bind(reason)
         .execute(&mut *db)
         .await?;
         sqlx::query(
@@ -210,8 +230,8 @@ pub async fn claw_back_in(
              SELECT $1,1,purchase_id,$3,matures_at>$4 FROM wallet_purchase_lots WHERE purchase_id=$2",
         )
         .bind(operation).bind(lot).bind(debited).bind(as_of).execute(&mut *db).await?;
-        ledger::entry(db, operation, seller, -debited, 0).await?;
-        snapshot(db, operation, seller, Some(as_of)).await?;
+        ledger::entry(db, operation, account, -debited, 0).await?;
+        snapshot(db, operation, account, Some(as_of)).await?;
     }
     Ok(debited)
 }
