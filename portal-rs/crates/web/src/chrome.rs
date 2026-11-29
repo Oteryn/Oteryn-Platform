@@ -61,6 +61,12 @@ pub async fn with_chrome(
     request.extensions_mut().insert(chrome.clone());
     let browser = accepts_html(&request);
     let mut response = next.run(request).await;
+    // Range offsets describe the original representation.
+    if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
+        || response.headers().contains_key(header::CONTENT_RANGE)
+    {
+        return response;
+    }
     if browser && (response.status().is_client_error() || response.status().is_server_error()) {
         let html = response
             .headers()
@@ -525,6 +531,69 @@ mod response_tests {
         routing::get,
     };
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn partial_html_preserves_payload_and_range() -> Result<(), Box<dyn std::error::Error>> {
+        const PAGE: &str = "<html><body><main>Feature</main></body></html>";
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = Router::new()
+            .route(
+                "/feature",
+                get(|request: Request<Body>| async move {
+                    let mut response =
+                        axum::response::IntoResponse::into_response(axum::response::Html(PAGE));
+                    if request.headers().contains_key(header::RANGE) {
+                        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        response.headers_mut().insert(
+                            header::CONTENT_RANGE,
+                            format!("bytes 0-{}/{}", PAGE.len() - 1, PAGE.len() + 100)
+                                .parse()
+                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        );
+                        response
+                            .headers_mut()
+                            .insert(header::CONTENT_LENGTH, PAGE.len().into());
+                    }
+                    Ok::<_, StatusCode>(response)
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        let full = app
+            .clone()
+            .oneshot(Request::get("/feature").body(Body::empty())?)
+            .await?;
+        assert_eq!(full.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(full.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&body)?.contains("op-shell"));
+
+        let response = app
+            .oneshot(
+                Request::get("/feature")
+                    .header(header::RANGE, format!("bytes=0-{}", PAGE.len() - 1))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes 0-{}/{}", PAGE.len() - 1, PAGE.len() + 100)
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH].to_str()?,
+            PAGE.len().to_string()
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 100_000).await?,
+            PAGE
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn composed_shell_uses_the_document_locale() -> Result<(), Box<dyn std::error::Error>> {
         let pool =

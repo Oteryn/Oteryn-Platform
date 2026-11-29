@@ -274,9 +274,13 @@ async fn submit(
         };
         match result {
             Ok(()) => {
-                session::rotate(&session, PrivilegeChange::Reissue)
+                // The account and verification mail are already committed.
+                if session::rotate(&session, PrivilegeChange::Reissue)
                     .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .is_err()
+                {
+                    tracing::warn!("failed to reissue anonymous session after registration");
+                }
                 return Ok(
                     Redirect::to(&format!("/{}/register/check-inbox", page.lang)).into_response(),
                 );
