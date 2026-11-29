@@ -1,5 +1,6 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
 use oteryn_db::outbox::{self, Job, PgPool};
+use oteryn_notify::money_events;
 use oteryn_playerdata::reports::{self, weekly};
 use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
 use sqlx::Row;
@@ -653,6 +654,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         Arc::new(closure.terminations),
     )?;
     register_security_notifications(&mut registry, pool.clone())?;
+    if std::env::var(money_events::ENABLED_ENV).as_deref() == Ok("true") {
+        registry.cleanup(
+            money_events::SCAN_JOB,
+            60,
+            Arc::new(money_events::Worker::configured(pool.clone())),
+        )?;
+    }
     observability_alerts::register(&mut registry, pool.clone())?;
     registry.cleanup(
         "cleanup.deaths",
@@ -782,6 +790,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
         oteryn_notify::EMAIL_JOB,
+        money_events::SCAN_JOB,
         observability_alerts::ALERT_JOB,
         observability_alerts::MAIL_JOB,
         "bazaar.authority",
@@ -849,6 +858,157 @@ impl Registry {
 mod tests {
     include!("worker_tests.rs");
     include!("flag_boundary_tests.rs");
+
+    #[test]
+    fn configured_money_events_queue_and_deliver_notices_only_when_enabled() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_MONEY_EVENTS_CHILD";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["on", "off", "default"] {
+                let mut child = std::process::Command::new(std::env::current_exe()?);
+                child
+                    .args([
+                        "--exact",
+                        "worker::tests::configured_money_events_queue_and_deliver_notices_only_when_enabled",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, mode)
+                    .env("OTERYN_WALLET_SENSITIVE_HOLD_HOURS", "24")
+                    .env("OTERYN_SMTP_HOST", "localhost")
+                    .env("OTERYN_SMTP_USERNAME", "test-sender")
+                    .env("OTERYN_SMTP_PASSWORD", "test-password")
+                    .env("OTERYN_SMTP_FROM", "security@example.test")
+                    .env("OTERYN_MAIL_FROM", "portal@example.test")
+                    .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test");
+                match mode {
+                    "on" => child.env("OTERYN_NOTIFY_MONEY_EVENTS", "true"),
+                    "off" => child.env("OTERYN_NOTIFY_MONEY_EVENTS", "false"),
+                    _ => child.env_remove("OTERYN_NOTIFY_MONEY_EVENTS"),
+                };
+                let output = child.output()?;
+                assert!(
+                    output.status.success(),
+                    "money notice flag {mode}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return Ok(());
+        };
+        tokio::runtime::Runtime::new()?.block_on(money_events_worker(mode == "on"))
+    }
+
+    async fn money_events_worker(enabled: bool) -> TestResult {
+        const SCAN: &str = "notify.money-events";
+        let db = Database::new().await?.ok_or("PostgreSQL required")?;
+        let buyer_email = "money-buyer@example.test";
+        let buyer: Uuid = query_scalar(
+            "INSERT INTO accounts (email,email_verified_at,password_hash,status,locale)
+             VALUES ($1,now(),'test','active','en') RETURNING id",
+        )
+        .bind(buyer_email)
+        .fetch_one(&db.pool)
+        .await?;
+        let listing: Uuid = query_scalar(
+            "WITH seller AS (
+                 INSERT INTO accounts (email,password_hash,status,locale)
+                 VALUES ('money-seller@example.test','test','active','en') RETURNING id
+             ), listing AS (
+                 INSERT INTO bazaar_listings
+                     (id,owner,kind,form,currency,price,accept_offers,state,ends_at,leader,leader_max,
+                      reservation,tibia_funding,listing_deposit_tc)
+                 SELECT uuidv7(),id,'character','auction','coins',101,false,'active',
+                        now()-interval '1 minute',$1,200,uuidv7(),true,50 FROM seller
+                 RETURNING id, leader, reservation, price
+             )
+             INSERT INTO bazaar_auction_payment_windows
+                 (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+             SELECT id,leader,reservation,price,20,now()+interval '71 hours',uuidv7() FROM listing
+             RETURNING listing_id",
+        )
+        .bind(buyer)
+        .fetch_one(&db.pool)
+        .await?;
+        query("INSERT INTO account_recovery_key_events (account_id,kind) VALUES ($1,'used')")
+            .bind(buyer)
+            .execute(&db.pool)
+            .await?;
+
+        let mut registry = configured(db.pool.clone()).await?;
+        let capture = Arc::new(oteryn_notify::CaptureSender::default());
+        let mut delivery = crate::sessions_http::delivery(db.pool.clone())?
+            .ok_or("SMTP configuration must provide the shared consumer")?;
+        delivery.sender = capture.clone();
+        *registry
+            .handlers
+            .get_mut("notify.email")
+            .ok_or("configured worker omitted the shared email consumer")? = Arc::new(delivery);
+
+        registry.schedule(&db.pool).await?;
+        let scheduled: bool = query_scalar("SELECT EXISTS (SELECT FROM outbox WHERE kind=$1)")
+            .bind(SCAN)
+            .fetch_one(&db.pool)
+            .await?;
+        let parked_scan = if enabled {
+            None
+        } else {
+            Some(db.enqueue(SCAN, "previously-scheduled", 1).await?)
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while registry.batch(&db.pool).await? != 0 {}
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await??;
+
+        let notices: Vec<(String, String, bool)> = outbox::query_as(
+            "SELECT n.subject,n.body, m.delivered_at IS NOT NULL AND o.state IS NOT DISTINCT FROM 'done'
+             FROM notifications n
+             LEFT JOIN email_outbox m ON m.id=n.id
+             LEFT JOIN outbox o ON o.idempotency_key=m.id::text AND o.kind='notify.email'
+             WHERE n.account_id=$1 ORDER BY n.subject",
+        )
+        .bind(buyer)
+        .fetch_all(&db.pool)
+        .await?;
+        let parked_state: Option<(String, i32)> =
+            outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                .bind(parked_scan)
+                .fetch_optional(&db.pool)
+                .await?;
+        db.close().await?;
+
+        let subjects = notices
+            .iter()
+            .map(|(subject, _, _)| subject.as_str())
+            .collect::<Vec<_>>();
+        let emails = capture.emails.lock().map_err(|e| e.to_string())?;
+        if enabled {
+            assert_eq!(
+                subjects,
+                ["Account recovery hold started", "Auction won — payment due"]
+            );
+            let payment_notice = notices[1].1.replace(['\u{2068}', '\u{2069}'], "");
+            assert!(payment_notice.contains(&listing.to_string()));
+            assert!(payment_notice.contains("81 TC"));
+            assert_eq!(emails.len(), notices.len());
+            for (subject, body, delivered) in &notices {
+                assert!(delivered);
+                let email = emails
+                    .iter()
+                    .find(|email| &email.subject == subject)
+                    .ok_or("portal notice had no corresponding email")?;
+                assert_eq!(email.recipient, buyer_email);
+                assert_eq!(&email.text, body);
+            }
+        } else {
+            assert!(notices.is_empty());
+            assert!(emails.is_empty());
+            assert_eq!(parked_state, Some(("pending".into(), 0)));
+        }
+        assert_eq!(scheduled, enabled);
+        assert_eq!(registry.schedules.contains_key(SCAN), enabled);
+        assert_eq!(registry.handlers.contains_key(SCAN), enabled);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shutdown_during_lease_pool_setup_leaves_job_unclaimed() -> TestResult {
