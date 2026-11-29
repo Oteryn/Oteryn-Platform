@@ -453,6 +453,12 @@ image preflight is not evidence that a schema migration committed.
 
 ### Runner deploy of the live portal (/opt/oteryn-portal)
 
+For an incident, use the [Platform incident and recovery runbook](../../docs/operations/INCIDENT_RECOVERY_RUNBOOK.md)
+for status, isolation, release-journal reconciliation, and the off-host
+handover. Before relying on the [R2 restore procedure](#recovery-from-r2),
+verify the Platform spool and WAL receipts against the live `portal-pg`
+cluster. The runner's pre-release logical dump covers a separate recovery point.
+
 The `platform` branch of `actions-deploy.py` deploys the live portal layout on
 oteryn-vps. It does not create or migrate that layout; it only replaces the app
 image of an installed one.
