@@ -33,6 +33,11 @@ pub enum Error {
     Limited(u32),
     OutgoingFrozen,
     SensitiveHold(time::OffsetDateTime),
+    InsufficientFunds,
+    CoinsPendingMaturity {
+        transferable: i64,
+        eligible_at: time::OffsetDateTime,
+    },
 }
 impl From<crate::purchase::Error> for Error {
     fn from(error: crate::purchase::Error) -> Self {
@@ -43,6 +48,7 @@ impl From<crate::purchase::Error> for Error {
             E::Limited(n) => Self::Limited(n),
             E::Unauthorized | E::UnknownAccount => Self::Denied,
             E::Unavailable => Self::Unavailable,
+            E::Funding(refusal) => Self::from(oteryn_wallet::Error::Refused(refusal)),
         }
     }
 }
@@ -54,6 +60,14 @@ impl From<oteryn_wallet::Error> for Error {
                 R::InvalidAmount | R::InvalidIdentifier | R::SameAccount | R::InvalidPage,
             ) => Self::Invalid,
             E::Refused(R::IdempotencyConflict) => Self::Conflict,
+            E::Refused(R::InsufficientFunds) => Self::InsufficientFunds,
+            E::Refused(R::CoinsPendingMaturity {
+                transferable,
+                eligible_at,
+            }) => Self::CoinsPendingMaturity {
+                transferable,
+                eligible_at,
+            },
             E::Refused(R::OutgoingFrozen) => Self::OutgoingFrozen,
             E::Refused(R::SensitiveHold { until }) => Self::SensitiveHold(until),
             E::Storage(_) | E::Refused(R::Disabled | R::TransferStateUnknown) => Self::Unavailable,
@@ -155,6 +169,7 @@ struct Shop {
     pool: PgPool,
     backend: Arc<dyn Backend>,
     flags: Flags,
+    coin_maturity: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +182,22 @@ pub fn router(
     flags: Flags,
     backend: Arc<dyn Backend>,
     origins: Vec<String>,
+) -> Router {
+    router_with_maturity(
+        pool,
+        flags,
+        backend,
+        origins,
+        oteryn_wallet::coin_maturity_enabled(),
+    )
+}
+
+fn router_with_maturity(
+    pool: PgPool,
+    flags: Flags,
+    backend: Arc<dyn Backend>,
+    origins: Vec<String>,
+    coin_maturity: bool,
 ) -> Router {
     if !flags.shop {
         return Router::new();
@@ -194,6 +225,7 @@ pub fn router(
             pool,
             backend,
             flags,
+            coin_maturity,
         })
 }
 pub fn configured_router(pool: PgPool) -> Router {
@@ -295,6 +327,23 @@ impl Locale {
             format!("{currency} {amount}")
         }
     }
+    fn maturity_date(self, date: time::OffsetDateTime) -> String {
+        let date = date.to_offset(time::UtcOffset::UTC);
+        let (year, month, day) = date.to_calendar_date();
+        let (hour, minute, second) = date.to_hms();
+        let time = format!("{hour:02}:{minute:02}:{second:02} UTC");
+        if self.0 == "pl" {
+            format!("{day:02}.{:02}.{year}, {time}", u8::from(month))
+        } else {
+            let months = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            format!(
+                "{} {day}, {year}, {time}",
+                months[usize::from(u8::from(month) - 1)]
+            )
+        }
+    }
     fn text_args(self, key: &str, args: Option<&FluentArgs<'_>>) -> String {
         let source = if self.0 == "pl" {
             include_str!("web_pl.ftl")
@@ -388,14 +437,26 @@ fn failure(locale: Locale, error: Error) -> Response {
         Error::Limited(_) => (StatusCode::TOO_MANY_REQUESTS, "limited"),
         Error::OutgoingFrozen => (StatusCode::FORBIDDEN, "outgoing-frozen"),
         Error::SensitiveHold(_) => (StatusCode::FORBIDDEN, "outgoing-held"),
+        Error::InsufficientFunds => (StatusCode::FORBIDDEN, "insufficient-funds"),
+        Error::CoinsPendingMaturity { .. } => (StatusCode::FORBIDDEN, "maturity-refusal"),
     };
     let mut page = Page::new(locale, "shop");
-    page.message = if let Error::SensitiveHold(until) = error {
-        let mut args = FluentArgs::new();
-        args.set("until", until.to_string());
-        locale.text_args(key, Some(&args))
-    } else {
-        locale.text(key)
+    page.message = match error {
+        Error::SensitiveHold(until) => {
+            let mut args = FluentArgs::new();
+            args.set("until", until.to_string());
+            locale.text_args(key, Some(&args))
+        }
+        Error::CoinsPendingMaturity {
+            transferable,
+            eligible_at,
+        } => {
+            let mut args = FluentArgs::new();
+            args.set("transferable", transferable);
+            args.set("date", locale.maturity_date(eligible_at));
+            locale.text_args(key, Some(&args))
+        }
+        _ => locale.text(key),
     };
     let mut response = (status, oteryn_web::render(&page)).into_response();
     if let Error::Limited(seconds) = error
@@ -425,6 +486,12 @@ struct OfferView {
     max_quantity: u8,
     operation: Uuid,
 }
+struct WalletView {
+    transferable: i64,
+    pending: i64,
+    reserved: i64,
+    pending_by_maturity: Vec<(String, i64)>,
+}
 struct PackageView {
     key: String,
     heading: String,
@@ -441,10 +508,10 @@ struct PackageView {
 <div class="op-card op-stack"><a class="op-skip" href="#main">{{ skip }}</a><nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a><a href="/{{ lang }}/shop/transfer">{{ transfer }}</a></nav></div>
 <main id="main" tabindex="-1" class="op-card op-stack"><h1>{{ title }}</h1>
 {% if !message.is_empty() %}<p class="op-alert{% if message_role == "alert" %} op-alert--danger{% endif %}" role="{{ message_role }}"{% if focus_message %} tabindex="-1" autofocus{% endif %}>{{ message }}</p>{% endif %}
-{% if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
+{% if let Some(b) = maturity_balance %}<section class="op-panel"><dl><dt>{{ transferable }}</dt><dd>{{ b.transferable }}</dd><dt>{{ wallet_pending }}</dt><dd>{{ b.pending }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd>{% if let Some((date, _)) = b.pending_by_maturity.first() %}<dt>{{ next_maturity }}</dt><dd>{{ date }}</dd>{% endif %}</dl>{% if !b.pending_by_maturity.is_empty() %}<dl>{% for (date, amount) in b.pending_by_maturity %}<dt>{{ date }}</dt><dd>{{ amount }}</dd>{% endfor %}</dl>{% endif %}</section>{% else if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
 {% if section == "checkout" %}
 <p class="op-alert">{{ test_banner }}</p>
-{% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>
+{% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/test-checkout/{{ operation }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_pay }}</button><button class="op-button" name="action" value="reject">{{ test_reject }}</button><button class="op-button" name="action" value="cancel">{{ test_cancel }}</button></form>{% endif %}{% endif %}
 <a href="/{{ lang }}/shop/coins">{{ coins }}</a>
 {% else if section == "shop" %}
@@ -507,6 +574,7 @@ struct Page {
     coins_label: String,
     payment_amount: String,
     checkout_price: String,
+    checkout_quote: String,
     own_transfer_label: String,
     own_transfer_id: String,
     transfer_hint: String,
@@ -522,6 +590,10 @@ struct Page {
     apply_filter: String,
     section: &'static str,
     balance: Option<oteryn_wallet::Balance>,
+    maturity_balance: Option<WalletView>,
+    transferable: String,
+    wallet_pending: String,
+    next_maturity: String,
     offers: Vec<OfferView>,
     revision: String,
     entries: Vec<history_view::Entry>,
@@ -568,6 +640,7 @@ impl Page {
             coins_label: l.text("coins-label"),
             payment_amount: l.text("payment-amount"),
             checkout_price: String::new(),
+            checkout_quote: String::new(),
             own_transfer_label: l.text("own-transfer-label"),
             own_transfer_id: String::new(),
             transfer_hint: l.text("transfer-hint"),
@@ -583,6 +656,10 @@ impl Page {
             apply_filter: l.text("apply-filter"),
             section,
             balance: None,
+            maturity_balance: None,
+            transferable: l.text("wallet-transferable"),
+            wallet_pending: l.text("wallet-pending"),
+            next_maturity: l.text("wallet-next-maturity"),
             offers: Vec::new(),
             revision: String::new(),
             entries: Vec::new(),
@@ -605,12 +682,30 @@ async fn page(
     let locale = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     let account = account(shop, session, locale).await?;
     let mut page = Page::new(locale, section);
-    page.balance = Some(
-        shop.backend
-            .balance(account)
+    if shop.coin_maturity {
+        let snapshot = shop
+            .backend
+            .maturity_balance(account)
             .await
-            .map_err(|e| Box::new(failure(locale, e)))?,
-    );
+            .map_err(|e| Box::new(failure(locale, e)))?;
+        page.maturity_balance = Some(WalletView {
+            transferable: snapshot.transferable,
+            pending: snapshot.pending,
+            reserved: snapshot.reserved,
+            pending_by_maturity: snapshot
+                .pending_by_maturity
+                .into_iter()
+                .map(|(date, amount)| (locale.maturity_date(date), amount))
+                .collect(),
+        });
+    } else {
+        page.balance = Some(
+            shop.backend
+                .balance(account)
+                .await
+                .map_err(|e| Box::new(failure(locale, e)))?,
+        );
+    }
     page.csrf = session
         .csrf_token()
         .await
@@ -816,6 +911,7 @@ async fn transfer(
         .await
     {
         Ok(_) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
+        Err(Error::InsufficientFunds) if !s.coin_maturity => failure(l, Error::Denied),
         Err(e) => failure(l, e),
     }
 }
@@ -882,5 +978,5 @@ mod tests;
 
 #[path = "web_checkout.rs"]
 mod checkout;
-pub use checkout::Checkout;
+pub use checkout::{Checkout, CheckoutTransferability};
 use checkout::{CheckoutStatus, checkout_page, checkout_post};

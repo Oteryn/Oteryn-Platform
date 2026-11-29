@@ -48,7 +48,7 @@ where
     C: purchase::Accounts + 'static,
 {
     fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>> {
-        Box::pin(async move { self.purchase(&bytes).await.map_err(Error::from) })
+        Box::pin(async move { self.purchase_browser(&bytes).await.map_err(Error::from) })
     }
     fn authority(&self) -> &str {
         &self.settings().source_authority
@@ -60,6 +60,10 @@ pub trait Backend: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>>;
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance>;
+    fn maturity_balance(
+        &self,
+        account: Uuid,
+    ) -> FutureResult<'_, oteryn_wallet::store_sinks::StoreBalance>;
     fn history(
         &self,
         account: Uuid,
@@ -114,6 +118,17 @@ where
     }
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance> {
         Box::pin(async move { self.wallet.balance(account).await.map_err(Error::from) })
+    }
+    fn maturity_balance(
+        &self,
+        account: Uuid,
+    ) -> FutureResult<'_, oteryn_wallet::store_sinks::StoreBalance> {
+        Box::pin(async move {
+            self.wallet
+                .store_balance(account)
+                .await
+                .map_err(Error::from)
+        })
     }
     fn history(
         &self,

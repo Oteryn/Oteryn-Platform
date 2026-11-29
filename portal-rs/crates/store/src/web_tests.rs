@@ -1056,3 +1056,210 @@ fn offer_filter_normalizes_keys_and_rejects_bad_queries() {
         );
     }
 }
+
+#[tokio::test]
+async fn postgres_maturity_shop_displays_balance_and_gift_refusals() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.expect("test database required");
+    let sender = Uuid::now_v7();
+    let recipient = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'sender@example.invalid','test','active','en'),($2,'recipient@example.invalid','test','active','en')")
+        .bind(sender).bind(recipient).execute(&db.pool).await?;
+    let mut domain = domain(db.pool.clone());
+    domain.wallet = domain.wallet.with_coin_maturity(true);
+    domain
+        .wallet
+        .adjust(Uuid::now_v7(), sender, 70, sender, "test funding")
+        .await?;
+    domain.wallet.reserve(Uuid::now_v7(), sender, 20).await?;
+    let near = time::macros::datetime!(2090-01-01 10:15 UTC);
+    let far = time::macros::datetime!(2090-01-02 12:30 UTC);
+    for (date, amount) in [(near, 40), (near, 25), (far, 60)] {
+        let credit = Uuid::now_v7();
+        domain
+            .wallet
+            .adjust(credit, sender, amount, sender, "test funding")
+            .await?;
+        sqlx::query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+                     VALUES($1,$2,$1,'test',$1::uuid::text,'test:sandbox',true,$3::timestamptz-interval '30 days',$3,30,'test',$4,$4)")
+            .bind(credit).bind(sender).bind(date).bind(amount).execute(&db.pool).await?;
+    }
+    let gift = domain
+        .wallet
+        .transfer(Uuid::now_v7(), sender, recipient, 116)
+        .await;
+    assert!(matches!(gift, Err(oteryn_wallet::Error::Refused(
+        oteryn_wallet::Refusal::CoinsPendingMaturity { transferable: 50, eligible_at }
+    )) if eligible_at == far));
+    assert_eq!(domain.wallet.balance(recipient).await?.available, 0);
+    let (cookie, csrf) = session(&db.pool, sender).await?;
+    let backend = Arc::new(domain);
+    let flags = Flags {
+        shop: true,
+        transfers: true,
+        ..Flags::default()
+    };
+    let origins = vec!["https://portal.test".into()];
+    let app = router_with_maturity(
+        db.pool.clone(),
+        flags,
+        backend.clone(),
+        origins.clone(),
+        true,
+    );
+    let off = router_with_maturity(db.pool.clone(), flags, backend, origins, false);
+    let response = off
+        .oneshot(
+            HttpRequest::get("/en/shop/transfer")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let html = body(response).await?;
+    assert!(html.contains("Available coins</dt><dd>175"));
+    assert!(!html.contains("Next maturity"));
+    let response = app
+        .clone()
+        .oneshot(
+            HttpRequest::get("/en/shop/transfer")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await?;
+    for fragment in [
+        "Transferable</dt><dd>50",
+        "Pending</dt><dd>125",
+        "Reserved coins</dt><dd>20",
+        "Next maturity</dt><dd>Jan 1, 2090, 10:15:00 UTC",
+        "Jan 2, 2090, 12:30:00 UTC",
+        ">65</dd>",
+        ">60</dd>",
+    ] {
+        assert!(html.contains(fragment), "missing {fragment}");
+    }
+    for (amount, expected, date) in [
+        (115, "50 transferable", Some("Jan 1, 2090, 10:15:00 UTC")),
+        (116, "50 transferable", Some("Jan 2, 2090, 12:30:00 UTC")),
+        (176, "Insufficient funds", None),
+    ] {
+        let operation = Uuid::now_v7();
+        let response = app
+            .clone()
+            .oneshot(post_request(
+                "/en/shop/transfer",
+                &cookie,
+                format!("_csrf={csrf}&operation={operation}&recipient={recipient}&amount={amount}"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let html = body(response).await?.replace(['\u{2068}', '\u{2069}'], "");
+        assert!(html.contains(expected), "missing {expected}");
+        if let Some(date) = date {
+            assert!(html.contains(date), "missing {date}");
+        } else {
+            assert!(!html.contains("2090"));
+        }
+        let changed: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1)")
+                .bind(operation)
+                .fetch_one(&db.pool)
+                .await?;
+        assert!(!changed);
+    }
+    db.close().await
+}
+
+struct QuotedCheckout(CheckoutTransferability);
+
+impl TopUps for QuotedCheckout {
+    fn test_checkout(&self) -> bool {
+        true
+    }
+    fn checkout(&self, _: Uuid, _: Uuid, _: Option<String>) -> FutureResult<'_, Option<Checkout>> {
+        Box::pin(async move {
+            Ok(Some(Checkout {
+                package: Package {
+                    key: "test".into(),
+                    coins: 100,
+                    minor_units: 250,
+                    currency: "PLN".into(),
+                },
+                pending: true,
+                status: "checkout-pending".into(),
+                transferability: self.0,
+            }))
+        })
+    }
+    fn packages(&self) -> Vec<Package> {
+        Vec::new()
+    }
+    fn create(&self, _: Uuid, _: Uuid, _: String) -> FutureResult<'_, Uuid> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+}
+
+#[tokio::test]
+async fn postgres_maturity_quote_precedes_checkout_confirmation() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.expect("test database required");
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'quote@example.invalid','test','active','en')")
+        .bind(account).execute(&db.pool).await?;
+    let (cookie, _) = session(&db.pool, account).await?;
+    let date = time::macros::datetime!(2090-01-02 13:30 +01:00);
+    for (lang, transferability, flag, expected) in [
+        (
+            "en",
+            CheckoutTransferability::Immediate,
+            true,
+            Some("Transferable immediately"),
+        ),
+        (
+            "en",
+            CheckoutTransferability::On(date),
+            true,
+            Some("Transferable on Jan 2, 2090, 12:30:00 UTC"),
+        ),
+        (
+            "pl",
+            CheckoutTransferability::On(date),
+            true,
+            Some("Można przekazać od 02.01.2090, 12:30:00 UTC"),
+        ),
+        ("en", CheckoutTransferability::On(date), false, None),
+    ] {
+        let mut domain = domain(db.pool.clone());
+        domain.top_ups = Some(Arc::new(QuotedCheckout(transferability)));
+        let app = router_with_maturity(
+            db.pool.clone(),
+            Flags {
+                shop: true,
+                top_ups: true,
+                ..Flags::default()
+            },
+            Arc::new(domain),
+            Vec::new(),
+            flag,
+        );
+        let response = app
+            .oneshot(
+                HttpRequest::get(format!("/{lang}/shop/test-checkout/{}", Uuid::now_v7()))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await?.replace(['\u{2068}', '\u{2069}'], "");
+        let (before, _) = html
+            .split_once("value=\"pay\"")
+            .expect("confirmation button");
+        if let Some(expected) = expected {
+            assert!(before.contains(expected), "missing {expected}");
+        } else {
+            assert!(!html.contains("Transferable"));
+        }
+    }
+    db.close().await
+}

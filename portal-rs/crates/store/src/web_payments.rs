@@ -223,6 +223,9 @@ impl TopUps for PaymentTopUps {
                     currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
                 },
                 pending: matches!(intent.state, IntentState::Created | IntentState::Pending),
+                // The legacy test checkout credits eligible coins. Held native
+                // purchases use the separate coin-purchase provider flow.
+                transferability: oteryn_store::web::CheckoutTransferability::Immediate,
                 status: match intent.state {
                     IntentState::Created | IntentState::Pending => "checkout-pending",
                     IntentState::Succeeded if credited => "checkout-credited",

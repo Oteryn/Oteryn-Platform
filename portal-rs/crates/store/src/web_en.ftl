@@ -74,3 +74,11 @@ game-gold = Game gold settlement
 
 outgoing-frozen = Outgoing coins are frozen on this account. Contact support for help.
 outgoing-held = Outgoing coins are on hold until { $until }.
+
+wallet-transferable = Transferable
+wallet-pending = Pending
+wallet-next-maturity = Next maturity
+transferable-immediately = Transferable immediately
+transferable-on = Transferable on { $date }
+insufficient-funds = Insufficient funds.
+maturity-refusal = You have { $transferable } transferable now. The requested amount will be transferable on { $date } if your balance and holds stay the same.
