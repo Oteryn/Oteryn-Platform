@@ -111,6 +111,9 @@ async fn load(
     after: Option<Uuid>,
 ) -> Result<Option<Page>, Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '3s'")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
