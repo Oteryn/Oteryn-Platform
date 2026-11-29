@@ -22,7 +22,7 @@
 //! | 2 | bad input or a conflicting stored record |
 //! | 4 | the actor is not an active account holding `game.world.admin` |
 //! | 1 | configuration or database unavailable |
-use crate::seed::{Args, SeedError, bad, bounded, ensure_route, ensure_world};
+use crate::seed::{Args, SeedError, bad, bounded, ensure_route, ensure_world, route_world_id};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::Permission,
@@ -110,14 +110,14 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         "version",
         "nativeLoginEnabled",
     ])?;
-    let world = args
-        .uuid("worldId", true)?
-        .ok_or_else(|| bad("worldId is required"))?;
+    let world = route_world_id(&args)?;
     let name = args.required("name")?;
     bounded("name", name, 96)?;
     let region = args.text("region")?.unwrap_or("local");
     bounded("region", region, 96)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     oteryn_admin::rbac::lock_accounts_and_mutation(&mut tx, &[actor]).await?;
     let permitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts a JOIN account_roles ar ON ar.account_id=a.id JOIN role_permissions rp ON rp.role_id=ar.role_id WHERE a.id=$1 AND a.status='active' AND rp.permission=$2)")
         .bind(actor)
@@ -127,8 +127,9 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
     if !permitted {
         return Err(PublishError::Denied);
     }
+    oteryn_gameauth::admission::lock_route_publication(&mut tx, world).await?;
     let world_changed = ensure_world(&mut tx, world, name, region).await?;
-    let (before, after) = ensure_route(&mut tx, &args).await?;
+    let (before, after) = ensure_route(&mut tx, &args, world).await?;
     if world_changed || before != after {
         let target = format!(
             "game_channels:{}/{}",

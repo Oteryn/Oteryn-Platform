@@ -165,6 +165,7 @@ impl AdmissionAuthority for NativeTickets {
             let (world, channel, endpoint) = wire::scope(body)?;
             let revision = grant::claim(&wire::token(body)?, "route_revision")
                 .ok_or(Error::ReconciliationRequired)?;
+            grant::lock_world_routes(db, world).await?;
             grant::current(db, world, channel, &endpoint, &revision).await
         })
     }
@@ -179,6 +180,7 @@ impl AdmissionAuthority for NativeTickets {
                 .character_world(db, account.id, request.character_id)
                 .await?;
             let signer = self.issuance.signer()?;
+            grant::lock_world_routes(db, world).await?;
             let at = seconds(db).await?;
             let runtime = &self.issuance.runtime;
             let (route, report) = if request.protocol == 3 {

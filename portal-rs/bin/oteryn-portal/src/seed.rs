@@ -469,11 +469,17 @@ pub(crate) async fn ensure_world(
     Ok(done.rows_affected() > 0)
 }
 
+pub(crate) fn route_world_id(args: &Args<'_>) -> Result<Uuid, SeedError> {
+    args.uuid("worldId", true)?
+        .ok_or_else(|| bad("worldId is required"))
+}
+
 /// A world seeded with `world` and a distinct UUIDv7 channel in it.
-async fn scope(tx: &mut sqlx::PgConnection, args: &Args<'_>) -> Result<(Uuid, Uuid), SeedError> {
-    let world = args
-        .uuid("worldId", true)?
-        .ok_or_else(|| bad("worldId is required"))?;
+async fn scope(
+    tx: &mut sqlx::PgConnection,
+    args: &Args<'_>,
+    world: Uuid,
+) -> Result<Uuid, SeedError> {
     let channel = args
         .uuid("channelId", true)?
         .ok_or_else(|| bad("channelId is required"))?;
@@ -494,7 +500,7 @@ async fn scope(tx: &mut sqlx::PgConnection, args: &Args<'_>) -> Result<(Uuid, Uu
     .bind(channel)
     .execute(&mut *tx)
     .await?;
-    Ok((world, channel))
+    Ok(channel)
 }
 
 /// The stored record of one channel, locked for the rest of the transaction.
@@ -530,7 +536,8 @@ fn tagged(entity: &str, mut record: Value) -> Value {
 async fn channel(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&["worldId", "channelId"])?;
     let mut tx = pool.begin().await?;
-    let (world, channel) = scope(&mut tx, args).await?;
+    let world = route_world_id(args)?;
+    let channel = scope(&mut tx, args, world).await?;
     let record = channel_record(&mut tx, world, channel).await?;
     tx.commit().await?;
     Ok(tagged("channel", record))
@@ -546,18 +553,24 @@ async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         "version",
         "nativeLoginEnabled",
     ])?;
-    let mut tx = pool.begin().await?;
-    let (_, wanted) = ensure_route(&mut tx, args).await?;
+    let world = route_world_id(args)?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    admission::lock_route_publication(&mut tx, world).await?;
+    let (_, wanted) = ensure_route(&mut tx, args, world).await?;
     tx.commit().await?;
     Ok(tagged("route", wanted))
 }
 
 /// Validate and store one route record inside the caller's transaction.
 /// Returns the previous record and the stored one; they are equal when the
-/// call changed nothing. The caller restricts the accepted keys.
+/// call changed nothing. The caller restricts the accepted keys and holds the
+/// World publication lock.
 pub(crate) async fn ensure_route(
     tx: &mut sqlx::PgConnection,
     args: &Args<'_>,
+    world: Uuid,
 ) -> Result<(Value, Value), SeedError> {
     let host = args.required("host")?;
     let tls = args.required("tlsServerName")?;
@@ -584,7 +597,7 @@ pub(crate) async fn ensure_route(
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad("nativeLoginEnabled must be a boolean")),
     };
-    let (world, channel) = scope(&mut *tx, args).await?;
+    let channel = scope(&mut *tx, args, world).await?;
     let revision = route_revision(version, world, channel, host, port, tls)
         .map_err(|_| SeedError::Unavailable("route revision"))?;
     let wanted = json!({

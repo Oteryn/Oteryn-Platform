@@ -11,16 +11,33 @@ use axum::{
 use std::sync::Arc;
 use subtle::{Choice, ConstantTimeEq};
 
-/// SPKI SHA-256 or exact printable ASCII SAN from a verified certificate.
+const MAX_DNS_SAN_BYTES: usize = 253;
+const MAX_OPAQUE_SAN_BYTES: usize = 128;
+
+/// Validate the ASCII DNS presentation without a trailing root dot.
+fn valid_dns_san(san: &str) -> bool {
+    (1..=MAX_DNS_SAN_BYTES).contains(&san.len())
+        && san.split('.').all(|label| {
+            let label = label.as_bytes();
+            (1..=63).contains(&label.len())
+                && label[0].is_ascii_alphanumeric()
+                && label[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
+}
+
+/// SPKI SHA-256 or an exact SAN from a verified certificate.
 #[derive(Debug, Clone)]
 pub struct Identity {
     kind: u8,
-    bytes: [u8; 128],
+    bytes: [u8; MAX_DNS_SAN_BYTES],
     len: u8,
 }
 impl Identity {
     pub fn spki_sha256(fingerprint: [u8; 32]) -> Self {
-        let mut bytes = [0; 128];
+        let mut bytes = [0; MAX_DNS_SAN_BYTES];
         bytes[..32].copy_from_slice(&fingerprint);
         Self {
             kind: 0,
@@ -28,17 +45,39 @@ impl Identity {
             len: 32,
         }
     }
+    /// Exact SAN text for callers that also support opaque identities.
     pub fn san(san: &str) -> Result<Self, ConfigError> {
-        if san.is_empty() || san.len() > 128 || !san.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        if san.len() > MAX_DNS_SAN_BYTES {
             return Err(ConfigError);
         }
-        let mut bytes = [0; 128];
+        if san
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        {
+            return Self::dns_san(san);
+        }
+        if san.len() > MAX_OPAQUE_SAN_BYTES || !san.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return Err(ConfigError);
+        }
+        Ok(Self::san_bytes(san))
+    }
+
+    /// Exact identity of a DNS SAN, validated at the certificate boundary.
+    pub fn dns_san(san: &str) -> Result<Self, ConfigError> {
+        if !valid_dns_san(san) {
+            return Err(ConfigError);
+        }
+        Ok(Self::san_bytes(san))
+    }
+
+    fn san_bytes(san: &str) -> Self {
+        let mut bytes = [0; MAX_DNS_SAN_BYTES];
         bytes[..san.len()].copy_from_slice(san.as_bytes());
-        Ok(Self {
+        Self {
             kind: 1,
             bytes,
             len: san.len() as u8,
-        })
+        }
     }
     fn matches(&self, other: &Self) -> Choice {
         self.kind.ct_eq(&other.kind) & self.len.ct_eq(&other.len) & self.bytes.ct_eq(&other.bytes)
@@ -326,4 +365,35 @@ pub async fn check_body(
     }
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_san_boundaries() -> Result<(), ConfigError> {
+        let prefix = format!("{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63));
+        let max = format!("{prefix}.{}", "d".repeat(61));
+        assert_eq!(max.len(), 253);
+        let san = Identity::dns_san(&max)?;
+        assert_eq!(san, Identity::san(&max)?);
+        let different = format!("{prefix}.{}e", "d".repeat(60));
+        assert_ne!(san, Identity::san(&different)?);
+        let too_long = format!("{max}d");
+        assert_eq!(too_long.len(), 254);
+        let long_label = format!("{}.test", "a".repeat(64));
+        for invalid in [&too_long, &long_label] {
+            assert!(Identity::san(invalid).is_err());
+            assert!(Identity::dns_san(invalid).is_err());
+        }
+        for invalid in [
+            "a..test", "a.test.", ".test", "-a.test", "a-.test", "a_b.test", "*.test", "a b.test",
+        ] {
+            assert!(Identity::dns_san(invalid).is_err(), "{invalid}");
+        }
+        assert!(Identity::dns_san("urn:test:peer").is_err());
+        assert!(Identity::san("urn:test:peer").is_ok());
+        Ok(())
+    }
 }

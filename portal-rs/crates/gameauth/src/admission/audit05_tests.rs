@@ -1547,6 +1547,65 @@ async fn publish_beta(
 }
 
 #[tokio::test]
+async fn grant_waits_for_world_route_publication() -> TestResult {
+    let f = Fixture::new().await?;
+    let world: Uuid = runtime::tests::WORLD.parse()?;
+    let mut request = f.request.clone();
+    request.protocol = 3;
+    let settings = Protocol3 {
+        runtime: f.authority.issuance.runtime.clone(),
+        handles: Handles::Off,
+    };
+    {
+        let mut publisher = f.db.pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *publisher)
+            .await?;
+        grant::lock_route_publication(&mut publisher, world).await?;
+        publish_beta(&mut publisher, world, Uuid::now_v7(), "node.example.test").await?;
+
+        let grant = store::prepare_admission(
+            &f.db.pool,
+            &request,
+            &Accounts,
+            &f.authority,
+            Some(f.signer.as_ref()),
+            Some(&settings),
+        );
+        tokio::pin!(grant);
+        let waiting = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = (SELECT application_name FROM pg_stat_activity WHERE pid=$1) AND $1 = ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(&f.db.pool).await?;
+                if blocked {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut grant => {
+                assert!(result.is_err(), "grant prepared while publication was still open");
+                return Err("grant refused before the publication committed".into());
+            }
+            result = tokio::time::timeout(Duration::from_secs(2), waiting) => result??,
+        }
+        publisher.commit().await?;
+        assert_eq!(
+            grant.await.err().map(|r| r.error),
+            Some(Error::RouteUnavailable)
+        );
+    }
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_admissions WHERE attempt_ref=$1")
+            .bind(request.attempt_ref)
+            .fetch_one(&f.db.pool)
+            .await?;
+    assert_eq!(rows, 0);
+    f.close().await
+}
+
+#[tokio::test]
 async fn replay_refuses_shared_endpoint() -> TestResult {
     let mut f = Fixture::new().await?;
     let world = runtime::tests::WORLD.parse()?;
