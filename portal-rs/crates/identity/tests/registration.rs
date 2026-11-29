@@ -850,12 +850,14 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
         load(app.clone(), "en").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let mut legal_pages = Vec::new();
     for slug in ["terms-of-service", "privacy-policy"] {
         let page: uuid::Uuid =
             sqlx::query_scalar("INSERT INTO pages(id,slug) VALUES(uuidv7(),$1) RETURNING id")
                 .bind(slug)
                 .fetch_one(&db.pool)
                 .await?;
+        legal_pages.push(page);
         let source: i64 = sqlx::query_scalar(
             "INSERT INTO editorial_pages(page_id,locale,title,body,legal_version,legal_effective_date,published_at)
              VALUES($1,'en',$2,'Draft policy',$3,'2026-11-22',now()) RETURNING revision",
@@ -885,8 +887,9 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
         "INSERT INTO page_legal_versions(page_id,locale,version,content)
          SELECT page_id,locale,legal_version,jsonb_build_object(
              'title',title,'body',body,'effective',legal_effective_date::text)
-         FROM editorial_pages",
+         FROM editorial_pages WHERE page_id=ANY($1)",
     )
+    .bind(&legal_pages)
     .execute(&db.pool)
     .await?;
     assert_eq!(load(app.clone(), "pl").await?.status(), StatusCode::OK);
@@ -962,16 +965,18 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
     );
     sqlx::query(
         "UPDATE editorial_pages SET legal_version='relabeled-v1', body='KRS 0000000000'
-         WHERE locale='en'",
+         WHERE locale='en' AND page_id=ANY($1)",
     )
+    .bind(&legal_pages)
     .execute(&db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO page_legal_versions(page_id,locale,version,content)
          SELECT page_id,locale,legal_version,jsonb_build_object(
              'title',title,'body',body,'effective',legal_effective_date::text,'final_approved',true)
-         FROM editorial_pages WHERE locale='en'",
+         FROM editorial_pages WHERE locale='en' AND page_id=ANY($1)",
     )
+    .bind(&legal_pages)
     .execute(&db.pool)
     .await?;
     let relabeled = db.app().layer(axum::Extension(ConsentConfig::published(
@@ -991,7 +996,8 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
             "UPDATE editorial_pages edition
              SET legal_version='final-v1',body=$2,source_revision=source.revision
              FROM editorial_pages source
-             WHERE edition.page_id=source.page_id AND source.locale='en' AND edition.locale=$1",
+             WHERE edition.page_id=source.page_id AND source.locale='en' AND edition.locale=$1
+               AND edition.page_id=ANY($3)",
         )
         .bind(locale)
         .bind(if locale == "en" {
@@ -999,6 +1005,7 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
         } else {
             "Zatwierdzony tekst"
         })
+        .bind(&legal_pages)
         .execute(&db.pool)
         .await?;
         assert_eq!(
@@ -1009,9 +1016,10 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
             "INSERT INTO page_legal_versions(page_id,locale,version,content)
              SELECT page_id,locale,legal_version,jsonb_build_object(
                  'title',title,'body',body,'effective',legal_effective_date::text,'final_approved',true)
-             FROM editorial_pages WHERE locale=$1",
+             FROM editorial_pages WHERE locale=$1 AND page_id=ANY($2)",
         )
         .bind(locale)
+        .bind(&legal_pages)
         .execute(&db.pool)
         .await?;
         if locale == "en" {
