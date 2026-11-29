@@ -4,6 +4,12 @@
 
 use std::collections::BTreeMap;
 
+use oteryn_db::{MIGRATOR, migrate};
+use sqlx::{
+    AssertSqlSafe, Connection, PgConnection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+
 #[test]
 fn migration_versions_are_unique() {
     let mut seen: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -150,5 +156,101 @@ async fn reward_due_index_migration_leaves_reads_available()
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
         .await?;
+    Ok(())
+}
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+async fn create_migration_database() -> TestResult<(PgConnection, PgPool, String)> {
+    let options: PgConnectOptions = std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+    let mut root = PgConnection::connect_with(&options).await?;
+    // Some migrations use fixed schema names. Isolate those objects too.
+    let database = format!("migration_test_{}", oteryn_core::new_id().simple());
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE DATABASE {database} TEMPLATE template0"
+    )))
+    .execute(&mut root)
+    .await?;
+    let pool = PgPoolOptions::new().connect_lazy_with(options.database(&database));
+    Ok((root, pool, database))
+}
+
+async fn drop_migration_database(
+    mut root: PgConnection,
+    pool: PgPool,
+    database: String,
+) -> TestResult {
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE {database}")))
+        .execute(&mut root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_migrations_apply_to_an_empty_database() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = migrate(&pool).await;
+    drop_migration_database(root, pool, database).await?;
+    result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_migrations_apply_with_existing_purchase_reversals() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = migrate_with_reversals(&pool).await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
+    MIGRATOR.run_to(20261130060000, pool).await?;
+
+    let payer: sqlx::types::Uuid = sqlx::query_scalar("SELECT uuidv7()")
+        .fetch_one(pool)
+        .await?;
+    // Full recovery can combine a payer debit and Bazaar allocation, including
+    // when a seller shortfall still requires review (held).
+    let reversals = [
+        ("debited", 60_i64, 40_i64),
+        ("fenced", 0, 0),
+        ("held", 60, 40),
+    ];
+    for (outcome, debited, allocated) in reversals {
+        sqlx::query(
+            "WITH quote AS (
+                INSERT INTO coin_purchase_quotes
+                    (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+                VALUES (uuidv7(),$1,uuidv7(),100,100,'EUR',2,'testing',now())
+                RETURNING id,package_id
+            ), purchase AS (
+                INSERT INTO coin_purchase_orders
+                    (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,
+                     exponent,environment,payment_intent_id,state,code)
+                SELECT uuidv7(),$1,uuidv7(),id,package_id,100,100,'EUR',2,'testing',uuidv7(),'processing','test'
+                FROM quote RETURNING id
+            )
+            INSERT INTO coin_purchase_reversals
+                (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,bazaar_allocated,outcome)
+            SELECT uuidv7(),id,$1,'chargeback','test',id::text,100,$2,$3,$4 FROM purchase",
+        )
+        .bind(payer)
+        .bind(debited)
+        .bind(allocated)
+        .bind(outcome)
+        .execute(pool)
+        .await?;
+    }
+
+    migrate(pool).await?;
+    let remaining: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT outcome,debited,bazaar_allocated FROM coin_purchase_reversals ORDER BY outcome",
+    )
+    .fetch_all(pool)
+    .await?;
+    let expected =
+        reversals.map(|(outcome, debited, allocated)| (outcome.to_owned(), debited, allocated));
+    assert_eq!(remaining, expected);
     Ok(())
 }
