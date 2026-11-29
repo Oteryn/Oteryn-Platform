@@ -89,8 +89,27 @@ pub async fn audit(
         .bind(account).bind(event).bind(uuid::Uuid::now_v7()).execute(&mut **tx).await?;
     Ok(())
 }
-/// Always returns the same public result, including missing and ineligible accounts.
+/// Requests a reset while preserving a live link for in-process callers.
 pub async fn request(pool: &PgPool, email: &str, key: &DeliveryKey) -> Result<(), sqlx::Error> {
+    request_with_policy(pool, email, key, false).await
+}
+
+/// Requests a reset from the rate-limited browser flow, with a public result
+/// shared by issued, suppressed and ineligible requests.
+pub async fn request_with_replacement(
+    pool: &PgPool,
+    email: &str,
+    key: &DeliveryKey,
+) -> Result<(), sqlx::Error> {
+    request_with_policy(pool, email, key, true).await
+}
+
+async fn request_with_policy(
+    pool: &PgPool,
+    email: &str,
+    key: &DeliveryKey,
+    replace_live: bool,
+) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     if !valid_email(email) {
         audit(&mut tx, None, "identity.password_reset_bad_input").await?;
@@ -110,6 +129,8 @@ pub async fn request(pool: &PgPool, email: &str, key: &DeliveryKey) -> Result<()
     if let Some(id) = candidate {
         let token = new_token()?;
         // Use one post-lock snapshot for both eligibility and the delivery witness.
+        // A live link can be replaced early on terminal delivery failure or once
+        // by switching from the primary to the currently verified backup.
         let issued: Option<bool> = sqlx::query_scalar(
             "WITH owners AS (
                 SELECT a.id,a.status,b.verified_at FROM accounts a
@@ -125,8 +146,20 @@ pub async fn request(pool: &PgPool, email: &str, key: &DeliveryKey) -> Result<()
                 WHERE NOT EXISTS(
                     SELECT FROM account_password_resets r
                     WHERE r.account_id=$1 AND (
-                        r.created_at>clock_timestamp()-interval '60 seconds'
-                        OR (r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
+                        (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
+                            $4 AND r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
+                                (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
+                                    AND r.recovery_email IS DISTINCT FROM $3)
+                                OR EXISTS(
+                                    SELECT FROM outbox o
+                                    WHERE o.kind='email.password-reset' AND o.state='dead'
+                                      AND o.mail_cancelled_at IS NULL
+                                      AND o.mail_reset_issued_at=r.created_at
+                                      AND o.payload->>'account_id'=$1::uuid::text
+                                )
+                            )
+                        ))
+                        OR (NOT $4 AND r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
                             r.recovery_email IS NULL
                             OR (r.backup_verified_at IS NULL AND EXISTS(
                                 SELECT FROM accounts a WHERE a.id=$1 AND lower(a.email)=r.recovery_email
@@ -147,6 +180,7 @@ pub async fn request(pool: &PgPool, email: &str, key: &DeliveryKey) -> Result<()
         .bind(id)
         .bind(token_hash(&token))
         .bind(&email)
+        .bind(replace_live)
         .fetch_optional(&mut *tx)
         .await?;
         actor = issued.map(|_| id);

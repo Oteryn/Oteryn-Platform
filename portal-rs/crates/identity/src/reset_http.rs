@@ -327,7 +327,7 @@ async fn submit_forgot(
         tx.commit().await.map_err(unavailable)?;
         return Ok(redirect(language, ""));
     }
-    reset::request(&pool, input.as_ref().map_or("", |i| i.email.as_str()), &key)
+    reset::request_with_replacement(&pool, input.as_ref().map_or("", |i| i.email.as_str()), &key)
         .await
         .map_err(unavailable)?;
     session.set(NOTICE, &true).await.map_err(unavailable)?;
