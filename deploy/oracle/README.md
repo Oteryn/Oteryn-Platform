@@ -122,8 +122,10 @@ and `edge.compose.yml` with `Caddyfile`. Only Caddy publishes 80/443; database,
 PHP and internal proxy listeners remain private. The trusted edge and internal
 proxy have exact addresses 172.18.0.10 and 172.18.0.5. Canonical APP_URL is
 https://oteryn.com with Secure cookies. Certificates persist in named volumes.
-Apex DNS is a proxied CNAME to the Cloudflare Tunnel (below); www, gateway, login
-and game use DNS-only records for 158.180.58.90. Existing mail records are preserved.
+`oteryn.com`, `www.oteryn.com`, `api.oteryn.com` and `ssh.oteryn.com` are proxied
+CNAMEs to the Cloudflare Tunnel. `game.oteryn.com` is a DNS-only A record for
+158.180.58.90. Gateway and login retain their DNS-only records for that address.
+Existing mail records are preserved.
 
 Native Game shares :443. The edge image (`edge.Dockerfile`: stock Caddy 2.11.7
 plus caddy-l4 v0.1.3, both pinned) runs a layer4 listener wrapper ahead of TLS:
@@ -144,25 +146,32 @@ stock image rejects that block, so change both together.
 
 ### Cloudflare Tunnel
 
-`oteryn.com` reaches the edge only through the Cloudflare Tunnel `oteryn-portal`.
+`oteryn.com`, `www.oteryn.com` and `api.oteryn.com` route through the
+Cloudflare Tunnel `oteryn-portal`.
 `tunnel.compose.yml` runs the pinned `cloudflared` at the fixed private address
-172.18.0.20; it opens outbound connections to Cloudflare and forwards to
-`https://172.18.0.10:443` with origin server name `oteryn.com`. The `Caddyfile`
-trusts forwarding only from 172.18.0.20 and the apex site imports `tunnel_only`,
-which aborts any other peer, so a direct request to 158.180.58.90 for oteryn.com is
-dropped. www, gateway, login and game stay DNS-only and are unaffected.
+172.18.0.20 and opens outbound connections to Cloudflare. The `Caddyfile`
+trusts forwarding only from that peer. The apex and API guards abort requests
+from any other peer before site `handle` blocks run. Cloudflare Access restricts
+`ssh.oteryn.com` to the owner. Host SSH on TCP port 22 is reachable only from
+`172.16.0.0/12`, `10.0.0.0/24`, and through the tunnel.
 
-Host files, never committed: `/opt/oteryn-oracle/tunnel/` (mode 700, owner 65532)
-holds `config.yml` (tunnel id, `credentials-file`; ingress first sends path
-`^/\.well-known/acme-challenge/` to `http://172.18.0.10:80`, then `oteryn.com` ->
-`https://172.18.0.10:443` with `originRequest.originServerName: oteryn.com`, then
-`http_status:404`) and the tunnel credentials JSON. The account `cert.pem` from
-`cloudflared tunnel login` stays in a separate root-only directory and is mounted
-only into one-off `cloudflared tunnel ... route dns` runs. Start with
+The private host directory `/opt/oteryn-oracle/tunnel/` (mode 700, owner 65532)
+holds `config.yml` and the tunnel credentials JSON. Ingress first sends
+`^/\.well-known/acme-challenge/` to `http://172.18.0.10:80`, then routes
+`oteryn.com`, `www.oteryn.com` and `api.oteryn.com` in that order to
+`https://172.18.0.10:443` with `originRequest.originServerName` set to each
+rule's hostname. Next, `ssh.oteryn.com` routes to `ssh://<host>:22`. The final
+rule returns `http_status:404`. See [EDGE_TUNNEL.md](EDGE_TUNNEL.md) for the
+ingress configuration.
+
+The account `cert.pem` from `cloudflared tunnel login` stays in a separate
+root-only directory and is mounted only into one-off
+`cloudflared tunnel ... route dns` runs. Start with
 `docker compose -f tunnel.compose.yml up -d` and wait for four registered
-connections in its log before changing DNS. The apex record must be a proxied
-CNAME to `<tunnel id>.cfargotunnel.com`; `route dns --overwrite-dns` replaces only
-a CNAME, so an existing apex A record is changed to that CNAME in place.
+connections in its log before changing DNS. The four tunnel hostnames use
+proxied CNAMEs to `<tunnel id>.cfargotunnel.com`. The
+`route dns --overwrite-dns` command replaces only a CNAME. Change an existing
+A record to the corresponding CNAME in place.
 
 The ACME path rule makes certificate issuance and renewal independent of the
 current origin certificate: Let's Encrypt validates HTTP-01 through Cloudflare and
@@ -171,20 +180,16 @@ the tunnel to Caddy's port 80 (TLS-ALPN-01 cannot pass the proxy). Verified on
 TLS hop to `:443` alone answered 502 to the validation while that host had no
 certificate.
 
-Rollback: change the apex back to a proxied A record for 158.180.58.90, then in the
-`Caddyfile` put the Cloudflare ranges back in `trusted_proxies` and in the
-`tunnel_only` matcher (or drop the import), and reload the edge.
-
 ### Machine API host
 
-`api.oteryn.com` is a DNS-only A record for 158.180.58.90 with its own ACME
-certificate. It serves native clients without Cloudflare in the path, so zone bot
-protection (Bot Fight Mode, challenges) never answers a non-browser client. The
-site passes only `/v1/game-auth/tickets` (rewritten as on the apex),
-`/oauth/token`, `/api/v1/*` and `/updates/*` to the portal and answers 404 for
-everything else; browser steps such as `/oauth/authorize` stay on `oteryn.com`.
-Protection there is the portal's own authentication and rate limits. The same paths
-keep working on `oteryn.com` until every native client uses the api host.
+`api.oteryn.com` has its own ACME certificate and is served only through
+the Cloudflare Tunnel. Cloudflare serves the machine paths without challenges.
+The site passes `/v1/game-auth/tickets` (rewritten as on the apex),
+`/oauth/token`, `/api/v1/*`, `/v1/client/directory`,
+`/v1/client/channel-probes` and `/updates/*` to the portal. It answers 404 for
+unmatched paths. Browser steps such as `/oauth/authorize` stay on `oteryn.com`.
+The portal applies its own authentication and rate limits. The same paths keep
+working on `oteryn.com` until every native client uses the API host.
 
 Recreating `portal` also requires recreating `portal-gateway`, which shares its
 network namespace; otherwise the gateway keeps a stale namespace and answers 502.

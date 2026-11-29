@@ -1,21 +1,46 @@
-# Proposed native login challenge edge paragraph
+# Oracle Cloudflare Tunnel
+
+The live Oracle edge uses the `oteryn-portal` Cloudflare Tunnel as of
+2026-11-29. The host's `/opt/oteryn-oracle/tunnel/config.yml` specifies the
+tunnel ID, credentials file, and the following ingress rules in order.
+Replace `<host>` with the VPS address reachable by cloudflared on the private
+network.
+
+```yaml
+ingress:
+  - path: '^/\.well-known/acme-challenge/'
+    service: http://172.18.0.10:80
+  - hostname: oteryn.com
+    service: https://172.18.0.10:443
+    originRequest:
+      originServerName: oteryn.com
+  - hostname: www.oteryn.com
+    service: https://172.18.0.10:443
+    originRequest:
+      originServerName: www.oteryn.com
+  - hostname: api.oteryn.com
+    service: https://172.18.0.10:443
+    originRequest:
+      originServerName: api.oteryn.com
+  - hostname: ssh.oteryn.com
+    service: ssh://<host>:22
+  - service: http_status:404
+```
+
+`oteryn.com`, `www.oteryn.com`, `api.oteryn.com` and `ssh.oteryn.com` are
+proxied CNAMEs to `<tunnel id>.cfargotunnel.com`. Cloudflare Access restricts
+`ssh.oteryn.com` to the owner. Host TCP port 22 is reachable only from
+`172.16.0.0/12`, `10.0.0.0/24`, and through the tunnel.
+
+`game.oteryn.com` is a DNS-only A record for 158.180.58.90. Native gameplay
+connects directly to TCP port 443 with ALPN `oteryn-game/1`, and the Caddy
+layer4 listener relays the TLS connection to the Game node.
+
+## Proposed native login challenge edge paragraph
 
 The owner selected Cloudflare Tunnel on 2026-11-28. The following replaces the
 source-address paragraph in `docs/contracts/OTERYN_NATIVE_LOGIN_CHALLENGE_V1.md`
 when the contract is next revised.
-
-## Old text
-
-- Source address: the existing `TRUSTED_PROXIES` resolver
-  (`oteryn_internal_api::proxy`), which walks `X-Forwarded-For` from trusted
-  peers. `CF-Connecting-IP` is not read. The portal's only trusted peer is
-  Caddy, which forwards one resolved `X-Forwarded-For` and passes client
-  headers through, and `/oauth/token` is served DNS-only without Cloudflare;
-  honouring `CF-Connecting-IP` from that peer would let any client choose its
-  source. Reading it safely needs an edge change outside this repository
-  (blocked, open owner question).
-
-## Proposed text
 
 - Source address: the web rate limits and OAuth token and native login
   challenge paths use the shared `oteryn_internal_api::proxy` resolver.
