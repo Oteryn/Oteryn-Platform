@@ -20,3 +20,9 @@ pub use ledger::{incoming_capacity_in, incoming_capacity_with_topup_in, reserve_
 mod payer_guard_tests;
 #[cfg(test)]
 mod property_tests;
+
+mod maturity;
+pub use maturity::{
+    MaturityBalance, PurchaseCapture, PurchaseLot, PurchasePolicy, coin_maturity_enabled,
+    purchase_maturity_receipt_in, purchase_trust_in,
+};

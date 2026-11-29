@@ -61,6 +61,10 @@ impl Database {
         Self::open_at(None).await
     }
     async fn open_at(version: Option<i64>) -> Option<Self> {
+        Self::open_with_clock(version, false).await
+    }
+
+    async fn open_with_clock(version: Option<i64>, fixed_clock: bool) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL wallet test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -97,6 +101,11 @@ impl Database {
             oteryn_db::migrate(&migrator).await.unwrap();
         }
         migrator.close().await;
+        let search_path = if fixed_clock {
+            format!("SET search_path TO {schema}, pg_catalog")
+        } else {
+            search_path
+        };
         let pool = PgPoolOptions::new()
             .max_connections(25)
             .after_connect(move |conn, _| {
@@ -1414,3 +1423,6 @@ async fn exact_replays_revalidate_current_transfer_permission() {
         started.elapsed().as_secs_f64()
     );
 }
+
+#[path = "postgres/maturity.rs"]
+mod maturity;

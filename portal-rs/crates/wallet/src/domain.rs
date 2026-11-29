@@ -128,6 +128,13 @@ pub enum Refusal {
     TransferStateUnknown,
     #[error("insufficient available balance")]
     InsufficientFunds,
+    #[error("coins_pending_maturity")]
+    CoinsPendingMaturity {
+        transferable: i64,
+        eligible_at: OffsetDateTime,
+    },
+    #[error("verified purchase capture and policy evidence required")]
+    PurchaseEvidenceRequired,
     #[error("balance exceeds bigint range")]
     Overflow,
     #[error("idempotency key was used with a different payload")]
@@ -276,6 +283,8 @@ pub enum AdjustmentKind {
     #[default]
     Operator,
     StorePurchase,
+    /// The caller has affirmative own-use evidence for every grant revision.
+    StoreOwnUse,
     PassPurchase,
     CardSetPurchase,
     TopUp,
@@ -283,7 +292,10 @@ pub enum AdjustmentKind {
 impl AdjustmentKind {
     pub(crate) fn is_purchase(self) -> bool {
         match self {
-            Self::StorePurchase | Self::PassPurchase | Self::CardSetPurchase => true,
+            Self::StorePurchase
+            | Self::StoreOwnUse
+            | Self::PassPurchase
+            | Self::CardSetPurchase => true,
             Self::Operator | Self::TopUp => false,
         }
     }
@@ -291,7 +303,7 @@ impl AdjustmentKind {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Operator => "adjustment",
-            Self::StorePurchase => "store_purchase",
+            Self::StorePurchase | Self::StoreOwnUse => "store_purchase",
             Self::PassPurchase => "pass_purchase",
             Self::CardSetPurchase => "card_set_purchase",
             Self::TopUp => "top_up",
