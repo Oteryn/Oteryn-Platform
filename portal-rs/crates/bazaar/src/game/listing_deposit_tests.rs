@@ -1409,3 +1409,158 @@ async fn review_window_opened_after_deadline_returns_the_bid_reserve() {
     assert_eq!(reason, "window_unavailable");
     db.end().await;
 }
+
+#[tokio::test]
+async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_wallet::op_auth::{self, Binding, Challenge, Effect};
+
+    async fn confirm(
+        pool: &sqlx::PgPool,
+        binding: &Binding<'_>,
+        hash: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut tx = pool.begin().await?;
+        assert_eq!(
+            op_auth::prepare_in(&mut tx, binding, hash).await?,
+            Challenge::Email
+        );
+        tx.commit().await?;
+        let code: String = sqlx::query_scalar(
+            "SELECT split_part(text_body,'Code: ',2) FROM email_outbox
+             WHERE account_id=$1 AND text_body LIKE '%'||$2::uuid::text||'%'",
+        )
+        .bind(binding.sender)
+        .bind(binding.operation)
+        .fetch_one(pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        assert_eq!(
+            op_auth::prepare_in(&mut tx, binding, hash).await?,
+            Challenge::Email
+        );
+        assert!(op_auth::approve_in(&mut tx, binding, hash, Some(code.parse()?), false).await?);
+        tx.commit().await?;
+        Ok(())
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    let (buyer, seller, character) = (uid("13"), uid("11"), uid("14"));
+    fund(&db, buyer, 13).await;
+    let hash = buyer_session_hash();
+    // A sudo session would have admitted the old payment. The transaction
+    // must require the operation proof even with both sudo and MFA.
+    authorize_buyer(&db).await;
+    let bid = Uuid::now_v7();
+    assert!(
+        db.runtime
+            .bid_with_authorization(buyer, listing, 121, character, bid, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(portfolio(&db, buyer).await, (13, 0));
+    sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+        .bind(buyer)
+        .execute(&db.pool)
+        .await?;
+    let bid_context = format!("{listing}:{character}");
+    confirm(
+        &db.pool,
+        &Binding {
+            operation: bid,
+            effect: Effect::BazaarBid,
+            sender: buyer,
+            recipient: seller,
+            amount: 121,
+            context: &bid_context,
+        },
+        &hash,
+    )
+    .await?;
+    assert!(
+        db.runtime
+            .bid_with_authorization(buyer, listing, 122, character, bid, true)
+            .await
+            .is_err()
+    );
+    db.runtime
+        .bid_with_authorization(buyer, listing, 121, character, bid, true)
+        .await?;
+    db.runtime
+        .bid_with_authorization(buyer, listing, 121, character, bid, true)
+        .await?;
+    assert_eq!(portfolio(&db, buyer).await, (0, 13));
+    let recorded: Uuid = sqlx::query_scalar(
+        "SELECT funding_authorization FROM bazaar_authority_bid_requests WHERE request_id=$1",
+    )
+    .bind(bid)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(recorded, bid);
+
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    fund(&db, buyer, 100).await;
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+        .bind(buyer)
+        .bind([0u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
+    let payment = Uuid::now_v7();
+    assert!(
+        db.runtime
+            .pay_auction_with_authorization(buyer, hash, listing, payment, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(portfolio(&db, buyer).await, (100, 13));
+    sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+        .bind(buyer)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE id_hash=$1")
+        .bind(hash.as_slice())
+        .execute(&db.pool)
+        .await?;
+
+    let (reservation, price, remaining): (Uuid, i64, i64) = sqlx::query_as(
+        "SELECT reservation,price,price-original_reserve FROM bazaar_auction_payment_windows WHERE listing_id=$1",
+    ).bind(listing).fetch_one(&db.pool).await?;
+    let context = format!("{listing}:{reservation}:{price}");
+    let payment_binding = Binding {
+        operation: payment,
+        effect: Effect::BazaarPayment,
+        sender: buyer,
+        recipient: seller,
+        amount: remaining,
+        context: &context,
+    };
+    confirm(&db.pool, &payment_binding, &hash).await?;
+    assert!(
+        db.runtime
+            .pay_auction_with_authorization(buyer, hash, listing, bid, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.runtime
+            .pay_auction_with_authorization(buyer, [2; 32], listing, payment, true)
+            .await
+            .is_err()
+    );
+    db.runtime
+        .pay_auction_with_authorization(buyer, hash, listing, payment, true)
+        .await?;
+    db.runtime
+        .pay_auction_with_authorization(buyer, hash, listing, payment, true)
+        .await?;
+    assert!(
+        db.runtime
+            .pay_auction_with_authorization(buyer, hash, listing, Uuid::now_v7(), true)
+            .await
+            .is_err()
+    );
+    assert_eq!(portfolio(&db, buyer).await, (100 - remaining, price));
+    db.end().await;
+    Ok(())
+}

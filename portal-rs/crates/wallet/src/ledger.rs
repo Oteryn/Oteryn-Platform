@@ -338,6 +338,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         let before = balance(tx, account).await?;
         if amount < 0 && as_of.is_some() {
             let spend = if self.adjustment_kind == AdjustmentKind::StorePurchase {
+                if op_auth::enabled() && reason.starts_with("store-purchase:") {
+                    op_auth::consume_store_grant_in(tx, key, account, -amount).await?;
+                }
                 Spend::Eligible
             } else if let Some(purchase) = reversal {
                 Spend::PurchaseReversal(purchase)

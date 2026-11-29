@@ -411,6 +411,26 @@ impl Runtime {
         buyer_character: Uuid,
         key: Uuid,
     ) -> Result<(), Error> {
+        self.bid_with_authorization(
+            actor,
+            listing,
+            maximum,
+            buyer_character,
+            key,
+            oteryn_wallet::op_auth::enabled(),
+        )
+        .await
+    }
+
+    pub(in crate::game) async fn bid_with_authorization(
+        &self,
+        actor: Uuid,
+        listing: Uuid,
+        maximum: i64,
+        buyer_character: Uuid,
+        key: Uuid,
+        scoped: bool,
+    ) -> Result<(), Error> {
         self.config.current()?;
         id(&key.to_string())?;
         id(&buyer_character.to_string())?;
@@ -504,12 +524,45 @@ impl Runtime {
         {
             return Err(Error::Unavailable);
         }
+        if scoped {
+            let mut buyers = vec![actor];
+            buyers.extend(row.leader);
+            buyers.sort_unstable();
+            buyers.dedup();
+            CoinReservations {
+                authority: self.authority().clone(),
+            }
+            .lock_accounts(&mut tx, &buyers)
+            .await
+            .map_err(core_error)?;
+            let context = format!("{listing}:{buyer_character}");
+            super::coin_ports::consume_bid_authorization(
+                &mut tx, key, actor, row.owner, maximum, &context,
+            )
+            .await
+            .map_err(core_error)?;
+        }
         let outcome = self
             .core(None)
             .bid_in(&mut tx, listing, actor, maximum, &key.to_string())
             .await
             .map_err(core_error)?;
-        sqlx::query("INSERT INTO bazaar_authority_bid_requests(request_id,listing_id,buyer,character_id,maximum) VALUES($1,$2,$3,$4,$5)").bind(key).bind(listing).bind(actor).bind(buyer_character).bind(maximum).execute(&mut *tx).await?;
+        let record_bid = if scoped {
+            "INSERT INTO bazaar_authority_bid_requests
+                (request_id,listing_id,buyer,character_id,maximum,funding_authorization)
+             VALUES($1,$2,$3,$4,$5,$1)"
+        } else {
+            "INSERT INTO bazaar_authority_bid_requests
+                (request_id,listing_id,buyer,character_id,maximum) VALUES($1,$2,$3,$4,$5)"
+        };
+        sqlx::query(record_bid)
+            .bind(key)
+            .bind(listing)
+            .bind(actor)
+            .bind(buyer_character)
+            .bind(maximum)
+            .execute(&mut *tx)
+            .await?;
         if outcome.leader == actor {
             sqlx::query("INSERT INTO bazaar_authority_destinations(listing_id,buyer,character_id) VALUES($1,$2,$3) ON CONFLICT(listing_id,buyer) DO UPDATE SET character_id=EXCLUDED.character_id").bind(listing).bind(actor).bind(buyer_character).execute(&mut *tx).await?;
         }

@@ -426,6 +426,9 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         "transfers" => {
             let a = id(&value, "sender_account_id", false)?;
             let b = id(&value, "recipient_account_id", false)?;
+            if op_auth::enabled() && !op_auth::legacy_transfer_replay(&ledger.pool, key).await? {
+                return Err(Refusal::TransferStateUnknown.into());
+            }
             ledger.coin_account(a).await?;
             ledger.coin_account(b).await?;
             ledger

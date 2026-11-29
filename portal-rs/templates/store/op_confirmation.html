@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-card op-stack">
+  <h1>{{ title }}</h1>
+  <p>{{ detail }}</p>
+  {% if !invalid.is_empty() %}<p role="alert">{{ invalid }}</p>{% endif %}
+  <form method="post" action="{{ action }}" class="op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    {% for (name, value) in fields %}
+    <input type="hidden" name="{{ name }}" value="{{ value }}">
+    {% endfor %}
+    {% if challenge != Challenge::Ready %}
+    <label class="op-field">{{ instruction }}
+      <input class="op-input" name="proof" autocomplete="one-time-code" maxlength="36" required>
+    </label>
+    {% endif %}
+    <button class="op-button" type="submit">{{ submit }}</button>
+  </form>
+</main>
+</body>
+</html>
