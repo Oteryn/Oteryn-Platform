@@ -282,8 +282,8 @@ rechecks after build, builds native ARM64, backs up, preserves root-owned privat
 configuration and migrates through the existing owner connection. Platform keeps
 all three Oracle overrides, including the canonical migrated storage volume.
 Game keeps deployed World/content and routes every restart through the durable
-controller. Failures remain closed for operator reconciliation; no automatic
-schema rollback, destructive volume operation or trust reset is performed.
+controller. Platform uses the verified pre-migration restore point described below. Game
+failures remain closed for operator reconciliation.
 The runner never installs or upgrades the root wrapper/controller itself.
 
 Before enabling these runners, disable the retired Synology runtime workflows,
@@ -489,6 +489,8 @@ every outcome. Then the existing Game steps run unchanged: re-qualification of t
 exact main head (a Game merge during the window aborts the deploy), backup,
 journal, stop, migrate, image swap and supervisor start.
 
+### Live Portal host layout and preflight
+
 - Layout it expects: `/opt/oteryn-portal/compose.yml` (project `oteryn-portal`,
   services `portal-pg`, `portal`, `portal-worker`, `portal-gateway`, external
   network `oteryn-oracle_private`) with exactly two `image: oteryn-portal:<tag>`
@@ -565,30 +567,109 @@ journal, stop, migrate, image swap and supervisor start.
   The host helper runs `portal check-signup-legal` against that configuration
   before backup, migration or service replacement, and again after migration
   before service replacement.
-- Release: recheck authority, `pg_dump -Fc` inside `oteryn-portal-portal-pg-1`
-  to a staged file checked with `pg_restore --list` and published as
-  `state/actions/<sha>-platform.dump` (0600), recheck, journal `prepared` with the
-  previous image, save `<sha>-portal.compose.before` and
-  `<sha>-portal.gateway.before`, rewrite both files in place (owner and mode
-  kept), `docker compose -p oteryn-portal -f /opt/oteryn-portal/compose.yml run
-  --rm -T portal migrate`, then `up -d portal portal-worker portal-gateway`.
-- Readiness: all four containers running, not restarting and not unhealthy;
-  `portal`, `portal-worker` and `portal-gateway` on one image whose revision label
-  is the recorded release; `GET /readyz` on port 8080 at the portal's
-  `oteryn-oracle_private` address, sent from the host (the image has no HTTP
-  client and the port is not published; `/readyz` includes the database check).
-  Both localized signup routes, `/en/register` and `/pl/register`, must also
-  respond directly with HTTP 200.
-  This assumes the portal listens on `0.0.0.0:8080` inside its container, as
-  the edge already requires (`OTERYN_BIND` defaults to loopback).
-  A release is ready after two consecutive passing samples with unchanged
-  restart counts, within 180 s.
-- Failure after the rewrite (migration, start or readiness): both files are
-  restored, the previous image is started again with `up -d`, and the pending
-  journal stays, so `status` and the next `deploy` report reconciliation. The
-  database is never dropped or restored automatically.
-- `status` fails until the first runner deploy records a release, since there
-  is no recorded revision to compare with before that.
+### Production Portal maintenance window
+
+The owner selected **04:00 Europe/Warsaw** for production Portal deploys on
+2026-11-29. Install the reviewed helpers and matching systemd units as root on
+Oracle. Install the updated Caddyfile in the edge Compose directory before
+enabling the timer. If installation replaces the bind-mounted file's inode,
+recreate the edge container so it mounts the new file. Confirm the running
+edge uses these routes and that its loopback Caddy admin API is available.
+
+```sh
+install -o root -g root -m 0755 deploy/oracle/actions-deploy.py /opt/oteryn-oracle/
+install -o root -g root -m 0644 deploy/oracle/maintenance.py /opt/oteryn-oracle/
+install -o root -g root -m 0644 deploy/oracle/maintenance.service /etc/systemd/system/oteryn-portal-maintenance.service
+install -o root -g root -m 0644 deploy/oracle/maintenance.timer /etc/systemd/system/oteryn-portal-maintenance.timer
+systemctl daemon-reload
+systemctl enable --now oteryn-portal-maintenance.timer
+systemctl list-timers oteryn-portal-maintenance.timer
+```
+
+The timer opens the host window at 04:00 local time, including DST changes.
+A missed tick is skipped. The timer signals the window and leaves release
+selection and approval to the operator. Schedule the existing manual
+`Oracle Operations` dispatch and obtain its environment approval ahead of the
+window. Use known build times or a warm Docker build cache so the candidate
+finishes build and preflight between 03:15 and 04:05 Warsaw time. A candidate
+that arrives early within that interval waits for the timer. The host
+reauthorizes the exact protected-main commit and active job before taking
+traffic offline and again before migration. If the build or approval misses
+the window, dispatch a fresh run for a subsequent window.
+
+Before the first production rollout, rehearse the whole sequence on an
+isolated replica of the retained layout and time the backup, migration and
+restore on representative data. Verify these host prerequisites.
+
+- The standard edge container is `oteryn-oracle-edge-edge-1` with a writable,
+  persistent `/config` volume. The marker inside that volume provides a
+  bilingual 503 with `Retry-After: 300` and `Cache-Control: no-store` on the
+  public Portal, www, gateway, login and API hosts. Tunnel origin restrictions
+  and the native gameplay TCP relay continue to apply.
+- `portal-pg` is a dedicated Portal primary, with `PGDATA` a real
+  subdirectory of a single retained volume (for example
+  `/var/lib/postgresql/18/docker` on PostgreSQL 18). Its parent directory must
+  be writable by the container's `postgres` OS user. The cluster uses no
+  symlinks, custom tablespaces or separate WAL mount. The image provides
+  `pg_basebackup`, `pg_verifybackup`, `psql`, `tar` and GNU coreutils.
+  The configured `POSTGRES_USER` must be able to connect and take physical
+  replication backups over the local socket as OS user `postgres`.
+  Use a local HBA rule for this purpose with peer authentication and an
+  ident map if the names differ. Allow space for a second database directory
+  under the volume and the private archive under `state/actions`.
+- The Portal and database containers need a restart policy that honors an
+  explicit stop across Docker daemon restarts, such as `unless-stopped`.
+  Suspend maintenance-time access through direct internal ingress and any
+  independent database writer. Keep externally visible effects fenced until
+  the edge reopens, including outbound integrations a starting worker could
+  consume. The restore point rewinds PostgreSQL. Any effects already accepted
+  by SMTP, payment providers or Game require their own reconciliation.
+
+The runner writes a private pending journal and saves the live Compose and
+gateway files before setting the edge marker. It stops and verifies serve,
+worker and gateway before taking a physical base backup with streamed WAL.
+It verifies the PostgreSQL manifest and WAL with `pg_verifybackup`, then
+fsyncs and publishes `state/actions/<sha>-platform.base.tar` (0600).
+Backup and migration each have a five-minute execution budget. The migration
+runs without Compose dependencies under the reserved container name
+`oteryn-portal-maintenance-migrate`. Candidate serve and gateway must pass
+container checks, private `/readyz` (which checks the database) and both
+localized signup probes before the worker is started. The final gate requires
+all four containers healthy, the three application roles on the exact image,
+and two passing samples with stable restart counts. Readiness waits are each
+bounded to about three minutes. The runner then records activation intent,
+removes the marker and records the ready release and receipt.
+
+On a migration, start or readiness failure, the runner removes any remaining
+migration container and stops application roles again. It stops PostgreSQL,
+extracts and verifies the archive, swaps in the verified data directory and
+waits for the restored primary. Only then does it restore the saved Compose
+files and start and health-check the predecessor. An earlier failure before
+migration can restart the predecessor using its existing database. A restore
+or predecessor readiness failure leaves the edge in maintenance. Keep the
+archive and the displaced directory (`.portal-displaced.*` beside `PGDATA`)
+under operator custody until reconciliation and retention are approved.
+
+A failed or interrupted run retains `state/actions/platform-pending.json` and
+blocks another deployment. Read it alongside the private failure log, the
+edge marker, live container state and saved configuration **while holding
+`state/actions/deployment.lock` exclusively**. Before `activating`, keep the
+edge closed and stop all Portal roles and any leftover migration container. A
+journal with `restore_required=true` requires restoring the recorded archive
+to the recorded PostgreSQL container and verifying the resulting primary
+before starting the predecessor. If interrupted during the data-directory
+swap, inspect `.portal-restore.*` and `.portal-displaced.*` while PostgreSQL is
+stopped. Use the recorded verified backup to resolve any ambiguous state.
+For `activating` or `ready`, reconcile forward after checking what Caddy
+served. Live traffic may already have written to the candidate database.
+Finish the current record and receipt as appropriate, verify the running
+release and probes, then archive the pending journal and clear the edge marker.
+Before the first runner-managed release, `status` has no current record to
+compare with.
+
+To rehearse backup and restore with PostgreSQL 18.6 on an isolated Docker
+daemon, run `python3 deploy/oracle/test_maintenance.py`. This starts disposable
+containers and runs the same backup and restore routines the host uses.
 
 ### Rust application deployment
 
