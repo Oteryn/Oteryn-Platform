@@ -1,14 +1,18 @@
 <!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{% if unsubscribe %}<meta name="referrer" content="origin">{% endif %}<title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>
+{% let game_message = closure.as_ref().and_then(oteryn_identity::termination::status::ClosureStatus::game_message) %}
+{% let restoration_pending = game_message.unwrap_or_default() == "restoration-pending" %}
 {% if delete %}
   {% include "account/lifecycle/status.html" %}
-  {% if request_enabled %}<p>{{ self.text("explanation") }}</p>
-  {% else if !pending %}<p role="status">{{ self.text("closure-request-unavailable") }}</p>{% endif %}
-  {% if pending && action.is_empty() %}<p>{{ self.text("closure-cancel-unavailable") }}</p>{% endif %}
-  {% if !action.is_empty() %}
-    {% if let Some(path) = self.sudo_path() %}<p><a href="{{ path }}">{{ self.shell_text("shell-account-sudo") }}</a></p>{% endif %}
+  {% if !restoration_pending %}
+    {% if request_enabled %}<p>{{ self.text("explanation") }}</p>
+    {% else if !pending %}<p role="status">{{ self.text("closure-request-unavailable") }}</p>{% endif %}
+    {% if pending && action.is_empty() %}<p>{{ self.text("closure-cancel-unavailable") }}</p>{% endif %}
+    {% if !action.is_empty() %}
+      {% if let Some(path) = self.sudo_path() %}<p><a href="{{ path }}">{{ self.shell_text("shell-account-sudo") }}</a></p>{% endif %}
+    {% endif %}
   {% endif %}
 {% endif %}
-{% if !delete || !action.is_empty() %}
+{% if !delete || (!restoration_pending && !action.is_empty()) %}
 <form method="post" action="{{ action }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}">
 {% if delete %}
 <label>{{ self.text("password") }}<input class="op-input" type="password" name="current_password" autocomplete="current-password" maxlength="1024" required></label>

@@ -3,7 +3,7 @@ use oteryn_db::outbox::{self, Job, PgPool};
 use oteryn_playerdata::reports::{self, weekly};
 use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
 use sqlx::Row;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 #[path = "observability_alerts.rs"]
@@ -284,8 +284,17 @@ impl Registry {
         }
         Ok(())
     }
-    /// Batch jobs start together and renew leases while handlers are in flight.
+    #[cfg(test)]
     pub(crate) async fn batch(&self, pool: &PgPool) -> Result<usize, Box<dyn std::error::Error>> {
+        self.claim_and_deliver(pool, || {}).await
+    }
+
+    /// Batch jobs start together and renew leases while handlers are in flight.
+    async fn claim_and_deliver(
+        &self,
+        pool: &PgPool,
+        begin_claim: impl FnOnce(),
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         // Preserve connection hooks (including tenant/search_path settings), but
         // reserve independent capacity before handlers can occupy the shared pool.
         let leases = pool
@@ -296,6 +305,7 @@ impl Registry {
             .acquire_timeout(Duration::from_secs(5))
             .connect_with((*pool.connect_options()).clone())
             .await?;
+        begin_claim();
         let jobs = outbox::claim_excluding_with_deadline(
             pool,
             16,
@@ -454,11 +464,19 @@ async fn process_jobs(
             () = &mut shutdown => return Ok(()),
             result = registry.schedule(pool) => result?,
         }
-        let batch = registry.batch(pool);
+        let claim_started = AtomicBool::new(false);
+        let batch =
+            registry.claim_and_deliver(pool, || claim_started.store(true, Ordering::Relaxed));
         tokio::pin!(batch);
         let count = tokio::select! {
             biased;
             () = &mut shutdown => {
+                // Pool setup has no claim to drain. Polling it again here could
+                // start a claim after shutdown. Let an issued claim drive to
+                // completion so a committed lease can be delivered.
+                if !claim_started.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 tracing::info!(name: "outbox_worker_drain_started", "outbox worker draining in-flight batch");
                 if let Ok(result) = tokio::time::timeout(registry.shutdown_budget, &mut batch).await {
                     result?;
@@ -786,18 +804,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
 
 pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let registry = configured(pool.clone()).await?;
-    #[cfg(unix)]
-    let shutdown = {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        async move {
-            tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {}, }
-        }
-    };
-    #[cfg(not(unix))]
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let shutdown = crate::shutdown_signal()?;
     tracing::info!("outbox worker started");
     run_until(pool, registry, shutdown, Duration::from_secs(15)).await
 }
@@ -842,6 +849,221 @@ impl Registry {
 mod tests {
     include!("worker_tests.rs");
     include!("flag_boundary_tests.rs");
+
+    #[tokio::test]
+    async fn shutdown_during_lease_pool_setup_leaves_job_unclaimed() -> TestResult {
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for outbox test")?;
+        let id = db.enqueue("unclaimed", "shutdown-before-claim", 5).await?;
+        let connecting = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let worker_pool = {
+            let connecting = connecting.clone();
+            let resume = resume.clone();
+            let schema = db.schema.clone();
+            let first = AtomicBool::new(true);
+            outbox::PgPoolOptions::new()
+                .after_connect(move |connection, _| {
+                    let connecting = connecting.clone();
+                    let resume = resume.clone();
+                    let schema = schema.clone();
+                    let first = first.swap(false, Ordering::Relaxed);
+                    Box::pin(async move {
+                        if first {
+                            connecting.notify_one();
+                            resume.notified().await;
+                        }
+                        query("SELECT set_config('search_path', $1, false)")
+                            .bind(schema)
+                            .execute(connection)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect_lazy_with((*db.pool.connect_options()).clone())
+        };
+        let shutdown = async {
+            connecting.notified().await;
+            resume.notify_waiters();
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            process_jobs(&worker_pool, Registry::default(), shutdown),
+        )
+        .await?;
+        worker_pool.close().await;
+        let state: (String, i32) = sqlx::query_as("SELECT state, attempts FROM outbox WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+        db.close().await?;
+        result?;
+        assert_eq!(state, ("pending".into(), 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn posting_limit_queries_use_account_indexes() -> TestResult {
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for party plan test")?;
+        let mut tx = db.pool.begin().await?;
+        query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
+        let account = Uuid::now_v7();
+        let active: Vec<String> = query_scalar(
+            "EXPLAIN SELECT count(*) FROM pd_party_posts
+             WHERE account_id=$1 AND status='active' AND expires_at>clock_timestamp()",
+        )
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await?;
+        let recent: Vec<String> = query_scalar(
+            "EXPLAIN SELECT count(*) FROM pd_party_posts
+             WHERE account_id=$1 AND created_at>clock_timestamp()-interval '1 hour'",
+        )
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        db.close().await?;
+        for plan in [active, recent] {
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("Index Cond: (account_id =")),
+                "posting limit has no account lookup: {plan:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn league_audit_retention_uses_cutoff_expression_index() -> TestResult {
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for league plan test")?;
+        let mut tx = db.pool.begin().await?;
+        query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
+        let plan: Vec<String> = query_scalar(
+            "EXPLAIN DELETE FROM league_audit WHERE ctid IN (
+                 SELECT ctid FROM league_audit WHERE occurred_at_unix_ms / 1000 <= $1 LIMIT 256
+             )",
+        )
+        .bind(1_700_000_000_i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        db.close().await?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("Index Cond:")
+                    && line.contains("occurred_at_unix_ms / 1000")),
+            "retention has no indexed cutoff: {plan:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deletion_page_hides_request_during_game_restoration() -> TestResult {
+        use axum::{Extension, body::Body, http::Request};
+        use oteryn_identity::termination::{Config, Terminations};
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        const CHILD: &str = "PORTAL_TEST_RESTORING_DELETION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "worker::tests::deletion_page_hides_request_during_game_restoration",
+                ])
+                .env(CHILD, "1")
+                .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
+                .status()?;
+            assert!(status.success(), "deletion page subprocess: {status}");
+            return Ok(());
+        }
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for deletion page test")?;
+        let account: Uuid = query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('restoration@example.test','test-only','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        let token = "a".repeat(64);
+        query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,$3,'',now()+interval '5 minutes',now()+interval '10 minutes')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(account)
+        .bind("b".repeat(64))
+        .execute(&db.pool)
+        .await?;
+        let terminations = Terminations::new(
+            db.pool.clone(),
+            Config {
+                enabled: true,
+                ..Config::default()
+            },
+            Arc::new(crate::account_lifecycle_http::TerminationBoundary),
+        )?;
+        let app = crate::account_lifecycle_http::configured_router(db.pool.clone(), terminations)
+            .layer(Extension(oteryn_web::Language::En));
+        let get_page = || async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/en/account/privacy/delete")
+                        .header(
+                            "cookie",
+                            format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                        )
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), 200);
+            let body = axum::body::to_bytes(response.into_body(), 100_000).await?;
+            Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(body.to_vec())?)
+        };
+        let available = get_page().await?;
+        let termination: Uuid = query_scalar(
+            "INSERT INTO account_terminations(account_id,scheduled_for)
+             VALUES($1,now()+interval '14 days') RETURNING id",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        let scheduled = get_page().await?;
+        query("UPDATE account_terminations SET cancelled_at=now() WHERE id=$1")
+            .bind(termination)
+            .execute(&db.pool)
+            .await?;
+        query(
+            "INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id,resolution)
+             VALUES($1,$2,1,uuidv7(),'CANCEL')",
+        )
+        .bind(termination)
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+        let restoring = get_page().await?;
+        db.close().await?;
+        assert!(available.contains("action=\"/en/account/privacy/delete\""));
+        assert!(scheduled.contains("action=\"/en/account/privacy/delete/cancel\""));
+        assert!(restoring.contains("data-closure-game=\"restoration-pending\""));
+        assert!(!restoring.contains("action=\"/en/account/privacy/delete\""));
+        assert!(!restoring.contains("name=\"current_password\""));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn idle_token_cleanup_avoids_history_scan() -> TestResult {
