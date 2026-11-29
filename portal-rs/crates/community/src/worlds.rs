@@ -1,30 +1,35 @@
-//! Public registry metadata. Runtime health and population require an accepted
-//! runtime-status authority; individual presence supplies neither claim.
+//! Public registry metadata with runtime health projected from GameAuth's fenced
+//! runtime-status read model ([`runtime_status`]). Each world is `online`,
+//! `degraded`, `stale` (only old evidence) or `unknown` (none); `observed_at` and
+//! `observation_age_seconds` name the oldest exposed observation. A report counts
+//! only for a current channel whose route revision it names. Population requires
+//! an accepted aggregate authority; individual presence supplies no claim.
 //! Enable with PORTAL_WORLDS_ENABLED=true (default off). Freshness is configured
 //! by PORTAL_WORLDS_FRESHNESS_SECONDS (default 120); invalid values disable routes.
 use askama::Template;
 use axum::{
-    Extension, Router,
+    Router,
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
-use oteryn_gameauth::runtime::{self, EvidenceState};
-use oteryn_internal_api::canonical;
 use oteryn_web::Language;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+pub mod runtime_status;
 mod uptime;
 pub(crate) use uptime::world_id;
 
@@ -41,45 +46,74 @@ impl Default for Config {
         }
     }
 }
-#[derive(Clone, Debug)]
+/// Evidence for each current channel. Only the freshness and readiness fields
+/// required by the public projection cross the composition boundary.
+#[derive(Debug)]
+pub enum ChannelEvidence {
+    Unknown,
+    Stale {
+        observed_at: u64,
+    },
+    Fresh {
+        observed_at: u64,
+        ready: bool,
+        fresh_through: u64,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct Evidence {
+    pub checked_at: u64,
+    /// Added to every observation age before the public freshness check.
+    pub clock_uncertainty_seconds: u64,
+    pub channels: BTreeMap<Uuid, Vec<ChannelEvidence>>,
+}
+
+pub type EvidenceRead<'a> = Pin<Box<dyn Future<Output = Evidence> + Send + 'a>>;
+
+pub trait StatusSource: Send + Sync {
+    fn read<'a>(&'a self, worlds: &'a [Uuid]) -> EvidenceRead<'a>;
+}
+
+#[derive(Clone)]
 struct Worlds {
     db: PgPool,
     staff_host: Option<String>,
     show_online_link: bool,
-}
-struct Projection {
     freshness_seconds: u64,
-    runtime: runtime::Settings,
+    status_source: Option<Arc<dyn StatusSource>>,
 }
 
-fn configured_projection() -> Option<Projection> {
-    let freshness_seconds = std::env::var("PORTAL_WORLDS_FRESHNESS_SECONDS")
-        .map_or(Some(120), |s| s.parse::<u64>().ok().filter(|n| *n > 0))?;
-    Some(Projection {
-        freshness_seconds,
-        runtime: runtime::configured_settings(|key| std::env::var(key).ok()),
-    })
+fn configured_freshness() -> Option<u64> {
+    std::env::var("PORTAL_WORLDS_FRESHNESS_SECONDS")
+        .map_or(Some(120), |s| s.parse::<u64>().ok().filter(|n| *n > 0))
 }
 
 pub fn configured_router(db: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_router_with_status(db, None)
+}
+
+pub fn configured_router_with_status(
+    db: PgPool,
+    status_source: Option<Arc<dyn StatusSource>>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let Some(freshness_seconds) = configured_freshness() else {
+        return Ok(Router::new());
+    };
     if std::env::var("PORTAL_WORLDS_ENABLED").as_deref() != Ok("true") {
         return Ok(Router::new());
     }
-    let Some(projection) = configured_projection() else {
-        return Ok(Router::new());
-    };
     let staff_host = (std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true"))
         .then(|| std::env::var("OTERYN_ADMIN_HOST").ok())
         .flatten();
     let show_online_link = std::env::var("PORTAL_ONLINE_ENABLED").as_deref() == Ok("true");
-    let mut router = public_router(
-        Worlds {
-            db: db.clone(),
-            staff_host: staff_host.clone(),
-            show_online_link,
-        },
-        projection,
-    );
+    let mut router = public_router(Worlds {
+        db: db.clone(),
+        staff_host: staff_host.clone(),
+        show_online_link,
+        freshness_seconds,
+        status_source,
+    });
     if staff_host.is_some() {
         router = router.merge(oteryn_admin::web::configured_guard(
             uptime::staff_routes(db.clone()),
@@ -89,39 +123,34 @@ pub fn configured_router(db: PgPool) -> Result<Router, Box<dyn std::error::Error
     }
     Ok(router)
 }
+
 pub fn router(db: PgPool, config: Config) -> Router {
-    router_with_runtime(
-        db,
-        config,
-        runtime::configured_settings(|key| std::env::var(key).ok()),
-    )
+    router_with_status(db, config, None)
 }
 
-/// Build the public World routes with explicit runtime status settings.
-pub fn router_with_runtime(db: PgPool, config: Config, runtime: runtime::Settings) -> Router {
+pub fn router_with_status(
+    db: PgPool,
+    config: Config,
+    status_source: Option<Arc<dyn StatusSource>>,
+) -> Router {
     if !config.enabled || config.freshness_seconds == 0 {
         return Router::new();
     }
-    public_router(
-        Worlds {
-            db,
-            staff_host: None,
-            show_online_link: false,
-        },
-        Projection {
-            freshness_seconds: config.freshness_seconds,
-            runtime,
-        },
-    )
+    public_router(Worlds {
+        db,
+        staff_host: None,
+        show_online_link: false,
+        freshness_seconds: config.freshness_seconds,
+        status_source,
+    })
 }
 
-fn public_router(worlds: Worlds, projection: Projection) -> Router {
+fn public_router(worlds: Worlds) -> Router {
     Router::new()
         .route("/worlds", get(page))
         .route("/pl/worlds", get(page))
         .route("/en/worlds", get(page))
         .route("/api/v1/worlds", get(api))
-        .route_layer(Extension(Arc::new(projection)))
         .route("/{lang}/worlds/{world}/uptime", get(uptime::public))
         .with_state(worlds)
         .layer(middleware::from_fn(response_policy))
@@ -157,174 +186,109 @@ async fn response_policy(request: Request, next: Next) -> Response {
 }
 #[derive(Debug)]
 struct World {
-    id: Uuid,
+    id: String,
     name: String,
     pvp: Option<String>,
     location: Option<String>,
     status: &'static str,
     count: Option<i32>,
-    as_of: Option<String>,
+    observed_at: Option<u64>,
+    observation_age_seconds: Option<u64>,
 }
 
-async fn registry(db: &PgPool) -> Result<Vec<World>, sqlx::Error> {
-    let rows = sqlx::query("SELECT id, name, pvp_type, location FROM world_status ORDER BY name COLLATE \"C\", id LIMIT 257").fetch_all(db).await?;
+impl World {
+    fn as_of_utc(&self) -> Option<String> {
+        OffsetDateTime::from_unix_timestamp(self.observed_at?.try_into().ok()?)
+            .ok()?
+            .format(&Rfc3339)
+            .ok()
+    }
+}
+
+fn project(
+    channels: &[ChannelEvidence],
+    at: u64,
+    freshness_seconds: u64,
+    clock_uncertainty_seconds: u64,
+) -> (&'static str, Option<u64>) {
+    let mut has_fresh = false;
+    let mut ready = 0;
+    let mut oldest = None;
+    for channel in channels {
+        let observed_at = match *channel {
+            ChannelEvidence::Unknown => continue,
+            ChannelEvidence::Stale { observed_at } => observed_at,
+            ChannelEvidence::Fresh {
+                observed_at,
+                ready: is_ready,
+                fresh_through,
+            } => {
+                if at <= fresh_through
+                    && at
+                        .saturating_sub(observed_at)
+                        .saturating_add(clock_uncertainty_seconds)
+                        <= freshness_seconds
+                {
+                    has_fresh = true;
+                    ready += usize::from(is_ready);
+                }
+                observed_at
+            }
+        };
+        oldest = Some(oldest.map_or(observed_at, |time: u64| time.min(observed_at)));
+    }
+    let status = match (has_fresh, oldest) {
+        (true, _) if ready == channels.len() => "online",
+        (true, _) => "degraded",
+        (false, Some(_)) => "stale",
+        (false, None) => "unknown",
+    };
+    // The oldest trustworthy observation makes stale evidence visible in mixed worlds.
+    (status, oldest)
+}
+
+async fn read(state: &Worlds) -> Result<(Vec<World>, u64), sqlx::Error> {
+    // Presence snapshots grant neither runtime health nor aggregate authority.
+    let rows = sqlx::query("SELECT id, name, pvp_type, location FROM world_status ORDER BY name COLLATE \"C\", id LIMIT 257").fetch_all(&state.db).await?;
     if rows.len() > 256 {
         return Err(sqlx::Error::Protocol(
             "world catalogue exceeds serving bound".into(),
         ));
     }
-    rows.into_iter()
+    let evidence = if let Some(source) = &state.status_source {
+        let ids = rows
+            .iter()
+            .map(|row| row.try_get("id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        source.read(&ids).await
+    } else {
+        Evidence::default()
+    };
+    let at = now().max(evidence.checked_at);
+    let worlds = rows
+        .into_iter()
         .map(|row| {
+            let id: Uuid = row.try_get("id")?;
+            let channels = evidence.channels.get(&id).map_or(&[][..], Vec::as_slice);
+            let (status, observed_at) = project(
+                channels,
+                at,
+                state.freshness_seconds,
+                evidence.clock_uncertainty_seconds,
+            );
             Ok(World {
-                id: row.try_get("id")?,
+                id: id.to_string(),
                 name: row.try_get("name")?,
                 pvp: row.try_get("pvp_type")?,
                 location: row.try_get("location")?,
-                status: "unknown",
+                status,
                 count: None,
-                as_of: None,
+                observed_at,
+                observation_age_seconds: observed_at.map(|t| at.saturating_sub(t)),
             })
         })
-        .collect()
-}
-
-#[derive(sqlx::FromRow)]
-struct Channel {
-    world_id: Uuid,
-    channel_id: Uuid,
-    route_revision: String,
-    channel_count: i64,
-}
-
-struct WorldReports {
-    channel_count: i64,
-    ready_count: i64,
-    oldest: i64,
-}
-
-impl Projection {
-    async fn read(&self, db: &PgPool) -> Result<Vec<World>, sqlx::Error> {
-        let mut worlds = registry(db).await?;
-        if !self.runtime.enabled || worlds.is_empty() {
-            return Ok(worlds);
-        }
-        // Fall back to registry metadata if runtime evidence cannot be obtained promptly.
-        let _ = tokio::time::timeout(
-            Duration::from_millis(2500),
-            self.project_runtime(db, &mut worlds),
-        )
-        .await;
-        Ok(worlds)
-    }
-
-    async fn project_runtime(&self, db: &PgPool, worlds: &mut [World]) -> Result<(), sqlx::Error> {
-        let listed: BTreeSet<_> = worlds.iter().map(|world| world.id).collect();
-        let scopes: BTreeSet<_> = self
-            .runtime
-            .peers
-            .iter()
-            .flat_map(|peer| peer.scopes.iter().copied())
-            .filter(|(world, _)| listed.contains(world))
-            .collect();
-        if scopes.is_empty() {
-            return Ok(());
-        }
-        let mut tx = db.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout = '2500ms'")
-            .execute(&mut *tx)
-            .await?;
-        // read_in holds the shared epoch and scope locks for the transaction.
-        let mut reports = HashMap::new();
-        for (world, channel) in scopes {
-            let Ok(obs) = runtime::read_in(&mut tx, &self.runtime, world, channel, 0).await else {
-                continue;
-            };
-            let (EvidenceState::Fresh, Some(content), Some(observed_at)) =
-                (obs.state, obs.content, obs.observed_at)
-            else {
-                continue;
-            };
-            if let (Some(canonical::Value::String(revision)), Some(canonical::Value::Bool(ready))) =
-                (content.get("route_revision"), content.get("ready"))
-            {
-                reports.insert((world, channel), (revision.clone(), *ready, observed_at));
-            }
-        }
-        if reports.is_empty() {
-            return tx.commit().await;
-        }
-
-        // Read current topology after the report locks. Count every channel,
-        // including those without a configured publisher or matching report.
-        let (world_ids, channel_ids): (Vec<_>, Vec<_>) = reports.keys().copied().unzip();
-        let channels = sqlx::query_as::<_, Channel>(
-            "WITH membership AS (
-                 SELECT world_id, count(*) AS channel_count FROM game_channels
-                 WHERE world_id=ANY($1) GROUP BY world_id
-             )
-             SELECT c.world_id, c.channel_id, c.native_route_revision AS route_revision,
-                    m.channel_count
-             FROM unnest($1::uuid[], $2::uuid[]) AS scope(world_id,channel_id)
-             JOIN game_channels c USING (world_id,channel_id)
-             JOIN membership m USING (world_id)
-             WHERE c.native_route_revision IS NOT NULL",
-        )
-        .bind(&world_ids)
-        .bind(&channel_ids)
-        .fetch_all(&mut *tx)
-        .await?;
-        // Use one serving clock after every potential wait, so early observations
-        // cannot age out while the remaining channels are being read.
-        let clock: i64 =
-            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-                .fetch_one(&mut *tx)
-                .await?;
-        tx.commit().await?;
-        let freshness = self
-            .freshness_seconds
-            .min(u64::from(self.runtime.freshness_seconds));
-        let uncertainty = i64::from(self.runtime.clock_uncertainty_seconds);
-        let mut qualified = HashMap::<Uuid, WorldReports>::new();
-        for channel in channels {
-            let Some((revision, ready, observed)) =
-                reports.remove(&(channel.world_id, channel.channel_id))
-            else {
-                continue;
-            };
-            let age = clock.saturating_sub(observed).saturating_add(uncertainty);
-            if revision == channel.route_revision
-                && u64::try_from(age).is_ok_and(|age| age <= freshness)
-            {
-                let world = qualified.entry(channel.world_id).or_insert(WorldReports {
-                    channel_count: channel.channel_count,
-                    ready_count: 0,
-                    oldest: observed,
-                });
-                world.ready_count += i64::from(ready);
-                world.oldest = world.oldest.min(observed);
-            }
-        }
-        for world in worlds {
-            let Some(qualified) = qualified.remove(&world.id) else {
-                continue;
-            };
-            world.status = if qualified.ready_count == qualified.channel_count {
-                "online"
-            } else {
-                "degraded"
-            };
-            world.as_of = OffsetDateTime::from_unix_timestamp(qualified.oldest)
-                .ok()
-                .and_then(|at| at.format(&Rfc3339).ok());
-        }
-        Ok(())
-    }
-}
-
-async fn read(state: &Worlds) -> Result<Vec<World>, sqlx::Error> {
-    let projection = configured_projection()
-        .ok_or_else(|| sqlx::Error::Protocol("invalid World freshness threshold".into()))?;
-    projection.read(&state.db).await
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok((worlds, at))
 }
 
 fn now() -> u64 {
@@ -332,21 +296,24 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
-async fn api(
-    State(state): State<Worlds>,
-    Extension(projection): Extension<Arc<Projection>>,
-    headers: HeaderMap,
-) -> Response {
-    let Ok(worlds) = projection.read(&state.db).await else {
+async fn api(State(state): State<Worlds>, headers: HeaderMap) -> Response {
+    let Ok((worlds, generated_at)) = read(&state).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let generated_at = now();
     let worlds: Vec<Value> = worlds
         .iter()
-        .map(|w| json!({"id":w.id,"name":w.name,"status":w.status,"players_online":w.count}))
+        .map(|w| {
+            let mut world =
+                json!({"id":w.id,"name":w.name,"status":w.status,"players_online":w.count});
+            if let Some(observed_at) = w.observed_at {
+                world["observed_at"] = json!(observed_at);
+                world["observation_age_seconds"] = json!(w.observation_age_seconds);
+            }
+            world
+        })
         .collect();
-    // Weak validators ignore generation time (Unix seconds), while tracking all
-    // public world fields, including registry changes and freshness transitions.
+    // The weak validator omits envelope generation time and covers every world field,
+    // including the timestamp and age of the oldest exposed observation.
     let etag = format!(
         "W/\"{:x}\"",
         Sha256::digest(json!({"schema":1,"worlds":worlds}).to_string())
@@ -379,7 +346,22 @@ struct Page {
     lang: &'static str,
     language: Language,
     worlds: Vec<World>,
+    registry_only: bool,
 }
+
+impl Page {
+    fn status_label(&self, status: &str) -> String {
+        match (status, self.language) {
+            ("degraded", Language::En) => "Degraded".into(),
+            ("degraded", Language::Pl) => "Ograniczone działanie".into(),
+            ("stale", Language::En) => "Stale".into(),
+            ("stale", Language::Pl) => "Nieaktualny".into(),
+            ("online", _) => self.language.text("worlds-online"),
+            _ => self.language.text("worlds-unknown"),
+        }
+    }
+}
+
 fn language(path: &str, headers: &HeaderMap) -> Language {
     if path.starts_with("/en/") {
         return Language::En;
@@ -410,19 +392,16 @@ fn language(path: &str, headers: &HeaderMap) -> Language {
         Language::Pl
     }
 }
-async fn page(
-    State(state): State<Worlds>,
-    Extension(projection): Extension<Arc<Projection>>,
-    request: Request,
-) -> Response {
+async fn page(State(state): State<Worlds>, request: Request) -> Response {
     let language = language(request.uri().path(), request.headers());
-    let Ok(worlds) = projection.read(&state.db).await else {
+    let Ok((worlds, _)) = read(&state).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     localized(
         oteryn_web::render(&Page {
             lang: language.code(),
             language,
+            registry_only: worlds.iter().all(|world| world.observed_at.is_none()),
             worlds,
         }),
         language,
@@ -441,9 +420,10 @@ fn localized(mut response: Response, language: Language) -> Response {
     response
 }
 
-/// Status for the home page from the same authority as the
-/// worlds page. `None` when the module is off or its source is unavailable.
+/// Status for the home page from the same authority as the worlds page.
+/// `None` when the module is off or the registry is unavailable.
 pub async fn home_status(db: &PgPool) -> Option<oteryn_ui::HomeStatus> {
+    let freshness_seconds = configured_freshness()?;
     if std::env::var("PORTAL_WORLDS_ENABLED").as_deref() != Ok("true") {
         return None;
     }
@@ -451,24 +431,32 @@ pub async fn home_status(db: &PgPool) -> Option<oteryn_ui::HomeStatus> {
         db: db.clone(),
         staff_host: None,
         show_online_link: false,
+        freshness_seconds,
+        status_source: runtime_status::configured_source(db.clone()),
     };
     home_status_for(&state).await
 }
 async fn home_status_for(state: &Worlds) -> Option<oteryn_ui::HomeStatus> {
-    let worlds = read(state).await.ok()?;
+    let (worlds, _) = read(state).await.ok()?;
     if worlds.is_empty() {
         return None;
     }
-    let fresh = worlds.iter().filter(|w| w.status != "unknown").count();
+    // Worlds with fresh evidence; stale and unknown worlds are not counted.
+    let fresh: Vec<&World> = worlds
+        .iter()
+        .filter(|w| matches!(w.status, "online" | "degraded"))
+        .collect();
+    let online = (!fresh.is_empty())
+        .then(|| fresh.iter().map(|w| w.count.map(i64::from)).sum())
+        .flatten();
     let first = worlds[0].pvp.clone();
     let pvp = first.filter(|p| !p.is_empty() && worlds.iter().all(|w| w.pvp.as_deref() == Some(p)));
     Some(oteryn_ui::HomeStatus {
-        // Population needs its own qualified World aggregate.
-        online: None,
-        worlds_fresh: fresh,
+        online,
+        worlds_fresh: fresh.len(),
         worlds_total: worlds.len(),
         pvp,
-        as_of: worlds.into_iter().filter_map(|w| w.as_of).max(),
+        as_of: fresh.iter().filter_map(|w| w.as_of_utc()).max(),
     })
 }
 

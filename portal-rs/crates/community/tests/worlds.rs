@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
-use oteryn_community::worlds::{self, Config};
+use oteryn_community::worlds::{self, Config, runtime_status};
 use oteryn_gameauth::runtime;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -70,13 +70,13 @@ impl Database {
             },
             "../../static",
         )
-        .merge(worlds::router_with_runtime(
+        .merge(worlds::router_with_status(
             self.db.clone(),
             Config {
                 enabled,
                 freshness_seconds: threshold,
             },
-            runtime,
+            runtime_status::source(self.db.clone(), runtime),
         ))
     }
     async fn registry(&self) -> TestResult {
@@ -190,12 +190,30 @@ async fn document(app: Router) -> Result<Value, Box<dyn std::error::Error>> {
     Ok(serde_json::from_str(&body(response).await?)?)
 }
 
-async fn assert_runtime_status(app: Router, status: &str, label: &str) -> TestResult {
+/// `observed` names the channel whose report is the oldest exposed observation.
+async fn assert_runtime_status(
+    app: Router,
+    db: &Database,
+    status: &str,
+    label: &str,
+    observed: Option<&str>,
+) -> TestResult {
     let api = document(app.clone()).await?;
-    assert_eq!(
-        api["worlds"],
-        json!([{"id":ID,"name":"Test <World>","status":status,"players_online":null}])
-    );
+    let mut world = json!({"id":ID,"name":"Test <World>","status":status,"players_online":null});
+    if let Some(channel) = observed {
+        let observed_at: i64 = sqlx::query_scalar(
+            "SELECT observed_at FROM native_runtime_status_reports WHERE channel_id=$1::uuid",
+        )
+        .bind(channel)
+        .fetch_one(&db.db)
+        .await?;
+        let generated_at = api["generated_at"]
+            .as_i64()
+            .ok_or("missing generation time")?;
+        world["observed_at"] = json!(observed_at);
+        world["observation_age_seconds"] = json!(generated_at - observed_at);
+    }
+    assert_eq!(api["worlds"], json!([world]));
     let response = send(app, "/en/worlds", None).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = body(response).await?;
@@ -204,7 +222,7 @@ async fn assert_runtime_status(app: Router, status: &str, label: &str) -> TestRe
     assert!(!html.contains("private-decision"));
     assert!(!html.contains("Private roster name"));
     assert!(!html.contains("<dd>1</dd>"));
-    assert_eq!(html.contains("<time "), status != "unknown");
+    assert_eq!(html.contains("<time "), observed.is_some());
     Ok(())
 }
 
@@ -223,11 +241,11 @@ async fn worlds_project_fenced_runtime_across_current_channels() -> TestResult {
     db.registry().await?;
     db.snapshot(0, roster()).await?;
     db.channel(CHANNEL).await?;
-    assert_runtime_status(app(30), "unknown", "Unknown").await?;
+    assert_runtime_status(app(30), &db, "unknown", "Unknown", None).await?;
     db.report(CHANNEL, true, 20).await?;
-    assert_runtime_status(app(30), "online", "Online").await?;
-    assert_runtime_status(app(10), "unknown", "Unknown").await?;
-    assert_runtime_status(db.app(true, 30), "unknown", "Unknown").await?;
+    assert_runtime_status(app(30), &db, "online", "Online", Some(CHANNEL)).await?;
+    assert_runtime_status(app(10), &db, "stale", "Stale", Some(CHANNEL)).await?;
+    assert_runtime_status(db.app(true, 30), &db, "unknown", "Unknown", None).await?;
 
     let response = send(app(30), "/api/v1/worlds", None).await?;
     let online_tag = response.headers()[header::ETAG].to_str()?.to_owned();
@@ -239,7 +257,7 @@ async fn worlds_project_fenced_runtime_across_current_channels() -> TestResult {
         .bind(CHANNEL)
         .execute(&db.db)
         .await?;
-    assert_runtime_status(app(30), "unknown", "Unknown").await?;
+    assert_runtime_status(app(30), &db, "unknown", "Unknown", None).await?;
     sqlx::query("UPDATE game_channels SET native_route_revision=$2,native_route_version=1 WHERE channel_id=$1::uuid")
         .bind(CHANNEL)
         .bind(ROUTE)
@@ -247,23 +265,23 @@ async fn worlds_project_fenced_runtime_across_current_channels() -> TestResult {
         .await?;
 
     db.channel(SECOND_CHANNEL).await?;
-    assert_runtime_status(app(30), "degraded", "Degraded").await?;
+    assert_runtime_status(app(30), &db, "degraded", "Degraded", Some(CHANNEL)).await?;
     db.report(SECOND_CHANNEL, false, 0).await?;
-    assert_runtime_status(app(30), "degraded", "Degraded").await?;
+    assert_runtime_status(app(30), &db, "degraded", "Degraded", Some(CHANNEL)).await?;
     // A fresh negative readiness signal is useful on its own, but it cannot
     // establish a World-wide outage.
-    assert_runtime_status(app(10), "degraded", "Degraded").await?;
+    assert_runtime_status(app(10), &db, "degraded", "Degraded", Some(CHANNEL)).await?;
     sqlx::query("DELETE FROM game_channels WHERE channel_id=$1::uuid")
         .bind(SECOND_CHANNEL)
         .execute(&db.db)
         .await?;
-    assert_runtime_status(app(30), "online", "Online").await?;
+    assert_runtime_status(app(30), &db, "online", "Online", Some(CHANNEL)).await?;
 
     sqlx::query("UPDATE native_scope_assignments SET assignment_epoch=2 WHERE channel_id=$1::uuid")
         .bind(SECOND_CHANNEL)
         .execute(&db.db)
         .await?;
-    assert_runtime_status(app(30), "unknown", "Unknown").await?;
+    assert_runtime_status(app(30), &db, "unknown", "Unknown", None).await?;
     db.finish().await
 }
 

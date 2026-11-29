@@ -25,6 +25,19 @@ Game measurements remain unavailable regardless of incident state. Public roster
 counts refer to the displayed characters whose presence and visibility are
 current. Aggregate world population has its own source requirements.
 
+## Public status
+
+`GET /api/v1/worlds` and the World status page project GameAuth's fenced
+runtime reports for each world's current channels. A report counts only while
+its route revision matches the channel's current route. Each world's `status`
+is `online` (every channel fresh and ready), `degraded` (some fresh evidence,
+not every channel ready), `stale` (only old evidence) or `unknown` (no
+evidence). When evidence exists, `observed_at` (Unix seconds) and
+`observation_age_seconds` name the oldest exposed observation; otherwise both
+are absent. `players_online` stays `null` until an aggregate population
+authority is accepted. The home page counts `online` and `degraded` worlds as
+fresh.
+
 ## Game-side qualification
 
 The existing native report describes channel admission readiness. For public

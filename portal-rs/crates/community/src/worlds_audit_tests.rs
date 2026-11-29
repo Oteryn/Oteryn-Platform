@@ -44,8 +44,10 @@ async fn audit_w2_c04_real_t45_denial_cannot_become_home_population() -> Result 
         db: d.db.clone(),
         staff_host: None,
         show_online_link: false,
+        freshness_seconds: 120,
+        status_source: None,
     };
-    let worlds = read(&state).await?;
+    let (worlds, _) = read(&state).await?;
     assert_eq!(worlds[0].status, "unknown");
     assert!(worlds[0].count.is_none());
     let home = home_status_for(&state).await.ok_or("home missing")?;

@@ -274,7 +274,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_community::v2_watermark::configured_router(
                 db.clone(),
             ));
-            let app = app.merge(oteryn_community::worlds::configured_router(db.clone())?);
+            let app = app.merge(world_status::configured_router(db.clone())?);
             let app = app.merge(oteryn_community::online::configured_router(db.clone()));
             let app = app
                 .merge(oteryn_community::referrals::campaign::web::configured_router(db.clone())?);
@@ -797,6 +797,7 @@ mod owner_surfaces;
 mod seed;
 mod wallet_topup;
 mod worker;
+mod world_status;
 
 #[path = "../../../crates/identity/src/login_http.rs"]
 mod login_http;
