@@ -883,20 +883,29 @@ async fn postgres_own_use_captures_once_and_refunds_original_payer_under_outgoin
     tx.rollback().await.unwrap();
     assert_eq!(balance(&s, b).await, (0, 0));
 
+    // Disabling new maturity issuance must leave captured service fees refundable.
     let mut tx = db.pool.begin().await.unwrap();
-    assert!(matches!(
-        s.wallet()
-            .with_coin_maturity(false)
-            .refund_own_use_in(&mut tx, refund, a, capture, 70)
-            .await,
-        Err(WalletError::Refused(Refusal::Disabled))
-    ));
+    let rolled_back = s
+        .wallet()
+        .with_coin_maturity(false)
+        .refund_own_use_in(&mut tx, refund, a, capture, 70)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            rolled_back.pending,
+            rolled_back.transferable,
+            rolled_back.reserved
+        ),
+        (20, 130, 0)
+    );
     tx.rollback().await.unwrap();
     assert_eq!(balance(&s, a).await, (80, 0));
 
     let mut tx = db.pool.begin().await.unwrap();
     let refunded = s
         .wallet()
+        .with_coin_maturity(false)
         .refund_own_use_in(&mut tx, refund, a, capture, 70)
         .await
         .unwrap();
