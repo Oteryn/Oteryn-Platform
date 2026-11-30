@@ -5,7 +5,7 @@ use crate::revisions::{self, Edit, Target};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -312,9 +312,13 @@ fn excerpt(body: &str, limit: usize) -> String {
 async fn show(
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
-    Query(q): Query<Options>,
-) -> Result<Html<String>, StatusCode> {
-    article(&pool, q.lang(), &slug).await
+    Query(_): Query<Options>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    let lang = oteryn_web::document_language(&uri, &headers).code();
+    let html = article(&pool, lang, &slug).await?;
+    Ok(([(axum::http::header::CONTENT_LANGUAGE, lang)], html))
 }
 async fn local_show(
     State(pool): State<PgPool>,
