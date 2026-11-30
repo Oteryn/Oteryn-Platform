@@ -44,7 +44,9 @@ for (const path of ['crates/', 'templates/']) readCatalogs(new URL(path, workspa
 
 // A translation can legitimately contain a word that is a key in another
 // catalog. Approve the exact rendered prose on its own route.
-const signInProse = new Map([
+const signInProse = [
+  ['/account', 'Game sign-in'],
+  ['/account', 'Production game sign-in is awaiting release approval. Once it opens, start the official client, sign in through your browser and select a character in the client.'],
   ['/en/account/passkeys', 'Adding or removing a passkey signs out all browser sessions. Your password remains available for sign-in.'],
   ['/en/account/passkeys/manage', 'Adding or removing a passkey signs out all browser sessions. Your password remains available for sign-in.'],
   ['/en/account/profile', 'Last browser sign-in (UTC)'],
@@ -52,7 +54,7 @@ const signInProse = new Map([
   ['/en/legal/terms', "Keep your details current, protect your sign-in credentials and report suspected account compromise. Do not share, sell or buy accounts. Minors may use the service subject to the rules on legal capacity that apply to them. Obtain a legal representative's consent before entering into an agreement or making a purchase whenever the law requires it."],
   ['/en/start', 'Open the client, choose Sign in and follow the sign-in prompts. Use your portal account and complete any account verification before trying again.'],
   ['/oauth/authorize', 'Authorize game sign-in'],
-]);
+];
 
 const searchRoute = /^\/(?:(?:pl|en)\/)?search$/u;
 const searchCopy = { pl: 'Szukaj', en: 'Search' };
@@ -60,8 +62,9 @@ const searchCopy = { pl: 'Szukaj', en: 'Search' };
 function rawKeysIn(text, pathname) {
   if (text === 'search' && searchRoute.test(pathname) && catalogKeys.has(text)) return [text];
   const tokens = text.match(/(?<![\w/-])[a-z][\w]*(?:-[\w]+)+(?![\w/-])/gu) ?? [];
+  const authoredSignIn = signInProse.some(([route, prose]) => pathname === route && text === prose);
   return tokens.filter((token) =>
-    catalogKeys.has(token) && !(token === 'sign-in' && text === signInProse.get(pathname)));
+    catalogKeys.has(token) && !(token === 'sign-in' && authoredSignIn));
 }
 
 // Exact labels and longer diagnostic phrases are deliberately chosen to avoid
@@ -1395,9 +1398,9 @@ test('raw Fluent tokens distinguish leaks from approved prose', () => {
   expect(rawKeysIn(revoke, passkeys)).toEqual([]);
   expect(rawKeysIn(revoke + ' sign-in', passkeys)).toEqual(['sign-in', 'sign-in']);
   expect(rawKeysIn('Help: sign-in', '/en/atlas')).toEqual(['sign-in']);
-  for (const path of ['/en/account/profile', '/en/legal/cookies', '/en/legal/terms', '/en/start']) {
-    expect(rawKeysIn(signInProse.get(path), path)).toEqual([]);
-    expect(rawKeysIn(signInProse.get(path), '/en/atlas')).toEqual(['sign-in']);
+  for (const [path, prose] of signInProse) {
+    expect(rawKeysIn(prose, path)).toEqual([]);
+    expect(rawKeysIn(prose, '/en/atlas')).toEqual(['sign-in']);
     expect(rawKeysIn('sign-in', path)).toEqual(['sign-in']);
   }
   expect(rawKeysIn('passkeys-help', '/pl/login')).toEqual(['passkeys-help']);
