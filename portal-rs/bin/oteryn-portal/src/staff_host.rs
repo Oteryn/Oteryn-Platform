@@ -29,7 +29,20 @@ struct LoginQuery {
 }
 
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
-    Ok(layer(app, PanelConfig::configured()?))
+    let config = PanelConfig::configured()?;
+    let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
+    if shares_public_host(&config.host, public.as_deref()) {
+        // The panel on the public host is not a dedicated staff host.
+        return Ok(app);
+    }
+    Ok(layer(app, config))
+}
+
+fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
+    public_origin
+        .and_then(|origin| origin.split_once("://"))
+        .map(|(_, authority)| authority.trim_end_matches('/'))
+        .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
 }
 
 fn layer(app: Router, config: PanelConfig) -> Router {

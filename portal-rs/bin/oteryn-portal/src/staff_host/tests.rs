@@ -351,3 +351,21 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     db.close().await?;
     Ok(())
 }
+
+#[test]
+fn the_public_host_is_not_a_dedicated_staff_host() {
+    assert!(shares_public_host(
+        "localhost:18443",
+        Some("https://localhost:18443")
+    ));
+    assert!(shares_public_host(
+        "Portal.Example",
+        Some("https://portal.example/")
+    ));
+    assert!(!shares_public_host(
+        "staff.example",
+        Some("https://portal.example")
+    ));
+    assert!(!shares_public_host("staff.example", None));
+    assert!(!shares_public_host("", Some("https://portal.example")));
+}
