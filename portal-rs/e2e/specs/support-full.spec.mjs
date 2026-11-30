@@ -337,8 +337,9 @@ test('support searches players, adds notes, revokes sessions and requests a two-
       await expect(staff.locator(`main a[href="${path}"]`)).toHaveCount(1);
       await staff.locator(`main a[href="${path}"]`).click();
       await labels(staff, [account.id, p.status, p['status-active'], p.locale, p.verified, p.yes,
-        p.sessions, p.characters, p.notes, p['add-note'], p.logout, p.kick, p.reason,
+        p.sessions, p.characters, p.notes, p['add-note'], p.logout, p.reason,
         p.reset, p.approve, p.evidence, p.request]);
+      await expect(staff.getByRole('button', { name: p.kick, exact: true })).toHaveCount(0);
       await expect(staff.getByRole('heading', { name: p.characters }).locator('..')).toContainText(p.unavailable);
       await expect(staff.getByRole('heading', { name: p.sessions }).locator('..').getByRole('listitem'))
         .toHaveCount(1);
@@ -353,8 +354,7 @@ test('support searches players, adds notes, revokes sessions and requests a two-
         await expect(playerForm(staff, 'request-reset').locator('label[for=evidence]'))
           .toHaveText('Identyfikator potwierdzonej weryfikacji zespołu pomocy');
       }
-      const kick = playerForm(staff, 'kick');
-      const csrf = await kick.locator('[name=_csrf]').inputValue();
+      const csrf = await playerForm(staff, 'note').locator('[name=_csrf]').inputValue();
       await mutation(staff, path, { _csrf: csrf, action: 'kick', reason: 'Support has no kick permission' }, 403);
       await submitForm(playerForm(staff, 'logout'), { reason: 'Verified player requests session revocation' }, {
         bad: { reason: ' ', expected: 400 },
