@@ -595,6 +595,7 @@ async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> 
     };
     let path = std::env::temp_dir().join(format!("sanctions-service-{}", Uuid::now_v7()));
     std::fs::write(&path, format!("{:x}", Sha256::digest(b"synthetic-service")))?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let tokens = admission::ServiceTokens::from_files(&path, None)?;
     std::fs::remove_file(path)?;
     let app = admission_router(

@@ -899,6 +899,7 @@ async fn http_app(f: &Fixture) -> Result<axum::Router, Box<dyn std::error::Error
         &path,
         format!("{:x}", Sha256::digest(b"wave2-test-service")),
     )?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(http::router(
         f.db.pool.clone(),
         AdmissionConfig {

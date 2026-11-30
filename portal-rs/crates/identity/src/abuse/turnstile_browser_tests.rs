@@ -460,6 +460,21 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
                 }
                 assert!(sqlx::query("UPDATE web_rate_limits SET count=1000 WHERE limiter_name=$1")
                     .bind(policy).execute(pool).await?.rows_affected() > 0);
+                // Windows are clock-aligned: also exhaust the next one so a minute
+                // boundary between the update and the POST cannot reset the budget.
+                let window: i32 = if path.ends_with("/register") {
+                    sqlx::query_scalar("SELECT rate_window_seconds FROM registration_abuse_policy")
+                        .fetch_one(pool).await?
+                } else {
+                    60
+                };
+                sqlx::query(
+                    "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) \
+                     SELECT limiter_name,key_hash,window_start+make_interval(secs=>$2),1000 \
+                     FROM web_rate_limits WHERE limiter_name=$1 \
+                     ON CONFLICT (limiter_name,key_hash,window_start) DO UPDATE SET count=1000",
+                )
+                .bind(policy).bind(f64::from(window)).execute(pool).await?;
                 let limited = http(address, "POST", path, cookie, csrf, &form).await?;
                 assert_eq!(limited.status, 429, "{path}");
                 assert!(limited.headers.contains_key("retry-after"), "{path}");
