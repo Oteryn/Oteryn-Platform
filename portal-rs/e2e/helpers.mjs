@@ -138,6 +138,16 @@ export async function register(page,lang,email=`browser-${crypto.randomUUID()}@l
   const registration=await page.goto(`/${lang}/register`);
   expect(registration.status()).toBe(200);
   await page.locator('[name=work_token]').waitFor({state:'attached'});
+  const registrationForm = page.locator('main form');
+  const character = registrationForm.locator('[name=character_name]');
+  if (await character.count()) {
+    const suffix = [...crypto.randomBytes(5).toString('hex')]
+      .map(digit => 'abcdefghijklmnop'[Number.parseInt(digit, 16)]).join('');
+    await character.fill(`Elar ${suffix}`);
+    await registrationForm.locator('[name=world]').selectOption({index: 1});
+    await registrationForm.locator('[name=sex]').selectOption('Male');
+    await registrationForm.locator('[name=vocation]').selectOption('Knight');
+  }
   await submit(page,'main form',{email,password:pass,password_confirmation:pass,terms:true,privacy:true});
   await expect(page).toHaveURL(new RegExp(`/${lang}/register/check-inbox`),{timeout:90_000});
   const verificationUrl = new URL(`/${lang}/verify-email`, registration.url());
