@@ -445,10 +445,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
-            let app = app.merge(oteryn_support::tickets::configured_support_router(
-                db.clone(),
-                &origin,
-            )?);
             let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
@@ -472,6 +468,13 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 .flatten();
             let mut fallback_routes = route_report.as_ref().map(|_| String::new());
             let app = mfa_http::configured(app, db.clone(), fallback_routes.as_mut())?;
+            let app = app.merge(
+                oteryn_support::tickets::configured_support_router_with_game(
+                    db.clone(),
+                    &origin,
+                    internal_configuration.enforcement_profiles()?,
+                )?,
+            );
             let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone()));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
