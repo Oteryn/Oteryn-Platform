@@ -15,6 +15,21 @@
       "file": "receipt.json",
       "size": 344,
       "sha256": "ffed8b1cc27953235842fbc1ab9caab69acd67b97af35a948ce14308da9342b4"
+    },
+    {
+      "file": "market-no-settlement.json",
+      "size": 180,
+      "sha256": "2e37b0c543f388875ca42fb42c07fe70feff166bf8597acbbb3077f92ee241cf"
+    },
+    {
+      "file": "market-release.json",
+      "size": 408,
+      "sha256": "1dc3a353814973cd822d3367d4f5f54368e1bda3851e3c9265c36ff817c318e8"
+    },
+    {
+      "file": "market-reversal.json",
+      "size": 436,
+      "sha256": "b10587457e1c67c43c0bdf65fb90b24de1636485ae225821bd6bdf6b8e992acf"
     }
   ]
 }

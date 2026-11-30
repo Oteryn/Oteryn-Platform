@@ -177,7 +177,12 @@ fn error(err: Error) -> Response {
         ) => "transfer_blocked",
         Error::Refused(Refusal::IdempotencyConflict) => "idempotency_conflict",
         Error::Refused(
-            Refusal::Disabled | Refusal::TransferStateUnknown | Refusal::AuditDenied,
+            Refusal::Disabled
+            | Refusal::TransferStateUnknown
+            | Refusal::AuditDenied
+            | Refusal::MarketRestoreFenced
+            | Refusal::MarketNoSettlement
+            | Refusal::MarketEvidenceIncomplete,
         )
         | Error::Storage(_) => "unavailable",
         _ => "invalid",
