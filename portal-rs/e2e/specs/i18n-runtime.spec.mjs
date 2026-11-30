@@ -10,9 +10,9 @@ import { uuid7 } from '../support/bazaar-game.mjs';
 
 const promotionRoute = '/{lang}/account/bazaar/{listing}/promote';
 const collectionRoutes = [
-  { route: '/{lang}/collection/{character}', warmStatus: 200 },
+  { route: '/{lang}/collection/{character}', foreignStatus: 403, warmStatus: 200 },
   // A portfolio does not supply the Game sprite projection.
-  { route: '/{lang}/collection/{character}/cards/{id}/image', warmStatus: 503 },
+  { route: '/{lang}/collection/{character}/cards/{id}/image', foreignStatus: 503, warmStatus: 503 },
 ];
 
 const read = name => JSON.parse(fs.readFileSync(new URL(`../${name}.json`, import.meta.url), 'utf8'));
@@ -223,7 +223,7 @@ test('isolated promotion and collection fixtures preserve exact cold and warm re
     await assertLocale(quotePage, locale, `${witness} (warm quote)`);
   });
 
-  const cold = await playerContext.newPage();
+  const foreign = await playerContext.newPage();
   const warm = await warmPlayerContext.newPage();
   try {
     const { id: character, account, world, epoch, revision } = await publishWarmPortfolio(warm, locale);
@@ -237,12 +237,11 @@ test('isolated promotion and collection fixtures preserve exact cold and warm re
       from_projection_revision: String(revision), to_projection_revision: String(revision),
       projection_epoch: String(epoch), recovery_generation: '3',
     }]);
-    for (const { route, warmStatus } of collectionRoutes) {
+    for (const { route, foreignStatus, warmStatus } of collectionRoutes) {
       const path = targetFor(route.replace('{character}', character), locale);
-      const coldExpected = expectations.get(route);
-      expect(coldExpected?.actor).toBe('player');
-      expect((await cold.goto(path)).status(), `${route} (cold ownership)`).toBe(coldExpected.status);
-      await assertLocale(cold, locale, `${route} (cold ownership)`);
+      expect(expectations.get(route)?.actor).toBe('player');
+      expect((await foreign.goto(path)).status(), `${route} (foreign character)`).toBe(foreignStatus);
+      await assertLocale(foreign, locale, `${route} (foreign character)`);
       expect((await warm.goto(path)).status(), `${route} (warm ownership)`).toBe(warmStatus);
       await assertLocale(warm, locale, `${route} (warm ownership)`);
       if (warmStatus === 200) {
@@ -252,7 +251,7 @@ test('isolated promotion and collection fixtures preserve exact cold and warm re
       }
     }
   } finally {
-    await cold.close();
+    await foreign.close();
     await warm.close();
   }
 });
