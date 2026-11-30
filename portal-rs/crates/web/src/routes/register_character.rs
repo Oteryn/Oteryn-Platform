@@ -121,10 +121,13 @@ pub(super) async fn register(
     sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
         .execute(&mut *tx)
         .await?;
-    let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM character_commands WHERE state='PENDING'")
-            .fetch_one(&mut *tx)
-            .await?;
+    // Match Commands::issue_in. Retired creates stay pending for receipt reconciliation.
+    let pending: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM character_commands WHERE state='PENDING'
+           AND (command<>'CreateCharacter' OR starts_with(intent_json,'{"contract_version":2,'))"#,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     if pending >= i64::from(settings.commands.max_pending) {
         return Err(Error::Unavailable);
     }
@@ -158,11 +161,14 @@ pub(super) async fn register(
         .await?;
     } else {
         let email = normalize_email(&input.email);
-        let id: Option<AccountId> =
-            sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1")
-                .bind(&email)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let id: Option<AccountId> = sqlx::query_scalar(
+            "SELECT id FROM accounts
+             WHERE lower(email)=$1 AND status IN ('active','pending_verification','suspended')
+             FOR UPDATE",
+        )
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(id) = id {
             let payload =
                 serde_json::json!({"account_id":id,"locale":locale,"email":email}).to_string();
