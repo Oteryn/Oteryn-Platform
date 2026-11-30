@@ -640,6 +640,7 @@ pub(crate) struct Page {
 #[derive(Debug)]
 pub(crate) struct Section {
     pub title: String,
+    pub identifiers: bool,
     pub lines: Vec<SectionLine>,
 }
 
@@ -704,6 +705,7 @@ impl Page {
     pub fn section_with_lines(&mut self, title: &str, lines: Option<Vec<SectionLine>>) {
         self.sections.push(Section {
             title: tr(self.lang, title),
+            identifiers: title == "roles" && lines.as_ref().is_some_and(|lines| !lines.is_empty()),
             lines: match lines {
                 Some(lines) if !lines.is_empty() => lines,
                 other => vec![SectionLine {

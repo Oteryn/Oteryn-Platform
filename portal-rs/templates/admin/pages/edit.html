@@ -11,7 +11,7 @@
 <main class="op-panel op-stack">
   <h1>{{ title }}</h1>
   <a href="/admin/pages">{{ self.t("publication-page-list") }}</a>
-  <p>{{ slug }} / {{ locale }}</p>
+  <p><code>{{ slug }}</code><span> / {{ locale }}</span></p>
   {% if !history.is_empty() %}<a href="{{ history }}">{{ history_label }}</a>{% endif %}
   {% include "content/preview_links.html" %}
   {% if slug != "getting-started" %}{% if let Some(id) = document_id %}<p><a href="/admin/discovery/pages/{{ id }}?lang={{ lang }}">{{ oteryn_ui::text(lang, "discovery-title") }}</a></p>{% endif %}{% endif %}
