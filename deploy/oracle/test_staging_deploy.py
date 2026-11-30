@@ -40,12 +40,12 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(staging.parse(['deploy', SHA, 'specs/foo.spec.mjs',
                                         '--pg-tests', 'oteryn-db,oteryn-web']),
                          ('deploy', SHA, 'specs/foo.spec.mjs', ['oteryn-db', 'oteryn-web']))
-        self.assertEqual(staging.parse(['deploy', SHA])[2], staging.DEPLOY_ONLY)
+        self.assertEqual(staging.parse(['deploy', SHA, '--deploy-only'])[2], staging.DEPLOY_ONLY)
         self.assertEqual(staging.parse(['deploy', SHA, ''])[2], '')
         self.assertEqual(staging.parse(['status'])[0], 'status')
         self.assertEqual(staging.parse(['logs'])[0], 'logs')
         with patch.object(staging, 'production_idle') as idle, patch('sys.stderr', new=io.StringIO()):
-            for args in ([], ['status', SHA], ['logs', 'extra'], ['deploy', 'f' * 39],
+            for args in ([], ['status', SHA[:39]], ['logs', 'extra'], ['deploy', 'f' * 39],
                          ['deploy', SHA, 'a;id'], ['deploy', SHA, 'a\n'],
                          ['deploy', SHA, '--pg-tests', 'db,,web'],
                          ['deploy', SHA, '--pg-tests', 'db;id']):
@@ -53,6 +53,52 @@ class StagingDeploy(unittest.TestCase):
                     staging.main(args)
             idle.assert_not_called()
             self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_default_and_explicit_qualification_modes_through_ssh_adapter(self):
+        spec = importlib.util.spec_from_file_location('staging_ssh', HERE / 'staging-ssh.py')
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        for options, expected in (
+            ('', ('', [])),
+            ('--full-suite --pg-tests oteryn-db', ('', ['oteryn-db'])),
+            ('--pg-tests oteryn-db', ('', ['oteryn-db'])),
+            ('--deploy-only', (self.staging.DEPLOY_ONLY, [])),
+            ('specs/legal-pages.spec.mjs --pg-tests oteryn-db',
+             ('specs/legal-pages.spec.mjs', ['oteryn-db'])),
+        ):
+            with self.subTest(options=options):
+                argv = adapter.parse(f'deploy {SHA} {options}')
+                self.assertEqual(self.staging.parse(argv)[2:], expected)
+        with self.assertRaises(adapter.Refusal):
+            adapter.parse(f'deploy {SHA} --deploy-only --pg-tests oteryn-db')
+        with patch.object(self.staging.os, 'geteuid', return_value=0), \
+                patch.object(self.staging, 'launch', return_value=0) as launch:
+            argv = adapter.parse(f'deploy {SHA} --pg-tests oteryn-db')
+            self.assertEqual(self.staging.main(argv), 0)
+        launch.assert_called_once_with(SHA, '', ['oteryn-db'])
+        with patch('sys.stderr', new=io.StringIO()), self.assertRaises(SystemExit):
+            self.staging.parse(['deploy', SHA, '--deploy-only', '--pg-tests', 'oteryn-db'])
+
+    def test_exact_sha_status_and_logs_survive_a_new_latest_deploy(self):
+        staging = self.staging
+        other = 'b' * 40
+        for sha, phase in ((SHA, 'failed'), (other, 'building')):
+            directory = self.root / 'run' / sha
+            directory.mkdir(parents=True)
+            staging.progress(directory, sha, phase)
+            (directory / 'summary.txt').write_text(sha + '\n')
+        staging.write(self.root / 'run' / 'latest', other + '\n')
+        for command in ('status', 'logs'):
+            with self.subTest(command=command), patch.object(staging.os, 'geteuid', return_value=0), \
+                    patch('sys.stdout', new=io.StringIO()) as output:
+                self.assertEqual(staging.main([command]), 2)
+                self.assertIn(other, output.getvalue())
+                output.truncate(0)
+                output.seek(0)
+                self.assertEqual(staging.main([command, SHA]), 1)
+                self.assertIn(SHA, output.getvalue())
+                self.assertIn('failed', output.getvalue())
+                self.assertNotIn(other, output.getvalue())
 
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
@@ -121,6 +167,7 @@ class StagingDeploy(unittest.TestCase):
         for cache in ('oteryn-staging-cargo-registry', 'oteryn-staging-target'):
             self.assertIn('id=' + cache + ',', dockerfile)
         self.assertIn('ARG CARGO_BUILD_JOBS=2', dockerfile)
+        self.assertIn('FROM sources AS builder\n', dockerfile)
         with patch.object(staging, 'run', side_effect=[
             '', json.dumps([{'Architecture': 'arm64', 'Config': {'Labels': {staging.REVISION: SHA}}}]), '',
         ]) as run:
@@ -128,6 +175,8 @@ class StagingDeploy(unittest.TestCase):
         command = run.call_args_list[0].args[0]
         self.assertIn(str(self.root / 'staging.Dockerfile'), command)
         self.assertIn('CARGO_BUILD_JOBS=2', command)
+        self.assertIn(f'OTERYN_BUILD_COMMIT={SHA}', command)
+        self.assertIn('grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal', dockerfile)
         self.assertIn('oteryn-staging:aaaaaaaa-arm64', command)
         self.assertEqual(run.call_args.args[0][-2:], ['oteryn-staging:aaaaaaaa-arm64', 'check-image'])
         self.assert_isolated([item.args[0] for item in run.call_args_list])
@@ -686,7 +735,7 @@ class StagingDeploy(unittest.TestCase):
                 sequence.attach_mock(method, name)
             methods['source'].return_value = checkout
             with staging.deploy_lock() as lock:
-                self.assertTrue(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, ['oteryn-db'], lock))
+                self.assertTrue(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock))
             methods['build_context'].assert_called_once_with(checkout, browser=False)
             methods['build'].assert_called_once_with(checkout, SHA, 'runtime')
             git.assert_called_once_with(checkout, 'show', f'{SHA}:{staging.SAMPLE_SQL}')

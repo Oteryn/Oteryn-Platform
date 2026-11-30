@@ -426,10 +426,20 @@ def wait_platform(image_id, *, predecessor=False, with_worker=True):
 
 def stop_platform(compose):
     run(compose + ['stop', '--timeout', '45', *PORTAL_APPS], timeout=75)
+    # Compose can leave a replacement with a temporary name if up is interrupted.
+    # A successful Docker listing establishes absence; an inspect error cannot.
     for service in PORTAL_APPS:
-        state = inspect(PORTAL_CONTAINERS[service])['State']
-        if state['Running'] or state.get('Restarting'):
-            raise ValueError('Portal role is still running: ' + service)
+        ids = run(['docker', 'ps', '-aq', '--no-trunc',
+                   '--filter', 'label=com.docker.compose.project=' + PORTAL_PROJECT,
+                   '--filter', 'label=com.docker.compose.service=' + service],
+                  output=True, timeout=15).split()
+        for container in ids:
+            state = inspect(container)['State']
+            if state['Running'] or state.get('Restarting'):
+                run(['docker', 'stop', '--time', '45', container], timeout=60)
+                state = inspect(container)['State']
+                if state['Running'] or state.get('Restarting'):
+                    raise ValueError('Portal role is still running: ' + service)
 
 
 def migration_container():
@@ -462,6 +472,7 @@ def platform_deploy(directory, sha, run_id, attempt):
     image = portal_image(sha)
     schema = contract(directory)
     run(['docker', 'build', '--label', REVISION + '=' + sha,
+         '--build-arg', 'OTERYN_BUILD_COMMIT=' + sha,
          '-f', 'deploy/oracle/portal.Dockerfile', '-t', image, 'portal-rs'], cwd=directory, timeout=7200)
     info = inspect_image(image)
     if info['Architecture'] != 'arm64' or info['Config']['Labels'].get(REVISION) != sha:
@@ -490,7 +501,7 @@ def platform_deploy(directory, sha, run_id, attempt):
     maintenance.await_window()
     maintenance.edge_preflight(run)
     database = maintenance.PostgresRestorePoint(inspect(PORTAL_CONTAINERS['portal-pg']))
-    database.preflight(run)
+    database.preflight(run, require_archive=True)
     for service in PORTAL_CONTAINERS:
         policy = inspect(PORTAL_CONTAINERS[service])['HostConfig']['RestartPolicy']['Name']
         if policy == 'always':

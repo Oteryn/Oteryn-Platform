@@ -13,7 +13,7 @@ import stat
 import tarfile
 from threading import Thread
 import zipfile
-from unittest.mock import Mock, patch
+from unittest.mock import call, Mock, patch
 
 spec = importlib.util.spec_from_file_location('oracle_deploy', Path(__file__).with_name('actions-deploy.py'))
 deploy = importlib.util.module_from_spec(spec)
@@ -327,6 +327,7 @@ class LivePortalDeployment(unittest.TestCase):
             argv = [args for args, _ in calls]
             build, build_kwargs = calls[0]
             self.assertEqual(build, ['docker', 'build', '--label', 'org.opencontainers.image.revision=' + self.sha,
+                                     '--build-arg', 'OTERYN_BUILD_COMMIT=' + self.sha,
                                      '-f', 'deploy/oracle/portal.Dockerfile', '-t', 'oteryn-portal:fedcba98-arm64', 'portal-rs'])
             self.assertEqual(build_kwargs, {'cwd': Path('/archive'), 'timeout': 7200})
             self.assertEqual(argv[1], ['docker', 'run', '--rm', '--network', 'none',
@@ -398,6 +399,32 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual((portal / 'gateway.env').read_text(), LIVE_GATEWAY)
             self.assertEqual(list(state.iterdir()), [])
 
+    def test_rollback_stops_interrupted_compose_replacement_with_missing_canonical_name(self):
+        replacement = 'a' * 64
+        compose = deploy.portal_compose()
+
+        def command(args, **kwargs):
+            if 'ps' in args and 'label=com.docker.compose.service=portal-worker' in args:
+                return replacement + '\n'
+            if kwargs.get('output'):
+                return ''
+
+        with patch.object(deploy, 'run', side_effect=command) as run, \
+                patch.object(deploy, 'inspect', side_effect=[
+                    {'State': {'Running': True}}, {'State': {'Running': False}},
+                ]) as inspect:
+            deploy.stop_platform(compose)
+        self.assertIn(call(['docker', 'stop', '--time', '45', replacement], timeout=60),
+                      run.call_args_list)
+        self.assertEqual(inspect.call_args_list, [call(replacement), call(replacement)])
+
+    def test_stop_fails_closed_if_docker_cannot_list_project_roles(self):
+        error = subprocess.CalledProcessError(1, ['docker', 'ps'])
+        with patch.object(deploy, 'run', side_effect=[None, error]), \
+                patch.object(deploy, 'inspect') as inspect, self.assertRaises(subprocess.CalledProcessError):
+            deploy.stop_platform(deploy.portal_compose())
+        inspect.assert_not_called()
+
     def test_failed_migration_restores_the_previous_release_and_requires_reconciliation(self):
         with tempfile.TemporaryDirectory() as temporary:
             portal, state = self.host(temporary)
@@ -434,7 +461,10 @@ class LivePortalDeployment(unittest.TestCase):
             argv = [args for args, _ in raised.exception.calls]
             restore = argv.index(['restore', self.sha + '-platform.base.tar'])
             self.assertEqual(argv[restore - 1], ['docker', 'rm', '-f', 'timed-out-migration'])
-            self.assertIn('stop', argv[restore - 2])
+            role_checks = argv[restore - 4:restore - 1]
+            self.assertEqual([args[-1] for args in role_checks],
+                             ['label=com.docker.compose.service=' + role for role in deploy.PORTAL_APPS])
+            self.assertIn('stop', argv[restore - 5])
             self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
             self.assertEqual((portal / 'gateway.env').read_text(), LIVE_GATEWAY)
             self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
@@ -725,7 +755,8 @@ class LivePortalDeployment(unittest.TestCase):
                          'COPY --from=build /out/oteryn-portal /app/oteryn-portal', 'static /app/static',
                          'migrations /app/migrations', 'USER portal', 'EXPOSE 8080 8091',
                          'ENV OTERYN_ORACLE_DEPLOY_IMAGE=1',
-                         'ENTRYPOINT ["/app/oteryn-portal"]'):
+                         'ENTRYPOINT ["/app/oteryn-portal"]',
+                         'grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal'):
             self.assertIn(expected, recipe)
         builder = (checkout / 'portal-rs/Dockerfile').read_text().split(' AS build', 1)[0].rsplit('FROM ', 1)[1]
         self.assertIn('FROM ' + builder + ' AS build', recipe)

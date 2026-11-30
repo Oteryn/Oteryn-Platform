@@ -52,19 +52,7 @@ async fn delivery_operations_respect_state_scope_and_batch_size() {
     let Some(_guard) = oteryn_db::test_support::global_lock_guard().await.unwrap() else {
         return;
     };
-    let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap();
-    let root = PgPool::connect(&url).await.unwrap();
-    let database = format!("mail_ops_{}", Uuid::now_v7().simple());
-    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&root)
-        .await
-        .unwrap();
-    let options: PgConnectOptions = url.parse().unwrap();
-    let pool = PgPoolOptions::new()
-        .connect_with(options.database(&database))
-        .await
-        .unwrap();
-    oteryn_db::migrate(&pool).await.unwrap();
+    let (root, pool, database) = test_database().await;
     let actor: Uuid = sqlx::query_scalar(
         "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
          VALUES('operator@example.test','fixture','en','active',now()) RETURNING id",
@@ -283,6 +271,59 @@ async fn delivery_operations_respect_state_scope_and_batch_size() {
         Err(super::Error::Conflict)
     ));
 
+    // The view derives the visible kind from the message template or category.
+    sqlx::query(
+        "WITH mail AS (
+            INSERT INTO email_outbox(account_id,category,recipient,subject,text_body,html_body,
+                unsubscribe_url,template_kind,journal_reminder_intent)
+            VALUES
+              ($1,'forum','reader@example.test','fixture','fixture','fixture',NULL,NULL,NULL),
+              ($1,'operational','reader@example.test','fixture','fixture','fixture','fixture',NULL,NULL),
+              ($1,'journal_reminder','reader@example.test','fixture','fixture','fixture','fixture',
+                'journal-reminder',uuidv7())
+            RETURNING id
+         )
+         INSERT INTO outbox(kind,payload,idempotency_key,last_error)
+         SELECT 'notify.email',to_jsonb(id),id::text,'delivery failed' FROM mail",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for kind in ["notify.forum", "notify.journal-reminder"] {
+        let mut filters = Filters {
+            kind: kind.into(),
+            ..Filters::default()
+        };
+        filters.validate().unwrap();
+        let jobs = store::list(&pool, &filters, true).await.unwrap();
+        assert_eq!(jobs.len(), 1, "{kind}");
+        assert_eq!(jobs[0].kind, kind);
+        assert_eq!(
+            store::apply(
+                &pool,
+                context,
+                &auth,
+                store::Action::RetryKind(kind),
+                Uuid::now_v7()
+            )
+            .await
+            .unwrap(),
+            1,
+        );
+    }
+    assert!(matches!(
+        store::apply(
+            &pool,
+            context,
+            &auth,
+            store::Action::RetryKind("notify.operational"),
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(super::Error::Invalid)
+    ));
+
     // Seed the active bucket in one statement to avoid timing a burst of requests.
     sqlx::query(
         "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
@@ -301,9 +342,301 @@ async fn delivery_operations_respect_state_scope_and_batch_size() {
         .await
         .unwrap();
 
+    drop_database(root, pool, database).await;
+}
+
+async fn test_database() -> (PgPool, PgPool, String) {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap();
+    let root = PgPool::connect(&url).await.unwrap();
+    let database = format!("mail_ops_{}", Uuid::now_v7().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&root)
+        .await
+        .unwrap();
+    let options: PgConnectOptions = url.parse().unwrap();
+    let pool = PgPoolOptions::new()
+        .connect_with(options.database(&database))
+        .await
+        .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+    (root, pool, database)
+}
+
+async fn drop_database(root: PgPool, pool: PgPool, database: String) {
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP DATABASE {database}")))
         .execute(&root)
         .await
         .unwrap();
+}
+
+async fn closed_account(pool: &PgPool) -> (Uuid, Uuid) {
+    sqlx::query_as(
+        "WITH subject AS (
+            INSERT INTO accounts(email,password_hash,locale,status)
+            VALUES('terminated+' || uuidv7()::text,'!closed','en','closed') RETURNING id
+         )
+         INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+         SELECT id,now()-interval '60 days',now()-interval '31 days',now()-interval '31 days'
+         FROM subject RETURNING account_id,id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn retention_waits_for_every_mail_lease_and_prevents_a_new_claim() {
+    use oteryn_db::outbox;
+
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await.unwrap() else {
+        return;
+    };
+    let (root, pool, database) = test_database().await;
+    for kind in [
+        "email.verify",
+        "email.password-reset",
+        "notify.email",
+        "notify.operational",
+    ] {
+        let (account, closure) = closed_account(&pool).await;
+        let job_id: Uuid = if kind.starts_with("notify.") {
+            sqlx::query_scalar(
+                "WITH mail AS (
+                    INSERT INTO email_outbox(account_id,category,recipient,subject,text_body,html_body,
+                        unsubscribe_url)
+                    VALUES($1,$2,'recipient@example.test','fixture','fixture','fixture','fixture')
+                    RETURNING id
+                 )
+                 INSERT INTO outbox(kind,payload,idempotency_key)
+                 SELECT 'notify.email',to_jsonb(id),id::text FROM mail RETURNING id",
+            )
+            .bind(account)
+            .bind(if kind == "notify.email" { "news" } else { "operational" })
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO outbox(kind,payload,idempotency_key)
+                 VALUES($1,jsonb_build_object('account_id',$2::uuid),$2::text) RETURNING id",
+            )
+            .bind(kind)
+            .bind(account)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        if kind == "notify.operational" {
+            sqlx::query(
+                "WITH campaign AS (
+                    INSERT INTO operational_mail_campaigns(id,author,audience,subject_pl,body_pl,
+                        subject_en,body_en)
+                    VALUES(uuidv7(),uuidv7(),'all','fixture','fixture','fixture','fixture') RETURNING id
+                 )
+                 INSERT INTO operational_mail_recipients(campaign_id,account_id,locale,address_digest,
+                    verified_at,consent_at,mail_id,job_id)
+                 SELECT campaign.id,$1,'en',sha256('fixture'::bytea),now(),now(),mail.id,$2
+                 FROM campaign CROSS JOIN email_outbox mail WHERE account_id=$1",
+            )
+            .bind(account)
+            .bind(job_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let dispose =
+            || sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)").bind(closure);
+        let mut tx = pool.begin().await.unwrap();
+        assert!(dispose().fetch_one(&mut *tx).await.unwrap(), "{kind}");
+        assert!(
+            outbox::claim(&pool, 1, 60).await.unwrap().is_empty(),
+            "{kind}"
+        );
+        tx.rollback().await.unwrap();
+
+        // A claim transaction can own the row before its lease is visible.
+        let mut claiming = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM outbox WHERE id=$1 FOR UPDATE")
+            .bind(job_id)
+            .execute(&mut *claiming)
+            .await
+            .unwrap();
+        assert!(!dispose().fetch_one(&pool).await.unwrap(), "{kind}");
+        claiming.rollback().await.unwrap();
+
+        let jobs = outbox::claim(&pool, 1, 60).await.unwrap();
+        assert_eq!(jobs.len(), 1, "{kind}");
+        let job = &jobs[0];
+        assert_eq!(job.id, job_id);
+        assert!(!dispose().fetch_one(&pool).await.unwrap(), "{kind}");
+        assert!(outbox::renew(&pool, job, 60).await.unwrap(), "{kind}");
+        assert!(
+            outbox::finish(&pool, job, None, false).await.unwrap(),
+            "{kind}"
+        );
+        assert!(dispose().fetch_one(&pool).await.unwrap(), "{kind}");
+        assert!(!dispose().fetch_one(&pool).await.unwrap(), "{kind}");
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM outbox WHERE id=$1)")
+                .bind(job_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "{kind}"
+        );
+    }
+    drop_database(root, pool, database).await;
+}
+
+#[tokio::test]
+async fn retention_erases_account_exists_recipient_after_delivery() {
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await.unwrap() else {
+        return;
+    };
+    let (root, pool, database) = test_database().await;
+    let (account, closure) = closed_account(&pool).await;
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox(kind,payload,idempotency_key)
+         VALUES('email.account_exists',jsonb_build_object('account_id',$1::uuid,'email',
+         'recipient@example.test'),$1::text) RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let filters = Filters {
+        kind: "email.account_exists".into(),
+        ..Filters::default()
+    };
+    let rows = store::list(&pool, &filters, true).await.unwrap();
+    assert_eq!(rows[0].recipient.as_deref(), Some("recipient@example.test"));
+    let dispose =
+        || sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)").bind(closure);
+    let jobs = oteryn_db::outbox::claim(&pool, 1, 60).await.unwrap();
+    assert_eq!(jobs[0].id, job);
+    assert!(!dispose().fetch_one(&pool).await.unwrap());
+    assert!(
+        oteryn_db::outbox::finish(&pool, &jobs[0], None, false)
+            .await
+            .unwrap()
+    );
+    assert!(dispose().fetch_one(&pool).await.unwrap());
+    assert!(store::list(&pool, &filters, true).await.unwrap().is_empty());
+
+    // Simulate a closure disposed by the previous migration.
+    let (account, closure) = closed_account(&pool).await;
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,state)
+         VALUES('email.account_exists',jsonb_build_object('account_id',$1::uuid,'email',
+         'recipient@example.test'),$1::text,'done')",
+    )
+    .bind(account)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let disposal_audit = || {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT disposal_audit_id FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure)
+        .fetch_one(&pool)
+    };
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account_records($1)")
+            .bind(closure)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    let original_audit = disposal_audit().await.unwrap();
+    assert_eq!(store::list(&pool, &filters, true).await.unwrap().len(), 1);
+    let dispose =
+        || sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)").bind(closure);
+    assert!(dispose().fetch_one(&pool).await.unwrap());
+    assert!(store::list(&pool, &filters, true).await.unwrap().is_empty());
+    assert!(!dispose().fetch_one(&pool).await.unwrap());
+    assert_eq!(disposal_audit().await.unwrap(), original_audit);
+    drop_database(root, pool, database).await;
+}
+
+#[tokio::test]
+async fn verified_legacy_erasure_targets_only_pre_closure_invitations_and_attempts() {
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await.unwrap() else {
+        return;
+    };
+    let (root, pool, database) = test_database().await;
+    let (_, closure) = closed_account(&pool).await;
+    let attempts: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "WITH inviter AS (
+            INSERT INTO accounts(email,password_hash,locale,status)
+            VALUES('inviter@example.test','fixture','en','active') RETURNING id
+         ), invitations AS (
+            INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
+            SELECT inviter.id,recipient,kind,created_at FROM inviter CROSS JOIN (VALUES
+              ('former@example.test','new',now()-interval '32 days'),
+              ('former@example.test','returning',now()-interval '29 days'),
+              ('unrelated@example.test','new',now()-interval '32 days')
+            ) AS mail(recipient,kind,created_at) RETURNING id,inviter_id,recipient,kind
+         ), attempts AS (
+             INSERT INTO referral_email_attempts(invitation_id,inviter_id)
+             SELECT id,inviter_id FROM invitations RETURNING id,invitation_id
+         )
+         SELECT i.id,i.recipient || ':' || i.kind,a.id
+         FROM invitations i JOIN attempts a ON a.invitation_id=i.id ORDER BY 2",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [old, later, unrelated]: &[_; 3] = attempts.as_slice().try_into().unwrap();
+    assert_eq!(old.1, "former@example.test:new");
+    assert_eq!(later.1, "former@example.test:returning");
+    assert_eq!(unrelated.1, "unrelated@example.test:new");
+    let staff: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at)
+         SELECT a.id,'former@example.test',r.id,'en',sha256('fixture'::bytea),
+             now()-interval '32 days',now()-interval '31 days'
+         FROM accounts a CROSS JOIN roles r
+         WHERE a.email='inviter@example.test' AND r.key='platform_admin' RETURNING id",
+    ).fetch_one(&pool).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)")
+            .bind(closure)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    let erase = || {
+        sqlx::query_scalar::<_, i64>("SELECT platform_erase_legacy_invitations($1,$2,$3)")
+            .bind(closure)
+            .bind(vec![old.0, later.0])
+            .bind(vec![staff])
+    };
+    assert_eq!(erase().fetch_one(&pool).await.unwrap(), 2);
+    assert_eq!(erase().fetch_one(&pool).await.unwrap(), 0);
+    let survivors: Vec<String> = sqlx::query_scalar(
+        "SELECT recipient || ':' || kind FROM referral_email_invitations ORDER BY lower(recipient)",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        survivors,
+        [
+            "former@example.test:returning",
+            "unrelated@example.test:new"
+        ]
+    );
+    let remaining: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM referral_email_attempts ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let mut expected = [later.2, unrelated.2];
+    expected.sort();
+    assert_eq!(remaining, expected);
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM staff_invitations WHERE id=$1)",
+    ).bind(staff).fetch_one(&pool).await.unwrap());
+    drop_database(root, pool, database).await;
 }
