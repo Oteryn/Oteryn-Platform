@@ -43,6 +43,8 @@ pub enum Error {
     OutgoingGuard(oteryn_wallet::Refusal),
     #[error("this purchase requires mature coins")]
     CoinsPendingMaturity,
+    #[error("the character listing deposit quote changed")]
+    DepositQuoteChanged,
     #[error("immutable bazaar binding conflict")]
     Conflict,
     #[error("item delivery custody drift")]

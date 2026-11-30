@@ -184,7 +184,7 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
         ).bind(id).fetch_one(&mut **tx).await?) {
             return Err(Error::IllegalTransition);
         }
-        let (leader, price) = proxy_bid(&listing, account, maximum)?;
+        let (leader, price) = funded_proxy_bid(&listing, account, maximum)?;
         let mut accounts = vec![account];
         if let Some(old) = listing.leader {
             accounts.push(old);

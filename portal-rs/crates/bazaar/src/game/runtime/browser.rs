@@ -29,6 +29,8 @@ struct Card {
     price: i64,
     currency: String,
     owner: bool,
+    can_bid: bool,
+    deposit: Option<(String, i64)>,
     refused: bool,
     completed: bool,
     cancelled: bool,
@@ -54,12 +56,13 @@ struct Payment {
     applied: i64,
     released: i64,
     payable: bool,
+    scoped: bool,
     due: i64,
     deadline: String,
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ kind_label }}<select name=\"kind\"><option value=\"character\">{{ character_label }}</option><option value=\"item\">{{ item_label }}</option></select></label><label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label><label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">Coins</option><option value=\"GOLD\">Gold</option></select></label><label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ card.currency }}</p><p role=\"status\">{% if card.state == \"annulled\" %}{{ self.text(\"payment-annulled\") }}{% elif card.state == \"awaiting_payment\" %}{{ self.text(\"payment-awaiting\") }}{% elif card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% include \"bazaar/auction_payment.html\" %}{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if detail && card.owner && !card.completed && !card.refused && card.state != \"annulled\" && card.state != \"awaiting_payment\" %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><button name=\"action\" value=\"resume\">{{ resume_label }}</button><button name=\"action\" value=\"cancel\">{{ cancel_label }}</button></form>{% endif %}{% if detail && card.state == \"active\" && !card.owner %}<form method=\"post\" action=\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %} name=\"action\" value=\"bid\"{% endif %}>{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}{% include \"bazaar/listing_deposit_quote.html\" %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ kind_label }}<select name=\"kind\"><option value=\"character\">{{ character_label }}</option><option value=\"item\">{{ item_label }}</option></select></label><label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label><label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">Coins</option><option value=\"GOLD\">Gold</option></select></label><label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ card.currency }}</p><p role=\"status\">{% if card.state == \"annulled\" %}{{ self.text(\"payment-annulled\") }}{% elif card.state == \"payment_expired\" %}{{ self.text(\"payment-expired\") }}{% elif card.state == \"returning\" %}{{ self.text(\"auction-returning\") }}{% elif card.state == \"closing\" %}{{ self.text(\"auction-closing\") }}{% elif card.state == \"awaiting_payment\" %}{{ self.text(\"payment-awaiting\") }}{% elif card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% include \"bazaar/auction_payment.html\" %}{% if let Some((label, amount)) = card.deposit %}<p>{{ self.text(label) }}: {{ amount }} {{ self.text(\"deposit-coins\") }}</p>{% endif %}{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if detail && card.owner && !card.completed && !card.refused && card.state != \"annulled\" && card.state != \"awaiting_payment\" && card.state != \"payment_expired\" && card.state != \"returning\" && card.state != \"closing\" %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><button name=\"action\" value=\"resume\">{{ resume_label }}</button><button name=\"action\" value=\"cancel\">{{ cancel_label }}</button></form>{% endif %}{% if detail && card.can_bid %}<form method=\"post\" action=\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %} name=\"action\" value=\"bid\"{% endif %}>{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
     ext = "html",
     config = "src/characters/askama.toml"
 )]
@@ -95,6 +98,7 @@ struct Page<'a> {
     csrf: String,
     request: Uuid,
     create: bool,
+    deposit_amount: i64,
     detail: bool,
     cards: Vec<Card>,
     next: String,
@@ -189,6 +193,7 @@ impl<'a> Page<'a> {
             csrf: String::new(),
             request: oteryn_core::new_id(),
             create: false,
+            deposit_amount: 0,
             detail: false,
             cards: vec![],
             next: String::new(),
@@ -305,26 +310,72 @@ impl Runtime {
             sqlx::query("SET LOCAL statement_timeout='2s'")
                 .execute(&mut *tx)
                 .await?;
+            // The index page only identifies candidates. Read action state after
+            // taking the same listing lock order as bid, payment and close.
+            sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
+                .bind(candidate.id)
+                .execute(&mut *tx)
+                .await?;
+            let Some(candidate) =
+                candidate_page(&mut tx, actor, Some(candidate.id), only_own, None)
+                    .await?
+                    .pop()
+            else {
+                continue;
+            };
             let row = candidate.row;
             let owner = actor == Some(row.owner);
-            let (refused, consent): (bool, bool) = sqlx::query_as(
-                "SELECT refusal_code IS NOT NULL,publication_consent FROM bazaar_authority_assets WHERE listing_id=$1",
+            let (refused, consent, cancelling): (bool, bool, bool) = sqlx::query_as(
+                "SELECT refusal_code IS NOT NULL,publication_consent,cancel_requested
+                 FROM bazaar_authority_assets WHERE listing_id=$1",
             )
             .bind(row.id)
             .fetch_one(&mut *tx)
             .await?;
             let completed = row.state == State::Completed;
-            let buyer = actor.is_some() && actor == candidate.payment_buyer;
+            let payment_buyer = actor.is_some() && actor == candidate.payment_buyer;
             let awaiting_payment = row.state == State::Active
                 && candidate.payment_deadline.is_some()
                 && !candidate.annulled
-                && !candidate.payment_failed;
-            let payment = if buyer && !candidate.annulled && !candidate.payment_failed {
+                && !candidate.payment_failed
+                && !cancelling;
+            let eligible = row.state == State::Active
+                && !candidate.payment_failed
+                && !candidate.annulled
+                && !cancelling
+                && consent
+                && !refused
+                && (candidate.payment_deadline.is_none() || payment_buyer)
+                && self
+                    .authority()
+                    .escrow_ready(&mut tx, &row)
+                    .await
+                    .map_err(core_error)?;
+            let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?;
+            let payment_expired = awaiting_payment && candidate.payment_deadline <= Some(now);
+            let payment = if payment_buyer && !candidate.annulled && !candidate.payment_failed {
+                let due = candidate.payment_due.ok_or(Error::Conflict)?;
+                let scoped_enabled = oteryn_wallet::op_auth::enabled();
+                let scoped = scoped_enabled
+                    || super::funding::scoped_payment_required(
+                        &mut tx,
+                        &row,
+                        actor.ok_or(Error::Conflict)?,
+                    )
+                    .await?;
                 Some(Payment {
                     applied: candidate.payment_applied.ok_or(Error::Conflict)?,
                     released: candidate.payment_released.ok_or(Error::Conflict)?,
-                    payable: awaiting_payment,
-                    due: candidate.payment_due.ok_or(Error::Conflict)?,
+                    payable: awaiting_payment
+                        && !payment_expired
+                        && eligible
+                        && due > 0
+                        && row.price <= oteryn_wallet::MAX_BALANCE
+                        && (!scoped || scoped_enabled),
+                    scoped,
+                    due,
                     deadline: candidate
                         .payment_deadline
                         .ok_or(Error::Conflict)?
@@ -334,23 +385,23 @@ impl Runtime {
             } else {
                 None
             };
-            let buyer = if buyer {
+            let buyer = if payment_buyer {
                 true
             } else if let Some(actor) = actor {
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1 AND buyer=$2 UNION ALL SELECT 1 FROM bazaar_authority_gold_sales WHERE listing_id=$1 AND buyer=$2)").bind(row.id).bind(actor).fetch_one(&mut *tx).await?
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1 AND buyer=$2 UNION ALL SELECT 1 FROM bazaar_authority_gold_sales WHERE listing_id=$1 AND buyer=$2 UNION ALL SELECT 1 FROM bazaar_auction_funding_failures WHERE listing_id=$1 AND buyer=$2)").bind(row.id).bind(actor).fetch_one(&mut *tx).await?
             } else {
                 false
             };
-            let eligible = row.state == State::Active
-                && candidate.payment_deadline.is_none()
-                && consent
-                && !refused
-                && self
-                    .authority()
-                    .escrow_ready(&mut tx, &row)
-                    .await
-                    .map_err(core_error)?;
-            if !eligible && !owner && !buyer {
+            let visible = eligible && candidate.payment_deadline.is_none();
+            let can_bid = visible
+                && actor.is_some()
+                && !owner
+                && row.ends_at > now
+                && (row.currency != Currency::Coins
+                    || actor.is_some_and(|actor| {
+                        crate::funded_proxy_bid(&row, actor, oteryn_wallet::MAX_BALANCE).is_ok()
+                    }));
+            if !visible && !owner && !buyer {
                 continue;
             }
             let finalizing = completed
@@ -382,7 +433,7 @@ impl Runtime {
             let mut snapshot = None;
             let mut publication = None;
             let mut quantity = 0;
-            let name = if eligible && row.kind == Kind::Character {
+            let name = if visible && row.kind == Kind::Character {
                 use crate::characters::CharacterEvidence;
                 let approved = self
                     .authority()
@@ -393,7 +444,7 @@ impl Runtime {
                 let name = approved.name.clone();
                 snapshot = Some(approved);
                 name
-            } else if eligible {
+            } else if visible {
                 use crate::items::ItemAuthority;
                 let approved = self
                     .authority()
@@ -461,8 +512,14 @@ impl Runtime {
                     "finalizing".into()
                 } else if candidate.annulled {
                     "annulled".into()
+                } else if row.state == State::Active && (candidate.payment_failed || cancelling) {
+                    "returning".into()
+                } else if payment_expired {
+                    "payment_expired".into()
                 } else if awaiting_payment {
                     "awaiting_payment".into()
+                } else if row.state == State::Active && row.ends_at <= now {
+                    "closing".into()
                 } else {
                     format!("{:?}", row.state).to_ascii_lowercase()
                 },
@@ -474,6 +531,27 @@ impl Runtime {
                 }
                 .into(),
                 owner,
+                can_bid,
+                deposit: if owner && (candidate.deposit_amount > 0 || candidate.deposit_waived) {
+                    Some((
+                        if candidate.deposit_waived {
+                            "deposit-waived"
+                        } else if candidate.deposit_refunded {
+                            "deposit-refunded"
+                        } else if matches!(
+                            row.state,
+                            State::Cancelled | State::Expired | State::Annulled
+                        ) {
+                            "deposit-retained"
+                        } else {
+                            "deposit-charged"
+                        }
+                        .into(),
+                        candidate.deposit_amount,
+                    ))
+                } else {
+                    None
+                },
                 refused,
                 completed,
                 cancelled: row.state == State::Cancelled,
@@ -836,6 +914,8 @@ impl DiscoveryProjection<'_> {
         &self,
         db: &mut PgConnection,
         listing: Option<Uuid>,
+        watched_by: Option<Uuid>,
+        query: Option<&SearchQuery>,
     ) -> Result<Vec<SearchCandidate>, Error> {
         use crate::{characters::CharacterEvidence, items::ItemAuthority};
 
@@ -852,14 +932,52 @@ impl DiscoveryProjection<'_> {
         };
         let complete_through = timestamp("complete_through")?;
         let observed_at = timestamp("observed_at")?;
+        // Filter on inexpensive stored facts before signature and custody checks.
+        // Non-ASCII names still pass through to the Rust matcher, which implements
+        // the public search's Unicode case conversion.
+        let text = query.map_or("", |q| q.text.trim());
+        let ascii_text = if text.is_ascii() {
+            text.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
         let rows: Vec<Candidate> = sqlx::query_as(
             "SELECT l.* FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
              WHERE l.state='active' AND l.form='auction' AND l.ends_at>statement_timestamp()
-               AND a.publication_consent AND a.refusal_code IS NULL
+               AND a.publication_consent AND a.refusal_code IS NULL AND NOT a.cancel_requested
+               AND NOT EXISTS (SELECT FROM bazaar_moderation_holds h WHERE h.listing_id=l.id)
                AND ($1::uuid IS NULL OR l.id=$1)
-             ORDER BY l.ends_at,l.id LIMIT $2",
+               AND ($2::uuid IS NULL OR EXISTS (
+                   SELECT FROM bazaar_watches w WHERE w.account=$2 AND w.listing_id=l.id))
+               AND ($3::bazaar_kind IS NULL OR l.kind=$3)
+               AND ($4::bazaar_currency IS NULL OR l.currency=$4)
+               AND ($5::bigint IS NULL OR l.price >= $5)
+               AND ($6::bigint IS NULL OR l.price <= $6)
+               AND (NOT $7 OR l.leader IS NOT NULL)
+               AND ($8='' OR CASE WHEN l.kind='item' THEN EXISTS (
+                   SELECT FROM bazaar_item_details d WHERE d.id=l.id AND (
+                       octet_length(d.definition_key)<>length(d.definition_key)
+                       OR strpos(lower(d.definition_key COLLATE \"C\"),$8)>0))
+                 ELSE EXISTS (
+                   SELECT FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
+                   CROSS JOIN LATERAL (SELECT r.receipt::jsonb #>>
+                       '{result_data,signed_snapshot,snapshot,name}' AS name) snapshot
+                   WHERE o.listing_id=l.id AND o.command='LockBazaarCharacter'
+                     AND r.recovery_generation=$9::text::numeric AND r.outcome='COMMITTED'
+                     AND (octet_length(snapshot.name)<>length(snapshot.name)
+                          OR strpos(lower(snapshot.name COLLATE \"C\"),$8)>0))
+                 END)
+             ORDER BY l.ends_at,l.id LIMIT $10",
         )
         .bind(listing)
+        .bind(watched_by)
+        .bind(query.and_then(|q| q.kind.as_deref()).map(|kind| if kind == "item" { Kind::Item } else { Kind::Character }))
+        .bind(query.and_then(|q| q.currency.as_deref()).map(|currency| if currency == "coins" { Currency::Coins } else { Currency::Gold }))
+        .bind(query.and_then(|q| q.price_min))
+        .bind(query.and_then(|q| q.price_max))
+        .bind(query.is_some_and(|q| q.with_bids))
+        .bind(ascii_text)
+        .bind(authority.fence.recovery_generation.to_string())
         .bind(MAX_SEARCH_CANDIDATES as i64 + 1)
         .fetch_all(&mut *db)
         .await?;
@@ -938,7 +1056,21 @@ impl SearchProjection for DiscoveryProjection<'_> {
         db: &mut PgConnection,
         _actor: Option<Uuid>,
     ) -> Result<Vec<SearchCandidate>, crate::Error> {
-        self.current(db, None).await.map_err(discovery_error)
+        self.current(db, None, None, None)
+            .await
+            .map_err(discovery_error)
+    }
+
+    async fn candidates_for(
+        &self,
+        db: &mut PgConnection,
+        actor: Option<Uuid>,
+        query: &SearchQuery,
+    ) -> Result<Vec<SearchCandidate>, crate::Error> {
+        let watched_by = actor.filter(|_| query.tab == SearchTab::Watched);
+        self.current(db, None, watched_by, Some(query))
+            .await
+            .map_err(discovery_error)
     }
 
     async fn watch_candidate(
@@ -948,7 +1080,7 @@ impl SearchProjection for DiscoveryProjection<'_> {
         listing: Uuid,
     ) -> Result<Option<SearchCandidate>, crate::Error> {
         Ok(self
-            .current(db, Some(listing))
+            .current(db, Some(listing), None, None)
             .await
             .map_err(discovery_error)?
             .pop())
@@ -1172,18 +1304,60 @@ async fn detail(
     };
     answer(page, StatusCode::OK)
 }
-async fn new(Path(lang): Path<String>, Extension(session): Extension<BrowserSession>) -> Response {
+async fn new(
+    HttpState(runtime): HttpState<Runtime>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+) -> Response {
     if let Err(e) = locale(&lang) {
         return failure("en", e);
     }
-    if session.account_id().await.is_none() {
+    let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
+    };
+    sell_form(&runtime, &session, &lang, actor, StatusCode::OK).await
+}
+
+async fn sell_form(
+    runtime: &Runtime,
+    session: &BrowserSession,
+    lang: &str,
+    actor: Uuid,
+    status: StatusCode,
+) -> Response {
+    let mut page = Page::new(lang);
+    let quote = async {
+        runtime.config.current()?;
+        let hash = session.identity_hash().await.ok_or(Error::Denied)?;
+        let hash = <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| Error::Denied)?;
+        let mut db = runtime.pool.acquire().await?;
+        let amount = runtime.character_deposit_quote(&mut db, actor).await?;
+        if !super::super::listing_deposit::issue_browser_quote(
+            &mut db,
+            actor,
+            &hash,
+            page.request,
+            amount,
+        )
+        .await?
+        {
+            return Err(Error::Denied);
+        }
+        Ok(amount)
     }
-    let mut page = Page::new(&lang);
+    .await;
+    page.deposit_amount = match quote {
+        Ok(amount) => amount,
+        Err(error) => return failure(lang, error),
+    };
     page.create = true;
     page.csrf = session.csrf_token().await.unwrap_or_default();
-    answer(page, StatusCode::OK)
+    if status == StatusCode::CONFLICT {
+        page.message = translated(lang, "deposit-quote-changed");
+    }
+    answer(page, status)
 }
+
 async fn create(
     HttpState(runtime): HttpState<Runtime>,
     Path(lang): Path<String>,
@@ -1201,8 +1375,11 @@ async fn create(
         Ok(hash) => hash,
         Err(e) => return failure(&lang, e),
     };
-    match runtime.create(actor, hash, input).await {
+    match runtime.create_auction(actor, hash, input, true).await {
         Ok(id) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
+        Err(Error::DepositQuoteChanged) => {
+            sell_form(&runtime, &session, &lang, actor, StatusCode::CONFLICT).await
+        }
         Err(e) => {
             runtime
                 .funding_failure(
@@ -1385,6 +1562,12 @@ struct Candidate {
     payment_failed: bool,
     #[sqlx(default)]
     annulled: bool,
+    #[sqlx(default)]
+    deposit_amount: i64,
+    #[sqlx(default)]
+    deposit_waived: bool,
+    #[sqlx(default)]
+    deposit_refunded: bool,
 }
 impl std::ops::Deref for Candidate {
     type Target = Listing;
@@ -1405,7 +1588,10 @@ async fn candidate_page(
                 CASE WHEN p.listing_id IS NOT NULL THEN LEAST(p.price,p.original_reserve) END AS payment_applied,
                 CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.original_reserve-p.price,0) END AS payment_released,
                 (f.listing_id IS NOT NULL OR v.listing_id IS NOT NULL) AS payment_failed,
-                n.listing_id IS NOT NULL AS annulled
+                n.listing_id IS NOT NULL AS annulled,l.listing_deposit_tc AS deposit_amount,
+                l.listing_deposit_waived AS deposit_waived,
+                EXISTS(SELECT 1 FROM wallet_operations w
+                       WHERE w.reference_id=l.id AND w.reason='bazaar-listing-deposit-refund') AS deposit_refunded
          FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
          LEFT JOIN bazaar_auction_payment_windows p ON p.listing_id=l.id
          LEFT JOIN bazaar_auction_annulments n ON n.listing_id=l.id
@@ -1413,7 +1599,7 @@ async fn candidate_page(
          LEFT JOIN bazaar_funding_reversals v ON v.listing_id=l.id
          WHERE ($1::uuid IS NULL OR l.id=$1)
            AND (NOT $2 OR l.owner=$3 OR p.buyer=$3)
-           AND ((l.state='active' AND p.listing_id IS NULL) OR l.owner=$3 OR p.buyer=$3
+           AND ((l.state='active' AND p.listing_id IS NULL) OR l.owner=$3 OR p.buyer=$3 OR f.buyer=$3
                 OR EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3)
                 OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=l.id AND s.buyer=$3))
            AND ($4::timestamptz IS NULL OR (l.created_at,l.id)<($4,$5))
@@ -1724,6 +1910,122 @@ mod catalogue_tests {
                 }
             }
         }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_rechecks_moderation_after_waiting_for_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let mut staff = db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(64002)")
+            .execute(&mut *staff)
+            .await?;
+        sqlx::query(
+            "INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason)
+                      VALUES($1,1,$2,'staff suspended sale')",
+        )
+        .bind(listing)
+        .bind(uid("11"))
+        .execute(&mut *staff)
+        .await?;
+        let (pool, runtime) = (db.pool.clone(), db.runtime.clone());
+        let request = tokio::spawn(async move {
+            runtime
+                .discovery()?
+                .search(None, &SearchQuery::default())
+                .await
+                .map_err(core_error)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=64002 AND NOT granted)"
+                ).fetch_one(&pool).await? {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await??;
+        staff.commit().await?;
+        assert_eq!(request.await??.total, 0);
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_watch_waits_for_listing_before_taking_issuer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let mut worker = db.pool.begin().await?;
+        crate::locking::listing_gate(&mut worker).await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *worker)
+            .await?;
+        sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR UPDATE")
+            .bind(listing)
+            .execute(&mut *worker)
+            .await?;
+        let (pool, runtime) = (db.pool.clone(), db.runtime.clone());
+        let watch = tokio::spawn(async move {
+            runtime
+                .discovery()?
+                .watch(uid("13"), listing, true)
+                .await
+                .map_err(core_error)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))"
+                ).bind(pid).fetch_one(&pool).await? {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await??;
+        sqlx::query("SELECT singleton FROM bazaar_game_issuer WHERE singleton FOR UPDATE NOWAIT")
+            .execute(&mut *worker)
+            .await?;
+        worker.commit().await?;
+        watch.await??;
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_watched_discovery_scopes_candidates_before_publication_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let buyer = uid("13");
+        db.runtime.discovery()?.watch(buyer, listing, true).await?;
+        sqlx::query(
+            "WITH listings AS (
+                 INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
+                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at,state
+                 FROM bazaar_listings CROSS JOIN generate_series(1,10000) WHERE id=$1
+                 RETURNING id
+             ) INSERT INTO bazaar_authority_assets
+                 (listing_id,request_id,world_id,seller_character_id,asset_id,
+                  expected_revision,session_hash,quantity,publication_consent,input_binding)
+             SELECT l.id,l.id,a.world_id,a.seller_character_id,l.id,a.expected_revision,
+                    a.session_hash,a.quantity,true,a.input_binding
+             FROM listings l CROSS JOIN bazaar_authority_assets a WHERE a.listing_id=$1",
+        ).bind(listing).execute(&db.pool).await?;
+        let cookie = discovery_cookie(&db, buyer, &"b".repeat(64), &"c".repeat(64)).await?;
+        let (status, body) = discovery_request(&db, "?tab=watched", Some(&cookie), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("fixture-sword"));
+        let (status, body) = discovery_request(&db, "?text=fixture-sword", None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("fixture-sword"));
         db.end().await;
         Ok(())
     }

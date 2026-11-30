@@ -614,6 +614,49 @@ async fn postgres_auction_dispatch_retries_once_and_rechecks_current_evidence() 
         sink: PortalInbox,
         flags: NotificationFlags { enabled: true },
     };
+    let watermark: String = sqlx::query_scalar(
+        "DELETE FROM bazaar_game_projections WHERE kind='WATERMARK' RETURNING canonical_body",
+    )
+    .fetch_one(&pool)
+    .await?;
+    api.fan_out_subscriptions().await?;
+    api.fan_out_subscriptions().await?;
+    while api.dispatch_one().await? {}
+    let ready_for_retry: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM bazaar_notice_subscriptions WHERE NOT done")
+            .fetch_one(&pool)
+            .await?;
+    let pending: String =
+        sqlx::query_scalar("SELECT state FROM bazaar_notification_outbox WHERE kind='outbid'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!((ready_for_retry, pending.as_str()), (2, "pending"));
+
+    let mut tx = pool.begin().await?;
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&mut *tx)
+            .await?;
+    crate::game::Outbox {
+        settings: crate::game::Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    }
+    .ingest(
+        &mut tx,
+        &api.evidence.0.config.projection_authority,
+        watermark.as_bytes(),
+        u64::try_from(now)?,
+    )
+    .await?;
+    sqlx::query("UPDATE bazaar_notice_subscriptions SET run_after=clock_timestamp()")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE bazaar_notification_outbox SET updated_at=clock_timestamp()")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     api.fan_out_subscriptions().await?;
     api.fan_out_subscriptions().await?;
     let before_revocation: Vec<String> = sqlx::query_scalar(
