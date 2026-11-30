@@ -2327,6 +2327,183 @@ mod coin_wire_tests {
     }
 
     #[tokio::test]
+    async fn coins_v2_disabled_returns_unavailable() -> TestResult {
+        let db = Fixture::open().await?;
+        let expected = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            v2_fixture("unavailable.json")?.into_bytes(),
+        );
+        for (flag, identity_map) in [
+            (None, format!(r#"{{"{PEER}":[]}}"#)),
+            (Some("false"), format!(r#"{{"{PEER}":[]}}"#)),
+            (Some("true"), "{".to_owned()),
+        ] {
+            let mut vars = vec![("PORTAL_GAME_COINS_IDENTITIES".into(), identity_map)];
+            if let Some(flag) = flag {
+                vars.push(("OTERYN_COINS_V2_WIRE".into(), flag.into()));
+            }
+            let router = Ledger::coin_v2_router_from_config(db.pool.clone(), vars);
+            for mutation in [
+                Mutation::Transfer,
+                Mutation::Offer,
+                Mutation::Settlement,
+                Mutation::Cancel,
+            ] {
+                let path = format!("/internal/v2/coins/{}", mutation.suffix());
+                assert_eq!(
+                    call(&router, &path, Some("{"), false).await?,
+                    expected,
+                    "{path}"
+                );
+            }
+            for suffix in [
+                format!("operations/{}", Uuid::now_v7()),
+                format!("accounts/{}/balance", db.sender),
+                format!("accounts/{}/history", db.sender),
+            ] {
+                let path = format!("/internal/v2/coins/{suffix}");
+                assert_eq!(call(&router, &path, None, false).await?, expected, "{path}");
+            }
+        }
+        db.close().await
+    }
+
+    async fn wire_session(db: &Fixture) -> TestResult<Uuid> {
+        let session = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,
+                native_generation,game_generation)
+             SELECT $1,id,'game','fixture',native_security_generation,game_auth_generation
+             FROM accounts WHERE id=$2",
+        )
+        .bind(session)
+        .bind(db.sender)
+        .execute(&db.pool)
+        .await?;
+        Ok(session)
+    }
+
+    fn indeterminate_fixture(key: Uuid) -> TestResult<(StatusCode, Vec<u8>)> {
+        let body = v2_fixture("indeterminate.json")?
+            .replace("019a65f0-0000-7000-8000-000000000003", &key.to_string());
+        Ok((StatusCode::SERVICE_UNAVAILABLE, body.into_bytes()))
+    }
+
+    #[tokio::test]
+    async fn coins_v2_uncertain_transfer_returns_indeterminate() -> TestResult {
+        let db = Fixture::open().await?;
+        let router = db.router(true, true)?;
+        let key = Uuid::now_v7();
+        let intent = Uuid::now_v7();
+        let session = wire_session(&db).await?;
+        let body = v2_transfer(&db, key, 3, intent, session);
+        approve(&db, key, "transfers", intent, Some(session), &body).await?;
+        sqlx::raw_sql(
+            "CREATE FUNCTION fail_transfer_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE EXCEPTION 'fixture serialization failure' USING ERRCODE = '40001';
+             END
+             $$;
+             CREATE CONSTRAINT TRIGGER fail_transfer_commit
+             AFTER INSERT ON wallet_coin_wire_operations DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION fail_transfer_commit()",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        let response = call(&router, "/internal/v2/coins/transfers", Some(&body), true).await?;
+        let missing = call(
+            &router,
+            &format!("/internal/v2/coins/operations/{}", Uuid::now_v7()),
+            None,
+            true,
+        )
+        .await?;
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM wallet_coin_wire_intents WHERE operation_id=$1 AND consumed_at IS NULL)
+                 AND NOT EXISTS(SELECT FROM wallet_operations WHERE id=$1)",
+        )
+        .bind(key)
+        .fetch_one(&db.pool)
+        .await?;
+        db.close().await?;
+        assert_eq!(response, indeterminate_fixture(key)?);
+        assert!(recorded);
+        assert_eq!(
+            missing,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                br#"{"result":"unknown_account"}"#.to_vec()
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coins_v2_indeterminate_then_lookup_returns_committed_receipt() -> TestResult {
+        let db = Fixture::open().await?;
+        let router = db.router(true, true)?;
+        let key = Uuid::now_v7();
+        let intent = Uuid::now_v7();
+        let session = wire_session(&db).await?;
+        let body = v2_transfer(&db, key, 3, intent, session);
+        approve(&db, key, "transfers", intent, Some(session), &body).await?;
+        // Fail the response's receipt read after the effect and receipt commit together.
+        sqlx::raw_sql(
+            "CREATE FUNCTION interrupt_receipt_read() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 ALTER TABLE wallet_coin_wire_operations RENAME COLUMN receipt TO hidden_receipt;
+                 RETURN NULL;
+             END
+             $$;
+             CREATE CONSTRAINT TRIGGER interrupt_receipt_read
+             AFTER INSERT ON wallet_transfers DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION interrupt_receipt_read()",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        let response = call(&router, "/internal/v2/coins/transfers", Some(&body), true).await?;
+        let stored: Vec<u8> = sqlx::query_scalar(
+            "SELECT hidden_receipt FROM wallet_coin_wire_operations WHERE operation_id=$1",
+        )
+        .bind(key)
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE wallet_coin_wire_operations RENAME COLUMN hidden_receipt TO receipt",
+        )
+        .execute(&db.pool)
+        .await?;
+        let lookup = call(
+            &router,
+            &format!("/internal/v2/coins/operations/{key}"),
+            None,
+            true,
+        )
+        .await?;
+        let replay = call(&router, "/internal/v2/coins/transfers", Some(&body), true).await?;
+        let stored = String::from_utf8(stored)?;
+        db.close().await?;
+        assert_eq!(response, indeterminate_fixture(key)?);
+        assert_eq!(
+            lookup,
+            (
+                StatusCode::OK,
+                format!(r#"{{"result":"ok","receipt":{stored}}}"#).into_bytes()
+            )
+        );
+        assert_eq!(
+            replay,
+            (
+                StatusCode::OK,
+                format!(r#"{{"result":"replay","receipt":{stored}}}"#).into_bytes()
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn coins_v2_balance_history_and_maturity_refusal() -> TestResult {
         let db = Fixture::open().await?;
         db.pending().await?;
@@ -2403,17 +2580,7 @@ mod coin_wire_tests {
     async fn coins_v2_transfer_offer_settlement_cancel_lookup_and_replay() -> TestResult {
         let db = Fixture::open().await?;
         db.pending().await?;
-        let session = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,
-                native_generation,game_generation)
-             SELECT $1,id,'game','fixture',native_security_generation,game_auth_generation
-             FROM accounts WHERE id=$2",
-        )
-        .bind(session)
-        .bind(db.sender)
-        .execute(&db.pool)
-        .await?;
+        let session = wire_session(&db).await?;
 
         let router = db.router(true, true)?;
         let transfer = Uuid::now_v7();
@@ -2755,7 +2922,15 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
 
     async fn execute_coin_v2(&self, call: Call) -> Result<Response, Error> {
         let reply = match call.route {
-            Route::Mutation(kind) => return self.mutate_coin_v2(kind, call).await,
+            Route::Mutation(kind) => {
+                let key = wire_id(wire_member(&call.value, "operation_id")?, true)?;
+                return match self.mutate_coin_v2(kind, key, call).await {
+                    // Storage failure can hide a commit for this key, including
+                    // during replay or when reading the receipt after commit.
+                    Err(Error::Storage(_)) => Ok(v2::indeterminate(key)),
+                    result => result,
+                };
+            }
             Route::Operation => {
                 let key = wire_id(call.suffix.trim_start_matches("operations/"), true)?;
                 let row = sqlx::query(
@@ -2848,7 +3023,12 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
         Ok(v2::response(StatusCode::OK, &reply, false))
     }
 
-    async fn mutate_coin_v2(&self, route: Mutation, call: Call) -> Result<Response, Error> {
+    async fn mutate_coin_v2(
+        &self,
+        route: Mutation,
+        key: Uuid,
+        call: Call,
+    ) -> Result<Response, Error> {
         let call = Arc::new(call);
         let id = |name, key| wire_id(wire_member(&call.value, name)?, key);
         let authorization = match route {
@@ -2867,7 +3047,6 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
         // legacy callers use the same transactions without a v2 binding.
         let mut ledger = self.clone();
         ledger.coin_wire_mutation = Some(Arc::clone(&wire));
-        let key = id("operation_id", true)?;
         {
             let mut db = self.pool.acquire().await?;
             check_wire_binding(&mut db, key, &wire).await?;
@@ -2947,16 +3126,25 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
 impl Ledger<crate::wire::DatabasePolicy, crate::wire::DatabasePolicy, crate::wire::DatabasePolicy> {
     /// Compose on the same private mTLS listener as the legacy coin router.
     pub fn configured_coin_v2_router(pool: PgPool) -> Router {
-        let identities = crate::wire::identities(std::env::vars().collect());
-        let enabled = coins_v2_enabled() && identities.is_ok();
+        Self::coin_v2_router_from_config(pool, std::env::vars().collect())
+    }
+
+    fn coin_v2_router_from_config(pool: PgPool, vars: Vec<(String, String)>) -> Router {
+        let wire_enabled = vars
+            .iter()
+            .any(|(name, value)| name == COINS_V2_WIRE_FLAG && value == "true");
+        let identities = crate::wire::identities(vars);
+        let enabled = wire_enabled && identities.is_ok();
         let policy = crate::wire::DatabasePolicy;
         Self::new(pool, WalletFlags { enabled }, policy, policy, policy)
             .coin_v2_router(enabled, identities.unwrap_or_default())
     }
 }
 
+const COINS_V2_WIRE_FLAG: &str = "OTERYN_COINS_V2_WIRE";
+
 fn coins_v2_enabled() -> bool {
-    std::env::var("OTERYN_COINS_V2_WIRE").as_deref() == Ok("true")
+    std::env::var(COINS_V2_WIRE_FLAG).as_deref() == Ok("true")
 }
 
 async fn versioned_wire_operation(db: &mut PgConnection, key: Uuid) -> Result<bool, Error> {
