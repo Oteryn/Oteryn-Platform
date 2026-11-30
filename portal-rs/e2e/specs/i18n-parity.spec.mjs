@@ -1261,12 +1261,16 @@ for (const { actor, group } of crawls) {
     if (actor === 'player') {
       const account = await register(page, locale);
       await login(page, locale, account);
+      if (group === 'account') {
+        await publishOwnership(account.email);
+      } else {
+        const [{ id }] = await query('SELECT id FROM accounts WHERE email=$1', [account.email]);
+        await publishAccountCharacters(id, []);
+      }
       if (group === 'commerce') {
         const order = await seedCheckout(page, locale, account.email);
         checkout = checkoutPrefix + order.id;
-        await publishAccountCharacters(order.payer_account_id, []);
       }
-      if (group === 'account') await publishOwnership(account.email);
     }
     if (actor === 'anonymous') {
       await seedPasswordRange('registration');
