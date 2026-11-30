@@ -124,7 +124,10 @@ test('personal export requires sudo and throttles repeat downloads', async ({pag
   expect(invalidSession.headers()['content-disposition']).toBeUndefined();
 
   const account = await loginSeededAccount(page, lang);
-  const passwordChallenge = await page.request.get(target, {maxRedirects: 0});
+  const direct = await page.request.get(target, {maxRedirects: 0});
+  expect(direct.status()).toBe(403);
+  expect(direct.headers()['content-disposition']).toBeUndefined();
+  const passwordChallenge = await page.request.get(`${target}?start=true`, {maxRedirects: 0});
   expect(passwordChallenge.status()).toBe(303);
   expect(passwordChallenge.headers().location).toBe(`/${lang}/account/sudo?return_to=export`);
   expect(passwordChallenge.headers()['content-disposition']).toBeUndefined();

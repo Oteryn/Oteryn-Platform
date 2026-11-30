@@ -300,7 +300,7 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
         for locale in ["en", "pl"] {
             let response = configured_browser_router(pool.clone(), config.clone(), true)
                 .oneshot(
-                    axum::http::Request::get(format!("/{locale}/account/privacy/export"))
+                    axum::http::Request::get(format!("/{locale}/account/privacy/export?start=true"))
                         .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
                         .body(axum::body::Body::empty())?,
                 )

@@ -1136,8 +1136,8 @@
     "route": "/{lang}/account/privacy/export",
     "actor": "player",
     "method": "GET",
-    "status": 200,
-    "reason": "redirects to localized password confirmation before export"
+    "status": 403,
+    "reason": "direct probes require password confirmation; the account link starts confirmation explicitly"
   },
   {
     "crate": "identity",

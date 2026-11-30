@@ -561,7 +561,6 @@ function routeContract(target, inventoryStatus, actor, locale) {
     if (route === '/mfa/challenge') pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
     if (route === '/account/security') pathname = `/${lang}/password/change`;
-    if (route === '/account/privacy/export') pathname = `/${lang}/account/sudo`;
   }
   if (fragments.has(route)) return { status, pathname, document: false };
   const json = /^\/atlas\/spawns-text\/(?:pl|en)$/u.test(route) || (actor === 'player' && playerJson.has(route));
