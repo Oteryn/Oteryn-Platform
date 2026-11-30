@@ -1,6 +1,6 @@
 import {test, expect} from '../fixtures.mjs';
 import {register, login, submit, pool} from '../helpers.mjs';
-import * as OTPAuth from 'otpauth';
+import {enrollMfa} from '../staff-rbac-helpers.mjs';
 
 test('staff reviews character remediation qualification from Players', async ({page}, info) => {
  const lang = info.project.metadata.locale;
@@ -18,12 +18,7 @@ test('staff reviews character remediation qualification from Players', async ({p
  }
  await login(page, lang, staff);
  expect((await page.goto(overview)).status()).toBe(403);
- await page.goto(`/${lang}/mfa`);
- await submit(page, 'main form[action$="/mfa/enroll"]', {password: staff.password});
- const secret = await page.locator('main .op-prose').innerText();
- const totp = new OTPAuth.TOTP({secret, algorithm: 'SHA1', digits: 6, period: 30});
- await submit(page, 'main form[action$="/mfa/confirm"]', {password: staff.password, code: totp.generate()});
- const code = (await page.locator('main textarea[readonly]').allTextContents())[0];
+ const [code] = await enrollMfa(page, lang, staff);
  await login(page, lang, staff);
  await submit(page, 'main form[action$="/mfa/challenge"]', {code});
 
