@@ -434,8 +434,9 @@ impl Backend for StaffSupport {
             }
             _ => {
                 "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
-                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile
-                 FROM support_staff_sanction_queue WHERE id=$1"
+                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile,
+                    EXISTS(SELECT 1 FROM sanctions WHERE id=q.id AND enforcement_profile IS NULL) AS account_sanction
+                 FROM support_staff_sanction_queue q WHERE id=$1"
             }
         };
         let row_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(id);
@@ -497,6 +498,7 @@ impl Backend for StaffSupport {
                     });
                 }
                 Some(EnforcementDetails {
+                    account_sanction: row.try_get("account_sanction")?,
                     target: row.try_get("account_id")?,
                     category: row.try_get("category")?,
                     effective_at: row.try_get("effective_at")?,

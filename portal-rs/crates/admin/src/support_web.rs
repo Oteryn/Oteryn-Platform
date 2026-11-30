@@ -682,6 +682,10 @@ async fn render_record(
         "effective_at",
         "expires_at",
     ];
+    let account_sanction = record
+        .enforcement
+        .as_ref()
+        .is_some_and(|details| details.account_sanction);
     let actions: &[(&str, &[&str])] = match area {
         Area::Tickets => &[
             ("assign_ticket", &["assignee", "reason"]),
@@ -708,6 +712,7 @@ async fn render_record(
         ],
         Area::Enforcement => &[
             ("sanction", sanction_fields),
+            ("approve_sanction", &[]),
             ("revoke_sanction", &["public_reason"]),
             ("appeal", &["appeal_status", "appeal_outcome"]),
         ],
@@ -723,12 +728,14 @@ async fn render_record(
                 record.appeal_status.as_deref(),
                 Some("requested" | "reviewing")
             ))
-            || (action == "sanction" && record.enforcement.is_some())
+            || (action == "sanction"
+                && !create
+                && (!account_sanction || record.status == "pending"))
+            || (action == "approve_sanction" && (!account_sanction || record.status != "pending"))
             || (matches!(action, "assign_ticket" | "reply") && !open_ticket)
             || (action == "link_sanction"
                 && !matches!(form, RecordForm::Detail { can_link: true, .. }))
-            || (action == "revoke_sanction"
-                && (record.status != "active" || record.enforcement.is_some()))
+            || (action == "revoke_sanction" && (!account_sanction || record.status != "active"))
             || (action == "moderate" && record.status == "closed")
             || (action == "verify_report_target"
                 && !matches!(
