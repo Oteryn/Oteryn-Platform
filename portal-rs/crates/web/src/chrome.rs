@@ -504,6 +504,20 @@ fn shell_asset_policy(policy: &str) -> String {
 /// Largest module document the shell adapter buffers; larger bodies pass through unchanged.
 const WRAP_LIMIT: usize = 4 * 1024 * 1024;
 
+const STATUS_NOTICE_SCRIPT: &str = r#"<script src="/static/status/status.js" defer></script>"#;
+
+fn allows_same_origin(policy: &str, directives: &[&str]) -> bool {
+    directives
+        .iter()
+        .find_map(|name| {
+            policy.split(';').find_map(|directive| {
+                let mut tokens = directive.split_ascii_whitespace();
+                (tokens.next()? == *name).then_some(tokens)
+            })
+        })
+        .is_none_or(|mut sources| sources.any(|source| source == "'self'"))
+}
+
 /// Give a module page that renders its own HTML document the shared header, footer and theme.
 /// Pages already built on the shared layout, non-HTML, encoded and oversized bodies pass through.
 async fn wrap_document(
@@ -521,6 +535,16 @@ async fn wrap_document(
     if !html || response.headers().contains_key(header::CONTENT_ENCODING) {
         return response;
     }
+    let status_notices = response
+        .headers()
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .all(|value| {
+            value.to_str().is_ok_and(|policy| {
+                allows_same_origin(policy, &["script-src-elem", "script-src", "default-src"])
+                    && allows_same_origin(policy, &["connect-src", "default-src"])
+            })
+        });
     let (mut parts, body) = response.into_parts();
     let bytes = match crate::decoration::buffer(body, WRAP_LIMIT, None).await {
         Ok(bytes) => bytes,
@@ -533,8 +557,18 @@ async fn wrap_document(
             customize(&mut localized);
             localized
         });
-        let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
-        Some((inject(page, &top, &bottom)?, lang))
+        let shell = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))
+            .and_then(|(top, bottom)| inject(page, &top, &bottom));
+        if status_notices {
+            return shell.map(|page| (page, lang));
+        }
+        if let Some(page) = shell {
+            Some((page.replace(STATUS_NOTICE_SCRIPT, ""), lang))
+        } else if page.contains(STATUS_NOTICE_SCRIPT) {
+            Some((page.replace(STATUS_NOTICE_SCRIPT, ""), None))
+        } else {
+            None
+        }
     });
     match wrapped {
         Some((page, lang)) => {
