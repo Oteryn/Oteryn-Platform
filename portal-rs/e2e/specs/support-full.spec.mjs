@@ -407,7 +407,8 @@ test('moderator kick-only view advances Game revocation and game_support is refu
       await submitForm(playerForm(moderator, 'kick'), { reason: 'Verified Game session disconnect' }, {
         bad: { reason: ' ', expected: 400 },
       });
-      await expect(moderator).toHaveURL(new RegExp(`${path}$`));
+      await expect(moderator).toHaveURL(new URL(`${path}#game-revocations`, moderator.url()).href);
+      await expect(moderator.locator('#game-revocations')).toBeVisible();
       const [event] = await query(
         'SELECT native_security_generation FROM identity_security_revocations WHERE account_id=$1 ORDER BY position DESC LIMIT 1',
         [account.id],
