@@ -321,8 +321,11 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
-                "SELECT id,lock_version,public_reason,status,appeal_status FROM support_staff_sanction_queue
-                 ORDER BY COALESCE(appeal_status IN ('requested','reviewing'),false) DESC,created_at DESC,id DESC
+                "SELECT q.id,q.lock_version,q.public_reason,
+                    CASE WHEN q.status='active' AND s.expires_at<=statement_timestamp() THEN 'expired' ELSE q.status END,
+                    q.appeal_status FROM support_staff_sanction_queue q
+                 LEFT JOIN sanctions s ON s.id=q.id AND s.enforcement_profile IS NULL
+                 ORDER BY COALESCE(q.appeal_status IN ('requested','reviewing'),false) DESC,q.created_at DESC,q.id DESC
                  LIMIT 30 OFFSET $1"
             }
         };
@@ -433,10 +436,13 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
-                "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
-                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile,
-                    EXISTS(SELECT 1 FROM sanctions WHERE id=q.id AND enforcement_profile IS NULL) AS account_sanction
-                 FROM support_staff_sanction_queue q WHERE id=$1"
+                "SELECT q.id,q.lock_version,q.public_reason AS title,
+                    CASE WHEN q.status='active' AND s.enforcement_profile IS NULL AND s.expires_at<=statement_timestamp()
+                        THEN 'expired' ELSE q.status END AS status,
+                    q.message AS public_message,q.outcome AS public_outcome,q.moderator_notes AS private_message,
+                    q.account_id,q.category,q.effective_at,q.expires_at,q.appeal_status,q.character_id,q.profile,s.enforcement_profile,
+                    (s.id IS NOT NULL AND s.enforcement_profile IS NULL) AS account_sanction
+                 FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id WHERE q.id=$1"
             }
         };
         let row_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(id);
@@ -451,13 +457,9 @@ impl Backend for StaffSupport {
             .map_err(|_| StaffError::Unavailable)?
             .ok_or(StaffError::NotFound)?;
         let platform_status = row.try_get("status").map_err(|_| StaffError::Unavailable)?;
-        let character: Option<String> = if area == Area::Enforcement {
-            sqlx::query_scalar("SELECT enforcement_profile FROM sanctions WHERE id=$1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
+        let character = if area == Area::Enforcement {
+            row.try_get::<Option<String>, _>("enforcement_profile")
                 .map_err(|_| StaffError::Unavailable)?
-                .flatten()
         } else {
             None
         };
