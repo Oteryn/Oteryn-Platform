@@ -73,7 +73,7 @@ struct Decision {
 impl Decision {
     async fn lock(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Self, Error> {
         sqlx::query_as(
-            "SELECT * FROM support_sanction_enforcement_decisions WHERE id=$1 FOR UPDATE",
+            "SELECT * FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -94,7 +94,7 @@ impl Decision {
 
     async fn save(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
         let changed = sqlx::query(
-            "INSERT INTO support_sanction_enforcement_decisions
+            "INSERT INTO support_enforcement_decisions
                 (id,account_id,character_id,profile,revision,command_revision,local_only,revoked,
                  effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
@@ -104,7 +104,7 @@ impl Decision {
                  effective_at_ms=EXCLUDED.effective_at_ms,expires_at_ms=EXCLUDED.expires_at_ms,
                  policy_revision=EXCLUDED.policy_revision,reason_code=EXCLUDED.reason_code,
                  public_reason=EXCLUDED.public_reason
-             WHERE support_sanction_enforcement_decisions.revision = EXCLUDED.revision - 1",
+             WHERE support_enforcement_decisions.revision = EXCLUDED.revision - 1",
         )
         .bind(self.id)
         .bind(self.account_id)
@@ -461,7 +461,7 @@ pub(super) async fn enforcement_owner(
 ) -> Result<Option<Uuid>, Error> {
     valid_id(id)?;
     Ok(sqlx::query_scalar(
-        "SELECT account_id FROM support_sanction_enforcement_decisions WHERE id=$1",
+        "SELECT account_id FROM support_enforcement_decisions WHERE id=$1",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
