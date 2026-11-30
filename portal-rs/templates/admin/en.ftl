@@ -477,6 +477,7 @@ downloads-limited = Too many publication attempts. Wait a moment and try again.
 downloads-unavailable = Publication unavailable.
 downloads-script = Enable JavaScript to select and submit the signed files.
 
+db-console-link = Database
 audit-evidence-title = Audit evidence
 audit-evidence-description = Verify and download a daily Platform audit chain. The last 90 completed UTC days are available. The export contains sensitive staff activity records.
 audit-evidence-day = Evidence date (UTC)
