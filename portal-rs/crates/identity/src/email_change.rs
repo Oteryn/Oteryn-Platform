@@ -298,6 +298,9 @@ impl Service {
         {
             return Ok(Outcome::Refused);
         }
+        if !input.backup && has_live_primary_revert(&mut tx, account).await? {
+            return Ok(Outcome::Refused);
+        }
         let kind = if input.backup { "backup" } else { "primary" };
         if input.recovery {
             if !self.revoke_sessions(&mut tx, account).await? {
@@ -467,6 +470,9 @@ impl Service {
         if !live {
             return Ok(false);
         }
+        if !revert && has_live_primary_revert(tx, c.account_id).await? {
+            return Ok(false);
+        }
         if !available(tx, c.account_id, email).await?
             || !self.revoke_sessions(tx, c.account_id).await?
         {
@@ -562,6 +568,24 @@ impl Service {
         Ok(count)
     }
 }
+/// Called under the account row lock before creating or applying a primary
+/// change. Keep the first revert link usable for its entire lifetime.
+async fn has_live_primary_revert(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM account_email_changes WHERE account_id=$1 AND kind='primary'
+              AND applied_at IS NOT NULL AND cancelled_at IS NULL AND reverted_at IS NULL
+              AND revert_until>clock_timestamp()
+        )",
+    )
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await
+}
+
 async fn available(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,

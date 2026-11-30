@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, header},
 };
 use std::net::SocketAddr;
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[test]
 fn ambiguous_cookies_deny() {
     let mut headers = HeaderMap::new();
@@ -275,6 +275,164 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
         "PG audit3_unread_export_delivers_terminal_error: {:?}",
         started.elapsed()
     );
+    Ok(())
+}
+
+async fn ordinary_browser_export(pool: &PgPool, token: &str) -> TestResult<Value> {
+    use tower::ServiceExt;
+
+    let response = router(pool.clone(), ExportConfig { enabled: true })
+        .oneshot(journal_post(token, None, true)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[tokio::test]
+async fn postgres_export_keeps_wallet_confirmation_mail_metadata_only() -> TestResult {
+    use oteryn_wallet::op_auth::{Binding, Challenge, Effect, prepare_in};
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (sender, token) = journal_owner(&pool, "sender", 'a').await?;
+    let (recipient, _) = journal_owner(&pool, "recipient", 'b').await?;
+    let operation = Uuid::now_v7();
+    let binding = Binding {
+        operation,
+        effect: Effect::BrowserTransfer,
+        sender,
+        recipient,
+        amount: 1,
+        context: "",
+    };
+    let mut tx = pool.begin().await?;
+    let challenge = prepare_in(&mut tx, &binding, &Sha256::digest(token.as_bytes())).await?;
+    assert_eq!(challenge, Challenge::Email);
+    tx.commit().await?;
+    let (mail, code_written): (Uuid, bool) = sqlx::query_as(
+        "SELECT e.id, a.email_digest=sha256(convert_to(split_part(e.text_body,'Code: ',2),'UTF8'))
+         FROM email_outbox e JOIN wallet_op_authorizations a ON a.sender_id=e.account_id
+         WHERE a.operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await?;
+    assert!(code_written);
+
+    let document = ordinary_browser_export(&pool, &token).await?;
+    let messages = document["email_outbox"]
+        .as_array()
+        .ok_or("missing mail metadata")?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], mail.to_string());
+    assert_eq!(messages[0]["category"], "security");
+    assert_eq!(messages[0]["recipient"], "sender@example.invalid");
+    assert!(
+        ["subject", "text_body", "html_body", "unsubscribe_url"]
+            .iter()
+            .all(|column| messages[0].get(column).is_none()),
+        "export included mail content"
+    );
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_export_requires_account_attribution_for_invitations() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (previous, _) = journal_owner(&pool, "reused", 'b').await?;
+    let (inviter, _) = journal_owner(&pool, "inviter", 'd').await?;
+    let historical: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind)
+         VALUES($1,'reused@example.invalid','new') RETURNING id",
+    )
+    .bind(inviter)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO referral_email_attempts(invitation_id,inviter_id,delivered_at) VALUES($1,$2,now())")
+        .bind(historical).bind(inviter).execute(&pool).await?;
+    let old_staff: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at,accepted_at)
+         SELECT $1,'reused@example.invalid',id,'en',sha256(uuidv7()::text::bytea),
+                clock_timestamp()+interval '1 day',clock_timestamp()
+         FROM roles WHERE key='support' RETURNING id",
+    )
+    .bind(inviter)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'rbac.invitation.accepted',$2::uuid::text,'{}','{}',uuidv7())",
+    )
+    .bind(previous)
+    .bind(old_staff)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET email='former-owner@example.invalid',email_verified_at=clock_timestamp() WHERE id=$1")
+        .bind(previous).execute(&pool).await?;
+    let (current, token) = journal_owner(&pool, "reused", 'a').await?;
+    let own: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind)
+         VALUES($1,'third-party@example.invalid','new') RETURNING id",
+    )
+    .bind(current)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO referral_email_attempts(invitation_id,inviter_id) VALUES($1,$2)")
+        .bind(own)
+        .bind(current)
+        .execute(&pool)
+        .await?;
+
+    let accepted_here: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at,accepted_at)
+         SELECT $1,'reused@example.invalid',id,'en',sha256(uuidv7()::text::bytea),
+                clock_timestamp()+interval '1 day',clock_timestamp()
+         FROM roles WHERE key='support' RETURNING id",
+    )
+    .bind(inviter)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'rbac.invitation.accepted',$2::uuid::text,'{}','{}',uuidv7())",
+    )
+    .bind(current)
+    .bind(accepted_here)
+    .execute(&pool)
+    .await?;
+
+    let document = ordinary_browser_export(&pool, &token).await?;
+    let records = |key: &str| {
+        document[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    let referral_ids = records("referral_email_invitations")
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    let attempt_ids = records("referral_email_attempts")
+        .iter()
+        .map(|row| row["invitation_id"].clone())
+        .collect::<Vec<_>>();
+    let staff_ids = records("staff_invitations")
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (referral_ids, attempt_ids, staff_ids),
+        (
+            vec![Value::from(own.to_string())],
+            vec![Value::from(own.to_string())],
+            vec![Value::from(accepted_here.to_string())],
+        ),
+    );
+    assert!(!document.to_string().contains("third-party@example.invalid"));
+    deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }
 
