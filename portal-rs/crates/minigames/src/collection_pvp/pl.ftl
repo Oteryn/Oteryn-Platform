@@ -66,3 +66,11 @@ more-sets = Więcej zestawów
 latest-sets = Najnowsze zestawy
 older-purchases = Starsze zakupy
 latest-purchases = Najnowsze zakupy
+
+submit = Zatwierdź
+operation = Operacja
+id = Identyfikator walki, turnieju lub zestawu
+deck = Identyfikator twojej talii
+revision = Wersja walki
+version = Opublikowana wersja zestawu
+request = Unikalny identyfikator żądania zakupu

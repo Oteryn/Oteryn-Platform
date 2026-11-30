@@ -48,3 +48,5 @@ profile-feed = Character profiles
 fresh = Current
 data-unavailable = Unavailable
 queue = Open reports
+
+contact = Contact in game

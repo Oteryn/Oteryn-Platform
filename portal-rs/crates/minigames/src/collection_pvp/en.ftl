@@ -66,3 +66,11 @@ more-sets = More sets
 latest-sets = Latest sets
 older-purchases = Older purchases
 latest-purchases = Latest purchases
+
+submit = Submit
+operation = Operation
+id = Battle, tournament or set identifier
+deck = Your deck identifier
+revision = Battle revision
+version = Published set version
+request = Unique purchase request identifier

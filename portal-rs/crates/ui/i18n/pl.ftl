@@ -752,3 +752,10 @@ shell-email = Zmień adres e-mail
 shell-export = Pobierz dane konta
 shell-termination = Zamknij konto
 staff-action-confirm-password = Potwierdź hasło
+
+thais-home-client-unavailable = Informacje o pobieraniu klienta są obecnie niedostępne.
+register-submit = Zarejestruj się
+rankings-as-of = Dane na dzień
+shell-today = Dzisiaj
+stage-login = Zaloguj się
+stage-register = Zarejestruj się

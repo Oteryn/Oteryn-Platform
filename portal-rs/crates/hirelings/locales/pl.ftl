@@ -17,3 +17,14 @@ collect-expedition = Odbiór nagród
 chest = Skrzynia pomocnika
 results = Wyniki wypraw
 roster = Posiadani pomocnicy
+
+empty = Brak wpisów.
+miner = Górnik
+herbalist = Zielarz
+fisher = Rybak
+merchant = Kupiec
+pending = Oczekuje
+running = Na wyprawie
+returned = Powrócił
+claimed = Odebrano
+refused = Odrzucono

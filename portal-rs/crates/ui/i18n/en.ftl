@@ -752,3 +752,10 @@ shell-email = Change email address
 shell-export = Download account data
 shell-termination = Close account
 staff-action-confirm-password = Confirm password
+
+thais-home-client-unavailable = Client download information is currently unavailable.
+register-submit = Register
+rankings-as-of = Data as of
+shell-today = Today
+stage-login = Log in
+stage-register = Create account

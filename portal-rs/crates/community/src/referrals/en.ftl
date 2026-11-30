@@ -56,3 +56,5 @@ operations-held = Game entitlements on hold
 enabled = Enabled
 disabled = Disabled
 ready = Available
+
+pending = Pending game delivery

@@ -48,3 +48,5 @@ profile-feed = Profile postaci
 fresh = Aktualne
 data-unavailable = Niedostępne
 queue = Otwarte zgłoszenia
+
+contact = Kontakt w grze

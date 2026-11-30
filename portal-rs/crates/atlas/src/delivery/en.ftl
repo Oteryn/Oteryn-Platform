@@ -31,3 +31,5 @@ sprite = Item sprite
 reward = Reward
 source-map = Item source map
 source-map-unavailable = The item source map is unavailable.
+
+title = Quest delivery and item sources

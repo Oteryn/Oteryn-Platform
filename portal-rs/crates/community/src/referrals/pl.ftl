@@ -56,3 +56,5 @@ operations-held = Wstrzymane nagrody w grze
 enabled = Włączono
 disabled = Wyłączono
 ready = Dostępne
+
+pending = Oczekuje na dostawę w grze

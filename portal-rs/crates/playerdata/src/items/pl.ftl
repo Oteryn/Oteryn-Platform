@@ -61,3 +61,8 @@ items-container = Pojemnik
 items-next = Następna strona
 items-previous = Poprzednia strona
 items-history-empty = Brak zatwierdzonych zdarzeń w podanym okresie.
+
+items-history = Historia gospodarcza
+items-event = Zdarzenie
+items-kind = Rodzaj
+items-details = Zatwierdzone dane

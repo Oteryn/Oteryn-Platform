@@ -61,3 +61,8 @@ items-container = Container
 items-next = Next page
 items-previous = Previous page
 items-history-empty = No committed events in the covered interval.
+
+items-history = Economic history
+items-event = Event
+items-kind = Kind
+items-details = Committed facts

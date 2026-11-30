@@ -17,3 +17,14 @@ collect-expedition = Claim rewards
 chest = Helper chest
 results = Expedition results
 roster = Owned helpers
+
+empty = No records.
+miner = Miner
+herbalist = Herbalist
+fisher = Fisher
+merchant = Merchant
+pending = Pending
+running = On expedition
+returned = Returned
+claimed = Claimed
+refused = Refused

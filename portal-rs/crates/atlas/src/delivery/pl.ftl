@@ -31,3 +31,5 @@ sprite = Grafika przedmiotu
 reward = Nagroda
 source-map = Mapa źródeł przedmiotu
 source-map-unavailable = Mapa źródeł przedmiotu jest niedostępna.
+
+title = Mapa dostaw zadań i gdzie wypada
