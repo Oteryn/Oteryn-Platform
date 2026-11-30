@@ -1025,3 +1025,123 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn disposal_retains_surviving_inviter_rewards_and_qualification() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let inviter = db.account().await?;
+    let closed = db.account().await?;
+    let second = db.account().await?;
+    let third = db.account().await?;
+    sqlx::query("UPDATE referral_campaign_settings SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SET LOCAL oteryn.referrals_enabled = 'true'")
+        .execute(&mut *tx)
+        .await?;
+    for invitee in [closed, second, third] {
+        sqlx::query("INSERT INTO referral_campaign_invitations(inviter_id,invitee_id,kind) VALUES($1,$2,'new')")
+            .bind(inviter).bind(invitee).execute(&mut *tx).await?;
+    }
+    sqlx::query("SELECT referral_campaign_prepare($1)")
+        .bind(vec![inviter, closed, second])
+        .execute(&mut *tx)
+        .await?;
+    for invitee in [closed, second] {
+        sqlx::query("SELECT referral_campaign_purchase($1,30,clock_timestamp())")
+            .bind(invitee)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("INSERT INTO referral_invitations(id,inviter_id,invitee_id,kind,expires_at,reward_amount,reward_actor,reward_key,claimed_at)
+                 VALUES(uuidv7(),$1,$2,'returning',now()+interval '1 day',25,$1,uuidv7(),now()),
+                       (uuidv7(),$2,$3,'new',now()+interval '1 day',50,$2,uuidv7(),now())")
+        .bind(inviter).bind(closed).bind(third).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, closed).await?;
+    db.due(closure.id).await?;
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=now()-interval '31 days' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&db.pool)
+    .await?;
+    let retention = retention::Retention(db.pool.clone());
+    retention.run(10).await?;
+    retention.run(10).await?;
+
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SET LOCAL oteryn.referrals_enabled = 'true'")
+        .execute(&mut *tx)
+        .await?;
+    for _ in 0..2 {
+        sqlx::query("SELECT referral_campaign_purchase($1,30,clock_timestamp())")
+            .bind(third)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let milestones: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM referral_campaign_rewards WHERE account_id=$1 ORDER BY kind",
+    )
+    .bind(inviter)
+    .fetch_all(&db.pool)
+    .await?;
+    let legacy: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER(WHERE kind='returning'),
+                count(*) FILTER(WHERE claimed_at IS NOT NULL),
+                coalesce(sum(reward_amount) FILTER(WHERE claimed_at IS NOT NULL),0)::bigint
+         FROM referral_invitations WHERE inviter_id=$1",
+    )
+    .bind(inviter)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        (milestones, legacy),
+        (vec!["addon1".into(), "outfit".into()], (1, 1, 1, 25))
+    );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS (SELECT FROM referral_campaign_invitations WHERE $1 IN (inviter_id,invitee_id))
+            AND NOT EXISTS (SELECT FROM referral_invitations WHERE $1 IN (inviter_id,invitee_id))",
+    ).bind(closed).fetch_one(&db.pool).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, account).await?;
+    db.due(closure.id).await?;
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    sqlx::query("UPDATE account_terminations SET finalized_at=now()-interval '31 days', disposal_addresses=NULL WHERE id=$1")
+        .bind(closure.id).execute(&db.pool).await?;
+    let retention = retention::Retention(db.pool.clone());
+    retention.run(10).await?;
+
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox(kind,payload,idempotency_key) VALUES(
+          'email.account_exists',jsonb_build_object('account_id',$1::uuid,'locale','en',
+          'email','legacy@example.invalid'),uuidv7()::text) RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    let claimed = oteryn_db::outbox::claim(&db.pool, 1, 600).await?;
+    assert_eq!(claimed.first().map(|row| row.id), Some(job));
+    retention.run(10).await?;
+    assert!(oteryn_db::outbox::finish(&db.pool, &claimed[0], None, false).await?);
+    retention.run(10).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM outbox WHERE id=$1)")
+            .bind(job)
+            .fetch_one(&db.pool)
+            .await?
+    );
+    db.close().await
+}

@@ -41,7 +41,9 @@ impl Retention {
         sqlx::query(
             "WITH jobs AS (
                  SELECT j.id FROM outbox j
-                 WHERE j.kind='email.account_exists' AND EXISTS (
+                 WHERE j.kind='email.account_exists'
+                   AND (j.state<>'running' OR j.leased_until<=statement_timestamp())
+                   AND EXISTS (
                      SELECT 1 FROM account_terminations t
                      WHERE t.account_id::text=j.payload->>'account_id' AND t.disposed_at IS NOT NULL
                  )
@@ -59,24 +61,11 @@ impl Retention {
         failure.map_or(Ok(()), |error| Err(error.into()))
     }
     async fn dispose(&self, closure: Uuid) -> sqlx::Result<()> {
-        let mut tx = self.0.begin().await?;
-        let disposed: bool = sqlx::query_scalar("SELECT platform_dispose_account($1)")
+        sqlx::query("SELECT platform_dispose_account($1)")
             .bind(closure)
-            .fetch_one(&mut *tx)
+            .execute(&self.0)
             .await?;
-        if disposed {
-            // Keep the closure and account locks held by the disposal function.
-            // Both signup producers use this subject ID, even on terminal jobs.
-            sqlx::query(
-                "DELETE FROM outbox j USING account_terminations t
-                 WHERE t.id=$1 AND j.kind='email.account_exists'
-                   AND j.payload->>'account_id'=t.account_id::text",
-            )
-            .bind(closure)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await
+        Ok(())
     }
 }
 

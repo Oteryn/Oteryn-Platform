@@ -1235,3 +1235,55 @@ async fn primary_revert_removes_backup_confirmed_after_waiting_for_address_claim
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn original_link_reverts_an_already_installed_primary_chain() -> TestResult {
+    for revert_successor_first in [false, true] {
+        let (db, s, id) = setup().await?.ok_or("PostgreSQL required")?;
+        assert_eq!(s.request(id, input(true, false)).await?, Outcome::Requested);
+        let (confirm, original_revert) = tokens(&db.pool).await?;
+        assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
+
+        // Move the first installation back beyond its hold. Temporarily hide its
+        // revert window so the current guard allows creating a pre-fix successor.
+        sqlx::raw_sql(
+            "UPDATE accounts SET email_verified_at=email_verified_at-interval '4 days',
+                                 email_change_blocked_until=email_change_blocked_until-interval '4 days';
+             UPDATE account_email_changes SET created_at=created_at-interval '4 days',
+                 applied_at=applied_at-interval '4 days', revert_until=now();
+             DELETE FROM account_email_change_mail;",
+        )
+        .execute(&db.pool)
+        .await?;
+        let next = Request {
+            email: "third@example.invalid".into(),
+            email_confirmation: "third@example.invalid".into(),
+            ..input(true, false)
+        };
+        assert_eq!(s.request(id, next).await?, Outcome::Requested);
+        let (confirm, successor_revert) = tokens(&db.pool).await?;
+        assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
+        sqlx::query("UPDATE account_email_changes SET revert_until=created_at+interval '30 days' WHERE revert_hash=$1")
+            .bind(token_hash(&original_revert)).execute(&db.pool).await?;
+
+        if revert_successor_first {
+            assert_eq!(s.revert(&successor_revert).await?, Outcome::Reverted);
+            // A legacy revert could begin while confirmation held the
+            // account lock, giving it a transaction start before installation.
+            sqlx::query("UPDATE account_email_changes SET reverted_at=applied_at-interval '1 microsecond' WHERE revert_hash=$1")
+                .bind(token_hash(&successor_revert)).execute(&db.pool).await?;
+        }
+        assert_eq!(s.revert(&original_revert).await?, Outcome::Reverted);
+        assert_eq!(s.revert(&original_revert).await?, Outcome::Refused);
+        assert_eq!(s.revert(&successor_revert).await?, Outcome::Refused);
+        let email: String = sqlx::query_scalar(
+            "SELECT email FROM accounts WHERE id=$1 AND email_verified_at IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(email, "old@example.invalid");
+        db.close().await?;
+    }
+    Ok(())
+}

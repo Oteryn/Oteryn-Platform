@@ -359,8 +359,15 @@ impl Service {
         // claims taken below reacquire this same lock.
         crate::accounts::claim_lock(&mut tx, &address).await?;
         // Every path locks account first, then the change, including the worker.
-        let active: Option<(String, OffsetDateTime)> = sqlx::query_as("SELECT email,email_verified_at FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE").bind(account).fetch_optional(&mut *tx).await?;
-        let Some((current, verified_at)) = active else {
+        let active: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
+            "SELECT email,email_verified_at,
+                    email_change_blocked_until=email_verified_at+interval '72 hours'
+             FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((current, verified_at, installed_by_change)) = active else {
             return Ok(Outcome::Refused);
         };
         let change: Change = sqlx::query_as("SELECT * FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1) FOR UPDATE").bind(token_hash(token)).bind(revert).fetch_one(&mut *tx).await?;
@@ -386,15 +393,47 @@ impl Service {
                 mark_reverted(&mut tx, change.id).await?;
                 Outcome::BackupRemoved
             } else {
-                // Both timestamps were recorded by the transaction that installed
-                // this address. Reusing the same address does not revive an old link.
-                if current != change.new_email
-                    || change.applied_at != Some(verified_at)
-                    || !self.replace(&mut tx, &change, true).await?
-                {
+                let Some(superseded) = primary_revert_chain(
+                    &mut tx,
+                    &change,
+                    &current,
+                    verified_at,
+                    installed_by_change,
+                )
+                .await?
+                else {
+                    return Ok(Outcome::Refused);
+                };
+                if !self.replace(&mut tx, &change, true).await? {
                     return Ok(Outcome::Refused);
                 }
-                mark_reverted(&mut tx, change.id).await?;
+                if !superseded.is_empty() {
+                    sqlx::query(
+                        "UPDATE account_email_changes SET cancelled_at=now(),updated_at=now()
+                                 WHERE id=ANY($1) AND reverted_at IS NULL AND cancelled_at IS NULL",
+                    )
+                    .bind(&superseded)
+                    .execute(&mut *tx)
+                    .await?;
+                    // An ordinary reverse swap can retain the displaced
+                    // address as a backup. A compromised chain cannot.
+                    sqlx::query(
+                        "DELETE FROM account_backup_emails b USING accounts a
+                                 WHERE b.account_id=$1 AND a.id=b.account_id
+                                   AND b.verified_at=a.email_verified_at",
+                    )
+                    .bind(account)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE account_email_changes c
+                             SET reverted_at=a.email_verified_at,updated_at=a.email_verified_at
+                             FROM accounts a WHERE c.id=$1 AND a.id=c.account_id",
+                )
+                .bind(change.id)
+                .execute(&mut *tx)
+                .await?;
                 Outcome::Reverted
             }
         } else {
@@ -604,6 +643,79 @@ async fn mark_applied(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()
     .await?;
     Ok(())
 }
+/// Trace installations made before the live-revert guard. The account lock
+/// serializes this read with applications and reverts. The final installation
+/// stamp, the intervening addresses and the original 72-hour hold all have to
+/// match. An unrelated re-verification or address reuse cannot revive a link.
+async fn primary_revert_chain(
+    tx: &mut Transaction<'_, Postgres>,
+    change: &Change,
+    current: &str,
+    verified_at: OffsetDateTime,
+    installed_by_change: bool,
+) -> Result<Option<Vec<Uuid>>, sqlx::Error> {
+    let Some(applied_at) = change.applied_at else {
+        return Ok(None);
+    };
+    if applied_at == verified_at && change.new_email == current {
+        return Ok(Some(Vec::new()));
+    }
+    let history: Vec<Change> = sqlx::query_as(
+        "SELECT * FROM account_email_changes WHERE account_id=$1 AND kind='primary'
+           AND applied_at>$2 AND applied_at<=$3 ORDER BY applied_at,id",
+    )
+    .bind(change.account_id)
+    .bind(applied_at)
+    .bind(verified_at)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut events: Vec<_> = history
+        .iter()
+        .flat_map(|entry| {
+            // A legacy revert transaction may have begun while the
+            // installation still held the account lock.
+            let revert = entry
+                .reverted_at
+                .zip(entry.applied_at)
+                .map(|(reverted, applied)| reverted.max(applied));
+            [(entry.applied_at, false, entry), (revert, true, entry)]
+        })
+        .filter_map(|(stamp, revert, entry)| stamp.map(|stamp| (stamp, revert, entry)))
+        .collect();
+    events.sort_unstable_by_key(|(stamp, revert, entry)| (*stamp, *revert, entry.id));
+    let mut installed = (&change.new_email, applied_at);
+    let mut path = vec![change.id];
+    let mut last_was_revert = false;
+    for (stamp, revert, entry) in events {
+        if stamp < installed.1 || stamp > verified_at {
+            return Ok(None);
+        }
+        if revert {
+            let Some(index) = path.iter().position(|id| *id == entry.id) else {
+                return Ok(None);
+            };
+            path.truncate(index);
+            installed = (&entry.old_email, stamp);
+        } else {
+            if &entry.old_email != installed.0
+                || entry.created_at < installed.1 + std::time::Duration::from_secs(72 * 3600)
+            {
+                return Ok(None);
+            }
+            path.push(entry.id);
+            installed = (&entry.new_email, stamp);
+        }
+        last_was_revert = revert;
+    }
+    // Older workers recorded the transaction start for reverts. A matching
+    // hold proves the current stamp is from a primary replacement.
+    let legacy_revert = last_was_revert && installed_by_change && installed.1 < verified_at;
+    Ok((!history.is_empty()
+        && installed.0 == current
+        && (installed.1 == verified_at || legacy_revert))
+        .then(|| history.into_iter().map(|entry| entry.id).collect()))
+}
+
 async fn mark_reverted(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE account_email_changes SET reverted_at=now(),updated_at=now() WHERE id=$1")
         .bind(id)

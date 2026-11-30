@@ -134,14 +134,19 @@ where
         tx.commit().await.map_err(Error::from)?;
         Ok(Some(account.id))
     } else {
-        let id: Option<AccountId> =
-            sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1")
-                .bind(normalize_email(&input.email))
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(Error::from)?;
-        if let Some(id) = id {
-            let payload = serde_json::json!({"account_id":id,"locale":locale,"email":normalize_email(&input.email)}).to_string();
+        let email = normalize_email(&input.email);
+        let recipient: Option<AccountId> = sqlx::query_scalar(
+            "SELECT id FROM accounts
+             WHERE lower(email)=$1 AND status IN ('active','pending_verification','suspended')
+             FOR UPDATE",
+        )
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(Error::from)?;
+        if let Some(id) = recipient {
+            let payload =
+                serde_json::json!({"account_id":id,"locale":locale,"email":email}).to_string();
             oteryn_db::outbox::enqueue(
                 &mut tx,
                 "email.account_exists",
