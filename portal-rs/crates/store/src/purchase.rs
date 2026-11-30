@@ -58,6 +58,7 @@ pub struct Settings {
     pub source_authority: String,
     pub peer_identity: String,
     pub enabled_unit_kinds: Vec<String>,
+    pub v2_capability: Option<V2Capability>,
     pub requests_per_minute: u32,
     pub purchases_per_account_per_minute: u32,
     pub reads_per_account_per_minute: u32,
@@ -72,6 +73,7 @@ impl Default for Settings {
             source_authority: String::new(),
             peer_identity: String::new(),
             enabled_unit_kinds: Vec::new(),
+            v2_capability: None,
             requests_per_minute: 600,
             purchases_per_account_per_minute: 10,
             reads_per_account_per_minute: 60,
@@ -97,6 +99,8 @@ impl Settings {
             enabled_unit_kinds: get("PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS")
                 .map(|value| serde_json::from_str(&value).unwrap_or_else(|_| vec![String::new()]))
                 .unwrap_or_default(),
+            v2_capability: get("PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY")
+                .and_then(|value| serde_json::from_str(&value).ok()),
             ..Self::default()
         };
         for (suffix, bound) in [
@@ -122,6 +126,15 @@ impl Settings {
         }
         settings
     }
+    pub(crate) fn selected_v2(&self) -> Option<&V2Capability> {
+        self.v2_capability.as_ref().filter(|capability| {
+            capability.contract_version == 2
+                && capability.peer_identity == self.peer_identity
+                && capability.source_authority == self.source_authority
+                && uuid(&capability.world_id).is_ok()
+                && hex64(&capability.catalog_revision)
+        })
+    }
     pub fn valid(&self) -> bool {
         self.purchase_enabled
             && self.delivery_enabled
@@ -136,6 +149,46 @@ impl Settings {
                 matches!(kind.as_str(), "PREMIUM_TIME" | "COSMETIC" | "ITEM")
                     && !self.enabled_unit_kinds[..i].contains(kind)
             })
+    }
+}
+/// The Store peers preselect one maturity-v2 scope in deployment configuration.
+/// The authenticated Game peer sends `oteryn-store-capability` with
+/// `oteryn.store.maturity.v2/<world_id>/<catalog_revision>`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2Capability {
+    contract_version: u8,
+    peer_identity: String,
+    source_authority: String,
+    world_id: String,
+    catalog_revision: String,
+}
+impl V2Capability {
+    pub(crate) fn verify_header(&self, headers: &::http::HeaderMap) -> Result<(), Error> {
+        let mut values = headers.get_all("oteryn-store-capability").iter();
+        let scope = values
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("oteryn.store.maturity.v2/"))
+            .and_then(|value| value.split_once('/'));
+        if scope != Some((self.world_id.as_str(), self.catalog_revision.as_str()))
+            || values.next().is_some()
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn verify_quote(&self, quote: &PurchaseRequest) -> Result<(), Error> {
+        // The canonical catalog digest binds every sold product and grant revision.
+        if self.world_id != quote.world_id || self.catalog_revision != quote.catalog_revision {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delivery_scope(&self) -> Result<(Uuid, &str), Error> {
+        Ok((uuid(&self.world_id)?, &self.catalog_revision))
     }
 }
 fn source(value: &str) -> bool {

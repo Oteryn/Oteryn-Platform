@@ -163,9 +163,12 @@ where
     }
     routes
         .with_state(state.clone())
-        .route_layer(middleware::from_fn_with_state(state, peer::<A, B, H, C>))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            peer::<A, B, H, C>,
+        ))
         .layer(middleware::from_fn(no_store))
-        .merge(issuer)
+        .merge(issuer.layer(middleware::from_fn_with_state(state, peer::<A, B, H, C>)))
 }
 async fn peer<A, B, H, C>(
     State(state): State<HttpState<A, B, H, C>>,
@@ -178,7 +181,9 @@ where
     H: AuditHook + 'static,
     C: Accounts + 'static,
 {
-    if request.uri().path() == PURCHASE_V2_PATH && !state.native_wire {
+    let issuer = request.uri().path() == INTENT_V2_PATH;
+    let v2 = issuer || request.uri().path() == PURCHASE_V2_PATH;
+    if v2 && !state.native_wire {
         return guard::failure(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut probe = Request::new(Body::from("{}"));
@@ -196,6 +201,19 @@ where
     };
     if auth.status() != StatusCode::NO_CONTENT {
         return auth;
+    }
+    if v2
+        && let Err(error) = state
+            .purchases
+            .settings()
+            .selected_v2()
+            .ok_or(Error::Unavailable)
+            .and_then(|capability| capability.verify_header(request.headers()))
+    {
+        return failure(error);
+    }
+    if issuer {
+        return next.run(request).await;
     }
     if let Err(error) = state.purchases.peer_limit().await {
         return failure(error);
