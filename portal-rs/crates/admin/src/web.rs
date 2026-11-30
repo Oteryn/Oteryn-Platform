@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use oteryn_ui::panels::{self, Panel as PanelKind};
 use oteryn_web::session::{BrowserSession, SessionLayer, SessionMutationDeadline};
 use serde::Deserialize;
 use serde_json::json;
@@ -1138,6 +1139,7 @@ struct Page {
     forum_label: Option<String>,
     editorial_links: Vec<(&'static str, String)>,
     section_links: Vec<(&'static str, String)>,
+    panel_navigation: Vec<panels::Link>,
     privileged_grants: Option<Vec<PendingGrant>>,
     grant_viewer: Uuid,
     next_grant: Option<Uuid>,
@@ -1162,6 +1164,12 @@ struct Page {
     translations: fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,
 }
 impl Page {
+    fn primary_link(&self, path: &str) -> bool {
+        self.panel_navigation
+            .iter()
+            .any(|link| link.url.split('?').next() == Some(path))
+    }
+
     fn text(&self, key: &str) -> String {
         message(&self.translations, key)
     }
@@ -1475,6 +1483,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     let tr = |key| message(&translations, key);
     oteryn_web::render(&Page {
         section_links,
+        panel_navigation: panel_navigation(&s.pool, &s.auth, context, lang).await,
         privileged_grants,
         grant_viewer: context.account,
         next_grant,
@@ -1533,6 +1542,69 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         translations,
     })
 }
+async fn panel_navigation<A: AccountStateReader>(
+    pool: &PgPool,
+    auth: &Authorizer<A>,
+    context: CheckContext,
+    lang: &str,
+) -> Vec<panels::Link> {
+    let mut registry = panels::Registry::default();
+    for &(route, label, permission, flag) in crate::rbac::ADMIN_PANEL_SECTIONS {
+        registry.register(
+            flag.is_none_or(|key| std::env::var(key).as_deref() == Ok("true"))
+                && auth.check(context, permission).await.is_ok(),
+            panels::Entry {
+                panel: PanelKind::Admin,
+                route,
+                label,
+                permission: panels::Permission::Staff(permission.as_str()),
+            },
+        );
+    }
+    if std::env::var("OTERYN_ADMIN_ANALYTICS_PRESENT").as_deref() == Ok("true") {
+        let analytics_auth = crate::analytics::web::view_authorizer(
+            pool.clone(),
+            PortalIdentity::configured(pool.clone()),
+            true,
+        );
+        if let Some(permission) =
+            crate::analytics::web::view_permission(&analytics_auth, context).await
+        {
+            registry.register(
+                true,
+                panels::Entry {
+                    panel: PanelKind::Admin,
+                    route: crate::analytics::web::OVERVIEW_ROUTE,
+                    label: "ops-analytics",
+                    permission: panels::Permission::Staff(permission.as_str()),
+                },
+            );
+        }
+    }
+    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true") {
+        let game_auth = Authorizer::new(pool.clone(), PortalIdentity::configured(pool.clone()))
+            .with_game_flags(crate::rbac::GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            });
+        for &(_, _, permission, _) in crate::rbac::GM_PANEL_SECTIONS {
+            if game_auth.check(context, permission).await.is_ok() {
+                registry.register(
+                    true,
+                    panels::Entry {
+                        panel: PanelKind::Admin,
+                        route: PanelKind::Gm.root(),
+                        label: PanelKind::Gm.label(),
+                        permission: panels::Permission::Staff(permission.as_str()),
+                    },
+                );
+                break;
+            }
+        }
+    }
+    registry.links(PanelKind::Admin, lang, |_| true)
+}
+
 async fn section_links<A: AccountStateReader>(
     auth: &Authorizer<A>,
     context: CheckContext,

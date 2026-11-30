@@ -208,6 +208,7 @@ fn localized_responsive_labelled_template() {
             forum_label: Some(text(lang, "forum")),
             editorial_links: vec![("/admin/news", text(lang, "cms-news"))],
             section_links: Vec::new(),
+            panel_navigation: Vec::new(),
             privileged_grants: None,
             grant_viewer: Uuid::nil(),
             next_grant: None,

@@ -81,6 +81,41 @@ struct Page {
     policy: String,
     family: String,
 }
+pub(crate) const OVERVIEW_ROUTE: &str = "/admin/analytics";
+
+pub(crate) fn view_authorizer<A: AccountStateReader>(
+    pool: PgPool,
+    accounts: A,
+    enabled: bool,
+) -> Authorizer<A> {
+    Authorizer::new(pool, accounts).with_game_flags(crate::rbac::GamePermissionFlags {
+        enabled,
+        deploy: false,
+    })
+}
+
+// Both callers first enforce staff MFA and admin.access.
+pub(crate) async fn view_permission<A: AccountStateReader>(
+    auth: &Authorizer<A>,
+    context: CheckContext,
+) -> Option<Permission> {
+    if auth
+        .check(context, Permission::AdminAnalyticsView)
+        .await
+        .is_ok()
+    {
+        Some(Permission::AdminAnalyticsView)
+    } else if auth
+        .check(context, Permission::GameAnalyticsRead)
+        .await
+        .is_ok()
+    {
+        Some(Permission::GameAnalyticsRead)
+    } else {
+        None
+    }
+}
+
 pub fn configured_router(
     pool: PgPool,
     config: Config,
@@ -105,7 +140,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![panel.csrf_origin()];
     let admin_csrf = session.csrf.clone();
-    let auth = Authorizer::new(pool.clone(), accounts);
+    let auth = view_authorizer(pool.clone(), accounts, config.present);
     let state = Arc::new(Context {
         pool: pool.clone(),
         config,
@@ -114,7 +149,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     });
     let mut routes = Router::new();
     for path in [
-        "/admin/analytics",
+        OVERVIEW_ROUTE,
         "/admin/analytics/creatures",
         "/admin/analytics/activity",
         "/admin/analytics/levels",
@@ -223,10 +258,7 @@ async fn authorize<I: StaffSession, A: AccountStateReader>(
     };
     if !identity.mfa_satisfied
         || s.auth.check(check, Permission::Access).await.is_err()
-        || s.auth
-            .check(check, Permission::AdminAnalyticsView)
-            .await
-            .is_err()
+        || view_permission(&s.auth, check).await.is_none()
     {
         return StatusCode::FORBIDDEN.into_response();
     }
