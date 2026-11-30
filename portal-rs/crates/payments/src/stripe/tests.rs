@@ -1011,6 +1011,7 @@ struct QualifiedRemote {
     merchant: Option<&'static str>,
     fail_first: Option<Timeout>,
     refund_conflict: bool,
+    lose_refund_response: bool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
     state: Mutex<RemoteState>,
@@ -1025,6 +1026,7 @@ enum Timeout {
 #[derive(Default)]
 struct RemoteState {
     refunds: Vec<(String, i64)>,
+    successful_refund: Option<Value>,
     requests: Vec<(String, String)>,
     sessions: BTreeMap<String, Value>,
 }
@@ -1048,25 +1050,33 @@ impl Transport for QualifiedRemote {
                         .and_then(|value| value.to_str().ok())
                         .ok_or(Error::InvalidInput)?
                         .to_owned();
-                    self.state
-                        .lock()
-                        .map_err(|_| Error::Unavailable)?
-                        .refunds
-                        .push((key, amount));
+                    let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+                    state.refunds.push((key, amount));
                     if self.refund_conflict {
                         return Err(Error::Unavailable);
                     }
-                    json!({"id":"re_qualified","status":"succeeded","amount":amount,
-                           "currency":"pln","payment_intent":form.get("payment_intent")})
+                    let refund = json!({"id":"re_qualified","status":"succeeded","amount":amount,
+                                       "currency":"pln","payment_intent":form.get("payment_intent")});
+                    if self.lose_refund_response {
+                        let mut refund = refund.clone();
+                        refund["metadata"] =
+                            json!({"oteryn_refund":form.get("metadata[oteryn_refund]")});
+                        state.successful_refund = Some(refund);
+                        return Err(Error::Unavailable);
+                    }
+                    refund
                 }
-                "/v1/refunds" if request.method() == "GET" && self.refund_conflict => {
+                "/v1/refunds"
+                    if request.method() == "GET"
+                        && (self.refund_conflict || self.lose_refund_response) =>
+                {
                     let query: BTreeMap<_, _> = form_urlencoded::parse(
                         request.uri().query().ok_or(Error::InvalidInput)?.as_bytes(),
                     )
                     .collect();
                     let charge = query.get("charge").ok_or(Error::InvalidInput)?;
                     let token = charge.strip_prefix("ch_").ok_or(Error::InvalidInput)?;
-                    let rows = if self.external_refunded.load(Ordering::SeqCst) {
+                    let mut rows = if self.external_refunded.load(Ordering::SeqCst) {
                         vec![json!({
                             "id":"re_external","status":"succeeded","amount":self.external_refund_amount.unwrap_or(499),
                             "currency":"pln",
@@ -1075,6 +1085,17 @@ impl Transport for QualifiedRemote {
                     } else {
                         Vec::new()
                     };
+                    if self.external_refunded.load(Ordering::SeqCst)
+                        && let Some(mut refund) = self
+                            .state
+                            .lock()
+                            .map_err(|_| Error::Unavailable)?
+                            .successful_refund
+                            .clone()
+                    {
+                        refund["charge"] = json!(charge);
+                        rows.push(refund);
+                    }
                     json!({"data":rows,"has_more":false})
                 }
                 "/v1/checkout/sessions" if request.method() == "POST" => {
@@ -2471,6 +2492,169 @@ async fn postgres_early_partial_stripe_reversals_credit_only_net_principal() -> 
 }
 
 #[tokio::test]
+async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservation() -> TestResult {
+    use oteryn_store::{catalog, purchase, web::Buy};
+    use oteryn_wallet::{AdjustmentKind, Ledger, Refusal, WalletFlags};
+    use sqlx::PgConnection;
+
+    struct CatalogAdmin;
+    impl catalog::CatalogAccess for CatalogAdmin {
+        async fn account_state(
+            &self,
+            actor: Uuid,
+            db: &mut PgConnection,
+        ) -> Result<catalog::AccountState, catalog::Error> {
+            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+                .bind(actor)
+                .fetch_one(db)
+                .await?;
+            Ok(catalog::AccountState::Active)
+        }
+
+        async fn permitted(
+            &self,
+            _: Uuid,
+            _: catalog::Action,
+            _: &mut PgConnection,
+        ) -> Result<bool, catalog::Error> {
+            Ok(true)
+        }
+    }
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let timestamp = webhook::now()?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(&order, "own_use_capture", timestamp, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    let refund = partial_reversal(&order, "own_use_refund", false, timestamp, true);
+    h.deliver(&refund, StatusCode::OK).await?;
+    let mut loss = partial_reversal(&order, "own_use_loss", true, timestamp, true);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    assert_eq!(h.journal_status("evt_own_use_loss").await?, "pending");
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    assert_eq!(
+        oteryn_wallet::outstanding_debt(&mut *h.pool.acquire().await?, h.payer).await?,
+        0
+    );
+
+    let catalog =
+        catalog::CatalogStore::new(h.pool.clone(), catalog::CatalogFlags { enabled: true });
+    let revision = catalog.import(
+        br#"{"contract_version":1,"offers":[{"offer_key":"premium-time","currency":"COINS","unit_price":"60","max_quantity":1,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":5}]}]}"#,
+        h.payer,
+        &CatalogAdmin,
+    ).await?;
+    catalog.activate(&revision, h.payer, &CatalogAdmin).await?;
+    let store = purchase::database(
+        h.pool.clone(),
+        purchase::Settings {
+            purchase_enabled: true,
+            delivery_enabled: true,
+            environment: "testing".into(),
+            source_authority: "stripe-test".into(),
+            peer_identity: "stripe-test-peer".into(),
+            enabled_unit_kinds: vec!["PREMIUM_TIME".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    let request = purchase::PurchaseRequest {
+        contract_version: 1,
+        operation: "PurchaseStoreOfferV1".into(),
+        source_authority: "stripe-test".into(),
+        purchase_request_id: Uuid::now_v7().to_string(),
+        account_id: h.payer.to_string(),
+        character_id: Uuid::now_v7().to_string(),
+        world_id: Uuid::now_v7().to_string(),
+        catalog_revision: revision,
+        offer_key: "premium-time".into(),
+        currency: "COINS".into(),
+        unit_price: "60".into(),
+        quantity: 1,
+    };
+    assert_eq!(
+        store.buy(serde_json::to_vec(&request)?).await,
+        Err(oteryn_store::web::Error::Denied)
+    );
+    let mut wire_request = request;
+    wire_request.purchase_request_id = Uuid::now_v7().to_string();
+    let answer = store.purchase(&serde_json::to_vec(&wire_request)?).await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer)?["result"],
+        "ACCOUNT_RESTRICTED"
+    );
+
+    let accounts = purchase::DatabaseAccounts;
+    let wallet = Ledger::new(
+        h.pool.clone(),
+        WalletFlags { enabled: true },
+        accounts,
+        accounts,
+        accounts,
+    )
+    .with_coin_maturity(true);
+    for kind in [
+        AdjustmentKind::StorePurchase,
+        AdjustmentKind::PassPurchase,
+        AdjustmentKind::CardSetPurchase,
+    ] {
+        let mut tx = h.pool.begin().await?;
+        let operation = Uuid::now_v7();
+        let result = wallet
+            .clone()
+            .with_adjustment_kind(kind)
+            .adjust_in(
+                &mut tx,
+                operation,
+                h.payer,
+                -1,
+                h.payer,
+                &format!("store-purchase:{operation}"),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(oteryn_wallet::Error::Refused(
+                    Refusal::PurchaseEvidenceRequired
+                ))
+            ),
+            "{kind:?}: {result:?}"
+        );
+        tx.rollback().await?;
+    }
+    assert!(matches!(
+        wallet.reserve(Uuid::now_v7(), h.payer, 60).await,
+        Err(oteryn_wallet::Error::Refused(
+            Refusal::PurchaseEvidenceRequired
+        ))
+    ));
+    let entitlements: i64 = sqlx::query_scalar("SELECT count(*) FROM premium_ledger")
+        .fetch_one(&h.pool)
+        .await?;
+    assert_eq!(entitlements, 0);
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+
+    loss["id"] = json!("evt_own_use_proven");
+    loss["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_own_use","currency":"pln","reporting_category":"dispute",
+        "amount":-125,"fee":75,"net":-200
+    }]);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    for _ in 0..2 {
+        h.run_recovery(&provider).await?;
+    }
+    assert_eq!(h.journal_status("evt_own_use_proven").await?, "applied");
+    h.assert_state(&order, OrderState::Paid, 50).await?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_reviewed_refund_evidence_still_fences_payer_reconcile() -> TestResult {
     let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
     let order = h.new_order().await?;
@@ -2625,6 +2809,93 @@ async fn postgres_stripe_refund_conflict_and_exhausted_job_use_authoritative_rea
                 .refunds,
             [(format!("refund:{}", booking.intent), 199)],
         );
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    for dead in [false, true] {
+        let remote = Arc::new(QualifiedRemote {
+            lose_refund_response: true,
+            external_refunded: AtomicBool::new(!dead),
+            external_refund_amount: Some(50),
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        let timestamp = webhook::now()?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        h.deliver(
+            &charge_capture(&order, "readback_capture", timestamp, authenticated_card()),
+            StatusCode::OK,
+        )
+        .await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        let mut notice = partial_reversal(&order, "readback_independent", false, timestamp, true);
+        notice["data"]["object"]["amount_refunded"] = json!(50);
+        h.deliver(&notice, StatusCode::ACCEPTED).await?;
+        h.assert_state(&order, OrderState::Paid, 60).await?;
+
+        let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        let dispatch = crate::refund_policy::Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        if dead {
+            assert!(matches!(
+                dispatch.deliver(job).await,
+                Err(Error::Unavailable)
+            ));
+            sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
+                .bind(job.id).execute(&h.pool).await?;
+            remote.external_refunded.store(true, Ordering::SeqCst);
+            dispatch.clean().await?;
+            let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
+                .bind(job.id)
+                .fetch_one(&h.pool)
+                .await?;
+            assert_eq!(state, "done");
+        } else {
+            dispatch.deliver(job).await?;
+        }
+        assert_eq!(
+            h.deliver(&notice, StatusCode::OK).await?["outcome"],
+            "ignored"
+        );
+        h.assert_state(&order, OrderState::Paid, 50).await?;
+        let effect: (String, i64, i64) = sqlx::query_as(
+            "SELECT e.outcome,r.minor_units,r.coins
+             FROM stripe_verified_events e JOIN coin_capture_reversals r ON r.order_id=$1
+             WHERE e.event_id LIKE 'refund-readback:%'",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(effect, ("applied".into(), 249, 10));
+        let disposed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_dispatched')
+                AND NOT EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$1)",
+        ).bind(booking.request_id).fetch_one(&h.pool).await?;
+        assert!(disposed);
+        dispatch.deliver(job).await?;
+        notice["id"] = json!("evt_readback_cumulative");
+        notice["data"]["object"]["amount_refunded"] = json!(249);
+        assert_eq!(
+            h.deliver(&notice, StatusCode::OK).await?["outcome"],
+            "ignored"
+        );
+        h.assert_state(&order, OrderState::Paid, 50).await?;
         h.close().await?;
     }
     Ok(())

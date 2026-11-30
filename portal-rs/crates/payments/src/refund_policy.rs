@@ -386,9 +386,14 @@ impl Dispatch {
         .await?
         .ok_or(Error::Unavailable)?;
         let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
-        if refunded == capture.principal
-            || (refunded > 0 && !matches!(outcome, RefundOutcome::Paid(_)))
-        {
+        let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
+            refund.amount.minor_units
+        } else {
+            0
+        };
+        // Readback includes every successful refund on the capture. Settle the
+        // booking through the reversal journal when it also proves another loss.
+        if refunded == capture.principal || refunded > payout_minor {
             stripe
                 .apply_refund_readback(capture, refunded, refund, outcome)
                 .await?;
