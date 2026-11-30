@@ -390,6 +390,33 @@ async fn postgres_watch_admission_is_bounded_and_existing_watch_replays()
         .total,
         1
     );
+    // A hidden terminal listing no longer occupies any of the 500 slots.
+    sqlx::query(
+        "UPDATE bazaar_listings SET state='cancelled' WHERE id=(
+        SELECT listing_id FROM bazaar_watches w JOIN bazaar_listings l ON l.id=w.listing_id
+        WHERE w.account=$1 AND l.state='draft' AND l.id<>$2 ORDER BY l.id LIMIT 1
+    )",
+    )
+    .bind(actor)
+    .bind(listing)
+    .execute(&pool)
+    .await?;
+    let old_api = BazaarSearch::new(
+        pool.clone(),
+        TestAccounts,
+        TestProjection { id: old },
+        SearchFlags {
+            public_listings_enabled: true,
+            account_features_enabled: true,
+            gold_enabled: false,
+        },
+    );
+    old_api.watch(actor, old, true).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM bazaar_watches WHERE account=$1")
+        .bind(actor)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 500);
     eprintln!(
         "postgres_watch_admission_is_bounded_and_existing_watch_replays: {:?}",
         started.elapsed()

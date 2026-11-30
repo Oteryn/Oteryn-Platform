@@ -119,6 +119,9 @@ impl NewListing {
         let duration = self.ends_at - now;
         if self.owner.is_nil()
             || self.price <= 0
+            || (self.currency == Currency::Coins
+                && self.form == Form::Auction
+                && self.price > oteryn_wallet::MAX_BALANCE)
             || (self.kind == Kind::Character && self.form != Form::Auction)
             || (self.form == Form::Auction && self.accept_offers)
             || !(Duration::days(1)..=Duration::days(14)).contains(&duration)
@@ -159,6 +162,11 @@ pub fn proxy_bid(listing: &Listing, bidder: Uuid, maximum: i64) -> Result<(Uuid,
     if maximum <= 0 || bidder.is_nil() {
         return Err(Error::InvalidInput);
     }
+    if listing.currency == Currency::Coins
+        && maximum.max(listing.price) > oteryn_wallet::MAX_BALANCE
+    {
+        return Err(Error::InvalidInput);
+    }
     if listing.form != Form::Auction || bidder == listing.owner {
         return Err(Error::IllegalTransition);
     }
@@ -190,6 +198,12 @@ pub fn proxy_bid(listing: &Listing, bidder: Uuid, maximum: i64) -> Result<(Uuid,
             let price =
                 i128::from(loser_max) + i128::from(listing.currency.increment(listing.price)?);
             let price = price.min(i128::from(winner_max));
+            // A historical maximum can predate the coin ceiling.
+            let price = if listing.currency == Currency::Coins {
+                price.min(i128::from(oteryn_wallet::MAX_BALANCE))
+            } else {
+                price
+            };
             Ok((winner, i64::try_from(price).map_err(|_| Error::Overflow)?))
         }
         _ => Err(Error::InvalidInput),

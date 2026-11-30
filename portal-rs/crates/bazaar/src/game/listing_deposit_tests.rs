@@ -646,6 +646,16 @@ async fn assert_buyer_payment_page(
     listing: Uuid,
     deadline: time::OffsetDateTime,
 ) {
+    let html = buyer_listing_html(db, listing).await;
+    let deadline = deadline
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    assert!(html.contains("<dd>87 Coins</dd>"));
+    assert!(html.contains(&format!(r#"<time datetime="{deadline}">{deadline}</time>"#)));
+    assert!(html.contains(r#"name="action" value="pay""#));
+}
+
+async fn buyer_listing_html(db: &BrowserFixture, listing: Uuid) -> String {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
@@ -663,13 +673,7 @@ async fn assert_buyer_payment_page(
     let response = db.runtime.browser_router().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&body).unwrap();
-    let deadline = deadline
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
-    assert!(html.contains("<dd>87 Coins</dd>"));
-    assert!(html.contains(&format!(r#"<time datetime="{deadline}">{deadline}</time>"#)));
-    assert!(html.contains(r#"name="action" value="pay""#));
+    String::from_utf8(body.to_vec()).unwrap()
 }
 
 #[tokio::test]
@@ -1429,6 +1433,56 @@ async fn review_window_opened_after_deadline_returns_the_bid_reserve() {
     db.end().await;
 }
 
+fn run_with_scoped_authorization(test_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    if oteryn_wallet::op_auth::enabled() {
+        return Ok(false);
+    }
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, suffix)| suffix);
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &format!("{module}::{test_name}")])
+        .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("running 1 test"),
+        "{stdout}"
+    );
+    Ok(true)
+}
+
+async fn confirm(
+    pool: &sqlx::PgPool,
+    binding: &oteryn_wallet::op_auth::Binding<'_>,
+    hash: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_wallet::op_auth::{self, Challenge};
+
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        op_auth::prepare_in(&mut tx, binding, hash).await?,
+        Challenge::Email
+    );
+    tx.commit().await?;
+    let code: String = sqlx::query_scalar(
+        "SELECT split_part(text_body,'Code: ',2) FROM email_outbox
+         WHERE account_id=$1 AND text_body LIKE '%'||$2::uuid::text||'%'",
+    )
+    .bind(binding.sender)
+    .bind(binding.operation)
+    .fetch_one(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        op_auth::prepare_in(&mut tx, binding, hash).await?,
+        Challenge::Email
+    );
+    assert!(op_auth::approve_in(&mut tx, binding, hash, Some(code.parse()?), false).await?);
+    tx.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn std::error::Error>> {
     use axum::{
@@ -1437,21 +1491,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     };
     use tower::ServiceExt;
 
-    if !oteryn_wallet::op_auth::enabled() {
-        let test = concat!(
-            module_path!(),
-            "::postgres_scoped_bid_and_email_winner_payment"
-        );
-        let test = test.split_once("::").map_or(test, |(_, suffix)| suffix);
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", test])
-            .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
-            .output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("running 1 test"),
-            "{stdout}"
-        );
+    if run_with_scoped_authorization("postgres_scoped_bid_and_email_winner_payment")? {
         return Ok(());
     }
 
@@ -1478,36 +1518,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         Ok(db.runtime.browser_router().oneshot(request).await?.status())
     }
 
-    use oteryn_wallet::op_auth::{self, Binding, Challenge, Effect};
-
-    async fn confirm(
-        pool: &sqlx::PgPool,
-        binding: &Binding<'_>,
-        hash: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut tx = pool.begin().await?;
-        assert_eq!(
-            op_auth::prepare_in(&mut tx, binding, hash).await?,
-            Challenge::Email
-        );
-        tx.commit().await?;
-        let code: String = sqlx::query_scalar(
-            "SELECT split_part(text_body,'Code: ',2) FROM email_outbox
-             WHERE account_id=$1 AND text_body LIKE '%'||$2::uuid::text||'%'",
-        )
-        .bind(binding.sender)
-        .bind(binding.operation)
-        .fetch_one(pool)
-        .await?;
-        let mut tx = pool.begin().await?;
-        assert_eq!(
-            op_auth::prepare_in(&mut tx, binding, hash).await?,
-            Challenge::Email
-        );
-        assert!(op_auth::approve_in(&mut tx, binding, hash, Some(code.parse()?), false).await?);
-        tx.commit().await?;
-        Ok(())
-    }
+    use oteryn_wallet::op_auth::{Binding, Effect};
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let (db, listing, _) = tibia_fixture(true, false).await;
@@ -1673,6 +1684,10 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     db.runtime
         .pay_auction_with_authorization(buyer, hash, listing, payment, true)
         .await?;
+    // An exact operation replay keeps its response across a flag rollback.
+    db.runtime
+        .pay_auction_with_authorization(buyer, hash, listing, payment, false)
+        .await?;
     assert!(
         db.runtime
             .pay_auction_with_authorization(buyer, hash, listing, Uuid::now_v7(), true)
@@ -1687,5 +1702,411 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         "fresh bid needs the posting session's proof"
     );
     assert_eq!(wrong_session_balance, (13, 0));
+    // A legacy bid can precede a window that opens while scoped payments
+    // are enabled. That opening decision must survive a subsequent rollback.
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    authorize_buyer(&db).await;
+    fund(&db, buyer, 13).await;
+    accept_legacy_core_bid(&db, listing, buyer, Uuid::now_v7()).await?;
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    fund(&db, buyer, 100).await;
+    assert!(
+        db.runtime
+            .pay_auction_with_authorization(buyer, hash, listing, Uuid::now_v7(), false,)
+            .await
+            .is_err()
+    );
+    assert_eq!(portfolio(&db, buyer).await, (100, 13));
+    db.end().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn review_coin_auction_wallet_ceiling_at_admission() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    let maximum = oteryn_wallet::MAX_BALANCE;
+    let mut input = auction(uid("61"));
+    input.starting_bid = maximum + 1;
+    let creation = create(&db, input).await;
+    fund(&db, uid("13"), maximum / 10 + 1).await;
+    let bid = coin_bid(&db, listing, uid("13"), maximum + 1).await;
+    assert!(matches!(bid, Err(Error::Invalid)), "{bid:?}");
+    assert!(matches!(creation, Err(Error::Invalid)), "{creation:?}");
+    coin_bid(&db, listing, uid("13"), maximum).await.unwrap();
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_existing_unpayable_auction_releases_reserve_at_close_and_expiry() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    for open_before_upgrade in [false, true] {
+        let (db, listing, _) = tibia_fixture(true, false).await;
+        let buyer = uid("13");
+        fund(&db, buyer, 13).await;
+        coin_bid(&db, listing, buyer, 121).await.unwrap();
+        let price = oteryn_wallet::MAX_BALANCE + 1;
+        let elapsed = if open_before_upgrade {
+            72 * 3600 + 1
+        } else {
+            1
+        };
+        let end: time::OffsetDateTime = sqlx::query_scalar(
+            "UPDATE bazaar_listings SET price=$2,leader_max=$2,
+                 ends_at=clock_timestamp()-$3*interval '1 second' WHERE id=$1 RETURNING ends_at",
+        )
+        .bind(listing)
+        .bind(price)
+        .bind(f64::from(elapsed))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if open_before_upgrade {
+            sqlx::query(
+                "INSERT INTO bazaar_auction_payment_windows
+                     (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+                 SELECT id,leader,reservation,price,13,$2,uuidv7() FROM bazaar_listings WHERE id=$1",
+            )
+            .bind(listing)
+            .bind(end + time::Duration::hours(72))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        db.runtime.advance(listing).await.unwrap();
+        assert_eq!(portfolio(&db, buyer).await, (13, 0));
+        assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
+        db.end().await;
+    }
+}
+
+#[tokio::test]
+async fn review_fully_reserved_auction_retries_or_returns_without_forfeit()
+-> Result<(), Box<dyn std::error::Error>> {
+    if run_with_scoped_authorization(
+        "review_fully_reserved_auction_retries_or_returns_without_forfeit",
+    )? {
+        return Ok(());
+    }
+    use oteryn_wallet::op_auth::{Binding, Effect};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let buyer = uid("13");
+    let seller = uid("11");
+    for clear_hold in [true, false] {
+        let (mut db, listing, _) = tibia_fixture(true, false).await;
+        std::sync::Arc::make_mut(&mut db.runtime.config).payment_window_hours = 1;
+        fund(&db, buyer, 100).await;
+        authorize_buyer(&db).await;
+        sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+            .bind(buyer)
+            .execute(&db.pool)
+            .await?;
+        let character = uid("14");
+        let key = Uuid::now_v7();
+        let hash = buyer_session_hash();
+        confirm(
+            &db.pool,
+            &Binding {
+                operation: key,
+                effect: Effect::BazaarBid,
+                sender: buyer,
+                recipient: seller,
+                amount: 1000,
+                context: &format!("{listing}:{character}"),
+            },
+            &hash,
+        )
+        .await?;
+        db.runtime
+            .bid_with_session(buyer, listing, 1000, character, key, Some(&hash))
+            .await?;
+        let mut tx = db.pool.begin().await.unwrap();
+        oteryn_wallet::freeze_outgoing_in(
+            &mut tx,
+            Uuid::now_v7(),
+            buyer,
+            seller,
+            "review",
+            "Fixture freeze",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let end = close(&db, listing, if clear_hold { 1 } else { 3597 }).await;
+        assert!(awaiting_payment(&db, listing).await);
+        assert_eq!(portfolio(&db, buyer).await, (0, 100));
+        if clear_hold {
+            let mut tx = db.pool.begin().await.unwrap();
+            oteryn_wallet::unfreeze_outgoing_in(
+                &mut tx,
+                Uuid::now_v7(),
+                buyer,
+                seller,
+                "Fixture released",
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        } else {
+            let delay = end + time::Duration::hours(1) - time::OffsetDateTime::now_utc();
+            tokio::time::sleep((delay + time::Duration::milliseconds(50)).unsigned_abs()).await;
+        }
+        db.runtime.tick().await?;
+        if clear_hold {
+            assert_eq!(
+                listing_state(&db, listing).await,
+                crate::State::AwaitingDelivery
+            );
+            assert_eq!(portfolio(&db, buyer).await, (0, 100));
+        } else {
+            assert_eq!(portfolio(&db, buyer).await, (100, 0));
+        }
+        assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
+        db.end().await;
+    }
+    Ok(())
+}
+
+async fn accept_legacy_core_bid(
+    db: &BrowserFixture,
+    listing: Uuid,
+    buyer: Uuid,
+    bid: Uuid,
+) -> Result<(), crate::Error> {
+    let authority = db.runtime.authority().clone();
+    let core = crate::Bazaar::new(
+        db.pool.clone(),
+        PlatformAccounts {
+            enabled: true,
+            session_hash: None,
+        },
+        super::coin_ports::CoinReservations {
+            authority: authority.clone(),
+        },
+        authority,
+        crate::Flags {
+            enabled: true,
+            gold_enabled: true,
+        },
+    );
+    core.bid(listing, buyer, 121, &bid.to_string()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_rollback_honors_stored_winning_bid_and_payment_proof() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    let (buyer, seller, character) = (uid("13"), uid("11"), uid("14"));
+    let hash = buyer_session_hash();
+    authorize_buyer(&db).await;
+    fund(&db, buyer, 150).await;
+    let bid = Uuid::now_v7();
+    accept_legacy_core_bid(&db, listing, buyer, bid)
+        .await
+        .unwrap();
+    // Restore the durable rows produced by a scoped bid before a password
+    // change and restart with the flag disabled.
+    sqlx::query(
+        "INSERT INTO wallet_op_authorizations
+             (operation_id,effect,sender_id,recipient_id,amount,context,session_hash,
+              security_generation,factor,expires_at,verified_at,consumed_at)
+         SELECT $1,'bazaar_bid',$2,$3,121,$4,$5,native_security_generation,
+                'totp',now()+interval '1 hour',now(),now() FROM accounts WHERE id=$2",
+    )
+    .bind(bid)
+    .bind(buyer)
+    .bind(seller)
+    .bind(format!("{listing}:{character}"))
+    .bind(hash.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bazaar_authority_bid_requests
+        (request_id,listing_id,buyer,character_id,maximum,funding_authorization)
+        VALUES($1,$2,$3,$4,121,$1)",
+    )
+    .bind(bid)
+    .bind(listing)
+    .bind(buyer)
+    .bind(character)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE accounts SET native_security_generation=native_security_generation+1 WHERE id=$1",
+    )
+    .bind(buyer)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    assert_eq!(portfolio(&db, buyer).await, (137, 13));
+    let request = Uuid::now_v7();
+    assert!(
+        db.runtime
+            .control(buyer, hash, listing, request, "pay")
+            .await
+            .is_err()
+    );
+    assert_eq!(portfolio(&db, buyer).await, (137, 13));
+    db.runtime
+        .bid(buyer, listing, 121, character, bid)
+        .await
+        .unwrap();
+    db.end().await;
+}
+
+#[tokio::test]
+async fn review_browser_must_quote_and_reconfirm_listing_deposit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = fixture(100).await;
+    let seller = uid("11");
+    let token = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    use sha2::{Digest, Sha256};
+    sqlx::query("UPDATE web_sessions SET id_hash=$1,csrf_token=$2 WHERE id_hash=$3")
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(&csrf)
+        .bind([1u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
+    let request = |method| {
+        Request::builder()
+            .method(method)
+            .uri("/en/account/bazaar/sell")
+            .header(
+                "cookie",
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+    };
+    let app = db.runtime.browser_router();
+    let read_quote = || async {
+        let response = app
+            .clone()
+            .oneshot(request("GET").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let field = |html: &str, name: &str| {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let submit = |html: &str, character: Uuid| {
+        let id = field(html, "request_id");
+        let mut request = request("POST")
+            .header("origin", "https://portal.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&request_id={id}&kind=character&currency=COINS&world_id={}&seller_character_id={character}&asset_id={character}&expected_revision=7&quantity=1&definition_key=item&definition_revision=v1&starting_bid=100&duration_days=1&publish_snapshot=true",
+                uid("12"),
+            ))).unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        app.clone().oneshot(request)
+    };
+    let waived = read_quote().await;
+    let stale = read_quote().await;
+    assert!(waived.contains("0 Coins"));
+    assert_eq!(
+        submit(&waived, uid("61")).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        submit(&stale, uid("31")).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(portfolio(&db, seller).await, (100, 0));
+    let paid = read_quote().await;
+    assert!(paid.contains("50 Coins"));
+    assert_eq!(
+        submit(&paid, uid("31")).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    // Replay after the browser rate-limit window, without a wall-clock sleep.
+    sqlx::query(
+        "UPDATE web_rate_limits SET window_start=window_start-interval '1 minute'
+                 WHERE limiter_name='marketplace-listing'",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        submit(&paid, uid("31")).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(portfolio(&db, seller).await, (50, 0));
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_expired_auction_detail_does_not_offer_bid_or_payment() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    authorize_buyer(&db).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    sqlx::query(
+        "UPDATE bazaar_listings SET ends_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(listing)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let html = buyer_listing_html(&db, listing).await;
+    assert!(!html.contains(r#"name="maximum""#));
+    sqlx::query(
+        "INSERT INTO bazaar_auction_payment_windows
+             (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+         SELECT id,leader,reservation,price,13,clock_timestamp()-interval '1 second',uuidv7()
+         FROM bazaar_listings WHERE id=$1",
+    )
+    .bind(listing)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let html = buyer_listing_html(&db, listing).await;
+    assert!(!html.contains(r#"name="action" value="pay""#));
+    assert!(!html.contains(r#"name="maximum""#));
+    assert!(html.contains(r#"data-state="payment_expired""#));
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(uid("11"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.runtime.advance(listing).await.unwrap();
+    let html = buyer_listing_html(&db, listing).await;
+    assert!(html.contains(r#"data-state="returning""#));
+    assert!(!html.contains(r#"name="maximum""#));
+    assert!(!html.contains(r#"name="action" value="pay""#));
+    db.end().await;
 }

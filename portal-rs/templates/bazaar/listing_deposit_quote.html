@@ -1,0 +1,2 @@
+<p>{{ self.text("deposit-quote") }}: {{ deposit_amount }} {{ self.text("deposit-coins") }}</p>
+{% if deposit_amount > 0 %}<p>{{ self.text("deposit-terms") }}</p>{% endif %}
