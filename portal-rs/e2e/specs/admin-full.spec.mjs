@@ -340,13 +340,13 @@ test('read console navigation and filters preserve unavailable Game states', asy
   const unavailable = polish ? 'Niedostępne' : 'Unavailable';
   const sectionTitles = polish ? {
     players: ['Postacie i dossier', 'Ekwipunek', 'Kary'],
-    audit: ['Platforma · audyt, ostatnie 100 dopasowań', 'Agent gry · czas obserwacji'],
+    audit: ['Platforma · dziennik audytu', 'Agent gry · czas obserwacji'],
     access: ['Role i uprawnienia platformy', 'Identyfikatory kluczy podpisujących i okresy ważności (UTC)',
       'Połączeni agenci, czasy obserwacji i ogłaszane operacje', 'Polityka gry'],
     approvals: ['Oczekujące żądania R4 i podglądy próbne', 'Zatwierdzanie'],
   } : {
     players: ['Characters and dossier', 'Inventory', 'Sanctions'],
-    audit: ['Platform · audit log, latest 100 matches', 'Game agent · observed at'],
+    audit: ['Platform · audit log', 'Game agent · observed at'],
     access: ['Platform roles and permissions', 'Signer key IDs and validity windows (UTC)',
       'Connected agents, observation times and advertised operations', 'Game policy'],
     approvals: ['Pending R4 requests and dry-run previews', 'Approval controls'],
