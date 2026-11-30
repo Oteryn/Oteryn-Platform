@@ -596,8 +596,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const coldOwnerProjection = ['achievements', 'equipment', 'outfit']
     .some(tab => route === `${ownedCharacter}/${tab}`);
   const coldBestiary = /^\/atlas\/bestiary\/[a-f0-9-]+$/u.test(route);
-  const coldBank = /^\/panel\/history\/[^/]+\/bank$/u.test(route);
-  const coldProjection = coldOwnerProjection || coldBestiary || coldBank
+  const coldJournal = /^\/panel\/(?:items\/[^/]+\/[^/]+|history\/[^/]+\/(?:bank|(?:market|trades)\/[^/]+))$/u.test(route);
+  const coldProjection = coldOwnerProjection || coldBestiary || coldJournal
     || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = /^\/referrals\/[^/]+$/u.test(route);
@@ -1317,9 +1317,10 @@ for (const { actor, group } of crawls) {
           ownedProfileChecked = true;
         }
         const ownerBestiary = `/${locale}/atlas/bestiary`;
+        const itemsJournal = `/${locale}/account/journal/items`;
         const collection = /^\/(?:en|pl)\/collection(?:\/|$)/u.test(url.pathname);
         const needsOwnership = actor === 'player' && (accountOverview || missingOwnedProfile
-          || collection || [ownedProfile, localizedOwnedProfile, ownerBestiary].includes(url.pathname));
+          || collection || [ownedProfile, localizedOwnedProfile, ownerBestiary, itemsJournal].includes(url.pathname));
         if (needsOwnership) await ensureFreshOwnership();
         const probe = await page.request.get(url.href, { headers: { accept: 'text/html', 'accept-language': locale } });
         if (missingOwnedProfile) {
