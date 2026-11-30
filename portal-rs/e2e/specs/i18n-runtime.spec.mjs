@@ -12,7 +12,7 @@ const promotionRoute = '/{lang}/account/bazaar/{listing}/promote';
 const collectionRoutes = [
   { route: '/{lang}/collection/{character}', foreignStatus: 403, warmStatus: 200 },
   // A portfolio does not supply the Game sprite projection.
-  { route: '/{lang}/collection/{character}/cards/{id}/image', foreignStatus: 503, warmStatus: 503 },
+  { route: '/{lang}/collection/{character}/cards/{id}/image', foreignStatus: 403, warmStatus: 503 },
 ];
 
 const read = name => JSON.parse(fs.readFileSync(new URL(`../${name}.json`, import.meta.url), 'utf8'));
@@ -279,6 +279,9 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
         const target = new URL(targetFor(route, locale), process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443');
         const witness = `${actor} ${locale} ${route}`;
         await test.step(witness, async () => {
+          if (actor === 'player' && collectionRoutes.some(owned => owned.route === route)) {
+            await publishWarmPortfolio(warmPlayer, locale);
+          }
           if (actor === 'player' && route.endsWith('/account/characters/{name}/profile')) {
             const { name: ownedCharacter } = await publishWarmPortfolio(warmPlayer, locale);
             const profile = route.replace('{lang}', locale).replace('{name}', encodeURIComponent(ownedCharacter));

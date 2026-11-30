@@ -1458,8 +1458,8 @@
     "route": "/{lang}/collection/{character}",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 403,
+    "reason": "owner view refuses an unknown character with current ownership evidence"
   },
   {
     "crate": "minigames",
@@ -1474,8 +1474,8 @@
     "route": "/{lang}/collection/{character}/cards/{id}/image",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 403,
+    "reason": "owner sprite view refuses an unknown character with current ownership evidence"
   },
   {
     "crate": "minigames",
