@@ -51,7 +51,11 @@ test('a verified player uses and revokes session watch API access', async ({page
   const settings = `/${lang}/account/stats-watches`;
   expect((await page.request.post(settings, {form: {action: 'issue'}})).status()).toBe(403);
   await expect(page.locator('main').getByText(t.inactive, {exact: true})).toBeVisible();
-  await page.getByRole('button', {name: t.issue}).click();
+  const [issued] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === settings),
+    page.getByRole('button', {name: t.issue}).click(),
+  ]);
+  expect(issued.status()).toBe(200);
   const token = await page.locator('#watch-token').inputValue();
   expect(/^[a-f0-9]{64}$/.test(token)).toBe(true);
   await fitsViewport(page);

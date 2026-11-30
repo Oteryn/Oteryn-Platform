@@ -16,4 +16,5 @@ pub mod proxy;
 
 pub mod identity_config;
 
+pub mod coin_market_inventory;
 pub mod coins_v2;

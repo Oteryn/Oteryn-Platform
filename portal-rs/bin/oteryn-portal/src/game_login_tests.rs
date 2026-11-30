@@ -175,6 +175,10 @@ impl Database {
             &current,
             format!("{:x}\n", Sha256::digest(SERVICE.as_bytes())),
         )?;
+        std::fs::set_permissions(
+            &current,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
         let tokens = admission::ServiceTokens::from_files(&current, None)?;
         Ok(admission::router(
             self.pool.clone(),

@@ -121,6 +121,7 @@ pub(crate) async fn check_reserved_payer_in(
     connection: &mut PgConnection,
     account: Uuid,
 ) -> Result<(), Error> {
+    crate::market_inventory::check_account(connection, account).await?;
     crate::outgoing::check(connection, account).await
 }
 

@@ -52,7 +52,8 @@ test('rankings validate categories, filters and pagination before reading Game s
     await probe(page, `${scores}/${kind}`, 503, { lang, message: t['rankings-unavailable'], empty: 'table' });
   }
   for (const kind of ['yesterday', 'week', 'month', 'record', 'oldest', 'anniversaries', 'name-changes', 'transfers', 'sold']) {
-    await probe(page, `${stats}/${kind}`, 503, { lang, message: growth.unavailable, empty: 'main tbody tr' });
+    const message = ['oldest', 'anniversaries', 'sold'].includes(kind) ? growth.unsupported : growth.unavailable;
+    await probe(page, `${stats}/${kind}`, 503, { lang, message, empty: 'main tbody tr' });
   }
   await probe(page, `${stats}/yesterday?world=${missingId}&vocation=5&pvp=hardcore&page=20000`, 503,
     { lang, message: growth.unavailable });

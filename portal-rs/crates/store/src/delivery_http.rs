@@ -23,6 +23,11 @@ pub const RECEIPT_PATH: &str = "/internal/v1/products-entitlements/store/operati
 
 pub const RECONCILE_PATH: &str = "/internal/v1/products-entitlements/store/operations/reconcile";
 
+const PENDING_V2_PATH: &str = "/internal/v2/products-entitlements/store/operations/pending";
+const READ_V2_PATH: &str = "/internal/v2/products-entitlements/store/operations/read";
+const RECEIPT_V2_PATH: &str = "/internal/v2/products-entitlements/store/operations/receipt";
+const RECONCILE_V2_PATH: &str = "/internal/v2/products-entitlements/store/operations/reconcile";
+
 struct HttpState {
     purchases: Arc<Delivery>,
     authenticate: Router,
@@ -75,6 +80,10 @@ pub fn router(purchases: Delivery, mut others: Vec<Binding>) -> Router {
         (READ_PATH, 512),
         (RECEIPT_PATH, 1024),
         (RECONCILE_PATH, 512),
+        (PENDING_V2_PATH, 512),
+        (READ_V2_PATH, 512),
+        (RECEIPT_V2_PATH, 1024),
+        (RECONCILE_V2_PATH, 512),
     ] {
         let route = guard::protect(
             Router::new().route(path, post(handle)),
@@ -126,7 +135,7 @@ async fn peer(State(state): State<HttpState>, mut request: Request, next: Next) 
     response
 }
 fn normalize_transport(request: &mut Request) -> Result<(), StatusCode> {
-    let max = if request.uri().path() == RECEIPT_PATH {
+    let max = if matches!(request.uri().path(), RECEIPT_PATH | RECEIPT_V2_PATH) {
         1024
     } else {
         512
@@ -199,16 +208,41 @@ fn failure(error: Error) -> Response {
 }
 async fn handle(State(state): State<HttpState>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
-    let max = if path == RECEIPT_PATH { 1024 } else { 512 };
-    let raw = match to_bytes(request.into_body(), max).await {
+    let (parts, body) = request.into_parts();
+    let profile = if matches!(
+        path.as_str(),
+        PENDING_V2_PATH | READ_V2_PATH | RECEIPT_V2_PATH | RECONCILE_V2_PATH
+    ) {
+        if parts.uri.query().is_some() {
+            return failure(Error::Invalid);
+        }
+        match state
+            .purchases
+            .settings()
+            .selected_v2()
+            .ok_or(Error::Unavailable)
+            .and_then(|capability| capability.delivery_scope(&parts.headers))
+        {
+            Ok((world, catalog)) => Profile::V2 { world, catalog },
+            Err(error) => return failure(error),
+        }
+    } else {
+        Profile::V1
+    };
+    let max = if matches!(path.as_str(), RECEIPT_PATH | RECEIPT_V2_PATH) {
+        1024
+    } else {
+        512
+    };
+    let raw = match to_bytes(body, max).await {
         Ok(raw) => raw,
         Err(_) => return failure(Error::Invalid),
     };
     let result = match path.as_str() {
-        RECEIPT_PATH => state.purchases.receipt(&raw).await,
-        PENDING_PATH => state.purchases.pending(&raw).await,
-        READ_PATH => state.purchases.read(&raw).await,
-        _ => state.purchases.reconcile(&raw).await,
+        RECEIPT_PATH | RECEIPT_V2_PATH => state.purchases.receipt_profile(&raw, profile).await,
+        PENDING_PATH | PENDING_V2_PATH => state.purchases.page(&raw, false, profile).await,
+        READ_PATH | READ_V2_PATH => state.purchases.read_profile(&raw, profile).await,
+        _ => state.purchases.page(&raw, true, profile).await,
     };
     match result {
         Ok(bytes) => {

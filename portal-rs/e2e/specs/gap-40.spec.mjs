@@ -67,7 +67,7 @@ test('Premium expiry and receipts after a settled Store purchase', async ({ page
       await fs.rm(directory, { recursive: true, force: true });
     }
 
-    await page.goto(`/${lang}/account`);
+    expect((await page.goto('/account')).status()).toBe(200);
     await page.locator(`main a[href="/${lang}/panel/premium"]`).click();
     const status = page.locator('main > dl');
     await expect(status).toContainText(polish ? 'Brak premium' : 'No premium');

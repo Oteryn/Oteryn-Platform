@@ -760,6 +760,14 @@ async fn sell_offer(db: &Database, app: &axum::Router, seller: Uuid) -> Uuid {
     ]
     .concat();
     sqlx::query(
+        "INSERT INTO wallet_market_scopes(publisher,authority,world,generation)
+         VALUES ($1,'game','world','00000000000000000001') ON CONFLICT DO NOTHING",
+    )
+    .bind(&publisher)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
         "INSERT INTO wallet_coin_wire_intents(operation_id,intent_id,route,publisher,
              account_id,security_generation,session_id,request_digest,expires_at)
          SELECT $1,$2,'market/offers',$3,id,native_security_generation,$4,sha256($5),

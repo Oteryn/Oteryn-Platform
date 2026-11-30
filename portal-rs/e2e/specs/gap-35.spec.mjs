@@ -58,7 +58,9 @@ test('a World operator reaches the projection status through Administration', as
   );
   await seededLogin(page, lang, operator);
   await visit(page, '/admin', 200, { noStore: false });
-  await page.locator('main nav a[href^="/admin/today"]').click();
+  const daily = page.locator('main nav a[href="/admin/today?lang=' + lang + '"]');
+  await expect(daily).toBeVisible();
+  await daily.click();
   await expect(page.locator('main h1')).toHaveText(t['operator-title']);
   const evidence = page.locator('main section[aria-labelledby="daily-evidence"]');
   await expect(evidence.getByRole('status')).toHaveText(t.unavailable);

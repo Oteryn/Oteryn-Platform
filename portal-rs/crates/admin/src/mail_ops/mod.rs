@@ -44,19 +44,6 @@ fn kind_key(kind: &str) -> Option<&'static str> {
         .find_map(|(value, key)| (*value == kind).then_some(*key))
 }
 
-fn mail_messages(lang: &str) -> Option<fluent_bundle::FluentBundle<fluent_bundle::FluentResource>> {
-    let mut bundle = messages(lang)?;
-    let labels = if lang == "en" {
-        "mail-forum = Forum notification\nmail-journal-reminder = Journal reminder"
-    } else {
-        "mail-forum = Powiadomienie z forum\nmail-journal-reminder = Przypomnienie z dziennika"
-    };
-    bundle
-        .add_resource(fluent_bundle::FluentResource::try_new(labels.to_owned()).ok()?)
-        .ok()?;
-    Some(bundle)
-}
-
 fn state_key(state: &str) -> &str {
     match state {
         "pending" => "mail-pending",
@@ -356,7 +343,7 @@ pub(super) async fn page<I: StaffSession, A: rbac::AccountStateReader>(
         let csrf = session.csrf_token().await?;
         Ok(Page {
             lang,
-            labels: mail_messages(lang).ok_or(Error::Invalid)?,
+            labels: messages(lang).ok_or(Error::Invalid)?,
             filters,
             jobs,
             counts,

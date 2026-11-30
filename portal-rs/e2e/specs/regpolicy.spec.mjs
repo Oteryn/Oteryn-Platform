@@ -2,7 +2,7 @@ import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test, expect} from '../fixtures.mjs';
 import {seededMfaAccount, seededLogin, query} from '../staff-rbac-helpers.mjs';
-import {csrfRejected, password, submit} from '../helpers.mjs';
+import {csrfRejected, password, selectSignupCharacter, submit} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
 
 const action = 'registration.policy.changed';
@@ -130,6 +130,7 @@ test('staff confirm, close and reopen signup with bilingual reasons and change h
     expect(issued.status()).toBe(200);
     expect((await issued.json()).bits).toBe(17);
     expect((await challenge()).status()).toBe(429);
+    await selectSignupCharacter(publicPage);
     await submit(publicPage, 'main form[action$="/register"]', {
       email: candidate.email, password: candidate.password, password_confirmation: candidate.password,
       terms: true, privacy: true,

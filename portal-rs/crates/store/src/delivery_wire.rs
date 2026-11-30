@@ -57,7 +57,7 @@ fn hex(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-pub(super) fn head(v: &Value, operation: &str) -> Result<(), Error> {
+pub(super) fn head(v: &Value, operation: &str, version: u64) -> Result<(), Error> {
     let Value::Object(fields) = v else {
         return Err(Error::Invalid);
     };
@@ -66,7 +66,7 @@ pub(super) fn head(v: &Value, operation: &str) -> Result<(), Error> {
             .iter()
             .map(|(k, _)| k.as_str())
             .ne(HEAD.split_whitespace())
-        || v.get("contract_version") != Some(&number(1))
+        || v.get("contract_version") != Some(&number(version))
         || get(v, "operation")? != operation
     {
         return Err(Error::Invalid);

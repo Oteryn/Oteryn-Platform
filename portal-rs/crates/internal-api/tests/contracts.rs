@@ -7,7 +7,7 @@ use axum::{
 };
 use oteryn_internal_api::{
     canonical::{self, Shape, Value},
-    fixtures,
+    coins_v2, fixtures,
     guard::{self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy, VerifiedClient},
 };
 use sha2::{Digest, Sha256};
@@ -510,6 +510,58 @@ fn coin_contract_vectors_have_stable_hashes_and_route_coverage() -> Result<(), B
         assert_eq!(
             fixture.value.get("result"),
             Some(&Value::String(code.into()))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn coins_v2_service_unavailable_vectors_match_wire() -> Result<(), Box<dyn Error>> {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/contracts/fixtures/coins-v2");
+    let all = fixtures::load(root)?;
+    let manifest = all
+        .iter()
+        .find(|fixture| fixture.path.ends_with("manifest.json"))
+        .ok_or("coin v2 manifest")?;
+    let Some(Value::Array(vectors)) = manifest.value.get("vectors") else {
+        return Err("coin v2 vectors array".into());
+    };
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    for (file, response) in [
+        ("unavailable.json", coins_v2::result(status, "unavailable")),
+        (
+            "indeterminate.json",
+            coins_v2::indeterminate("019a65f0-0000-7000-8000-000000000003"),
+        ),
+    ] {
+        let fixture = all
+            .iter()
+            .find(|fixture| fixture.path.ends_with(file))
+            .ok_or("coin v2 response fixture")?;
+        let meta = vectors
+            .iter()
+            .find(|meta| matches!(meta.get("file"), Some(Value::String(name)) if name == file))
+            .ok_or("coin v2 manifest entry")?;
+        assert!(fixture.was_canonical, "{file}");
+        assert_eq!(
+            meta.get("size"),
+            Some(&Value::Unsigned(fixture.original.len() as u64)),
+            "{file}"
+        );
+        assert_eq!(
+            meta.get("sha256"),
+            Some(&Value::String(format!(
+                "{:x}",
+                Sha256::digest(&fixture.original)
+            ))),
+            "{file}"
+        );
+        assert_eq!(response.status(), status, "{file}");
+        assert_eq!(
+            to_bytes(response.into_body(), 2048).await?.as_ref(),
+            fixture.original,
+            "{file}"
         );
     }
     Ok(())
