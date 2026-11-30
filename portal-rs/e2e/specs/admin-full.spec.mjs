@@ -342,12 +342,14 @@ test('read console navigation and filters preserve unavailable Game states', asy
     players: ['Postacie i dossier', 'Ekwipunek', 'Kary'],
     audit: ['Platforma · dziennik audytu', 'Agent gry · czas obserwacji'],
     access: ['Role i uprawnienia platformy', 'Identyfikatory kluczy podpisujących i okresy ważności (UTC)',
+      'Weryfikacja wyników agentów', 'Operacje zmieniające stan gry',
       'Połączeni agenci, czasy obserwacji i ogłaszane operacje', 'Polityka gry'],
     approvals: ['Oczekujące żądania R4 i podglądy próbne', 'Zatwierdzanie'],
   } : {
     players: ['Characters and dossier', 'Inventory', 'Sanctions'],
     audit: ['Platform · audit log', 'Game agent · observed at'],
     access: ['Platform roles and permissions', 'Signer key IDs and validity windows (UTC)',
+      'Agent result verification', 'Game-changing operations',
       'Connected agents, observation times and advertised operations', 'Game policy'],
     approvals: ['Pending R4 requests and dry-run previews', 'Approval controls'],
   };
