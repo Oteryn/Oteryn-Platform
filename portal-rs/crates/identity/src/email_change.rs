@@ -672,10 +672,13 @@ async fn primary_revert_chain(
     let mut events: Vec<_> = history
         .iter()
         .flat_map(|entry| {
-            [
-                (entry.applied_at, false, entry),
-                (entry.reverted_at, true, entry),
-            ]
+            // A legacy revert transaction may have begun while the
+            // installation still held the account lock.
+            let revert = entry
+                .reverted_at
+                .zip(entry.applied_at)
+                .map(|(reverted, applied)| reverted.max(applied));
+            [(entry.applied_at, false, entry), (revert, true, entry)]
         })
         .filter_map(|(stamp, revert, entry)| stamp.map(|stamp| (stamp, revert, entry)))
         .collect();

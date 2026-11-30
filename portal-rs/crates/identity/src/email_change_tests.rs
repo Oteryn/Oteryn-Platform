@@ -1268,9 +1268,9 @@ async fn original_link_reverts_an_already_installed_primary_chain() -> TestResul
 
         if revert_successor_first {
             assert_eq!(s.revert(&successor_revert).await?, Outcome::Reverted);
-            // Before this repair primary revert recorded the transaction start
-            // rather than the exact installation stamp.
-            sqlx::query("UPDATE account_email_changes SET reverted_at=reverted_at-interval '1 microsecond' WHERE revert_hash=$1")
+            // A legacy revert could begin while confirmation held the
+            // account lock, giving it a transaction start before installation.
+            sqlx::query("UPDATE account_email_changes SET reverted_at=applied_at-interval '1 microsecond' WHERE revert_hash=$1")
                 .bind(token_hash(&successor_revert)).execute(&db.pool).await?;
         }
         assert_eq!(s.revert(&original_revert).await?, Outcome::Reverted);
