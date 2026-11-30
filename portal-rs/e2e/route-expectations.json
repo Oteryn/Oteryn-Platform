@@ -2852,5 +2852,157 @@
     "method": "GET",
     "status": 503,
     "reason": "authority or projection unavailable"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/staff-invites",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff invitations listing"
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/staff-invite",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 403,
+    "reason": "invitation requires a valid token"
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/characters/{name}/skills",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 503,
+    "reason": "public character skills require a warm Game projection"
+  },
+  {
+    "crate": "community",
+    "route": "/characters/{name}/skills",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 503,
+    "reason": "public character skills require a warm Game projection"
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/characters/{name}/achievements",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "the requested character is absent from the fixture account"
+  },
+  {
+    "crate": "community",
+    "route": "/account/characters/{name}/achievements",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "the requested character is absent from the fixture account"
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/characters/{name}/equipment",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "the requested character is absent from the fixture account"
+  },
+  {
+    "crate": "community",
+    "route": "/account/characters/{name}/equipment",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "the requested character is absent from the fixture account"
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/characters/{name}/outfit",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "the requested character is absent from the fixture account"
+  },
+  {
+    "crate": "community",
+    "route": "/account/characters/{name}/outfit",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "the requested character is absent from the fixture account"
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/referrals",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "owner referral dashboard"
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/referrals/{code}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 403,
+    "reason": "unknown referral invitation is refused"
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff announcements listing"
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements/create",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff announcement form"
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements/{id}/edit",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "unknown announcement has no edit form"
+  },
+  {
+    "crate": "identity",
+    "route": "/forgot-password",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "alias redirects to localized password reset form"
+  },
+  {
+    "crate": "store",
+    "route": "/{lang}/shop/test-checkout/{intent}",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "unknown test checkout is refused"
+  },
+  {
+    "crate": "web",
+    "route": "/{lang}/account/consents",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "enabled owner consent settings"
+  },
+  {
+    "crate": "web",
+    "route": "/{lang}/account/badges",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "owner badge settings"
   }
 ]
