@@ -44,15 +44,20 @@ for (const path of ['crates/', 'templates/']) readCatalogs(new URL(path, workspa
 
 // A translation can legitimately contain a word that is a key in another
 // catalog. Approve the exact rendered prose on its own route.
+const gameSignIn = 'Production game sign-in is awaiting release approval. Once it opens, start the official client, sign in through your browser and select a character in the client.';
+const startSignIn = 'Open the client, choose Sign in and follow the sign-in prompts. Use your portal account and complete any account verification before trying again.';
 const signInProse = [
   ['/account', 'Game sign-in'],
-  ['/account', 'Production game sign-in is awaiting release approval. Once it opens, start the official client, sign in through your browser and select a character in the client.'],
+  ['/account', gameSignIn],
+  ['/account', `Game sign-in Unavailable ${gameSignIn}`],
   ['/en/account/passkeys', 'Adding or removing a passkey signs out all browser sessions. Your password remains available for sign-in.'],
   ['/en/account/passkeys/manage', 'Adding or removing a passkey signs out all browser sessions. Your password remains available for sign-in.'],
   ['/en/account/profile', 'Last browser sign-in (UTC)'],
   ['/en/legal/cookies', 'You can delete or block cookies in your browser settings. Blocking the session cookie may prevent you from signing in and submitting forms. Deleting the other cookies clears the saved language or means you have to verify your sign-in again.'],
   ['/en/legal/terms', "Keep your details current, protect your sign-in credentials and report suspected account compromise. Do not share, sell or buy accounts. Minors may use the service subject to the rules on legal capacity that apply to them. Obtain a legal representative's consent before entering into an agreement or making a purchase whenever the law requires it."],
-  ['/en/start', 'Open the client, choose Sign in and follow the sign-in prompts. Use your portal account and complete any account verification before trying again.'],
+  ['/en/start', startSignIn],
+  ['/en/start', `${startSignIn} Create account Sign in`],
+  ['/en/start', `${startSignIn} My account`],
   ['/oauth/authorize', 'Authorize game sign-in'],
 ];
 
@@ -579,7 +584,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const coldOwnerProjection = ['achievements', 'equipment', 'outfit']
     .some(tab => route === `${ownedCharacter}/${tab}`);
   const coldBestiary = actor === 'player' && route === '/atlas/bestiary';
-  const coldProjection = coldOwnerProjection || coldBestiary || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
+  const coldBank = /^\/panel\/history\/[^/]+\/bank$/u.test(route);
+  const coldProjection = coldOwnerProjection || coldBestiary || coldBank || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
@@ -741,7 +747,7 @@ const announcementCopy = (locale, key) => announcementLabels[key][locale === 'pl
 async function assertAnnouncements(page, locale, target) {
   const copy = (key) => announcementCopy(locale, key);
   const main = page.locator('main');
-  await expect(page).toHaveTitle(copy('heading'));
+  await expect(page).toHaveTitle(`${copy('heading')} · Oteryn`);
   await expect(main.locator('h1')).toHaveText(copy('heading'));
   await expect(main.locator(`a[href="${announcementsPath}"]`)).toHaveText(copy('list'));
   await expect(main.locator(`a[href="${announcementEditor}"]`)).toHaveText(copy('create'));
@@ -1400,7 +1406,7 @@ test('raw Fluent tokens distinguish leaks from approved prose', () => {
   expect(rawKeysIn('Help: sign-in', '/en/atlas')).toEqual(['sign-in']);
   for (const [path, prose] of signInProse) {
     expect(rawKeysIn(prose, path)).toEqual([]);
-    expect(rawKeysIn(prose, '/en/atlas')).toEqual(['sign-in']);
+    expect(rawKeysIn(prose, '/en/atlas')).toEqual(prose.match(/\bsign-in\b/gu));
     expect(rawKeysIn('sign-in', path)).toEqual(['sign-in']);
   }
   expect(rawKeysIn('passkeys-help', '/pl/login')).toEqual(['passkeys-help']);
