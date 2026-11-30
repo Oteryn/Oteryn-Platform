@@ -404,6 +404,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         if self.adjustment_kind.is_purchase() {
             crate::debt::check_spendable_balance_in(tx, account).await?;
+            outgoing::check_provider_loss(tx, account).await?;
         }
         // The paid-credit caller records its lot and snapshot after this credit.
         let as_of = if self.adjustment_kind == AdjustmentKind::TopUp {
@@ -1078,6 +1079,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         let spend = if own_use {
             crate::debt::check_spendable_balance_in(tx, account).await?;
+            outgoing::check_provider_loss(tx, account).await?;
             Spend::OwnUse
         } else {
             crate::debt::check_payer_in(tx, account).await?;

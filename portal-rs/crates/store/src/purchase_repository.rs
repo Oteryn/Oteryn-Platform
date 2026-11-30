@@ -389,11 +389,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 | Refusal::DebtOutstanding
                 | Refusal::CoinsPendingMaturity { .. }
                 | Refusal::SensitiveHold { .. }
-                | Refusal::OutgoingFrozen),
+                | Refusal::OutgoingFrozen
+                | Refusal::PurchaseEvidenceRequired),
             )) => {
                 // The browser can retry a funding refusal after maturity or an
-                // account hold expires. The Game's legacy answer stays canonical.
-                if browser && report_funding && reason != Refusal::DebtOutstanding {
+                // account hold or pending provider loss is resolved.
+                if browser
+                    && (reason == Refusal::PurchaseEvidenceRequired
+                        || (report_funding && reason != Refusal::DebtOutstanding))
+                {
                     return Err(Error::Funding(reason).into());
                 }
                 sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
