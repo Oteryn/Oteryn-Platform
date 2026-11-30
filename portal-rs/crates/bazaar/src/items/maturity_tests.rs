@@ -268,7 +268,6 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
     let body = format!(
         r#"{{"operation_id":"{trade}","reservation_id":"{offer}","buyer_account_id":"{buyer}","amount":"15"}}"#
     );
-    authorize(trade, Uuid::now_v7(), "market/settlements", None, &body).await?;
     let (status, body) = post("/internal/v2/coins/market/settlements", body).await?;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let split = ledger.maturity_balance(seller).await?;

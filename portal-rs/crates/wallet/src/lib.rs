@@ -41,4 +41,5 @@ pub mod admin_view;
 pub mod bazaar_funding;
 pub mod view;
 
+pub mod native_intent;
 pub mod op_auth;

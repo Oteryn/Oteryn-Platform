@@ -477,13 +477,20 @@ impl Routes {
             .filter(|binding| binding.group != purchase::http::GROUP)
             .cloned()
             .collect();
-        let purchase = purchase::http::router(
+        let purchase = purchase::http::router_with_native(
             purchase::database(
                 pool.clone(),
                 purchase_settings,
                 on("OTERYN_PREMIUM_ENABLED"),
             ),
             purchase_others,
+            on("OTERYN_COINS_V2_WIRE"),
+            crate::coin_purchases::NativeIntentAuth::new(
+                pool.clone(),
+                get("PORTAL_OAUTH_CONFIG")
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
+            ),
         );
         // The factory adds the Store identity itself and refuses any other in its group.
         let others = bindings

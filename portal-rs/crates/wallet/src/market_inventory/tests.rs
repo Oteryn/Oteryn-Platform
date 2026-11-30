@@ -103,30 +103,19 @@ impl Market {
         Ok(value)
     }
 
-    async fn prepare(&self, key: Uuid, amount: i64) -> TestResult<Value> {
-        let body = object([
+    fn prepare(&self, key: Uuid, amount: i64) -> Value {
+        object([
             ("operation_id", text(key)),
             ("reservation_id", text(self.reservation)),
             ("buyer_account_id", text(self.db.buyer)),
             ("amount", text(amount)),
-        ]);
-        // The approval belongs to the seller whose reserve will be consumed.
-        approve(
-            &self.db,
-            key,
-            "market/settlements",
-            Uuid::now_v7(),
-            None,
-            &json(&body)?,
-        )
-        .await?;
-        Ok(body)
+        ])
     }
 
     async fn commit_lost_response(&self, key: Uuid, amount: i64) -> TestResult<Value> {
         self.ok("inventory/gold-intent", Some(&self.intent(key, amount)))
             .await?;
-        let body = self.prepare(key, amount).await?;
+        let body = self.prepare(key, amount);
         self.drop_settlement_response(&body).await?;
         Ok(body)
     }
@@ -332,7 +321,7 @@ async fn outcome(market: &Market, row: &Value, status: &str, generation: u8) -> 
 async fn inventory_row_committed_with_settlement() -> TestResult {
     let market = Market::open(false).await?;
     let key = Uuid::now_v7();
-    let request = market.prepare(key, 4).await?;
+    let request = market.prepare(key, 4);
     let (status, value) = market.request("settlements", Some(&request)).await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(field(&value, "result")?, "market_evidence_incomplete");
@@ -497,7 +486,7 @@ async fn inventory_pages_are_stable_and_complete() -> TestResult {
 async fn restore_fence_covers_fresh_debit_reserve_and_settlement_only_in_scope() -> TestResult {
     let market = Market::open(false).await?;
     let fill = Uuid::now_v7();
-    let settlement = market.prepare(fill, 3).await?;
+    let settlement = market.prepare(fill, 3);
     market
         .ok("inventory/gold-intent", Some(&market.intent(fill, 3)))
         .await?;
@@ -547,7 +536,7 @@ async fn restore_fence_covers_fresh_debit_reserve_and_settlement_only_in_scope()
 async fn no_settlement_tombstone_blocks_late_settlement() -> TestResult {
     let market = Market::open(false).await?;
     let fill = Uuid::now_v7();
-    let settlement = market.prepare(fill, 3).await?;
+    let settlement = market.prepare(fill, 3);
     let request = tombstone_request(market.intent(fill, 3));
     assert_eq!(
         market
@@ -600,7 +589,7 @@ async fn no_settlement_race_commit_wins() -> TestResult {
     market
         .ok("inventory/gold-intent", Some(&market.intent(fill, 3)))
         .await?;
-    let settlement = json(&market.prepare(fill, 3).await?)?;
+    let settlement = json(&market.prepare(fill, 3))?;
     let request = json(&tombstone_request(market.intent(fill, 3)))?;
     let mut blocker = market.db.pool.begin().await?;
     lock(
@@ -671,7 +660,7 @@ async fn wait_for_blocked(pool: &PgPool, blocker: i32) -> TestResult<i32> {
 async fn manual_buy_release_is_exact_and_requires_the_dedicated_reserve() -> TestResult {
     let market = Market::open(true).await?;
     let child = Uuid::now_v7();
-    let settlement = market.prepare(child, 10).await?;
+    let settlement = market.prepare(child, 10);
     market.fence().await?;
     let request = tombstone_request(market.intent(child, 10));
     let terminal = market.ok("inventory/no-settlement", Some(&request)).await?;
@@ -784,7 +773,7 @@ async fn reversal_restores_seller_and_shortfall_keeps_fence() -> TestResult {
     fields[3].1 = text(2);
     market.ok("inventory/gold-intent", Some(&intent)).await?;
     market
-        .ok("settlements", Some(&market.prepare(trade, 10).await?))
+        .ok("settlements", Some(&market.prepare(trade, 10)))
         .await?;
     market.db.close().await?;
 

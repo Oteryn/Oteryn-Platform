@@ -427,3 +427,57 @@ mod tests;
 #[cfg(test)]
 #[path = "coin_ceiling_tests.rs"]
 mod ceiling_tests;
+
+/// Native coin and Store intents use the same Platform OAuth and MFA authority.
+#[derive(Clone)]
+pub(crate) struct NativeIntentAuth {
+    pool: PgPool,
+    oauth: oauth::Config,
+}
+
+impl NativeIntentAuth {
+    pub(crate) fn new(pool: PgPool, oauth: oauth::Config) -> Self {
+        Self { pool, oauth }
+    }
+}
+
+impl oteryn_wallet::native_intent::Authenticator for NativeIntentAuth {
+    async fn session(&self, bearer: &str) -> Option<oteryn_wallet::native_intent::Session> {
+        let (account, family) =
+            oauth::verify_account_services_session(&self.pool, &self.oauth, bearer)
+                .await
+                .ok()?;
+        Some(oteryn_wallet::native_intent::Session { account, family })
+    }
+
+    async fn verify_totp(
+        &self,
+        db: &mut sqlx::PgConnection,
+        actor: uuid::Uuid,
+        code: &str,
+    ) -> Result<bool, sqlx::Error> {
+        oteryn_identity::mfa::Mfa::configured(self.pool.clone())?
+            .verify_totp_in_connection(db, actor, code)
+            .await
+    }
+}
+
+pub(crate) fn configured_intent_router(pool: PgPool) -> Router {
+    let identities = oteryn_wallet::wire::identities(std::env::vars().collect());
+    intent_router(
+        pool,
+        oteryn_wallet::native_intent::enabled() && identities.is_ok(),
+        identities.unwrap_or_default(),
+        oauth::Config::from_env(),
+    )
+}
+
+pub(crate) fn intent_router(
+    pool: PgPool,
+    enabled: bool,
+    identities: oteryn_internal_api::guard::IdentityMap,
+    oauth: oauth::Config,
+) -> Router {
+    let auth = NativeIntentAuth::new(pool.clone(), oauth);
+    oteryn_wallet::native_intent::coin_issuer(pool, enabled, identities, auth)
+}
