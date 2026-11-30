@@ -65,10 +65,12 @@ export async function mailLink(page,email,pattern,timeout=30_000) {
   await expect.poll(async()=>{
     const response=await page.request.get('/__mail');
     const messages=await response.json();
-    const message=messages.filter(m=>m.to.includes(email)).reverse().find(m=>pattern.test(m.raw.replace(/=\r?\n/g,'')));
-    if(!message)return false;
-    const raw=message.raw.replace(/=\r?\n/g,'').replace(/=3D/g,'=');
-    found=raw.match(pattern)?.[0];return Boolean(found);
+    for (const message of messages.filter(m => m.to.includes(email)).reverse()) {
+      const raw = message.raw.replace(/=\r?\n/g, '').replace(/=3D/g, '=');
+      found = raw.match(pattern)?.[0];
+      if (found) return true;
+    }
+    return false;
   },{timeout}).toBe(true);
   return found;
 }
