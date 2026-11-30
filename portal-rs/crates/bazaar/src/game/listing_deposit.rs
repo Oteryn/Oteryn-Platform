@@ -3,11 +3,8 @@ use crate::Error;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-/// The runtime holds the issuer lock across replay detection, the history
-/// lookup and the insert. A failed create rolls back the wallet operation too.
-pub(crate) async fn charge(
+pub(super) async fn quote_amount(
     db: &mut PgConnection,
-    listing: Uuid,
     seller: Uuid,
     amount: i64,
     free_first: bool,
@@ -23,6 +20,66 @@ pub(crate) async fn charge(
         return Ok(0);
     }
 
+    Ok(amount)
+}
+
+const BROWSER_QUOTES: &str = "bazaar_listing_deposit_quotes";
+
+/// Store a bounded set of simultaneous form quotes in the authenticated
+/// session. An atomic row update preserves quotes issued on other replicas.
+pub(super) async fn issue_browser_quote(
+    db: &mut PgConnection,
+    seller: Uuid,
+    session_hash: &[u8; 32],
+    request: Uuid,
+    amount: i64,
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE web_sessions SET data=jsonb_set(data,ARRAY[$5::text],
+            CASE WHEN jsonb_array_length(data->$5::text)>=16 THEN (data->$5::text)-0
+                 ELSE COALESCE(data->$5::text,'[]'::jsonb) END
+            || jsonb_build_array(jsonb_build_object('request',$3::uuid,'amount',$4::bigint)))
+         WHERE id_hash=$1 AND account_id=$2
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+    )
+    .bind(session_hash.as_slice())
+    .bind(seller)
+    .bind(request)
+    .bind(amount)
+    .bind(BROWSER_QUOTES)
+    .execute(db)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+pub(super) async fn browser_quote_matches(
+    db: &mut PgConnection,
+    seller: Uuid,
+    session_hash: &[u8; 32],
+    request: Uuid,
+    amount: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1 AND account_id=$2
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+           AND data->$5::text @> jsonb_build_array(jsonb_build_object('request',$3::uuid,'amount',$4::bigint)))",
+    )
+    .bind(session_hash.as_slice())
+    .bind(seller)
+    .bind(request)
+    .bind(amount)
+    .bind(BROWSER_QUOTES)
+    .fetch_one(db)
+    .await
+}
+
+/// The runtime holds the issuer and Wallet locks and checked the quote.
+pub(crate) async fn charge(
+    db: &mut PgConnection,
+    listing: Uuid,
+    seller: Uuid,
+    amount: i64,
+) -> Result<(), Error> {
     record_operation(
         db,
         listing,
@@ -39,7 +96,7 @@ pub(crate) async fn charge(
     oteryn_wallet::reserve_incoming_in(db, listing, seller, amount)
         .await
         .map_err(wallet_error)?;
-    Ok(amount)
+    Ok(())
 }
 
 pub(crate) async fn finish(db: &mut PgConnection, listing: Uuid, sold: bool) -> Result<(), Error> {

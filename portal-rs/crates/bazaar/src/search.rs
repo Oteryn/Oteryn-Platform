@@ -228,6 +228,16 @@ pub trait SearchProjection: Send + Sync {
         actor: Option<Uuid>,
     ) -> impl Future<Output = Result<Vec<SearchCandidate>, Error>> + Send;
 
+    /// Narrow candidates before resolving publication evidence when the projection can.
+    fn candidates_for(
+        &self,
+        db: &mut PgConnection,
+        actor: Option<Uuid>,
+        _query: &SearchQuery,
+    ) -> impl Future<Output = Result<Vec<SearchCandidate>, Error>> + Send {
+        self.candidates(db, actor)
+    }
+
     /// A watch needs the same publication proof for only one listing.
     fn watch_candidate(
         &self,
@@ -340,14 +350,19 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
             return Err(Error::Denied);
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        // Read moderation after the gate is granted. In repeatable read, the
+        // lock-budget query would pin a snapshot before a pending staff commit.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
         crate::locking::listing_gate(&mut tx).await?;
         if let Some(actor) = actor {
             self.authorize(&mut tx, actor).await?;
         }
-        let candidates = self.projection.candidates(&mut tx, actor).await?;
+        let candidates = self
+            .projection
+            .candidates_for(&mut tx, actor, query)
+            .await?;
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
@@ -428,6 +443,14 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         crate::locking::listing_gate(&mut tx).await?;
         self.authorize(&mut tx, actor).await?;
         if enabled {
+            // Take the FK row lock before the evidence provider can lock the issuer.
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM bazaar_listings WHERE id=$1 FOR KEY SHARE",
+            )
+            .bind(listing)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
             let candidate = self
                 .projection
                 .watch_candidate(&mut tx, actor, listing)
@@ -447,6 +470,15 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
                 .bind(actor.to_string())
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(
+                "DELETE FROM bazaar_watches w USING bazaar_listings l
+                 WHERE w.account=$1 AND w.listing_id=l.id AND w.listing_id<>$2
+                   AND l.state::text IN ('completed','cancelled','expired','annulled')",
+            )
+            .bind(actor)
+            .bind(listing)
+            .execute(&mut *tx)
+            .await?;
             let existing: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM bazaar_watches WHERE account=$1 AND listing_id=$2)",
             )

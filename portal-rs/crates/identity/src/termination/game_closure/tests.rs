@@ -1853,9 +1853,7 @@ async fn character_mtls_publications_reach_decoder_without_headers() -> TestResu
 
 #[tokio::test]
 async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
-    let Some(db) = Database::new().await? else {
-        return Ok(());
-    };
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     let recovery = Arc::new(Recovery(AtomicU64::new(3)));
     let b = boundary(settings(), recovery.clone());
     let s = service(&db, b.clone());
@@ -1920,6 +1918,63 @@ async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
         .ok_or("missing closure")?;
     assert_eq!(status.platform, PlatformState::Finalized);
     assert_eq!(status.game, GameState::Confirmed);
+    // A newer authenticated epoch withdraws the old proof. Game can publish
+    // the same terminal decision again without issuing another resolution.
+    let mut watermark = Watermark::parse(include_bytes!("../fixtures/watermark.json"))?;
+    watermark.source_authority.clone_from(&b.authority);
+    watermark.projection_epoch = "4".into();
+    watermark.complete_through.clone_from(&receipt.decided_at);
+    watermark.observed_at.clone_from(&receipt.decided_at);
+    let bytes = serde_json::to_vec(&watermark)?;
+    assert!(matches!(
+        b.ingest_watermark(&db.pool, &bytes, &seed().sign(&bytes).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    assert_eq!(
+        s.latest_status(account)
+            .await?
+            .ok_or("missing closure")?
+            .game,
+        GameState::Unavailable
+    );
+
+    projection.projection_epoch = watermark.projection_epoch;
+    projection.projection_revision = "1".into();
+    let mut conflicting = projection.clone();
+    conflicting.closures[0].proof_sha256 = wire::hex(&digest(b"other terminal proof"));
+    let bytes = serde_json::to_vec(&conflicting)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &bytes, &seed().sign(&bytes).to_bytes())
+            .await,
+        Err(Error::NoPending)
+    ));
+    let bytes = serde_json::to_vec(&projection)?;
+    for _ in 0..2 {
+        let refreshed = b
+            .ingest_projection(&db.pool, &bytes, &seed().sign(&bytes).to_bytes())
+            .await;
+        assert!(
+            refreshed.is_ok(),
+            "current terminal projection: {refreshed:?}"
+        );
+    }
+    assert_eq!(s.latest_status(account).await?.as_ref(), Some(&status));
+    assert_eq!(
+        operator_status(&db.pool, &t.id.to_string()).await?.as_ref(),
+        Some(&status)
+    );
+    // The snapshot may also announce the next epoch before its watermark.
+    projection.projection_epoch = "5".into();
+    let bytes = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &bytes, &seed().sign(&bytes).to_bytes())
+        .await?;
+    assert_eq!(s.latest_status(account).await?.as_ref(), Some(&status));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM plat3_closure_commands WHERE termination_id=$1 AND command='ResolveAccountClosure'")
+            .bind(t.id).fetch_one(&db.pool).await?,
+        1
+    );
     db.close().await
 }
 

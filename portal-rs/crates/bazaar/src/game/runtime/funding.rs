@@ -57,18 +57,26 @@ async fn deadline_elapsed(
         .await
 }
 
-async fn automatic_funding_permitted(
+#[derive(sqlx::FromRow)]
+struct BidFunding {
+    scoped: bool,
+    automatic: bool,
+}
+
+async fn winning_bid_funding(
     db: &mut PgConnection,
     listing: &Listing,
     buyer: Uuid,
-) -> Result<bool, sqlx::Error> {
+) -> Result<BidFunding, sqlx::Error> {
     // The latest accepted maximum for the winner determines the intent.
-    // Existing funded bids predate the proof table and keep their terms.
-    let permitted: Option<bool> = sqlx::query_scalar(
-        "SELECT r.funding_authorization IS NULL OR (p.effect='bazaar_bid' AND p.consumed_at IS NOT NULL
+    // Existing funded bids without a proof keep their original terms.
+    let funding = sqlx::query_as(
+        "SELECT r.funding_authorization IS NOT NULL AS scoped,
+             r.funding_authorization IS NULL OR COALESCE(
+                 p.effect='bazaar_bid' AND p.consumed_at IS NOT NULL
                   AND p.sender_id=$2 AND p.recipient_id=$3 AND p.amount=b.maximum AND p.amount >= $4
                   AND p.context=concat(b.listing_id,':',r.character_id)
-                  AND p.security_generation=a.native_security_generation)
+                  AND p.security_generation=a.native_security_generation,false) AS automatic
          FROM bazaar_bids b
          JOIN accounts a ON a.id=b.account
          LEFT JOIN bazaar_authority_bid_requests r ON r.listing_id=b.listing_id
@@ -83,7 +91,29 @@ async fn automatic_funding_permitted(
     .bind(listing.price)
     .fetch_optional(db)
     .await?;
-    Ok(permitted.unwrap_or(true))
+    Ok(funding.unwrap_or(BidFunding {
+        scoped: false,
+        automatic: true,
+    }))
+}
+
+pub(super) async fn scoped_payment_required(
+    db: &mut PgConnection,
+    listing: &Listing,
+    buyer: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let required_at_open: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT FROM bazaar_auction_payment_windows p
+             JOIN audit_log a ON a.request_id=p.forfeit_key
+             WHERE p.listing_id=$1 AND a.action='bazaar.payment_window_scoped'
+               AND a.target=p.listing_id::text AND a.actor=p.buyer
+         )",
+    )
+    .bind(listing.id)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(required_at_open || winning_bid_funding(db, listing, buyer).await?.scoped)
 }
 
 impl Runtime {
@@ -119,6 +149,7 @@ impl Runtime {
             self.fail_funding(tx, listing, deadline, problem).await?;
             return Ok(());
         }
+        let forfeit_key = oteryn_core::new_id();
         sqlx::query(
             "INSERT INTO bazaar_auction_payment_windows
                 (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
@@ -130,9 +161,27 @@ impl Runtime {
         .bind(listing.price)
         .bind(original_reserve)
         .bind(deadline)
-        .bind(oteryn_core::new_id())
+        .bind(forfeit_key)
         .execute(&mut **tx)
         .await?;
+        let bid_funding = winning_bid_funding(tx, listing, buyer).await?;
+        if op_auth::enabled() || bid_funding.scoped {
+            // Keep the opening decision with the immutable window. The shared
+            // append-only audit log indexes request_id, here the window's key.
+            sqlx::query(
+                "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'bazaar.payment_window_scoped',$2::uuid::text,'null',
+                        jsonb_build_object('reservation',$3::uuid,'price',$4::bigint,'deadline',$5::timestamptz),$6)",
+            )
+            .bind(buyer)
+            .bind(listing.id)
+            .bind(reservation)
+            .bind(listing.price)
+            .bind(deadline)
+            .bind(forfeit_key)
+            .execute(&mut **tx)
+            .await?;
+        }
         if original_reserve > listing.price {
             funds
                 .reserve(
@@ -152,12 +201,20 @@ impl Runtime {
                 .await?;
             return Ok(());
         }
-        if op_auth::enabled()
-            && original_reserve < listing.price
-            && !automatic_funding_permitted(tx, listing, buyer).await?
-        {
+        if original_reserve < listing.price && !bid_funding.automatic {
             return Ok(());
         }
+        self.try_automatic_payment(tx, listing, buyer, reservation)
+            .await
+    }
+
+    async fn try_automatic_payment(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        listing: &Listing,
+        buyer: Uuid,
+        reservation: Uuid,
+    ) -> Result<(), crate::Error> {
         let mut attempt = tx.begin().await?;
         match self
             .secure_auction_price(&mut attempt, listing, buyer, reservation)
@@ -265,10 +322,15 @@ impl Runtime {
         if let Some(exact) = prior {
             return if exact { Ok(()) } else { Err(Error::Conflict) };
         }
+        let scoped = scoped || scoped_payment_required(&mut tx, &listing, actor).await?;
         if matches!(listing.state, State::AwaitingDelivery | State::Completed) {
             return if scoped { Err(Error::Conflict) } else { Ok(()) };
         }
-        if listing.state != State::Active {
+        let remaining = window.price - window.original_reserve.min(window.price);
+        if listing.state != State::Active
+            || remaining == 0
+            || window.price > oteryn_wallet::MAX_BALANCE
+        {
             return Err(Error::Denied);
         }
         wallet_locks(&mut tx, actor, listing.owner).await?;
@@ -295,7 +357,7 @@ impl Runtime {
                 effect: Effect::BazaarPayment,
                 sender: actor,
                 recipient: listing.owner,
-                amount: window.price - window.original_reserve.min(window.price),
+                amount: remaining,
                 context: &context,
             };
             op_auth::consume_in(&mut tx, &binding, &hash)
@@ -370,18 +432,35 @@ impl Runtime {
             } else {
                 self.stage_return(tx, listing).await?;
             }
-        } else if deadline_elapsed(tx, window.deadline).await? {
-            wallet_locks(tx, window.buyer, listing.owner).await?;
-            if let Some(problem) = self
-                .payment_problem(tx, listing)
-                .await
-                .map_err(core_error)?
-            {
-                self.fail_funding(tx, listing, window.deadline, problem)
+        } else {
+            let elapsed = deadline_elapsed(tx, window.deadline).await?;
+            let fully_reserved = window.original_reserve >= window.price;
+            let unpayable = window.price > oteryn_wallet::MAX_BALANCE;
+            if elapsed || fully_reserved || unpayable {
+                wallet_locks(tx, window.buyer, listing.owner).await?;
+                let problem = self
+                    .payment_problem(tx, listing)
                     .await
                     .map_err(core_error)?;
-            } else {
-                self.expire_payment_window(tx, listing, window).await?;
+                if let Some(problem) = problem.filter(|p| *p != "escrow_unavailable" || elapsed) {
+                    self.fail_funding(tx, listing, window.deadline, problem)
+                        .await
+                        .map_err(core_error)?;
+                } else if elapsed {
+                    let proof_unavailable = !op_auth::enabled()
+                        && scoped_payment_required(tx, listing, window.buyer).await?;
+                    if fully_reserved || proof_unavailable {
+                        self.fail_funding(tx, listing, window.deadline, "window_unavailable")
+                            .await
+                            .map_err(core_error)?;
+                    } else {
+                        self.expire_payment_window(tx, listing, window).await?;
+                    }
+                } else if problem.is_none() && !deadline_elapsed(tx, window.deadline).await? {
+                    self.try_automatic_payment(tx, listing, window.buyer, window.reservation)
+                        .await
+                        .map_err(core_error)?;
+                }
             }
         }
         Ok(true)
@@ -392,6 +471,9 @@ impl Runtime {
         db: &mut PgConnection,
         listing: &Listing,
     ) -> Result<Option<&'static str>, crate::Error> {
+        if listing.price > oteryn_wallet::MAX_BALANCE {
+            return Ok(Some("window_unavailable"));
+        }
         if !self
             .accounts(None)
             .state(db, listing.owner)

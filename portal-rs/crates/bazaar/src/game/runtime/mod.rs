@@ -285,6 +285,16 @@ impl Runtime {
         session_hash: [u8; 32],
         input: NewAuction,
     ) -> Result<Uuid, Error> {
+        self.create_auction(actor, session_hash, input, false).await
+    }
+
+    async fn create_auction(
+        &self,
+        actor: Uuid,
+        session_hash: [u8; 32],
+        input: NewAuction,
+        require_quote: bool,
+    ) -> Result<Uuid, Error> {
         self.config.current()?;
         input.validate()?;
         if !self.authority().config.worlds.contains(&input.world_id) {
@@ -363,24 +373,32 @@ impl Runtime {
         };
         listing.validate(now).map_err(core_error)?;
         let listing_id = oteryn_core::new_id();
-        let deposit = if kind == Kind::Character && self.config.listing_deposit_tc > 0 {
-            CoinReservations {
-                authority: self.authority().clone(),
-            }
-            .lock_accounts(&mut tx, &[actor])
-            .await
-            .map_err(core_error)?;
-            Some(
-                super::listing_deposit::charge(
+        let deposit = if kind == Kind::Character {
+            let amount = self.character_deposit_quote(&mut tx, actor).await?;
+            if require_quote
+                && !super::listing_deposit::browser_quote_matches(
                     &mut tx,
-                    listing_id,
                     actor,
-                    self.config.listing_deposit_tc,
-                    self.config.free_first_listing,
+                    &session_hash,
+                    input.request_id,
+                    amount,
                 )
+                .await?
+            {
+                return Err(Error::DepositQuoteChanged);
+            }
+            if amount > 0 {
+                CoinReservations {
+                    authority: self.authority().clone(),
+                }
+                .lock_accounts(&mut tx, &[actor])
                 .await
-                .map_err(core_error)?,
-            )
+                .map_err(core_error)?;
+                super::listing_deposit::charge(&mut tx, listing_id, actor, amount)
+                    .await
+                    .map_err(core_error)?;
+            }
+            (self.config.listing_deposit_tc > 0).then_some(amount)
         } else {
             None
         };
@@ -408,6 +426,20 @@ impl Runtime {
         tx.commit().await?;
         Ok(listing_id)
     }
+    async fn character_deposit_quote(
+        &self,
+        db: &mut PgConnection,
+        seller: Uuid,
+    ) -> Result<i64, Error> {
+        let amount = self.config.listing_deposit_tc;
+        if amount == 0 {
+            return Ok(0);
+        }
+        super::listing_deposit::quote_amount(db, seller, amount, self.config.free_first_listing)
+            .await
+            .map_err(core_error)
+    }
+
     /// Submit without browser session evidence. Fresh scoped coin bids need
     /// the session-aware path, while committed retries use normal authorization.
     pub async fn bid(

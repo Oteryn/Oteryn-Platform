@@ -523,7 +523,7 @@ impl Authority {
         Ok(())
     }
 
-    pub(super) async fn fresh(&self, db: &mut PgConnection) -> Result<bool, Error> {
+    pub(crate) async fn fresh(&self, db: &mut PgConnection) -> Result<bool, Error> {
         if self.lock(db).await.is_err() {
             return Ok(false);
         }

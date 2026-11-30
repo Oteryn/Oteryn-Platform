@@ -185,9 +185,9 @@ certificate.
 `api.oteryn.com` has its own ACME certificate and is served only through
 the Cloudflare Tunnel. Cloudflare serves the machine paths without challenges.
 The site passes `/v1/game-auth/tickets` (rewritten as on the apex),
-`/oauth/token`, `/api/v1/*`, `/v1/client/directory`,
-`/v1/client/channel-probes` and `/updates/*` to the portal. It answers 404 for
-unmatched paths. Browser steps such as `/oauth/authorize` stay on `oteryn.com`.
+`/oauth/token`, `/api/v1/*`, `/v1/client/directory` and `/updates/*` to the portal.
+`/v1/client/channel-probes` is reserved pending a Portal handler. The machine
+host returns 404 for unmatched paths. Browser steps such as `/oauth/authorize` stay on `oteryn.com`.
 The portal applies its own authentication and rate limits. The same paths keep
 working on `oteryn.com` until every native client uses the API host.
 
@@ -498,7 +498,7 @@ journal, stop, migrate, image swap and supervisor start.
   most one `GATEWAY_VERSION=` line. Anything else is refused before any effect.
   The manual checkout under `src/` is never used.
 - Build: the qualified source archive under `/opt/oteryn-build`,
-  `docker build -f deploy/oracle/portal.Dockerfile portal-rs` (timeout 2 h),
+  `docker build --build-arg OTERYN_BUILD_COMMIT=<full-sha> -f deploy/oracle/portal.Dockerfile portal-rs` (timeout 2 h),
   tagged `oteryn-portal:<sha8>-arm64` and labelled with the full revision. The
   recipe keeps the live runtime: Ubuntu 26.04, uid 10001, `/app/oteryn-portal`,
   `/app/static`, `/app/migrations`. It must be arm64 and pass
@@ -611,10 +611,15 @@ restore on representative data. Verify these host prerequisites.
   subdirectory of a single retained volume (for example
   `/var/lib/postgresql/18/docker` on PostgreSQL 18). Its parent directory must
   be writable by the container's `postgres` OS user. The cluster uses no
-  symlinks, custom tablespaces or separate WAL mount. The image provides
+  symlinks, custom tablespaces or separate WAL mount. Configure the WAL
+  archive and verify its spool before the deployment. During rollback
+  the edge stays in maintenance until PostgreSQL promotes at the backup
+  cut and confirms archival of the new timeline history and first WAL
+  segment. The image provides
   `pg_basebackup`, `pg_verifybackup`, `psql`, `tar` and GNU coreutils.
   The configured `POSTGRES_USER` must be able to connect and take physical
-  replication backups over the local socket as OS user `postgres`.
+  replication backups over the local socket as OS user `postgres`. The same
+  role must be able to switch WAL and inspect archive status files.
   Use a local HBA rule for this purpose with peer authentication and an
   ident map if the names differ. Allow space for a second database directory
   under the volume and the private archive under `state/actions`.
@@ -840,6 +845,27 @@ The gateway also trusts only Caddy at `172.18.0.10`, and receives the same singl
 resolved client address header. Native login/recovery and browser account/source
 budgets therefore keep independent client identities behind the edge.
 
+## Legacy account mail erasure
+
+Account disposal defers while any matching mail job has a live lease. The
+retention worker retries the closure after delivery finishes or the lease
+expires. Account-exists mail participates in the same disposal transaction.
+For a closure already disposed by the old routine, an authorized database
+operator can call `platform_dispose_account(closure_id)` to purge residual
+mail without changing its original disposal receipt. If a lease is active,
+the operator can retry the call after the lease ends.
+
+For closures finalized before address digests were captured, an authorized
+database operator can use `platform_erase_legacy_invitations(closure_id,
+referral_ids, staff_ids)` after the ordinary 30-day eligibility period, including
+after disposal. Verify each invitation's attribution using trusted closure
+evidence. Bind the closure UUID and the two UUID arrays as parameters and pass
+an empty array for an unused invitation type. The transaction removes only the
+selected pre-finalization invitations and their referral attempts. It returns
+the count of removed invitations, and replay returns zero. When surviving
+records cannot establish a reliable match, return the case to Identity and
+Privacy for disposition.
+
 ## Staging
 
 Oracle staging runs from a root shell on the host. It accepts the current
@@ -863,19 +889,27 @@ deployment when it starts, before building, and before replacing staging.
 Each check releases its shared read lock immediately.
 
 ```sh
-python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha>
-python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> ''
+python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --deploy-only
+python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --full-suite
 python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> specs/legal-pages.spec.mjs
 python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> specs/legal-pages.spec.mjs --pg-tests oteryn-db,oteryn-web
 python3 /opt/oteryn-staging/staging-deploy.py status
 python3 /opt/oteryn-staging/staging-deploy.py logs
+python3 /opt/oteryn-staging/staging-deploy.py status <full-sha>
+python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>
 ```
+
+A bare `deploy <full-sha>` runs the full Playwright suite, including when
+the dispatch workflow omits its empty spec argument. Use `--deploy-only`
+to deploy without tests. `--pg-tests` requires full-suite or single-spec
+qualification and runs the requested crates after Playwright.
 
 A successful launch returns as soon as the deploy is queued. `status` shows the
 serving SHA and live readiness, plus the latest deploy phase and summary.
 `logs` prints that deploy's phase history and summary. Both commands return 0
 for a passed run, 1 for a failed run and 2 while work is pending or before the
-first deploy. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
+first deploy. Pass a SHA to read that run even if another deploy becomes
+the latest. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
 Each replacement recreates PostgreSQL, migrates it, installs the testing legal
@@ -998,8 +1032,8 @@ runner group `staging-runners` with labels `oteryn-staging` and
 `/home/runner/.ssh/oracle-staging`, and no production key; branch code never
 runs on the production runners. Root's `authorized_keys` binds the key with
 `restrict,command="/usr/bin/python3 /opt/oteryn-staging/staging-ssh.py"`.
-The adapter accepts only `status`, `logs` and
-`deploy <sha> [specs/<file>.spec.mjs] [--pg-tests a,b]`, passes an argument
+The adapter accepts `status [sha]`, `logs [sha]` and
+`deploy <sha> [--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]`. It passes an argument
 list to the installed staging CLI, and refuses a deploy while another SHA is
 still pending. Install it next to the CLI:
 
@@ -1009,6 +1043,8 @@ install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 
 The workflow waits for any pending deploy, queues its own SHA, polls `status`
 until that SHA leaves the pending state, prints `logs` and fails with the run.
+Workflow polling should pass the queued SHA to both commands. Poll the
+unqualified `status` only while waiting for an earlier deployment.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{BidOutcome, Offer, Reservation, proxy_bid};
+use crate::{BidOutcome, Offer, Reservation, funded_proxy_bid};
 
 #[derive(Debug, Clone)]
 pub struct Items<A, R, G> {
@@ -195,7 +195,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         if row.ends_at <= now {
             return Err(Error::IllegalTransition);
         }
-        let (leader, price) = proxy_bid(&row, actor, amount)?;
+        let (leader, price) = funded_proxy_bid(&row, actor, amount)?;
         let mut actors = vec![actor];
         if let Some(old) = row.leader {
             actors.push(old);

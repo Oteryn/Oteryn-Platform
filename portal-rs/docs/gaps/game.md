@@ -1031,13 +1031,15 @@ Qualify the authorized Game and Platform revisions for all public families throu
 
 ## GAME-58 · Base migration chain prevents clean launch and PostgreSQL qualification
 
+The migration fold resolved this failure on fresh databases. [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9).
+
 On a disposable PostgreSQL 18.6 schema, migration 20261130070000 attempts to drop coin_purchase_reversals_debit_outcome_check after 20261130060000 removed it. SQLSTATE 42704 interrupts the chain and prevents some scoped cases from reaching their application assertions, including rename reservation and restore cases. This is a demonstrated base failure.
 
 **Evidence**
 
 - `portal-rs/migrations/20261129190000_integration_wallet_maturity_fixes.sql:6`
-- [`20261130060000_wallet_reversal_recovery_constraint.sql:8`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8)
-- [`20261130070000_bazaar_reversal_routing.sql:25`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L25)
+- [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:8](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8)
+- [portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql:25](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L25)
 - `portal-rs/crates/characters/src/services/tests.rs:75`
 
 **Implementation sketch**

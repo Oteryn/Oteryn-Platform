@@ -9,13 +9,16 @@ COPY migrations ./migrations
 COPY templates ./templates
 
 FROM sources AS build
+ARG OTERYN_BUILD_COMMIT
 RUN --mount=type=cache,id=oteryn-staging-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     cargo fetch --locked
 RUN --network=none \
     --mount=type=cache,id=oteryn-staging-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=oteryn-staging-target,target=/src/target,sharing=locked \
-    cargo build --offline --locked --release -p oteryn-portal \
-    && install -D -m 0755 target/release/oteryn-portal /out/oteryn-portal
+    test "${#OTERYN_BUILD_COMMIT}" = 40 \
+    && cargo build --offline --locked --release -p oteryn-portal \
+    && install -D -m 0755 target/release/oteryn-portal /out/oteryn-portal \
+    && grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal
 
 FROM sources AS builder
 COPY static ./static

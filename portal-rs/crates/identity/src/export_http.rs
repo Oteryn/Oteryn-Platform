@@ -19,13 +19,15 @@ use oteryn_web::{
     session::{self, BrowserSession, SessionLayer},
 };
 use sqlx::PgPool;
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::Semaphore;
 
 #[derive(Clone)]
 struct ExportState {
     pool: PgPool,
     config: ExportConfig,
     journal_enabled: bool,
+    journal_preparations: Arc<Semaphore>,
     limiter: RateLimiter,
 }
 
@@ -158,6 +160,31 @@ async fn journal_request(
     if !state.config.enabled || !state.journal_enabled {
         return private_response(StatusCode::NOT_FOUND.into_response());
     }
+    let limiter = request
+        .extensions()
+        .get::<RateLimiter>()
+        .unwrap_or(&state.limiter);
+    let Some(peer) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return private_response(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+    let language = if request.uri().path().starts_with("/pl/") {
+        Language::Pl
+    } else {
+        Language::En
+    };
+    let source = match limiter.trusted_proxies.client_ip(peer.0, request.headers()) {
+        Ok(source) => source,
+        Err(error) => return private_response(error.response(language, false)),
+    };
+    if let Err(error) = limiter
+        .check(
+            NamedPolicy::IdentityDataExportSource,
+            &[Keys::source(source)],
+        )
+        .await
+    {
+        return private_response(error.response(language, false));
+    }
     let session = session_cookie(request.headers()).unwrap_or_default();
     let audit = match JournalRequest::start(&state.pool, session).await {
         Ok(audit) => audit,
@@ -210,9 +237,14 @@ async fn handler(
             };
             let mut keys = Keys::source(limiter.trusted_proxies.client_ip(peer, &headers)?);
             keys.account = Some(account.to_string());
-            limiter
-                .check(NamedPolicy::IdentityDataExport, &[keys])
-                .await
+            if journal.is_some() {
+                oteryn_web::ratelimit::check(limiter, NamedPolicy::IdentityDataExport, &[keys])
+                    .await
+            } else {
+                limiter
+                    .check(NamedPolicy::IdentityDataExport, &[keys])
+                    .await
+            }
         };
         charge
             .await
@@ -220,6 +252,12 @@ async fn handler(
         // Revalidate the session inside the same snapshot used for the download.
         match journal {
             Some((journal, source)) => {
+                let permit = state
+                    .journal_preparations
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
                 journal_download(
                     &state.pool,
                     &state.config,
@@ -227,6 +265,7 @@ async fn handler(
                     journal,
                     &source,
                     deadline,
+                    permit,
                 )
                 .await
             }
@@ -286,7 +325,13 @@ pub(super) fn router_with_journal_flag(
     if let Ok(origin) = std::env::var("OTERYN_PUBLIC_ORIGIN") {
         sessions.csrf.trusted_origins.push(origin);
     }
+    // Each preparation can hold a reservation connection while the ordinary
+    // snapshot uses another. Leave room in the pool for that second checkout.
+    let journal_preparations = Arc::new(Semaphore::new(
+        (pool.options().get_max_connections() / 2) as usize,
+    ));
     let state = ExportState {
+        journal_preparations,
         limiter: RateLimiter::new(pool.clone()),
         pool,
         config,

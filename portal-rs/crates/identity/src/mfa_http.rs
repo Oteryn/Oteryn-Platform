@@ -1,5 +1,7 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
-use crate::login_http::{TurnstileForm, record_password_submission, submission_source};
+use crate::login_http::{
+    TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
+};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -93,7 +95,8 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
             && host.parse::<axum::http::uri::Authority>().is_ok()
     });
     let routes = routes
-        .route_layer(axum::middleware::from_fn(
+        .route_layer(axum::middleware::from_fn_with_state(
+            context.mfa.pool(),
             crate::login_http::turnstile_submission,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -598,7 +601,7 @@ async fn login(
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
     (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
-    turnstile: TurnstileForm,
+    (turnstile, admitted): (TurnstileForm, Option<Extension<TurnstileAdmission>>),
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
@@ -621,9 +624,10 @@ async fn login(
     };
     let pool = context.mfa.pool();
     let mut keys = Keys::source(source);
-    if let Err(error) = limiter
-        .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
-        .await
+    if admitted.is_none()
+        && let Err(error) = limiter
+            .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
+            .await
     {
         record_password_submission(&pool, source, None).await?;
         return Ok(error.response(language, false));

@@ -119,6 +119,9 @@ impl NewListing {
         let duration = self.ends_at - now;
         if self.owner.is_nil()
             || self.price <= 0
+            || (self.currency == Currency::Coins
+                && self.form == Form::Auction
+                && self.price > oteryn_wallet::MAX_BALANCE)
             || (self.kind == Kind::Character && self.form != Form::Auction)
             || (self.form == Form::Auction && self.accept_offers)
             || !(Duration::days(1)..=Duration::days(14)).contains(&duration)
@@ -194,6 +197,24 @@ pub fn proxy_bid(listing: &Listing, bidder: Uuid, maximum: i64) -> Result<(Uuid,
         }
         _ => Err(Error::InvalidInput),
     }
+}
+
+/// Wallet-backed admissions apply the coin ceiling to both new inputs and
+/// the price produced by a historical leader maximum.
+pub(crate) fn funded_proxy_bid(
+    listing: &Listing,
+    bidder: Uuid,
+    maximum: i64,
+) -> Result<(Uuid, i64), Error> {
+    if listing.currency != Currency::Coins {
+        return proxy_bid(listing, bidder, maximum);
+    }
+    let ceiling = oteryn_wallet::MAX_BALANCE;
+    if maximum.max(listing.price) > ceiling {
+        return Err(Error::InvalidInput);
+    }
+    let (leader, price) = proxy_bid(listing, bidder, maximum)?;
+    Ok((leader, price.min(ceiling)))
 }
 
 pub(crate) fn validate_key(key: &str) -> Result<(), Error> {

@@ -1,5 +1,7 @@
 //! Stripe Checkout for the native coin purchase service.
 mod inbox;
+pub(crate) use inbox::RefundReadback;
+pub(crate) use inbox::lock_financial_evidence;
 mod reconciliation;
 mod recovery;
 mod settlement;
@@ -10,7 +12,7 @@ pub(crate) mod webhook;
 
 use std::{io::Read, sync::Arc};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -381,16 +383,20 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        match self.refund_outcome(intent_id, amount).await? {
+        match self.refund_outcome(intent_id, amount, None).await? {
             RefundOutcome::Paid(reference) => Ok(reference),
-            RefundOutcome::Refused(_) => Err(Error::IllegalTransition),
+            RefundOutcome::Refused(_) | RefundOutcome::Superseded(_) => {
+                Err(Error::IllegalTransition)
+            }
         }
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum RefundOutcome {
     Paid(String),
     Refused(String),
+    Superseded(String),
 }
 
 impl StripeProvider {
@@ -398,6 +404,7 @@ impl StripeProvider {
         &self,
         intent_id: Uuid,
         amount: &Amount,
+        request: Option<Uuid>,
     ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
@@ -427,18 +434,16 @@ impl StripeProvider {
         if let Some(merchant) = &self.merchant {
             self.verify_merchant(merchant).await?;
         }
-        let body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("payment_intent", &intent)
-            .append_pair("amount", &amount.minor_units.to_string())
-            .finish();
-        #[derive(Deserialize)]
-        struct Refund {
-            id: String,
-            status: String,
-            amount: i64,
-            currency: String,
-            payment_intent: String,
-        }
+        let body = {
+            let mut fields = form_urlencoded::Serializer::new(String::new());
+            fields
+                .append_pair("payment_intent", &intent)
+                .append_pair("amount", &amount.minor_units.to_string());
+            if let Some(request) = request {
+                fields.append_pair("metadata[oteryn_refund]", &request.to_string());
+            }
+            fields.finish()
+        };
         let refund: Refund = self
             .post("refunds", &format!("refund:{intent_id}"), body)
             .await?;
@@ -468,3 +473,117 @@ impl StripeProvider {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Deserialize)]
+struct Refund {
+    id: String,
+    status: String,
+    amount: i64,
+    currency: String,
+    payment_intent: String,
+}
+
+impl StripeProvider {
+    /// Read the authenticated refund list for the captured charge. An
+    /// untagged historical request is attributable only by its original
+    /// idempotent POST, so a matching amount leaves that booking unresolved.
+    pub(crate) async fn read_refund(
+        &self,
+        capture: &RefundReadback,
+        refund: &crate::refund_policy::Refund,
+        tagged: bool,
+    ) -> Result<(i64, RefundOutcome), Error> {
+        let merchant = self.merchant().ok_or(Error::Disabled)?;
+        self.verify_merchant(merchant).await?;
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(flatten)]
+            refund: Refund,
+            charge: String,
+            metadata: std::collections::BTreeMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct Page {
+            data: Vec<Entry>,
+            has_more: bool,
+        }
+        let request = refund.request_id.to_string();
+        let mut own = None;
+        let mut succeeded = 0_i64;
+        let mut last_success = None;
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut ambiguous = false;
+        for _ in 0..10 {
+            let resource = {
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                query
+                    .append_pair("charge", &capture.capture_id)
+                    .append_pair("limit", "100");
+                if let Some(id) = &cursor {
+                    query.append_pair("starting_after", id);
+                }
+                format!("refunds?{}", query.finish())
+            };
+            let page: Page = self.get(&resource).await?;
+            cursor = page.data.last().map(|entry| entry.refund.id.clone());
+            for entry in page.data {
+                let row = entry.refund;
+                if !webhook::stripe_id(&row.id, "re_")
+                    || !seen.insert(row.id.clone())
+                    || entry.charge != capture.capture_id
+                    || row.payment_intent != capture.payment_intent
+                    || !row.currency.eq_ignore_ascii_case(&refund.amount.currency)
+                    || !(1..=capture.principal).contains(&row.amount)
+                {
+                    return Err(Error::Unavailable);
+                }
+                if entry.metadata.get("oteryn_refund") == Some(&request) {
+                    if row.amount != refund.amount.minor_units || own.is_some() {
+                        return Err(Error::Unavailable);
+                    }
+                    own = Some(match row.status.as_str() {
+                        "succeeded" => RefundOutcome::Paid(row.id.clone()),
+                        "failed" | "canceled" => RefundOutcome::Refused(row.id.clone()),
+                        _ => return Err(Error::Unavailable),
+                    });
+                } else if !tagged
+                    && row.amount == refund.amount.minor_units
+                    && !matches!(row.status.as_str(), "failed" | "canceled")
+                {
+                    ambiguous = true;
+                }
+                if row.status == "succeeded" {
+                    succeeded = succeeded
+                        .checked_add(row.amount)
+                        .ok_or(Error::Unavailable)?;
+                    last_success = Some(row.id);
+                }
+            }
+            if succeeded > capture.principal {
+                return Err(Error::Unavailable);
+            }
+            if !page.has_more {
+                let full = succeeded == capture.principal;
+                let outcome = match (own, ambiguous, last_success) {
+                    (Some(RefundOutcome::Refused(reference)), _, _) if full => {
+                        RefundOutcome::Superseded(reference)
+                    }
+                    (Some(outcome), _, _) => outcome,
+                    (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (None, false, Some(reference))
+                        if succeeded > capture.principal - refund.amount.minor_units =>
+                    {
+                        RefundOutcome::Refused(reference)
+                    }
+                    _ => return Err(Error::Unavailable),
+                };
+                return Ok((succeeded, outcome));
+            }
+            if cursor.is_none() {
+                return Err(Error::Unavailable);
+            }
+        }
+        Err(Error::Unavailable)
+    }
+}

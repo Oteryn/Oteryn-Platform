@@ -1,5 +1,5 @@
 //! Browser composition adapter; session middleware owns CSRF validation.
-use crate::login_http::TurnstileForm;
+use crate::login_http::{TurnstileAdmission, TurnstileForm};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -80,7 +80,8 @@ fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabl
     }
     oteryn_web::ratelimit::finish_routes(
         routes
-            .route_layer(axum::middleware::from_fn(
+            .route_layer(axum::middleware::from_fn_with_state(
+                pool.clone(),
                 crate::login_http::turnstile_submission,
             ))
             .route_layer(axum::middleware::from_fn_with_state(
@@ -298,28 +299,22 @@ async fn charge(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
     email: Option<&str>,
-    reset: bool,
+    policy: NamedPolicy,
+    admitted: Option<Extension<TurnstileAdmission>>,
 ) -> Result<(), Denial> {
     let Some(Extension(ConnectInfo(peer))) = peer else {
         return Err(Denial::Unavailable);
     };
     let ip = limiter.trusted_proxies.client_ip(peer, headers)?;
     let mut keys = Keys::source(ip);
-    limiter
-        .check(NamedPolicy::IdentityPasswordRecoverySource, &[keys.clone()])
-        .await?;
+    if admitted.is_none() {
+        limiter
+            .check(NamedPolicy::IdentityPasswordRecoverySource, &[keys.clone()])
+            .await?;
+    }
     if let Some(email) = email.filter(|email| reset::valid_email(email)) {
         keys.email = Some(oteryn_identity::accounts::normalize_email(email));
-        limiter
-            .check(
-                if reset {
-                    NamedPolicy::IdentityPasswordReset
-                } else {
-                    NamedPolicy::IdentityPasswordRecovery
-                },
-                &[keys],
-            )
-            .await?;
+        limiter.check(policy, &[keys]).await?;
     }
     Ok(())
 }
@@ -338,7 +333,7 @@ async fn submit_forgot(
         Option<Extension<ConnectInfo<SocketAddr>>>,
         HeaderMap,
     ),
-    turnstile: TurnstileForm,
+    (turnstile, admitted): (TurnstileForm, Option<Extension<TurnstileAdmission>>),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
@@ -351,7 +346,8 @@ async fn submit_forgot(
         peer,
         &headers,
         input.as_ref().map(|i| i.email.as_str()),
-        false,
+        NamedPolicy::IdentityPasswordRecovery,
+        admitted,
     )
     .await
     {
@@ -385,7 +381,16 @@ async fn submit_reset(
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let input = form.ok().map(|Form(i)| i).unwrap_or_default();
-    if let Err(e) = charge(&limiter, peer, &headers, Some(&input.email), true).await {
+    if let Err(e) = charge(
+        &limiter,
+        peer,
+        &headers,
+        Some(&input.email),
+        NamedPolicy::IdentityPasswordReset,
+        None,
+    )
+    .await
+    {
         return Ok(e.response(language, false));
     }
     if let Some(id) = session.account_id().await {
@@ -488,7 +493,16 @@ async fn start_reissue(
     form: Result<Form<Link>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let input = form.ok().map(|Form(i)| i).unwrap_or_default();
-    if let Err(error) = charge(&limiter, peer, &headers, Some(&input.email), true).await {
+    if let Err(error) = charge(
+        &limiter,
+        peer,
+        &headers,
+        Some(&input.email),
+        NamedPolicy::IdentityPasswordReset,
+        None,
+    )
+    .await
+    {
         return Ok(error.response(language, false));
     }
     if session.account_id().await.is_some() {
@@ -520,7 +534,16 @@ async fn confirm_reissue(
     headers: HeaderMap,
     form: Result<Form<ReissueConfirmation>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
-    if let Err(error) = charge(&limiter, peer, &headers, None, true).await {
+    if let Err(error) = charge(
+        &limiter,
+        peer,
+        &headers,
+        None,
+        NamedPolicy::IdentityPasswordReset,
+        None,
+    )
+    .await
+    {
         return Ok(error.response(language, false));
     }
     if session.account_id().await.is_some() {

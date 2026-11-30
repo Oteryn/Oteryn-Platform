@@ -56,8 +56,10 @@ class EdgePreflight(unittest.TestCase):
         self.assertEqual(run.call_args.args[-1][-1], '/config/portal-maintenance')
 
 
-class PhysicalPostgresRestore(unittest.TestCase):
+class PostgresFixture:
     """Rehearse against a disposable PostgreSQL 18.6 container with no network."""
+
+    postgres_options = ()
 
     def setUp(self):
         self.container = 'oteryn-test-restore-' + uuid.uuid4().hex
@@ -65,7 +67,7 @@ class PhysicalPostgresRestore(unittest.TestCase):
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         image = os.environ.get('OTERYN_TEST_POSTGRES_IMAGE', 'postgres:18.6-bookworm')
         self.run_command(['docker', 'run', '-d', '--network', 'none', '--name', self.container,
-                          '-e', 'POSTGRES_PASSWORD=disposable-fixture', image], timeout=180)
+                          '-e', 'POSTGRES_PASSWORD=disposable-fixture', image, *self.postgres_options], timeout=180)
         self.database = maintenance.PostgresRestorePoint(self.inspect(self.container))
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -96,6 +98,8 @@ class PhysicalPostgresRestore(unittest.TestCase):
     def sql(self, statement):
         return self.database.sql(self.run_command, statement)
 
+
+class PhysicalPostgresRestore(PostgresFixture, unittest.TestCase):
     def test_restore_rewinds_committed_schema_and_candidate_writes(self):
         self.assertEqual(self.sql('SHOW server_version').split()[0], '18.6')
         self.sql("CREATE ROLE portal LOGIN; CREATE TABLE wallet (amount bigint NOT NULL); "
@@ -165,6 +169,63 @@ class PhysicalPostgresRestore(unittest.TestCase):
                 self.assertNotEqual(hashlib.sha256(self.path.read_bytes()).digest(), first)
                 self.assertEqual(list(self.path.parent.iterdir()), [self.path])
                 self.path.unlink()
+
+
+class ArchivedPostgresRestore(PostgresFixture, unittest.TestCase):
+    # Keep the immutable archive outside PGDATA but on the same retained volume.
+    postgres_options = (
+        '-c', 'archive_mode=on',
+        '-c', 'archive_command=mkdir -p ../archive && test ! -e ../archive/blocked && '
+        'if test -e "../archive/%f"; then cmp -s "%p" "../archive/%f"; '
+        'else cp "%p" "../archive/%f.tmp" && mv "../archive/%f.tmp" "../archive/%f"; fi',
+    )
+
+    def wait_archived(self, name):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                self.run_command(self.database.command(
+                    'sh', '-ec', 'test -s "${PGDATA%/*}/archive/$1"', 'sh', name))
+                return
+            except subprocess.CalledProcessError:
+                time.sleep(0.2)
+        self.fail('missing archived file ' + name)
+
+    def test_rollback_branches_at_backup_cut_and_archives_on_each_retry(self):
+        self.database.preflight(self.run_command, require_archive=True)
+        self.sql("CREATE TABLE marker (cut text); INSERT INTO marker VALUES ('predecessor')")
+        self.database.backup(self.path, os.replace)
+        self.sql("INSERT INTO marker VALUES ('candidate')")
+        candidate_wal = self.sql('SELECT pg_walfile_name(pg_switch_wal())')
+        self.wait_archived(candidate_wal)
+        timeline = int(candidate_wal[:8], 16)
+
+        for _ in range(2):
+            self.database.restore(self.path, self.run_command, self.inspect)
+            self.assertEqual(self.sql('TABLE marker'), 'predecessor')
+            first_wal, history = self.sql(
+                "SELECT last_archived_wal, left(last_archived_wal, 8) || '.history' FROM pg_stat_archiver"
+            ).split('|')
+            self.assertGreater(int(first_wal[:8], 16), timeline)
+            self.run_command(self.database.command(
+                'sh', '-ec', 'test -s "${PGDATA%/*}/archive/$1" && test -s "${PGDATA%/*}/archive/$2"',
+                'sh', history, first_wal))
+            self.sql("INSERT INTO marker VALUES ('after-rollback')")
+            recovered_wal = self.sql('SELECT pg_walfile_name(pg_switch_wal())')
+            self.assertGreater(int(recovered_wal[:8], 16), timeline)
+            timeline = int(recovered_wal[:8], 16)
+            self.wait_archived(f'{timeline:08X}.history')
+            self.wait_archived(recovered_wal)
+
+    def test_restore_refuses_ready_primary_when_new_wal_is_not_archived(self):
+        self.database.preflight(self.run_command, require_archive=True)
+        self.database.backup(self.path, os.replace)
+        self.run_command(self.database.command(
+            'sh', '-ec', 'mkdir -p "${PGDATA%/*}/archive" && touch "${PGDATA%/*}/archive/blocked"'))
+        with patch.object(maintenance, 'ARCHIVE_TIMEOUT', 2), \
+                self.assertRaisesRegex(ValueError, 'history and WAL did not archive'):
+            self.database.restore(self.path, self.run_command, self.inspect)
+        self.assertEqual(self.sql('SELECT NOT pg_is_in_recovery()'), 't')
 
 
 if __name__ == '__main__':

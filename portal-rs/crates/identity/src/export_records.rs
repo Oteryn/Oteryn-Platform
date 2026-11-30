@@ -112,13 +112,10 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!("web_known_devices", "created_at, updated_at"),
     // Support and communications
-    (
+    // Subjects and bodies can carry credentials, regardless of mail category.
+    rows!(
         "email_outbox",
-        "SELECT jsonb_build_object('id', id, 'category', category, 'recipient', recipient,
-             'subject', subject, 'text_body', CASE WHEN unsubscribe_url IS NULL THEN text_body
-                  ELSE replace(text_body, unsubscribe_url, '[removed]') END,
-             'delivered_at', delivered_at, 'template_kind', template_kind, 'created_at', created_at)
-         FROM email_outbox WHERE account_id=$1",
+        "id, category, recipient, delivered_at, template_kind, created_at"
     ),
     rows!("newsletter_campaign_recipients", "campaign_id"),
     rows!(
@@ -435,30 +432,114 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "id, amount, status, created_at, updated_at, consumed"
     ),
     // Staff accounts retain their own involvement without exposing case payloads.
-    rows!("admin_control_step_up_attempts", "window_start, attempts, created_at, updated_at"),
-    rows!("admin_control_approvals", "id, preview_id, step_up_at, approved_at, created_at", "admin_id=$1"),
-    rows!("admin_control_previews", "id, operation, created_at, updated_at", "requester=$1"),
-    rows!("admin_control_requests", "request_id, operation, dry_run, status, created_at, updated_at", "actor=$1"),
-    rows!("admin_sanction_review_targets", "id, world_id, character_id"),
+    rows!(
+        "admin_control_step_up_attempts",
+        "window_start, attempts, created_at, updated_at"
+    ),
+    rows!(
+        "admin_control_approvals",
+        "id, preview_id, step_up_at, approved_at, created_at",
+        "admin_id=$1"
+    ),
+    rows!(
+        "admin_control_previews",
+        "id, operation, created_at, updated_at",
+        "requester=$1"
+    ),
+    rows!(
+        "admin_control_requests",
+        "request_id, operation, dry_run, status, created_at, updated_at",
+        "actor=$1"
+    ),
+    rows!(
+        "admin_sanction_review_targets",
+        "id, world_id, character_id"
+    ),
     rows!("admin_sanction_review_grants", "target_id", "staff_id=$1"),
-    rows!("announcements", "id, publication_state, updated_at", "created_by=$1 OR updated_by=$1"),
-    rows!("character_bootstrap_intents", "operation_id, target_world_id, requested_name, requested_sex, requested_vocation, created_at, updated_at", "account_id=$1::uuid::text"),
-    rows!("character_commands", "id, command, state, created_at, updated_at", "account_id=$1 OR target_account_id=$1"),
-    rows!("character_restore_queue", "id, operation_id, created_at, resolved_at"),
-    rows!("code_batches", "id, kind, amount, created_at, updated_at", "created_by=$1"),
-    rows!("editorial_revisions", "id, kind, object_key, locale, saved_at", "actor=$1"),
-    rows!("events", "id, status, starts_at, ends_at, created_at, updated_at", "created_by=$1 OR updated_by=$1 OR published_by=$1"),
-    rows!("hireling_command_intents", "operation_id, hireling_id, created_at, updated_at"),
-    rows!("newsletter_campaigns", "id, audience_locale, created_at, started_at, queued_at", "created_by=$1"),
-    rows!("newsletter_campaign_tests", "campaign_id, locale", "actor=$1"),
-    rows!("operational_mail_campaigns", "id, audience, decision, created_at, expires_at, reviewed_at", "author=$1 OR reviewer=$1"),
-    rows!("privileged_role_grants", "id, role_key, expires_at", "target=$1 OR requester=$1 OR approved_by=$1"),
-    rows!("support_sanction_identities", "sanction_id, kind, character_id"),
-    rows!("support_sanction_revisions", "sanction_id, revision, active, decision_at, expires_at"),
-    rows!("support_enforcement_commands", "position, operation_id, sanction_stream_id, decision_revision, intent, profile, character_id, created_at"),
-    rows!("wiki_reviews", "id, guide_id, revision_version, action, created_at, updated_at", "actor=$1"),
-    rows!("world_operation_planning_grants", "world_id, action, can_review"),
-    rows!("world_operation_plans", "id, world_id, action, starts, ends, approved, reviewed_at", "requester=$1 OR reviewer=$1 OR target=$1"),
+    rows!(
+        "announcements",
+        "id, publication_state, updated_at",
+        "created_by=$1 OR updated_by=$1"
+    ),
+    rows!(
+        "character_bootstrap_intents",
+        "operation_id, target_world_id, requested_name, requested_sex, requested_vocation, created_at, updated_at",
+        "account_id=$1::uuid::text"
+    ),
+    rows!(
+        "character_commands",
+        "id, command, state, created_at, updated_at",
+        "account_id=$1 OR target_account_id=$1"
+    ),
+    rows!(
+        "character_restore_queue",
+        "id, operation_id, created_at, resolved_at"
+    ),
+    rows!(
+        "code_batches",
+        "id, kind, amount, created_at, updated_at",
+        "created_by=$1"
+    ),
+    rows!(
+        "editorial_revisions",
+        "id, kind, object_key, locale, saved_at",
+        "actor=$1"
+    ),
+    rows!(
+        "events",
+        "id, status, starts_at, ends_at, created_at, updated_at",
+        "created_by=$1 OR updated_by=$1 OR published_by=$1"
+    ),
+    rows!(
+        "hireling_command_intents",
+        "operation_id, hireling_id, created_at, updated_at"
+    ),
+    rows!(
+        "newsletter_campaigns",
+        "id, audience_locale, created_at, started_at, queued_at",
+        "created_by=$1"
+    ),
+    rows!(
+        "newsletter_campaign_tests",
+        "campaign_id, locale",
+        "actor=$1"
+    ),
+    rows!(
+        "operational_mail_campaigns",
+        "id, audience, decision, created_at, expires_at, reviewed_at",
+        "author=$1 OR reviewer=$1"
+    ),
+    rows!(
+        "privileged_role_grants",
+        "id, role_key, expires_at",
+        "target=$1 OR requester=$1 OR approved_by=$1"
+    ),
+    rows!(
+        "support_sanction_identities",
+        "sanction_id, kind, character_id"
+    ),
+    rows!(
+        "support_sanction_revisions",
+        "sanction_id, revision, active, decision_at, expires_at"
+    ),
+    rows!(
+        "support_enforcement_commands",
+        "position, operation_id, sanction_stream_id, decision_revision, intent, profile, character_id, created_at"
+    ),
+    rows!(
+        "wiki_reviews",
+        "id, guide_id, revision_version, action, created_at, updated_at",
+        "actor=$1"
+    ),
+    rows!(
+        "world_operation_planning_grants",
+        "world_id, action, can_review"
+    ),
+    rows!(
+        "world_operation_plans",
+        "id, world_id, action, starts, ends, approved, reviewed_at",
+        "requester=$1 OR reviewer=$1 OR target=$1"
+    ),
     // Foreign-key joins, staff-only content filters and multi-account rows.
     rows!(
         "account_email_change_mail",
@@ -479,7 +560,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "account_audit_subject",
         "SELECT jsonb_build_object('id', id, 'action', action, 'created_at', created_at,
                                   'outcome', outcome)
-         FROM audit_log WHERE target=$1::uuid::text AND actor IS DISTINCT FROM $1"
+         FROM audit_log WHERE target=$1::uuid::text AND actor IS DISTINCT FROM $1",
     ),
     rows!(
         "bazaar_authority_bid_requests",
@@ -647,7 +728,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     rows!(
         "referral_email_attempts",
         "id, invitation_id, delivered_at, created_at, updated_at, delivery_attempts",
-        "inviter_id=$1 OR invitation_id IN (SELECT id FROM referral_email_invitations WHERE lower(recipient)=(SELECT lower(email) FROM accounts WHERE id=$1))"
+        "inviter_id=$1"
     ),
     rows!(
         "referral_email_refusals",
@@ -724,21 +805,19 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "id, amount, created_at, updated_at",
         "sender_id=$1 OR recipient_id=$1"
     ),
-    (
+    // Referral mail records identify the inviter. The recipient address does
+    // not identify the account that held it when the invitation was sent.
+    rows!(
         "referral_email_invitations",
-        "SELECT jsonb_build_object('id',id,'kind',kind,
-        'created_at',created_at,'updated_at',updated_at,
-        'recipient',CASE WHEN lower(recipient)=(SELECT lower(email) FROM accounts WHERE id=$1)
-                         THEN recipient END)
-        FROM referral_email_invitations
-        WHERE inviter_id=$1 OR lower(recipient)=(SELECT lower(email) FROM accounts WHERE id=$1)",
+        "id, kind, created_at, updated_at",
+        "inviter_id=$1"
     ),
-    (
+    // The acceptance audit is written in the same transaction as the role grant
+    // and records the accepting account and the exact invitation ID.
+    rows!(
         "staff_invitations",
-        "SELECT jsonb_build_object('id',id,'role_id',role_id,'locale',locale,
-            'created_at',created_at,'expires_at',expires_at,'accepted_at',accepted_at,
-            'revoked_at',revoked_at,'email',CASE WHEN email=(SELECT lower(email) FROM accounts WHERE id=$1)
-                                               THEN email END)
-         FROM staff_invitations WHERE inviter=$1 OR email=(SELECT lower(email) FROM accounts WHERE id=$1)"
+        "id, role_id, locale, created_at, expires_at, accepted_at, revoked_at",
+        "inviter=$1 OR (accepted_at IS NOT NULL AND id::text IN
+            (SELECT target FROM audit_log WHERE actor=$1 AND action='rbac.invitation.accepted'))"
     ),
 ];

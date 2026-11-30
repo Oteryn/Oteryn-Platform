@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, header},
 };
 use std::net::SocketAddr;
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[test]
 fn ambiguous_cookies_deny() {
     let mut headers = HeaderMap::new();
@@ -278,6 +278,164 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
     Ok(())
 }
 
+async fn ordinary_browser_export(pool: &PgPool, token: &str) -> TestResult<Value> {
+    use tower::ServiceExt;
+
+    let response = router(pool.clone(), ExportConfig { enabled: true })
+        .oneshot(journal_post(token, None, true)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[tokio::test]
+async fn postgres_export_keeps_wallet_confirmation_mail_metadata_only() -> TestResult {
+    use oteryn_wallet::op_auth::{Binding, Challenge, Effect, prepare_in};
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (sender, token) = journal_owner(&pool, "sender", 'a').await?;
+    let (recipient, _) = journal_owner(&pool, "recipient", 'b').await?;
+    let operation = Uuid::now_v7();
+    let binding = Binding {
+        operation,
+        effect: Effect::BrowserTransfer,
+        sender,
+        recipient,
+        amount: 1,
+        context: "",
+    };
+    let mut tx = pool.begin().await?;
+    let challenge = prepare_in(&mut tx, &binding, &Sha256::digest(token.as_bytes())).await?;
+    assert_eq!(challenge, Challenge::Email);
+    tx.commit().await?;
+    let (mail, code_written): (Uuid, bool) = sqlx::query_as(
+        "SELECT e.id, a.email_digest=sha256(convert_to(split_part(e.text_body,'Code: ',2),'UTF8'))
+         FROM email_outbox e JOIN wallet_op_authorizations a ON a.sender_id=e.account_id
+         WHERE a.operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await?;
+    assert!(code_written);
+
+    let document = ordinary_browser_export(&pool, &token).await?;
+    let messages = document["email_outbox"]
+        .as_array()
+        .ok_or("missing mail metadata")?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], mail.to_string());
+    assert_eq!(messages[0]["category"], "security");
+    assert_eq!(messages[0]["recipient"], "sender@example.invalid");
+    assert!(
+        ["subject", "text_body", "html_body", "unsubscribe_url"]
+            .iter()
+            .all(|column| messages[0].get(column).is_none()),
+        "export included mail content"
+    );
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_export_requires_account_attribution_for_invitations() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (previous, _) = journal_owner(&pool, "reused", 'b').await?;
+    let (inviter, _) = journal_owner(&pool, "inviter", 'd').await?;
+    let historical: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind)
+         VALUES($1,'reused@example.invalid','new') RETURNING id",
+    )
+    .bind(inviter)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO referral_email_attempts(invitation_id,inviter_id,delivered_at) VALUES($1,$2,now())")
+        .bind(historical).bind(inviter).execute(&pool).await?;
+    let old_staff: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at,accepted_at)
+         SELECT $1,'reused@example.invalid',id,'en',sha256(uuidv7()::text::bytea),
+                clock_timestamp()+interval '1 day',clock_timestamp()
+         FROM roles WHERE key='support' RETURNING id",
+    )
+    .bind(inviter)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'rbac.invitation.accepted',$2::uuid::text,'{}','{}',uuidv7())",
+    )
+    .bind(previous)
+    .bind(old_staff)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET email='former-owner@example.invalid',email_verified_at=clock_timestamp() WHERE id=$1")
+        .bind(previous).execute(&pool).await?;
+    let (current, token) = journal_owner(&pool, "reused", 'a').await?;
+    let own: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind)
+         VALUES($1,'third-party@example.invalid','new') RETURNING id",
+    )
+    .bind(current)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO referral_email_attempts(invitation_id,inviter_id) VALUES($1,$2)")
+        .bind(own)
+        .bind(current)
+        .execute(&pool)
+        .await?;
+
+    let accepted_here: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at,accepted_at)
+         SELECT $1,'reused@example.invalid',id,'en',sha256(uuidv7()::text::bytea),
+                clock_timestamp()+interval '1 day',clock_timestamp()
+         FROM roles WHERE key='support' RETURNING id",
+    )
+    .bind(inviter)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'rbac.invitation.accepted',$2::uuid::text,'{}','{}',uuidv7())",
+    )
+    .bind(current)
+    .bind(accepted_here)
+    .execute(&pool)
+    .await?;
+
+    let document = ordinary_browser_export(&pool, &token).await?;
+    let records = |key: &str| {
+        document[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    let referral_ids = records("referral_email_invitations")
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    let attempt_ids = records("referral_email_attempts")
+        .iter()
+        .map(|row| row["invitation_id"].clone())
+        .collect::<Vec<_>>();
+    let staff_ids = records("staff_invitations")
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (referral_ids, attempt_ids, staff_ids),
+        (
+            vec![Value::from(own.to_string())],
+            vec![Value::from(own.to_string())],
+            vec![Value::from(accepted_here.to_string())],
+        ),
+    );
+    assert!(!document.to_string().contains("third-party@example.invalid"));
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn journal_opt_in_is_off_by_default() -> TestResult {
     use tower::ServiceExt;
@@ -482,7 +640,12 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
         [Some(bytes.len() as u64), Some(renewed_bytes.len() as u64)]
     );
     let (other_owner, other_token) = journal_owner(&pool, "revoked", 'd').await?;
-    let revoked = app.oneshot(opted_in(&other_token, true)?).await?;
+    let revoked_source = Arc::new(TestJournalSource::default());
+    let revoked =
+        http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true)
+            .layer(Extension(JournalExportSource(revoked_source.clone())))
+            .oneshot(opted_in(&other_token, true)?)
+            .await?;
     assert_eq!(revoked.status(), StatusCode::OK);
     sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
         .bind(other_owner)
@@ -494,6 +657,15 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
             .is_err()
     );
     assert_eq!(source.0.load(Ordering::Relaxed), 2);
+    assert_eq!(revoked_source.0.load(Ordering::Relaxed), 1);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM journal_export_requests WHERE account_id=$1)",
+        )
+        .bind(other_owner)
+        .fetch_one(&pool)
+        .await?
+    );
     let refusal: i32 = sqlx::query_scalar(
         "SELECT (after->>'status')::integer FROM audit_log
          WHERE actor=$1 AND action='playerdata.journal.export.refused'",
@@ -502,6 +674,131 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
     .fetch_one(&pool)
     .await?;
     assert_eq!(refusal, 403);
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_refusal_audit_has_source_admission() -> TestResult {
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let query = Some("include_journal=true");
+    for _ in 0..12 {
+        assert_eq!(
+            app.clone()
+                .oneshot(journal_post(&"f".repeat(64), query, false)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let limited = app
+        .oneshot(journal_post(&"f".repeat(64), query, false)?)
+        .await?;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key(header::RETRY_AFTER));
+    let events: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT action,count(*) FROM audit_log WHERE action LIKE 'playerdata.journal.export.%'
+         GROUP BY action ORDER BY action",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        events,
+        [
+            ("playerdata.journal.export.refused".into(), 12),
+            ("playerdata.journal.export.requested".into(), 12),
+        ]
+    );
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+struct JournalFailure(bool);
+
+impl JournalSource for JournalFailure {
+    fn snapshot(
+        &self,
+        _: Uuid,
+    ) -> futures_util::future::BoxFuture<'_, Result<JournalSnapshot, JournalSourceError>> {
+        Box::pin(async move {
+            if self.0 {
+                Ok(JournalSnapshot {
+                    g9: Value::String("j".repeat(MAX_JOURNAL_EXPORT_BYTES)),
+                    g10: Value::Null,
+                    g11: Value::Null,
+                })
+            } else {
+                Err(JournalSourceError)
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn journal_preparation_failures_return_http_error_and_allow_retry() -> TestResult {
+    use axum::Extension;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (owner, token) = journal_owner(&pool, "journal-retry", 'a').await?;
+    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let post = || journal_post(&token, Some("include_journal=true"), true);
+    for oversized in [false, true] {
+        let failed = app
+            .clone()
+            .layer(Extension(JournalExportSource(Arc::new(JournalFailure(
+                oversized,
+            )))))
+            .oneshot(post()?)
+            .await?;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!failed.headers().contains_key(header::CONTENT_DISPOSITION));
+    }
+    let app = app.layer(Extension(JournalExportSource(Arc::new(
+        TestJournalSource::default(),
+    ))));
+    sqlx::query("ALTER TABLE account_backup_emails RENAME TO fixture_unavailable")
+        .execute(&pool)
+        .await?;
+    let failed = app.clone().oneshot(post()?).await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed.headers().contains_key(header::CONTENT_DISPOSITION));
+    sqlx::query("ALTER TABLE fixture_unavailable RENAME TO account_backup_emails")
+        .execute(&pool)
+        .await?;
+    // Advance the HTTP account budget independently of the daily cooldown.
+    sqlx::query("DELETE FROM web_rate_limits")
+        .execute(&pool)
+        .await?;
+    // Two legal maximum-size attachments exceed 16 MiB once encoded as JSON.
+    sqlx::query(
+        "WITH ticket AS (
+             INSERT INTO tickets(account_id,request_key,category,subject)
+             VALUES($1,uuidv7(),'account','Large export') RETURNING id
+         )
+         INSERT INTO ticket_screenshots(ticket_id,uploader_id,request_key,mime_type,content)
+         SELECT ticket.id,$1,uuidv7(),'image/png',decode(repeat('ff',8388608),'hex')
+         FROM ticket CROSS JOIN generate_series(1,2)",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await?;
+    let ready = app.oneshot(post()?).await?;
+    assert_eq!(ready.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(ready.into_body(), 40 * 1024 * 1024).await?;
+    assert!(bytes.len() > MAX_JOURNAL_EXPORT_BYTES);
+    let document: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        document["ticket_screenshots"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(document["journal"]["g9"]["owner"], owner.to_string());
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }

@@ -51,7 +51,10 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
         .route("/logout", post(logout))
         .route("/pl/logout", post(logout))
         .route("/en/logout", post(logout))
-        .route_layer(axum::middleware::from_fn(turnstile_submission))
+        .route_layer(axum::middleware::from_fn_with_state(
+            pool.clone(),
+            turnstile_submission,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             sessions,
             session::middleware,
@@ -195,6 +198,9 @@ pub(crate) type TurnstileForm = (
     Option<Extension<Rejection>>,
 );
 
+#[derive(Clone, Copy)]
+pub(crate) struct TurnstileAdmission;
+
 async fn submit(
     State(pool): State<PgPool>,
     Extension(language): Extension<Language>,
@@ -205,7 +211,10 @@ async fn submit(
         HeaderMap,
         Uri,
     ),
-    (Extension(nonce), verifier, rejection): TurnstileForm,
+    ((Extension(nonce), verifier, rejection), admitted): (
+        TurnstileForm,
+        Option<Extension<TurnstileAdmission>>,
+    ),
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if rejection.is_some() {
@@ -223,9 +232,10 @@ async fn submit(
         Err(e) => return Ok(e.response(language, false)),
     };
     let mut keys = Keys::source(source);
-    if let Err(e) = limiter
-        .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
-        .await
+    if admitted.is_none()
+        && let Err(e) = limiter
+            .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
+            .await
     {
         record_password_submission(&pool, source, None).await?;
         return Ok(e.response(language, false));
@@ -261,7 +271,11 @@ async fn submit(
 }
 
 /// Runs inside the browser CSRF layers, before the password or recovery handler.
-pub(crate) async fn turnstile_submission(mut request: Request, next: Next) -> Response {
+pub(crate) async fn turnstile_submission(
+    State(pool): State<PgPool>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let login = matches!(
         request.uri().path(),
         "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
@@ -286,6 +300,29 @@ pub(crate) async fn turnstile_submission(mut request: Request, next: Next) -> Re
             Ok(ip) => ip,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
+        let policy = if login {
+            NamedPolicy::IdentityLoginSource
+        } else {
+            NamedPolicy::IdentityPasswordRecoverySource
+        };
+        if let Err(error) = limiter.check(policy, &[Keys::source(source)]).await {
+            if login && let Err(status) = record_password_submission(&pool, source, None).await {
+                return status.into_response();
+            }
+            let language = request
+                .extensions()
+                .get::<Language>()
+                .copied()
+                .unwrap_or_else(|| {
+                    if request.uri().path().starts_with("/en/") {
+                        Language::En
+                    } else {
+                        Language::Pl
+                    }
+                });
+            return error.response(language, false);
+        }
+        request.extensions_mut().insert(TurnstileAdmission);
         match verifier.verify_submission(&mut request, source).await {
             Ok(()) => {}
             Err(Rejection::Invalid) => {

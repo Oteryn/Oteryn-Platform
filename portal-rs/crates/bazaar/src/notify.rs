@@ -74,6 +74,19 @@ impl BazaarNotice {
     }
 }
 
+#[derive(Debug)]
+pub enum NoticeDecision {
+    Deliver,
+    Suppress,
+    Retry,
+}
+
+impl From<bool> for NoticeDecision {
+    fn from(valid: bool) -> Self {
+        if valid { Self::Deliver } else { Self::Suppress }
+    }
+}
+
 /// Read only durable, verified Platform state, on the same transaction/connection.
 /// Return false for missing, stale, conflicting or ambiguous evidence. Implementations
 /// must lock the relevant listing/subscription rows against concurrent changes.
@@ -95,6 +108,15 @@ pub trait NoticeEvidence: Send + Sync {
         notice: &BazaarNotice,
         now: OffsetDateTime,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    fn delivery_decision(
+        &self,
+        db: &mut PgConnection,
+        notice: &BazaarNotice,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<NoticeDecision, Error>> + Send {
+        async move { self.verify(db, notice, now).await.map(Into::into) }
+    }
 }
 
 /// Write localized portal inbox effects on this transaction only.
@@ -171,7 +193,7 @@ impl<E: NoticeEvidence, S: NoticeSink> BazaarNotifications<E, S> {
     }
 
     /// One bounded transaction per event. Disabled dispatch does not claim or alter rows.
-    /// Failed evidence is retained as suppressed; sink errors roll back and remain pending.
+    /// Retry temporarily unavailable evidence and suppress definitive failures.
     /// Evidence precedes the outbox lock in both recording and dispatch.
     /// SKIP LOCKED and a pending-state recheck prevent duplicate channel effects.
     pub async fn dispatch_one(&self) -> Result<bool, Error> {
@@ -179,23 +201,23 @@ impl<E: NoticeEvidence, S: NoticeSink> BazaarNotifications<E, S> {
             return Err(Error::Disabled);
         }
         let cursor = crate::scheduling::cursor(&self.pool, "notifications").await?;
-        let row: Option<(Uuid, Uuid, Uuid, Uuid, Uuid, String)> = sqlx::query_as(
+        let row: Option<(Uuid, Uuid, Uuid, Uuid, Uuid, String, OffsetDateTime)> = sqlx::query_as(
             "WITH next AS (
-                 SELECT id,transition_id,listing_id,recipient_id,evidence_id,kind
-                 FROM bazaar_notification_outbox WHERE state='pending' AND id>$1
+                 SELECT id,transition_id,listing_id,recipient_id,evidence_id,kind,created_at
+                 FROM bazaar_notification_outbox WHERE state='pending' AND updated_at<=statement_timestamp() AND id>$1
                  ORDER BY id LIMIT 1
              )
              SELECT * FROM next
              UNION ALL
-             (SELECT id,transition_id,listing_id,recipient_id,evidence_id,kind
-              FROM bazaar_notification_outbox WHERE state='pending' AND id<=$1
+             (SELECT id,transition_id,listing_id,recipient_id,evidence_id,kind,created_at
+              FROM bazaar_notification_outbox WHERE state='pending' AND updated_at<=statement_timestamp() AND id<=$1
                 AND NOT EXISTS(SELECT 1 FROM next)
               ORDER BY id LIMIT 1)",
         )
         .bind(cursor)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((id, transition, listing, recipient, evidence, kind)) = row else {
+        let Some((id, transition, listing, recipient, evidence, kind, created_at)) = row else {
             return Ok(false);
         };
         crate::scheduling::advance(&self.pool, "notifications", id).await?;
@@ -207,26 +229,33 @@ impl<E: NoticeEvidence, S: NoticeSink> BazaarNotifications<E, S> {
             kind: NoticeKind::parse(&kind)?,
         };
         let mut tx = self.pool.begin().await?;
-        let valid = self
+        let now = OffsetDateTime::now_utc();
+        let decision = self
             .evidence
-            .verify(&mut tx, &notice, OffsetDateTime::now_utc())
+            .delivery_decision(&mut tx, &notice, now)
             .await?;
         // Record and dispatch both verify evidence before locking the outbox.
-        let pending:Option<Uuid>=sqlx::query_scalar("SELECT id FROM bazaar_notification_outbox WHERE id=$1 AND state='pending' FOR UPDATE SKIP LOCKED").bind(id).fetch_optional(&mut *tx).await?;
+        let pending:Option<Uuid>=sqlx::query_scalar("SELECT id FROM bazaar_notification_outbox WHERE id=$1 AND state='pending' AND updated_at<=statement_timestamp() FOR UPDATE SKIP LOCKED").bind(id).fetch_optional(&mut *tx).await?;
         if pending.is_none() {
             return Ok(false);
         }
-        let state = if valid {
-            self.sink.enqueue(&mut tx, id, &notice).await?;
-            "delivered"
-        } else {
-            "suppressed"
+        let state = match decision {
+            NoticeDecision::Deliver => {
+                self.sink.enqueue(&mut tx, id, &notice).await?;
+                "delivered"
+            }
+            NoticeDecision::Retry if now < created_at + time::Duration::days(1) => "pending",
+            NoticeDecision::Suppress | NoticeDecision::Retry => "suppressed",
         };
-        sqlx::query("UPDATE bazaar_notification_outbox SET state=$2,updated_at=now() WHERE id=$1")
-            .bind(id)
-            .bind(state)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE bazaar_notification_outbox SET state=$2,updated_at=clock_timestamp()
+                 + CASE WHEN $2='pending' THEN interval '15 seconds' ELSE interval '0' END
+             WHERE id=$1",
+        )
+        .bind(id)
+        .bind(state)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -331,6 +360,13 @@ async fn locked_auction(db: &mut PgConnection, id: Uuid) -> Result<Option<Listin
     .bind(id)
     .fetch_optional(db)
     .await?)
+}
+
+fn notice_evidence_error(error: crate::game::Error) -> Error {
+    match error {
+        crate::game::Error::Database(error) => error.into(),
+        _ => Error::Denied,
+    }
 }
 
 enum PublicAuction {
@@ -503,8 +539,20 @@ impl NoticeEvidence for AuctionEvidence {
         notice: &BazaarNotice,
         now: OffsetDateTime,
     ) -> Result<bool, Error> {
+        Ok(matches!(
+            self.delivery_decision(db, notice, now).await?,
+            NoticeDecision::Deliver
+        ))
+    }
+
+    async fn delivery_decision(
+        &self,
+        db: &mut PgConnection,
+        notice: &BazaarNotice,
+        now: OffsetDateTime,
+    ) -> Result<NoticeDecision, Error> {
         if notice.transition != notice.evidence {
-            return Ok(false);
+            return Ok(NoticeDecision::Suppress);
         }
         let accounts = crate::game::PlatformAccounts {
             enabled: true,
@@ -515,30 +563,38 @@ impl NoticeEvidence for AuctionEvidence {
             .await?
             .is_some_and(crate::AccountState::allows_trade)
         {
-            return Ok(false);
+            return Ok(NoticeDecision::Suppress);
         }
         let Some(listing) = locked_auction(db, notice.listing).await? else {
-            return Ok(false);
+            return Ok(NoticeDecision::Suppress);
         };
         if listing.owner == notice.recipient {
-            return Ok(false);
+            return Ok(NoticeDecision::Suppress);
         }
-        if notice.kind == NoticeKind::Won {
-            return self.won(db, &listing, notice).await;
+        let won = notice.kind == NoticeKind::Won;
+        let relevant = if won {
+            listing.state == State::Completed && listing.leader == Some(notice.recipient)
+        } else {
+            listing.state == State::Active && listing.ends_at > now
+        };
+        if !relevant {
+            return Ok(NoticeDecision::Suppress);
+        }
+        if !self.0.fresh(db).await.map_err(notice_evidence_error)? {
+            return Ok(NoticeDecision::Retry);
+        }
+        if won {
+            return self.won(db, &listing, notice).await.map(Into::into);
         }
         let Some(public) = self.public(db, &listing).await? else {
-            return Ok(false);
+            return Ok(NoticeDecision::Suppress);
         };
-        match notice.kind {
-            NoticeKind::Outbid => Ok(listing.ends_at > now
-                && listing
-                    .leader
-                    .is_some_and(|leader| leader != notice.recipient)),
+        let valid = match notice.kind {
+            NoticeKind::Outbid => Ok(listing
+                .leader
+                .is_some_and(|leader| leader != notice.recipient)),
             NoticeKind::EndingSoon => watched_deadline(db, &listing, notice, now).await,
             NoticeKind::MatchingSearch => {
-                if listing.ends_at <= now {
-                    return Ok(false);
-                }
                 let published: Option<OffsetDateTime> = sqlx::query_scalar(
                     "SELECT occurred_at FROM bazaar_notice_subscriptions
                      WHERE listing_id=$1 AND kind='matching-search' AND transition_id=$2",
@@ -548,13 +604,14 @@ impl NoticeEvidence for AuctionEvidence {
                 .fetch_optional(&mut *db)
                 .await?;
                 let Some(published) = published else {
-                    return Ok(false);
+                    return Ok(NoticeDecision::Suppress);
                 };
                 saved_search_matches(db, &listing, &public, notice.recipient, published).await
             }
             // The mounted runtime has no negotiated offer flow.
             NoticeKind::Won | NoticeKind::NewOffer => Ok(false),
-        }
+        }?;
+        Ok(valid.into())
     }
 }
 
@@ -733,8 +790,18 @@ impl BazaarNotifications<AuctionEvidence, PortalInbox> {
         let Some(work) = work else { return Ok(()) };
         let mut after = work.after_account;
         let listing = locked_auction(&mut tx, id).await?;
-        let done = if let Some(listing) = listing
-            && listing.ends_at > OffsetDateTime::now_utc()
+        let listing =
+            listing.filter(|l| l.state == State::Active && l.ends_at > OffsetDateTime::now_utc());
+        let retry = listing.is_some()
+            && !self
+                .evidence
+                .0
+                .fresh(&mut tx)
+                .await
+                .map_err(notice_evidence_error)?;
+        let done = if retry {
+            false
+        } else if let Some(listing) = listing
             && let Some(public) = self.evidence.public(&mut tx, &listing).await?
         {
             let recipients = work.recipients(&mut tx).await?;
@@ -769,12 +836,14 @@ impl BazaarNotifications<AuctionEvidence, PortalInbox> {
         };
         sqlx::query(
             "UPDATE bazaar_notice_subscriptions SET after_account=$3,done=$4,run_after=clock_timestamp()
+                 + CASE WHEN $5 THEN interval '15 seconds' ELSE interval '0' END
              WHERE listing_id=$1 AND kind=$2",
         )
         .bind(id)
         .bind(&work.kind)
         .bind(after)
         .bind(done)
+        .bind(retry)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

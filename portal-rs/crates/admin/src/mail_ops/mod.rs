@@ -22,17 +22,40 @@ use uuid::Uuid;
 
 const PATH: &str = "/admin/mail-outbox";
 const STATES: &[&str] = &["pending", "running", "sent", "failed", "dead", "cancelled"];
-const KINDS: &[&str] = &[
-    "email.account_exists",
-    "email.verify",
-    "email.password-reset",
-    "notify.new-device",
-    "notify.password-changed",
-    "notify.news",
-    "notify.support",
-    "notify.security",
-    "notify.email",
+// The view derives notification kinds from the stored template and category.
+// Operational campaigns have their own staff surface and are excluded here.
+const KINDS: &[(&str, &str)] = &[
+    ("email.account_exists", "mail-account-exists"),
+    ("email.verify", "mail-verify"),
+    ("email.password-reset", "mail-reset"),
+    ("notify.new-device", "mail-new-device"),
+    ("notify.password-changed", "mail-password-changed"),
+    ("notify.news", "mail-news"),
+    ("notify.support", "mail-support"),
+    ("notify.security", "mail-security"),
+    ("notify.forum", "mail-forum"),
+    ("notify.journal-reminder", "mail-journal-reminder"),
+    ("notify.email", "mail-notification"),
 ];
+
+fn kind_key(kind: &str) -> Option<&'static str> {
+    KINDS
+        .iter()
+        .find_map(|(value, key)| (*value == kind).then_some(*key))
+}
+
+fn mail_messages(lang: &str) -> Option<fluent_bundle::FluentBundle<fluent_bundle::FluentResource>> {
+    let mut bundle = messages(lang)?;
+    let labels = if lang == "en" {
+        "mail-forum = Forum notification\nmail-journal-reminder = Journal reminder"
+    } else {
+        "mail-forum = Powiadomienie z forum\nmail-journal-reminder = Przypomnienie z dziennika"
+    };
+    bundle
+        .add_resource(fluent_bundle::FluentResource::try_new(labels.to_owned()).ok()?)
+        .ok()?;
+    Some(bundle)
+}
 
 fn state_key(state: &str) -> &str {
     match state {
@@ -43,20 +66,6 @@ fn state_key(state: &str) -> &str {
         "dead" => "mail-dead",
         "cancelled" => "mail-cancelled",
         _ => "mail-unavailable",
-    }
-}
-
-fn kind_key(kind: &str) -> &str {
-    match kind {
-        "email.account_exists" => "mail-account-exists",
-        "email.verify" => "mail-verify",
-        "email.password-reset" => "mail-reset",
-        "notify.new-device" => "mail-new-device",
-        "notify.password-changed" => "mail-password-changed",
-        "notify.news" => "mail-news",
-        "notify.support" => "mail-support",
-        "notify.security" => "mail-security",
-        _ => "mail-notification",
     }
 }
 
@@ -222,7 +231,7 @@ impl Filters {
     fn validate(&mut self) -> Result<(), Error> {
         self.recipient = self.recipient.trim().to_ascii_lowercase();
         if (!self.state.is_empty() && !STATES.contains(&self.state.as_str()))
-            || (!self.kind.is_empty() && !KINDS.contains(&self.kind.as_str()))
+            || (!self.kind.is_empty() && kind_key(&self.kind).is_none())
             || (!self.from.is_empty() && !valid_date(&self.from))
             || (!self.to.is_empty() && !valid_date(&self.to))
             || (!self.from.is_empty() && !self.to.is_empty() && self.from > self.to)
@@ -268,7 +277,7 @@ impl Page {
     }
 
     fn kind_label(&self, kind: &str) -> String {
-        self.tr(kind_key(kind))
+        self.tr(kind_key(kind).unwrap_or("mail-notification"))
     }
 
     fn error_label(&self, error: &str) -> String {
@@ -279,8 +288,8 @@ impl Page {
         STATES
     }
 
-    fn kinds(&self) -> &'static [&'static str] {
-        KINDS
+    fn kinds(&self) -> impl Iterator<Item = &'static &'static str> {
+        KINDS.iter().map(|(kind, _)| kind)
     }
 
     fn batch_limit(&self) -> u8 {
@@ -347,7 +356,7 @@ pub(super) async fn page<I: StaffSession, A: rbac::AccountStateReader>(
         let csrf = session.csrf_token().await?;
         Ok(Page {
             lang,
-            labels: messages(lang).ok_or(Error::Invalid)?,
+            labels: mail_messages(lang).ok_or(Error::Invalid)?,
             filters,
             jobs,
             counts,

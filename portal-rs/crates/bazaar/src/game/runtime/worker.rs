@@ -1221,7 +1221,8 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
             )))
             OR (l.state='active' AND (l.ends_at<=now() OR a.cancel_requested)
                 AND (a.cancel_requested OR NOT EXISTS (SELECT 1 FROM bazaar_auction_payment_windows p
-                                WHERE p.listing_id=l.id AND p.deadline>now()))
+                                WHERE p.listing_id=l.id AND p.deadline>now()
+                                  AND p.original_reserve<p.price AND p.price<=$3))
                 AND (a.refusal_code IS NULL OR a.cancel_requested OR EXISTS(
                     SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                      AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
@@ -1281,6 +1282,7 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
     )
     .bind(generation.to_string())
     .bind(cursor)
+    .bind(oteryn_wallet::MAX_BALANCE)
     .fetch_all(pool)
     .await?;
     if let Some(last) = ids.last() {

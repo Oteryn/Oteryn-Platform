@@ -842,6 +842,23 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
         .bind(ticket).bind(account).execute(&db.pool).await?;
     sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key,state) VALUES ('email.verify',jsonb_build_object('account_id',$1::uuid,'token','fixture bearer'),$1::uuid::text,'done')")
         .bind(account).execute(&db.pool).await?;
+    // Both the account-only and character signup producers use exactly this
+    // payload. Preserve one unaffected account's job as a deletion boundary.
+    for (owner, copies) in [(account, 2), (other, 1)] {
+        sqlx::query(
+            "INSERT INTO outbox(kind,payload,idempotency_key,state)
+             SELECT 'email.account_exists',jsonb_build_object('account_id',a.id,'locale',a.locale,'email',a.email),
+                    uuidv7()::text,states.state
+             FROM accounts a CROSS JOIN (VALUES ('pending'),('done'),('dead')) states(state)
+             CROSS JOIN generate_series(1,$2) WHERE a.id=$1",
+        )
+        .bind(owner).bind(copies).execute(&db.pool).await?;
+    }
+    let signup_jobs = |owner| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM outbox WHERE kind='email.account_exists' AND payload->>'account_id'=$1::uuid::text",
+        ).bind(owner).fetch_one(&db.pool)
+    };
     let recent = Uuid::now_v7();
     let expired = Uuid::now_v7();
     let unrelated = Uuid::now_v7();
@@ -913,6 +930,7 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     .await?;
     assert!(matches!(retention.run(10).await, Err(Error::Database(_))));
     assert!(!finalized().await?);
+    assert_eq!(signup_jobs(account).await?, 6);
     assert_eq!(security_events(account).await?, 1);
     assert!(
         sqlx::query_scalar::<_, bool>(
@@ -930,6 +948,21 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     second?;
     retention.run(10).await?;
     assert!(finalized().await?);
+    assert_eq!(signup_jobs(account).await?, 0);
+    assert_eq!(signup_jobs(other).await?, 3);
+    // An account already marked disposed before the fix also gets repaired.
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,state)
+         VALUES('email.account_exists', jsonb_build_object('account_id',$1::uuid,'locale','en',
+                'email','legacy@example.invalid'), uuidv7()::text, 'done')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    retention.run(10).await?;
+    assert_eq!(signup_jobs(account).await?, 0);
+    assert_eq!(signup_jobs(other).await?, 3);
+
     assert_eq!(security_events(account).await?, 0);
     assert_eq!(security_events(other).await?, 1);
     assert!(sqlx::query_scalar::<_, bool>("SELECT

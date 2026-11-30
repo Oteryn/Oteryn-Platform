@@ -6,6 +6,7 @@ use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
 
 use super::{
+    RefundOutcome, StripeProvider,
     recovery::review,
     webhook::{BalanceTransaction, Service, dispute_debit_proven, parse, stripe_id},
 };
@@ -99,6 +100,8 @@ enum Action {
     Refund {
         capture: String,
         charge_amount: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payout: Option<(Uuid, RefundOutcome)>,
     },
 }
 
@@ -190,6 +193,7 @@ fn normalize(body: &[u8], env: Envelope) -> Result<Option<Effect>, Error> {
                 action: Action::Refund {
                     capture: refund.id,
                     charge_amount: refund.amount,
+                    payout: None,
                 },
             }
         }
@@ -287,6 +291,19 @@ fn scoped_event_id(environment: &str, merchant: &str, event_id: &str) -> Result<
     Ok(format!("stripe:{:x}", Sha256::digest(scope)))
 }
 
+// Ingestion commits independently of event application. Serialize its evidence
+// with initial credit, including events whose Checkout binding is still unknown.
+pub(crate) async fn lock_financial_evidence(
+    db: &mut PgConnection,
+    payment_intent: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 64601))")
+        .bind(payment_intent)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 impl Service {
     pub(super) async fn deliver_qualified(&self, merchant: &str, body: &[u8]) -> Delivery {
         let Ok(envelope) = serde_json::from_slice::<Envelope>(body) else {
@@ -345,13 +362,35 @@ impl Service {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|_| Error::InvalidInput)?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO stripe_verified_events(environment,merchant,event_id,kind,body_sha256,effect)
              VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
         )
         .bind(environment).bind(merchant).bind(&journal.event_id).bind(&journal.kind)
         .bind(digest).bind(effect)
-        .execute(&mut *tx).await?;
+        .execute(&mut *tx).await?.rows_affected();
+        if inserted != 0
+            && let Some(effect) = &journal.effect
+            && matches!(effect.action, Action::Refund { .. } | Action::Dispute(_))
+            && let Some(intent) = &effect.payment_intent
+        {
+            // Lock the payer before publishing evidence that fences outgoing
+            // Wallet operations. Credit takes these two locks in the same order.
+            sqlx::query(
+                "SELECT w.account_id FROM wallet_accounts w
+                 JOIN coin_purchase_orders o ON o.payer_account_id=w.account_id
+                 JOIN stripe_checkouts s ON s.order_id=o.id
+                 JOIN stripe_checkout_requests r ON r.order_id=o.id
+                 WHERE s.payment_intent=$1 AND r.environment=$2 AND r.merchant=$3
+                 FOR UPDATE OF w",
+            )
+            .bind(intent)
+            .bind(environment)
+            .bind(merchant)
+            .execute(&mut *tx)
+            .await?;
+            lock_financial_evidence(&mut tx, intent).await?;
+        }
         let (stored, status): (Vec<u8>, String) = sqlx::query_as(
             "SELECT body_sha256,outcome FROM stripe_verified_events
              WHERE environment=$1 AND merchant=$2 AND event_id=$3 FOR UPDATE",
@@ -382,15 +421,27 @@ impl Service {
         // Commit verified evidence before applying it. A database or authority
         // failure during application cannot lose the provider delivery.
         tx.commit().await?;
-        self.process_event(merchant, &journal.event_id).await
+        self.process_event(merchant, &journal.event_id, false).await
     }
 
     pub(super) async fn recover_event(&self, merchant: &str) -> Result<(), Error> {
         let event: Option<String> = sqlx::query_scalar(
             "WITH due AS (
-                SELECT event_id FROM stripe_verified_events
-                WHERE environment=$1 AND merchant=$2 AND outcome='pending' AND retry_at<=clock_timestamp()
-                ORDER BY retry_at,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                SELECT e.event_id FROM stripe_verified_events e
+                WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
+                  AND (outcome='pending' OR (
+                       outcome IN ('review','rejected','illegal_transition') AND EXISTS (
+                         SELECT FROM stripe_capture_evidence c
+                         WHERE c.environment=e.environment AND c.merchant=e.merchant
+                           AND c.payment_intent=e.effect->>'payment_intent'
+                           AND c.currency=e.effect->'amount'->>'currency'
+                           AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND c.minor_units
+                           AND ((e.effect->'action'->'Refund'->>'capture'=c.capture_id
+                                 AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=c.minor_units)
+                             OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
+                                 AND e.effect->'action'->'Dispute'->>'status'='lost'))
+                       )))
+                ORDER BY (outcome='pending') DESC,retry_at,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
              )
              UPDATE stripe_verified_events e SET retry_at=clock_timestamp()+interval '30 seconds'
              FROM due WHERE e.environment=$1 AND e.merchant=$2 AND e.event_id=due.event_id
@@ -405,12 +456,17 @@ impl Service {
             {
                 result?;
             }
-            self.process_event(merchant, &event).await?;
+            self.process_event(merchant, &event, true).await?;
         }
         Ok(())
     }
 
-    async fn process_event(&self, merchant: &str, id: &str) -> Result<Delivery, Error> {
+    async fn process_event(
+        &self,
+        merchant: &str,
+        id: &str,
+        recover: bool,
+    ) -> Result<Delivery, Error> {
         let environment = &self.provider.environment;
         let mut tx = self.provider.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -421,7 +477,13 @@ impl Service {
         .bind(environment).bind(merchant).bind(id)
         .fetch_one(&mut *tx).await?;
         let event_id = id.to_owned();
-        if status != "pending" {
+        if status != "pending"
+            && !(recover
+                && matches!(
+                    status.as_str(),
+                    "review" | "rejected" | "illegal_transition"
+                ))
+        {
             return Ok(if let Some(outcome) = Outcome::parse(&status) {
                 Delivery::Replay { event_id, outcome }
             } else {
@@ -459,8 +521,10 @@ impl Service {
             } else {
                 "unresolved_event"
             };
-            self.review_event(&mut tx, merchant, &journal, reason)
-                .await?;
+            if status != "review" {
+                self.review_event(&mut tx, merchant, &journal, reason)
+                    .await?;
+            }
             "review"
         } else {
             outcome.map_or("pending", Outcome::as_str)
@@ -553,8 +617,16 @@ impl Service {
             return Ok((Some(Outcome::Rejected), false));
         }
         let partial = effect.amount.minor_units < binding.minor_units;
-        let increment_enabled = !self.provider.live && self.coins.capture_reversals_enabled();
-        let incremental = increment_enabled && binding.delivered;
+        // Once a delivery exists, even a whole loss must account for prior
+        // increments. Before delivery, a whole loss uses the original fence.
+        let delivered = binding.delivered
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT receipt_id IS NOT NULL FROM coin_purchase_orders WHERE id=$1",
+            )
+            .bind(binding.order_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        let incremental = partial || delivered;
         let mut missing_capture = false;
         let state = match &effect.action {
             Action::Checkout { session, state, .. } => {
@@ -642,27 +714,12 @@ impl Service {
                     Some(false) => return Ok((Some(Outcome::Ignored), false)),
                     None => return Ok((None, false)),
                 }
-                if !increment_enabled {
-                    let Some(returned) = refund_minor_or_pending(tx, &binding).await? else {
-                        return Ok((None, false));
-                    };
-                    let disputed = effect.amount.minor_units;
-                    if partial && disputed != binding.minor_units - returned {
-                        self.review_event(
-                            tx,
-                            merchant,
-                            event,
-                            "partial_dispute_requires_reconciliation",
-                        )
-                        .await?;
-                        return Ok((Some(Outcome::Rejected), false));
-                    }
-                }
                 EventState::Chargeback
             }
             Action::Refund {
                 capture,
                 charge_amount,
+                ..
             } => {
                 if *charge_amount != binding.minor_units {
                     self.review_event(tx, merchant, event, "refund_amount_mismatch")
@@ -682,19 +739,6 @@ impl Service {
                     self.review_event(tx, merchant, event, "refund_capture_mismatch")
                         .await?;
                     return Ok((Some(Outcome::Rejected), false));
-                }
-                if !increment_enabled {
-                    let Some(returned) = refund_minor_or_pending(tx, &binding).await? else {
-                        return Ok((None, false));
-                    };
-                    if effect.amount.minor_units == returned {
-                        return Ok((Some(Outcome::Ignored), false));
-                    }
-                    if partial {
-                        self.review_event(tx, merchant, event, "refund_amount_mismatch")
-                            .await?;
-                        return Ok((Some(Outcome::Rejected), false));
-                    }
                 }
                 EventState::Refunded
             }
@@ -717,34 +761,15 @@ impl Service {
             },
             state,
         };
-        if reversal {
-            if incremental {
-                let phase = match &effect.action {
-                    Action::Refund { .. } => CapturePhase::Refund,
-                    Action::Dispute(dispute) => {
-                        CapturePhase::Lost(&dispute.id, dispute.debit_proven)
-                    }
-                    _ => return Err(Error::InvalidInput),
-                };
-                return self
-                    .apply_capture_reversal(tx, merchant, event, &coin_event, phase)
-                    .await;
-            }
-            if partial && increment_enabled {
-                // Await credit, or an exact whole-capture reversal that fences it.
-                return Ok((None, false));
-            }
-            if !increment_enabled && !self.provider.live {
-                let incremental_order: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM coin_capture_reversals WHERE order_id=$1)",
-                )
-                .bind(binding.order_id)
-                .fetch_one(&mut **tx)
-                .await?;
-                if incremental_order {
-                    return Ok((None, false));
-                }
-            }
+        if reversal && incremental {
+            let phase = match &effect.action {
+                Action::Refund { .. } => CapturePhase::Refund,
+                Action::Dispute(dispute) => CapturePhase::Lost(&dispute.id, dispute.debit_proven),
+                _ => return Err(Error::InvalidInput),
+            };
+            return self
+                .apply_capture_reversal(tx, merchant, event, &coin_event, phase, &effect.action)
+                .await;
         }
         match self.coins.verified_webhook_in(tx, &coin_event).await {
             Ok(outcome) => Ok((outcome.map(|_| Outcome::Applied), missing_capture)),
@@ -776,6 +801,7 @@ impl Service {
         event: &Journal,
         coin_event: &CoinEvent,
         phase: CapturePhase<'_>,
+        action: &Action,
     ) -> Result<(Option<Outcome>, bool), Error> {
         let mut attempt = tx.begin().await?;
         // Link the shared reversal journal to the authenticated inbox digest
@@ -794,7 +820,15 @@ impl Service {
         .await?;
         match self
             .coins
-            .capture_reversal_in(&mut attempt, coin_event, phase)
+            .capture_reversal_with_payout_in(
+                &mut attempt,
+                coin_event,
+                phase,
+                match action {
+                    Action::Refund { payout, .. } => payout.as_ref(),
+                    _ => None,
+                },
+            )
             .await
         {
             Ok(outcome) => {
@@ -1006,19 +1040,6 @@ impl Service {
     }
 }
 
-// Keep verified evidence in the inbox while a voluntary payout is unsettled.
-async fn refund_minor_or_pending(
-    db: &mut PgConnection,
-    binding: &Binding,
-) -> Result<Option<i64>, Error> {
-    match crate::refund_policy::stripe_refunded_minor_in(db, binding.order_id, binding.intent).await
-    {
-        Ok(minor_units) => Ok(Some(minor_units)),
-        Err(Error::Unavailable) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 async fn bind_payment_intent(
     db: &mut PgConnection,
     binding: &Binding,
@@ -1043,5 +1064,67 @@ async fn bind_payment_intent(
             Ok(false)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// The worker builds this input from the existing merchant-bound capture.
+#[derive(sqlx::FromRow)]
+pub(crate) struct RefundReadback {
+    pub capture_id: String,
+    pub payment_intent: String,
+    pub principal: i64,
+}
+
+impl StripeProvider {
+    /// Send authoritative cumulative refund readback through the same journal and
+    /// transaction as signed refunds. This event namespace is local only.
+    pub(crate) async fn apply_refund_readback(
+        &self,
+        capture: RefundReadback,
+        refunded: i64,
+        refund: &crate::refund_policy::Refund,
+        outcome: RefundOutcome,
+    ) -> Result<(), Error> {
+        let merchant = self.merchant().ok_or(Error::Disabled)?;
+        let service = Service {
+            provider: self.clone(),
+            coins: std::sync::Arc::new(crate::coin_store::CoinPurchases::with_stripe(
+                self.pool.clone(),
+                crate::coin::CoinSettings {
+                    enabled: true,
+                    environment: self.environment.clone(),
+                    origin: String::new(),
+                    packages: Vec::new(),
+                },
+                self.clone(),
+                std::sync::Arc::new(super::settlement::Host(self.pool.clone())),
+            )),
+        };
+        let effect = Effect {
+            payment_intent: Some(capture.payment_intent),
+            amount: Amount {
+                minor_units: refunded,
+                currency: refund.amount.currency.clone(),
+            },
+            action: Action::Refund {
+                capture: capture.capture_id,
+                charge_amount: capture.principal,
+                payout: Some((refund.request_id, outcome)),
+            },
+        };
+        let digest = Sha256::digest(serde_json::to_vec(&effect).map_err(|_| Error::InvalidInput)?);
+        let event = Journal {
+            event_id: format!("refund-readback:{:x}", digest),
+            kind: "charge.refunded".into(),
+            effect: Some(effect),
+        };
+        match service.ingest(merchant, &event, &digest).await? {
+            Delivery::Accepted { .. }
+            | Delivery::Replay {
+                outcome: Outcome::Applied | Outcome::Ignored,
+                ..
+            } => Ok(()),
+            _ => Err(Error::Unavailable),
+        }
     }
 }

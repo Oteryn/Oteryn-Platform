@@ -2,7 +2,7 @@
 
 | ID | Gap | Severity | Effort | Dependency | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| [OPS-01](#ops-01) | Migration chain stops at the Bazaar reversal migration | blocker-for-launch | M | Neither | [`20261130060000_wallet_reversal_recovery_constraint.sql:3–18`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L3-L18), [`20261130070000_bazaar_reversal_routing.sql:23–30`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L23-L30), `portal-rs/crates/db/src/lib.rs:18–20` |
+| [OPS-01](#ops-01) | Historical · Migration chain stops at the Bazaar reversal migration | blocker-for-launch | M | Neither | [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:3–18](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L3-L18), [portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql:23–30](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L23-L30), `portal-rs/crates/db/src/lib.rs:18–20`  · [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9) |
 | [OPS-02](#ops-02) | No deployed-predecessor upgrade and rollback matrix | blocker-for-launch | L | Owner for release gate | `deploy/oracle/actions-deploy.py:156–167`, `deploy/oracle/staging-deploy.py:589–609`, `portal-rs/crates/db/tests/migrations.rs:47–78`, `portal-rs/bin/oteryn-portal/tests/startup.rs:106–160` |
 | [OPS-03](#ops-03) | Production Portal deploy uses a writer-drained maintenance window | blocker-for-launch | M | Implemented, Oracle rollout pending | `deploy/oracle/actions-deploy.py:409–447`, `deploy/oracle/Caddyfile:51–83`, `deploy/oracle/maintenance.timer:5–7` |
 | [OPS-04](#ops-04) | Failed Portal release restores the pre-migration PostgreSQL state | blocker-for-launch | M | Implemented, Oracle restore drill pending | `deploy/oracle/actions-deploy.py:357–375`, `deploy/oracle/maintenance.py:139–169`, `deploy/oracle/test_maintenance.py:99–147` |
@@ -69,6 +69,8 @@ Reviewed the Rust plan and README, feature boundaries, Platform-side accepted co
 ## Details
 
 ### OPS-01
+
+The migration fold resolved this fresh database failure. [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9).
 
 **Migration chain stops at the Bazaar reversal migration.** The first migration drops `coin_purchase_reversals_debit_outcome_check` and installs `coin_purchase_reversals_recovery_check`; the next unconditionally drops the old name. PostgreSQL 18.6 returned SQLSTATE `42704` on both a fresh SQLx run and an independently applied populated prefix. Own `portal-rs/migrations/` and `portal-rs/crates/db/tests/`. Preserve existing file bytes and history. Qualify an additive compatibility migration ordered before the failing version to supply the expected name, with a no-op path for databases that already applied the later version, and verify the final checks preserve payer plus Bazaar allocation conservation and fenced zero movement. Exercise empty install, populated upgrade, retry and constraint refusals.
 
