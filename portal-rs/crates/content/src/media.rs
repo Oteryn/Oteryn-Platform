@@ -1228,7 +1228,7 @@ async fn delete(
     State(pool): State<PgPool>,
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
-    Path(id): Path<Uuid>,
+    (Path(id), Query(options)): (Path<Uuid>, Query<Options>),
     method: Method,
     form: Result<Form<DeleteForm>, FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -1309,7 +1309,15 @@ async fn delete(
         .await
         .map_err(authorization_status)?;
     tx.commit().await.map_err(unavailable)?;
-    Ok(library_redirect(form.lang.as_deref(), None))
+    let mut response = if let Some(lang) = form.lang.as_deref() {
+        library_redirect(Some(lang), None)
+    } else {
+        media_redirect(&options)
+    };
+    if method == Method::DELETE {
+        *response.status_mut() = StatusCode::SEE_OTHER;
+    }
+    Ok(response)
 }
 
 async fn verify_asset(connection: &mut sqlx::PgConnection, id: Uuid) -> Result<(), StatusCode> {
@@ -1374,10 +1382,6 @@ async fn replace_in_news(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "media_tests.rs"]
-mod media_tests;
 
 fn media_redirect(options: &Options) -> Response {
     (

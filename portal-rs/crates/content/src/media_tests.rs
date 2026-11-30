@@ -299,7 +299,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
     sqlx::query("INSERT INTO media(id,alt_text,mime_type,width,height,content,sha256) VALUES($1,'Image','image/png',10,10,$2,$3)")
         .bind(id).bind(&processed.content).bind(Sha256::digest(&processed.content).to_vec()).execute(&pool).await.unwrap();
     assert_eq!(
-        read(&pool, id, false).await.unwrap().status(),
+        read(&pool, id, false, false).await.unwrap().status(),
         StatusCode::OK
     );
     sqlx::query("INSERT INTO media_references(media_id,consumer) VALUES($1,'test')")
@@ -331,9 +331,9 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             State(pool.clone()),
             Extension(context),
             Extension(auth.clone()),
-            Path(id),
-            Query(Options::default()),
+            (Path(id), Query(Options::default())),
             Method::POST,
+            Ok(Form(DeleteForm::default())),
         )
         .await
         .err(),
@@ -351,7 +351,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
         .await
         .unwrap();
     assert_eq!(
-        read(&pool, id, false).await.err(),
+        read(&pool, id, false, false).await.err(),
         Some(StatusCode::SERVICE_UNAVAILABLE)
     );
     assert_eq!(
@@ -359,9 +359,9 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             State(pool.clone()),
             Extension(context),
             Extension(auth.clone()),
-            Path(id),
-            Query(Options::default()),
+            (Path(id), Query(Options::default())),
             Method::POST,
+            Ok(Form(DeleteForm::default())),
         )
         .await
         .err(),
@@ -385,9 +385,9 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             State(pool.clone()),
             Extension(context),
             Extension(auth.clone()),
-            Path(id),
-            Query(Options::default()),
+            (Path(id), Query(Options::default())),
             Method::POST,
+            Ok(Form(DeleteForm::default())),
         ),
     )
     .await
@@ -699,7 +699,10 @@ async fn browser_lifecycle(pool: &PgPool) {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(read(pool, id, true).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        read(pool, id, true, false).await.unwrap().status(),
+        StatusCode::OK
+    );
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='editorial_media.uploaded'",
     )
@@ -779,7 +782,7 @@ async fn browser_lifecycle(pool: &PgPool) {
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/admin/media?lang=en");
     assert_eq!(
-        read(pool, id, false).await.err(),
+        read(pool, id, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
     );
 
