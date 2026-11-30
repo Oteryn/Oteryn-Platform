@@ -94,7 +94,7 @@ async fn approve_offer(db: &Database, operation: Uuid, seller: Uuid) -> TestResu
     let publisher = [vec![1, PEER.len().try_into()?], PEER.as_bytes().to_vec()].concat();
     sqlx::query(
         "INSERT INTO wallet_market_scopes(publisher,authority,world,generation)
-         VALUES ($1,'game','world','00000000000000000001')",
+         VALUES ($1,'game','world','00000000000000000001') ON CONFLICT (publisher) DO NOTHING",
     )
     .bind(&publisher)
     .execute(&db.pool)
