@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.t("title") }}{% if let Some(name) = location.table %} · {{ name }}{% endif %}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack" id="main" tabindex="-1">
+  <nav class="op-tabs" aria-label="{{ self.t("breadcrumbs") }}">
+    <a href="/admin?lang={{ lang }}">{{ self.t("admin") }}</a>
+    {% if let Some(name) = location.table %}
+    <a href="/admin/data?lang={{ lang }}">{{ self.t("title") }}</a>
+    {% if location.row_url.is_empty() %}
+    <span aria-current="page">{{ name }}</span>
+    {% else %}
+    <a href="{{ location.table_url }}?lang={{ lang }}">{{ name }}</a>
+    <span aria-current="page">{% if let Content::Record(record) = content %}{% if record.insert %}{{ self.t("insert") }}{% else %}{{ self.t("row") }}{% endif %}{% else %}{{ self.t("row") }}{% endif %}</span>
+    {% endif %}
+    {% else %}
+    <span aria-current="page">{{ self.t("title") }}</span>
+    {% endif %}
+  </nav>
+  {% if let Some(message) = notice %}<p class="op-card" role="alert">{{ message }}</p>{% endif %}
+  {% if may_manage && !sudo %}
+  <details class="op-card op-stack"{% if notice.is_some() %} open{% endif %}>
+    <summary>{{ self.t("confirmation-required") }}</summary>
+    <form method="post" action="/admin/data?lang={{ lang }}" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      {% if let Some(name) = location.table %}<input type="hidden" name="table" value="{{ name }}">{% endif %}
+      <div class="op-field">
+        <label for="current-password">{{ self.t("password") }}</label>
+        <input class="op-input" id="current-password" name="current_password" type="password" required autocomplete="current-password" maxlength="1024">
+      </div>
+      <button class="op-button" type="submit">{{ self.t("confirm-password") }}</button>
+    </form>
+  </details>
+  {% endif %}
+  {% match content %}
+  {% when Content::Index with (tables) %}
+  <h1>{{ self.t("title") }}</h1>
+  <div class="op-table-wrap" role="region" aria-label="{{ self.t("tables") }}" tabindex="0">
+    <table class="op-table">
+      <thead><tr><th scope="col">{{ self.t("table") }}</th><th scope="col">{{ self.t("estimated") }}</th><th scope="col">{{ self.t("primary-key") }}</th></tr></thead>
+      <tbody>
+      {% for (table, path) in tables %}
+      <tr><th scope="row"><a href="{{ path }}?lang={{ lang }}">{{ table.name }}</a></th><td>{{ table.estimated_rows }}</td><td>{% if table.has_pk %}{{ self.t("yes") }}{% else %}{{ self.t("no") }}{% endif %}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% when Content::List with (list) %}
+  {% include "admin/data_browser/list.html" %}
+  {% when Content::Record with (record) %}
+  {% include "admin/data_browser/record.html" %}
+  {% when Content::Error %}
+  {% if !location.row_url.is_empty() && notice.is_some() %}
+  <p><a href="{{ location.row_url }}">{{ self.t("reload") }}</a></p>
+  {% endif %}
+  {% endmatch %}
+</main>
+</body>
+</html>

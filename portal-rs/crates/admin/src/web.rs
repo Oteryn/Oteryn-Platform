@@ -157,6 +157,7 @@ pub(crate) struct Panel<I, A> {
     pub(crate) pool: PgPool,
 }
 
+pub(crate) const DATA_BROWSER_FLAG: &str = "OTERYN_ADMIN_DATA_BROWSER";
 pub(crate) fn config_from_env() -> Result<PanelConfig, Box<dyn std::error::Error>> {
     config_from(&|key| std::env::var(key).ok())
 }
@@ -395,6 +396,7 @@ fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
             registration_policy::CONFIRM_PATH,
             axum::routing::post(registration_policy::confirm::<I, A>),
         )
+        .merge(crate::data_browser::configured(&state))
         .merge(crate::system::routes(pool))
         .merge(crate::charts::routes(
             state.pool.clone(),
@@ -1133,6 +1135,7 @@ async fn section_links<A: AccountStateReader>(
 ) -> Result<Vec<(&'static str, String)>, Error> {
     use crate::console::{self, Operation};
     let mut links = Vec::new();
+    links.extend(crate::data_browser::navigation(auth, context, lang).await?);
     if nav.console_enabled {
         for (operation, href, label) in [
             (Operation::Overview, "/console/dashboard", "dashboard"),

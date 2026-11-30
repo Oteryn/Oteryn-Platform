@@ -1,0 +1,62 @@
+{% if let Some(name) = location.table %}<h1>{{ name }}</h1>{% endif %}
+{% if may_manage %}<p><a class="op-button" href="{{ location.table_url }}/insert?lang={{ lang }}">{{ self.t("insert") }}</a></p>{% endif %}
+<form method="get" action="{{ location.table_url }}" class="op-card op-stack">
+  <input name="lang" type="hidden" value="{{ lang }}">
+  <div class="op-row">
+    <label class="op-field">{{ self.t("filter") }}
+      <select class="op-input" name="filter">
+        <option value="">{{ self.t("none") }}</option>
+        {% for name in list.visible %}<option{% if list.selection.filter.as_deref() == Some(name.as_str()) %} selected{% endif %}>{{ name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="op-field">{{ self.t("operator") }}
+      <select class="op-input" name="op">
+        <option value="=">=</option>
+        <option value="contains"{% if list.selection.op.as_deref() == Some("contains") %} selected{% endif %}>{{ self.t("contains") }}</option>
+        <option value="is null"{% if list.selection.op.as_deref() == Some("is null") %} selected{% endif %}>{{ self.t("is-null") }}</option>
+      </select>
+    </label>
+    <label class="op-field">{{ self.t("value") }}
+      <input class="op-input" name="value" value="{{ list.selection.value.as_deref().unwrap_or_default() }}">
+    </label>
+    <label class="op-field">{{ self.t("sort") }}
+      <select class="op-input" name="sort">
+        <option value="">{{ self.t("none") }}</option>
+        {% for name in list.visible %}<option{% if list.selection.sort.as_deref() == Some(name.as_str()) %} selected{% endif %}>{{ name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="op-field">{{ self.t("direction") }}
+      <select class="op-input" name="direction">
+        <option value="asc">{{ self.t("ascending") }}</option>
+        <option value="desc"{% if list.selection.direction.as_deref() == Some("desc") %} selected{% endif %}>{{ self.t("descending") }}</option>
+      </select>
+    </label>
+  </div>
+  <div class="op-row">
+    <button class="op-button" type="submit">{{ self.t("apply") }}</button>
+    <a href="{{ location.table_url }}?lang={{ lang }}">{{ self.t("clear") }}</a>
+  </div>
+</form>
+{% if !list.navigable %}<p>{{ self.t("no-primary-key") }}</p>{% endif %}
+{% if list.rows.is_empty() %}
+<p>{{ self.t("no-rows") }}</p>
+{% else %}
+<div class="op-table-wrap" tabindex="0" role="region" aria-label="{{ self.t("rows") }}">
+  <table class="op-table">
+    <thead><tr>{% if list.navigable %}<th scope="col">{{ self.t("row") }}</th>{% endif %}{% for name in list.headers %}<th scope="col">{{ name }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for (cells, link) in list.rows %}
+    <tr>
+      {% if list.navigable %}<td><a href="{{ link }}">{{ self.t("open") }} {{ loop.index }}</a></td>{% endif %}
+      {% for cell in cells %}<td>{% if let Some(value) = cell %}<code>{{ value }}</code>{% else %}<em>NULL</em>{% endif %}</td>{% endfor %}
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+<nav class="op-tabs" aria-label="{{ self.t("pagination") }}">
+  {% if let Some(previous) = list.previous %}<a rel="prev" href="{{ previous }}">{{ self.t("previous") }}</a>{% endif %}
+  <span>{{ self.t("page") }} {{ list.page }}</span>
+  {% if let Some(next) = list.next %}<a rel="next" href="{{ next }}">{{ self.t("next") }}</a>{% endif %}
+</nav>
