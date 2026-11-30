@@ -19,7 +19,7 @@
     <a class="op-button op-button--secondary" href="/en/worlds" lang="en" hreflang="en">{{ language.text("worlds-english") }}</a>
   </nav>
 </header>
-<main id="main" tabindex="-1" class="op-panel op-stack">
+<main id="main" tabindex="-1" class="op-panel op-stack world-directory">
   <h1>{{ language.text("worlds-title") }}</h1>
   {% if registry_only %}<p class="op-muted">{{ language.text("worlds-description") }}</p>{% endif %}
   {% if worlds.is_empty() %}

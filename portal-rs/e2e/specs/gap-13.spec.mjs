@@ -140,7 +140,7 @@ test('a passkey signs in, manages a second session, and can be removed', async (
     await page.goto(passkeys);
     await page.locator('#passkey-password').fill(account.password);
     const id = await remove.getAttribute('data-remove');
-    await clickForPost(page, remove, `${passkeys}/${id}/remove`, 200);
+    await clickForPost(page, remove, `${passkeys}/${id}/remove`, 303);
     await expect(page).toHaveURL(loginPath);
     await expect(page.getByRole('link', { name: labels[lang].passkey })).toBeVisible();
     await expectSession(primarySession);

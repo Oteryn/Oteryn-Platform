@@ -30,11 +30,13 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
     });
     expect(response.status(), `passkey POST ${endpoint} requires CSRF`).toBe(403);
   }
-  async function ceremony(button, endpoint) {
+  async function removePasskey(button, endpoint) {
     const request = page.waitForResponse(response => response.request().method() === 'POST' &&
       new URL(response.url()).pathname === route + endpoint);
     await button.click();
-    expect((await request).status()).toBe(200);
+    const response = await request;
+    expect(response.status()).toBe(303);
+    expect(response.headers().location).toBe(`/${lang}/login`);
   }
 
   async function finish(button, endpoint) {
@@ -105,7 +107,7 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
 
     await checkCsrf(`/${id}/remove`, { password: account.password });
     await page.locator('#passkey-password').fill(account.password);
-    await ceremony(remove, `/${id}/remove`);
+    await removePasskey(remove, `/${id}/remove`);
     await expect(page).toHaveURL(`/${lang}/login`);
     await expect(signIn).toBeVisible();
     await signIn.click();

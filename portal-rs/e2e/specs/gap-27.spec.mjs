@@ -87,7 +87,7 @@ test('player acknowledges a restriction and sees the staff appeal decision', asy
     expect(invalid.headers()['content-language']).toBe(lang);
 
     const message = `Please review ${unique()} <example>`;
-    await action(page, 'main form[action$="/appeal"]', {message});
+    await action(page, 'main form:has(input[name=action][value=submit])', {message});
     const requested = lang === 'pl' ? 'Odwołanie złożone' : 'Appeal submitted';
     await expect(main).toContainText(requested);
     await expect(main).toContainText(message);

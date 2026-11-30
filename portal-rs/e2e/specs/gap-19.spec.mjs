@@ -1,6 +1,7 @@
 import { run as withPortal } from '../api/harness.mjs';
 import { expect, test as browserTest } from '../fixtures.mjs';
 import { csrfRejected, login, submit } from '../helpers.mjs';
+import { messages } from '../public-depth-helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 
 const authority = 'oteryn-game-e2e';
@@ -77,7 +78,11 @@ test('the owner queues deletion and can follow its pending status from the accou
   await expect(services).toHaveCount(0);
   const missing = await page.request.get(path);
   expect(missing.status()).toBe(503);
-  expect(await missing.text()).toContain(lang === 'pl' ? 'Niedostępne' : 'Unavailable');
+  expect(missing.headers()['cache-control']).toContain('no-store');
+  const unavailable = await page.goto(path);
+  expect(unavailable.status()).toBe(503);
+  await expect(page.locator('main h1')).toHaveText(messages('crates/ui/i18n', lang)['error-503-title']);
+  expect((await page.goto('/account')).status()).toBe(200);
   expect((await page.request.get(operator)).status()).toBe(403);
 
   // Supply the existing read model with a local fixture. The request itself goes through the browser form.

@@ -9,7 +9,7 @@ import {query, seededAccount, seededLogin, seededStaff} from '../staff-rbac-help
 const shell = '#portal-header, #podglad-konta, footer.foot';
 const unavailableReads = new Set([
   'online', 'rankings/experience', 'guilds', 'houses', 'deaths', 'wiki', 'wiki/creatures',
-  'atlas', 'atlas/delivery', 'wiki/places', 'stats/guilds', 'stats/rankings/yesterday',
+  'atlas', 'atlas/delivery', 'atlas/bestiary', 'wiki/places', 'stats/guilds', 'stats/rankings/yesterday',
   'account/journal/reports', 'account/game-logins', 'pass',
 ]);
 

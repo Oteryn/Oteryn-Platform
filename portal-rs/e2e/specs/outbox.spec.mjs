@@ -197,7 +197,9 @@ test('character services retain pending commands, reconcile receipts and settle 
 
   async function status(id, expected) {
     expect((await page.goto(url)).status()).toBe(200);
-    await expect(page.locator('[aria-labelledby=history] li').filter({ hasText: id })).toHaveText(`${id}: ${expected}`);
+    const operation = page.locator('[aria-labelledby=history] li').filter({ has: page.getByText(id, { exact: true }) });
+    await expect(operation).toHaveCount(1);
+    await expect(operation.getByText(expected, { exact: true })).toBeVisible();
   }
 
   async function request(action, commandName, fields = {}) {

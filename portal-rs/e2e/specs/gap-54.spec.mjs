@@ -131,9 +131,9 @@ test('operators publish signed releases and inspect publication and catalog stat
       const staff = await seededStaff(page, lang, 'platform_admin');
       const home = new URL('/admin', origin).href;
       expect((await page.goto(home)).status()).toBe(200);
-      const downloads = page.locator('main nav a[href="/admin/downloads"]');
-      await expect(downloads).toHaveText(labels['downloads-title']);
-      await downloads.click();
+      const downloadsLink = page.locator(`main nav a[href="${downloads}"]`);
+      await expect(downloadsLink).toHaveText(labels['downloads-title']);
+      await downloadsLink.click();
       await expect(page.locator('html')).toHaveAttribute('lang', lang);
       const form = page.locator('#signed-release');
       await expect(form.locator('select')).toHaveValue('stable');

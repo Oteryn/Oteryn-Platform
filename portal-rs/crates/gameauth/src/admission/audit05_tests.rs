@@ -731,8 +731,11 @@ async fn recovery_fixture(
     registry.publish(&key).await?;
     sqlx::query("UPDATE native_game_signing_trust_key_versions SET trusted_at=trusted_at-interval '60 seconds'").execute(&f.db.pool).await?;
     let trust = registry.snapshot().await?;
-    let now = runtime::now().map_err(runtime::tests::TestError::from)? as u64;
-    ring.activate("recovery-wave2", now, &trust)?;
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&f.db.pool)
+            .await?;
+    ring.activate("recovery-wave2", u64::try_from(now)?, &trust)?;
     Ok((
         request,
         RecoveryIssuer {
@@ -791,7 +794,7 @@ impl GrantSigner for FeedAgingSigner {
     fn sign_async<'a>(&'a self, payload: &'a [u8], expires: u64, now: u64) -> Future<'a, String> {
         Box::pin(async move {
             let token = self.inner.sign_async(payload, expires, now).await?;
-            sqlx::query("UPDATE test_recovery_clock SET at=at+interval '2 seconds'")
+            sqlx::query("UPDATE audit_expiry_clock SET instant=instant+interval '2 seconds'")
                 .execute(&self.pool)
                 .await
                 .map_err(|_| Error::Unavailable)?;
@@ -807,15 +810,12 @@ impl GrantSigner for FeedAgingSigner {
 #[tokio::test]
 async fn recovery_refuses_when_character_watermark_ages_during_signing() -> TestResult {
     let f = Fixture::new().await?;
+    let at = fresh_clock(&f).await?;
     let (request, mut issuer) = recovery_fixture(&f).await?;
-    // In this isolated schema, freeze the database clock until signing advances it.
-    sqlx::raw_sql(
-        "CREATE TABLE test_recovery_clock AS SELECT clock_timestamp() AS at;
-         CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
-           SET search_path FROM CURRENT AS 'SELECT at FROM test_recovery_clock';
-         UPDATE account_character_feed
-           SET complete_through=floor(extract(epoch FROM (SELECT at FROM test_recovery_clock)))-28;",
-    ).execute(&f.db.pool).await?;
+    sqlx::query("UPDATE account_character_feed SET complete_through=$1::bigint-28,observed_at=$1")
+        .bind(at)
+        .execute(&f.db.pool)
+        .await?;
     issuer.signer = Some(Arc::new(FeedAgingSigner {
         inner: issuer.signer.take().ok_or("signer")?,
         pool: f.db.pool.clone(),
@@ -824,8 +824,13 @@ async fn recovery_refuses_when_character_watermark_ages_during_signing() -> Test
         freshness_seconds: 60,
         ..f.authority.issuance.runtime.clone()
     };
-    let result = recovery::recover(&f.db.pool, &request, &Accounts, &issuer, &runtime).await;
-    let aged: bool = sqlx::query_scalar("SELECT extract(epoch FROM at)-complete_through > 29 FROM test_recovery_clock, account_character_feed")
+    // Exercise the watermark fence independently of the HTTP deadline.
+    let result = store::finish_attempt(
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        recovery::prepare_recovery(&f.db.pool, &request, &Accounts, &issuer, &runtime),
+    )
+    .await;
+    let aged: bool = sqlx::query_scalar("SELECT extract(epoch FROM instant)-complete_through > 29 FROM audit_expiry_clock, account_character_feed")
         .fetch_one(&f.db.pool).await?;
     assert!(
         aged,

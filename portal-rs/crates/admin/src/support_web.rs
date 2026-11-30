@@ -707,7 +707,14 @@ async fn render_record(
             } else {
                 body.push_str(&format!(
                     "<p><label>{}<select class=\"op-input\" name=\"{field}\">",
-                    text(lang, field)
+                    text(
+                        lang,
+                        if *field == "profile" {
+                            "game_profile"
+                        } else {
+                            field
+                        }
+                    )
                 ));
                 for choice in choices {
                     if *field == "profile" && !create && *choice != value {
