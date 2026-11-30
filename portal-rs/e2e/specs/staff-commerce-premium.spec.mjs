@@ -1,7 +1,7 @@
 import {test,expect} from '../fixtures.mjs';
 import {register,login,submit,pool,csrfRejected} from '../helpers.mjs';
 import path from 'node:path';
-import {enrollMfa} from '../staff-rbac-helpers.mjs';
+import {enrollMfa,staffState} from '../staff-rbac-helpers.mjs';
 
 test('staff premium grant persists entitlement and audit; player cannot grant',async({page,browser},info)=>{
  test.setTimeout(300_000);
@@ -12,7 +12,7 @@ test('staff premium grant persists entitlement and audit; player cannot grant',a
  const staff=await browser.newContext({
   baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',
   ignoreHTTPSErrors:true,
-  storageState:path.join(process.env.PORTAL_E2E_AUTH_DIRECTORY,`staff-${info.project.name}.json`),
+  storageState:await staffState(browser,info),
  });
  const reviewer=await browser.newContext({
   baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',
