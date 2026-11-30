@@ -25,7 +25,7 @@ export const copy = {
     commission: /Commission\s*:?\s*10 Coins/i,
     outbid: 'Your bid has been outbid',
     paid: 'Paid',
-    immature: 'This auction requires mature coins. Wait for your coins to become transferable or use coins that are already transferable.',
+    immature: date => `You have \u20680\u2069 transferable now. The requested amount will be transferable on \u2068${date}\u2069 if your balance and holds stay the same.`,
   },
   pl: {
     available: 'Dostępne coiny',
@@ -41,7 +41,7 @@ export const copy = {
     commission: /Prowizja\s*:?\s*10 (Coins|coinów)/i,
     outbid: 'Twoja oferta została przebita',
     paid: 'Opłacona',
-    immature: 'Do opłacenia tej aukcji potrzebujesz monet, które można już przenosić. Poczekaj, aż Twoje monety staną się zbywalne, lub użyj monet już dostępnych do przeniesienia.',
+    immature: date => `Obecnie możesz przekazać \u20680\u2069. Jeśli saldo i rezerwacje się nie zmienią, żądaną kwotę będzie można przekazać od \u2068${date}\u2069.`,
   },
 };
 
@@ -49,8 +49,7 @@ export const test = base.extend({
   market: async ({ browser, page }, use, info) => {
     const lang = info.project.metadata.locale;
     const contexts = [];
-    const signIn = async screen => {
-      const account = await seedAccount(lang);
+    const signIn = async (screen, account) => {
       if (screen === page) {
         const { recoveryCodes: [code] } = await seedEntity('account-mfa', {
           accountId: account.id, password: account.password,
@@ -67,11 +66,11 @@ export const test = base.extend({
       return { ...account, page: screen, lang };
     };
     try {
-      const seller = await signIn(page);
-      const bidder = async () => {
+      const seller = await signIn(page, await seedAccount(lang));
+      const bidder = async (account) => {
         const context = await otherBrowser(browser, info);
         contexts.push(context);
-        return signIn(await context.newPage());
+        return signIn(await context.newPage(), account ?? await seedAccount(lang));
       };
       await use({ seller, bidder, lang });
     } finally {
@@ -107,7 +106,7 @@ export async function destinationFor(seller, buyer) {
   return destination;
 }
 
-export async function authorization(actor, lot, operation, fields = {}) {
+export async function prepareAuthorization(actor, lot, operation, fields = {}) {
   const { page, lang, email } = actor;
   const endpoint = `/${lang}/shop/authorize-auction/${lot.id}`;
   const form = `main form[action="${endpoint}"]`;
@@ -125,7 +124,12 @@ export async function authorization(actor, lot, operation, fields = {}) {
   const control = operation === 'bid' ? 'bids' : 'control';
   const next = `main form[action="/${lang}/account/bazaar/${lot.id}/${control}"]`;
   await expect(page.locator(next).locator('[name=request_id]')).toHaveValue(request);
-  await submit(page, next);
+  return { request, form: next };
+}
+
+export async function authorization(actor, lot, operation, fields = {}) {
+  const { request, form } = await prepareAuthorization(actor, lot, operation, fields);
+  await submit(actor.page, form);
   return request;
 }
 

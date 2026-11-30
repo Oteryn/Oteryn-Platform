@@ -38,9 +38,13 @@ test('the first character listing is free and the second debits exactly 50 coins
   await wallet(seller, deposit, 0);
   const paid = await publish(seller, buyer);
   expect(await query(
-    'SELECT id, listing_deposit_tc::int AS amount FROM bazaar_listings WHERE id=ANY($1::uuid[]) ORDER BY id',
+    `SELECT id, listing_deposit_tc::int AS amount, listing_deposit_waived AS waived
+       FROM bazaar_listings WHERE id=ANY($1::uuid[]) ORDER BY id`,
     [[free.id, paid.id]],
-  )).toEqual([{ id: free.id, amount: 0 }, { id: paid.id, amount: deposit }]);
+  )).toEqual([
+    { id: free.id, amount: 0, waived: true },
+    { id: paid.id, amount: deposit, waived: false },
+  ]);
   await depositLedger(seller, free, []);
   await depositLedger(seller, paid, [-deposit]);
   await wallet(seller, 0, 0);
@@ -138,6 +142,11 @@ test('the winner pays within 72 hours and the seller sees the charged commission
   const time = value(pending, copy[lang].deadline).locator('time');
   await expect(time).toBeVisible();
   expect(new Date(await time.getAttribute('datetime'))).toEqual(deadline);
+  expect(await query(
+    `SELECT w.buyer, w.deadline, extract(epoch FROM w.deadline - l.ends_at)::int AS seconds
+       FROM bazaar_auction_payment_windows w JOIN bazaar_listings l ON l.id=w.listing_id
+      WHERE l.id=$1`, [lot.id],
+  )).toEqual([{ buyer: buyer.id, deadline, seconds: hours * 3600 }]);
   expect(await gameAsset(buyer, lot)).toMatchObject({ locked: true });
   expect(await query('SELECT listing_id FROM bazaar_settlements WHERE listing_id=$1', [lot.id])).toEqual([]);
   await seller.page.goto(lot.url);
@@ -220,4 +229,48 @@ test('expiry of the payment window forfeits the reserve and refunds the seller d
   await depositLedger(seller, lot, [-deposit, deposit]);
   await wallet(seller, deposit, 0);
   await wallet(buyer, 0, 0);
+});
+
+test('automatic payment shows the seller the 10% commission on a 150-coin sale', async ({ market }) => {
+  const { seller, bidder, lang } = market;
+  const firstBidder = await bidder();
+  const winner = await bidder();
+  const lot = await publish(seller, firstBidder);
+  const destination = await destinationFor(seller, winner);
+  await credit(firstBidder, 15);
+  await credit(winner, 150);
+
+  // At a public price of 100, the increment is one coin above the losing maximum.
+  await bid(firstBidder, lot, 149);
+  await bid(winner, lot, 180, destination);
+  await expectPrice(winner, lot, 150);
+  await wallet(firstBidder, 15, 0);
+  await wallet(winner, 132, 18);
+
+  const deadline = await advanceClose(lot);
+  await waitForState(winner, lot, 'completed');
+  expect(await gameAsset(winner, lot)).toMatchObject({ owner: winner.id, locked: false });
+  expect(await query(
+    `SELECT s.buyer, s.seller, s.amount::int, s.commission::int, s.seller_net::int,
+            w.deadline, w.original_reserve::int,
+            EXISTS (SELECT FROM bazaar_authority_browser_requests r
+                     WHERE r.listing_id=s.listing_id AND r.action='pay') AS paid_manually
+       FROM bazaar_settlements s JOIN bazaar_auction_payment_windows w USING (listing_id)
+      WHERE s.listing_id=$1 AND s.completed_at IS NOT NULL`, [lot.id],
+  )).toEqual([{
+    buyer: winner.id, seller: seller.id, amount: 150, commission: 15, seller_net: 135,
+    deadline, original_reserve: 18, paid_manually: false,
+  }]);
+  await wallet(winner, 0, 0);
+  await wallet(seller, 135, 0);
+  await depositLedger(seller, lot, []);
+
+  await seller.page.goto(lot.url);
+  const sold = card(seller, lot);
+  const commission = lang === 'pl' ? 'Prowizja' : 'Commission';
+  await expect(sold.getByText(new RegExp(`${commission}.*15 Coins`))).toBeVisible();
+  await expect(sold.getByText(lang === 'pl' ? 'Wpływy netto: 135 Coins' : 'Net proceeds: 135 Coins')).toBeVisible();
+  await expect(sold.getByText(new RegExp(`${commission}.*10\\s*%`)),
+    'the seller can see the commission rate alongside the charge',
+  ).toBeVisible();
 });
