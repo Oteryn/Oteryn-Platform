@@ -309,6 +309,24 @@ verified with `pg_verifybackup`, including WAL; logical archives must pass
 migration-era backups until an explicit retention decision. The timer is enabled
 and persistent; the first verified backup completed 20261015T220119Z.
 
+## Platform PostgreSQL backup
+
+Install `platform-backup.py` root-owned with mode 0700 in `/opt/oteryn-oracle/`
+and `oteryn-platform-backup.service` and `oteryn-platform-backup.timer` in
+`/etc/systemd/system/`. The job uses the Portal container's local socket as
+`oteryn_portal`. For peer authentication on the replication connection, configure
+`local replication oteryn_portal peer map=portal_backup` in `pg_hba.conf`
+and `portal_backup postgres oteryn_portal` in `pg_ident.conf`, then reload
+PostgreSQL. After `systemctl daemon-reload`, start
+`oteryn-platform-backup.service` for the initial backup and enable the daily
+02:30 UTC schedule with `systemctl enable --now oteryn-platform-backup.timer`.
+
+Verified physical backups and custom-format dumps appear under `base/` and
+`dump/` in `oteryn-oracle_postgres_backup`. Leave room to extract the physical
+backup on the same volume. Failed runs keep hidden partial directories for
+diagnosis. Check `/opt/oteryn-oracle/state/platform-backup/platform-backup.json`
+for the last run's result.
+
 ## Off-site backup and restore test
 
 1. Enable **R2 Object Storage** in the Cloudflare dashboard. Create the private
