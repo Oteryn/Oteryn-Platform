@@ -1754,7 +1754,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     let html = to_bytes(page.into_body(), 65536).await.unwrap();
     let html = String::from_utf8_lossy(&html);
     assert!(html.contains("Awaiting updated game state"));
-    assert!(html.contains("Confirmed by the game · Aldric Vale"));
+    assert!(html.contains("<span>Confirmed by the game</span> · Aldric Vale"));
     assert!(html.contains("Reserved coins charged · 70 coins"));
     assert!(!html.contains("name=\"requested_name\""));
 
