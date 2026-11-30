@@ -372,6 +372,27 @@ async fn execute_observed(
     heartbeat_interval: Duration,
     renewal_started: impl Fn(),
 ) -> Result<(), outbox::Error> {
+    if job.kind == "email.account_exists" {
+        // Retention skips live leases. Delete residual mail for disposed accounts
+        // while this claim still owns the row, before handing it to the mailer.
+        let removed = sqlx::query(
+            "DELETE FROM outbox j
+             WHERE j.id=$1 AND j.attempts=$2 AND j.state='running'
+               AND j.leased_until>clock_timestamp()
+               AND EXISTS (
+                 SELECT 1 FROM account_terminations t
+                 WHERE t.account_id::text=j.payload->>'account_id' AND t.disposed_at IS NOT NULL
+               )",
+        )
+        .bind(job.id)
+        .bind(job.attempts)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if removed == 1 {
+            return Ok(());
+        }
+    }
     let Some(handler) = handler else {
         let error = match job.kind.as_str() {
             "cleanup.support" => format!("retired job kind: {}", job.kind),

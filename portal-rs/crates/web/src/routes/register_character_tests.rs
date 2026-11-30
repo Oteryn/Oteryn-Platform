@@ -247,3 +247,85 @@ async fn committed_signup_redirects_when_session_reissue_fails()
     assert_eq!(status, StatusCode::SEE_OTHER);
     db.close().await
 }
+
+fn signup_settings(max_pending: u16) -> Settings {
+    Settings {
+        enabled: true,
+        commands: oteryn_characters::commands::Settings {
+            enabled: true,
+            create_enabled: true,
+            source_authority: "oteryn:character-authority:primary".into(),
+            max_pending,
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn retired_create_does_not_use_signup_capacity() -> Result<(), Box<dyn std::error::Error>> {
+    let (db, app) = setup(signup_settings(1)).await?;
+    let retired = oteryn_identity::AccountId::now_v7();
+    sqlx::query(
+        r#"INSERT INTO character_commands
+             (id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+           VALUES ($1,uuidv7(),'retired-create','CreateCharacter',uuidv7(),'{}',
+                   '{"contract_version":1,"command":"CreateCharacter"}')"#,
+    )
+    .bind(retired)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        submit_form(&app, &db.pool, "new", CHARACTER).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        submit_form(&app, &db.pool, "full", CHARACTER).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT intent_json::jsonb->>'contract_version' FROM character_commands
+         WHERE state='PENDING' ORDER BY source_revision",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(pending, ["1", "2"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM accounts")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn character_signup_skips_closed_recipient() -> Result<(), Box<dyn std::error::Error>> {
+    let (db, app) = setup(signup_settings(1)).await?;
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES ('closed@example.test','unused','en','closed',now()),
+                ('active@example.test','unused','en','active',now())",
+    )
+    .execute(&db.pool)
+    .await?;
+    for address in ["closed", "active"] {
+        assert_eq!(
+            submit_form(&app, &db.pool, address, CHARACTER).await?,
+            StatusCode::SEE_OTHER
+        );
+    }
+    let recipients: Vec<String> = sqlx::query_scalar(
+        "SELECT payload->>'email' FROM outbox WHERE kind='email.account_exists'
+         ORDER BY payload->>'email'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(recipients, ["active@example.test"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    db.close().await
+}
