@@ -62,6 +62,7 @@ pub struct Settings {
     pub purchases_per_account_per_minute: u32,
     pub reads_per_account_per_minute: u32,
     pub max_pending_operations: u32,
+    pub native_capability: Option<NativeCapability>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -76,6 +77,7 @@ impl Default for Settings {
             purchases_per_account_per_minute: 10,
             reads_per_account_per_minute: 60,
             max_pending_operations: 1000,
+            native_capability: None,
         }
     }
 }
@@ -97,6 +99,8 @@ impl Settings {
             enabled_unit_kinds: get("PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS")
                 .map(|value| serde_json::from_str(&value).unwrap_or_else(|_| vec![String::new()]))
                 .unwrap_or_default(),
+            native_capability: get("PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY")
+                .and_then(|value| serde_json::from_str(&value).ok()),
             ..Self::default()
         };
         for (suffix, bound) in [
@@ -138,6 +142,44 @@ impl Settings {
             })
     }
 }
+/// Deployment evidence of mutual selection for the qualified Platform and Game
+/// heads. The Store TLS guard authenticates the selected peer on each request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCapability {
+    contract_version: u8,
+    peer_identity: String,
+    source_authority: String,
+    world_id: String,
+    // The immutable catalog digest includes every grant key and revision.
+    catalog_revision: String,
+    platform_head: String,
+    game_head: String,
+    expires_at: String,
+}
+
+impl Settings {
+    fn require_native_capability(&self, quote: &PurchaseRequest) -> Result<(), Error> {
+        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+        if self.native_capability.as_ref().is_some_and(|selected| {
+            selected.contract_version == 2
+                && selected.peer_identity == self.peer_identity
+                && selected.source_authority == quote.source_authority
+                && selected.world_id == quote.world_id
+                && selected.catalog_revision == quote.catalog_revision
+                && lowercase_hex(&selected.platform_head, 40)
+                && lowercase_hex(&selected.game_head, 40)
+                && OffsetDateTime::parse(&selected.expires_at, &Rfc3339)
+                    .is_ok_and(|expiry| expiry > OffsetDateTime::now_utc())
+        }) {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+}
+
 fn source(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
@@ -164,7 +206,10 @@ fn decimal(value: &str, zero: bool) -> Option<u64> {
     value.parse().ok()
 }
 fn hex64(value: &str) -> bool {
-    value.len() == 64
+    lowercase_hex(value, 64)
+}
+fn lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

@@ -94,7 +94,7 @@ impl Delivery {
             .execute(&mut *tx)
             .await?;
         if let Ok(revision) = i64::try_from(revision) {
-            let rows = sqlx::query("SELECT o.operation_kind,o.operation_id,o.source_revision,o.state,r.receipt_digest,r.recovery_generation::text AS recovery_generation FROM store_operations o LEFT JOIN store_receipts r ON r.operation_id=o.operation_id AND r.issuer_authority=o.issuer_authority AND r.superseded_by_restore_event_id IS NULL WHERE o.issuer_authority='OTERYN_PLATFORM_STORE_AUTHORITY' AND (o.source_revision,o.operation_id)>($1,$2) AND ($4 OR r.receipt_id IS NULL) ORDER BY o.source_revision,o.operation_id LIMIT $3")
+            let rows = sqlx::query("SELECT o.operation_kind,o.operation_id,o.source_revision,o.state,r.receipt_digest,r.recovery_generation::text AS recovery_generation FROM store_operations o LEFT JOIN store_receipts r ON r.operation_id=o.operation_id AND r.issuer_authority=o.issuer_authority AND r.superseded_by_restore_event_id IS NULL WHERE o.issuer_authority='OTERYN_PLATFORM_STORE_AUTHORITY' AND o.contract_version=1 AND (o.source_revision,o.operation_id)>($1,$2) AND ($4 OR r.receipt_id IS NULL) ORDER BY o.source_revision,o.operation_id LIMIT $3")
                 .bind(revision).bind(id).bind(limit).bind(reconcile).fetch_all(&mut *tx).await?;
             for row in rows {
                 let state: String = row.try_get("state")?;
@@ -155,7 +155,7 @@ impl Delivery {
             &[HEAD, "issuer_authority operation_kind operation_id"].join(" "),
         )?;
         let (kind, id) = key(&v)?;
-        sqlx::query_scalar("SELECT intent_bytes FROM store_operations WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3")
+        sqlx::query_scalar("SELECT intent_bytes FROM store_operations WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3 AND contract_version=1")
             .bind(ISSUER).bind(kind).bind(id).fetch_optional(&self.pool).await?.ok_or(Error::UnknownAccount)
     }
     pub async fn receipt(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
@@ -167,7 +167,7 @@ impl Delivery {
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut *tx)
             .await?;
-        let op = sqlx::query("SELECT intent_bytes,entitlement_id,state FROM store_operations WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3 FOR UPDATE")
+        let op = sqlx::query("SELECT intent_bytes,entitlement_id,state FROM store_operations WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3 AND contract_version=1 FOR UPDATE")
             .bind(ISSUER).bind(kind).bind(id).fetch_optional(&mut *tx).await?.ok_or_else(|| { tracing::warn!("products_entitlements.store_receipt_without_intent"); Error::UnknownAccount })?;
         if let Some(current) = sqlx::query_scalar::<_,Vec<u8>>("SELECT receipt_bytes FROM store_receipts WHERE issuer_authority=$1 AND operation_id=$2 AND superseded_by_restore_event_id IS NULL").bind(ISSUER).bind(id).fetch_optional(&mut *tx).await? {
             if current != raw { tracing::warn!("products_entitlements.store_receipt_conflict"); return Err(Error::Conflict); }
