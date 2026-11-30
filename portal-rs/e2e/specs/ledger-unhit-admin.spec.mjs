@@ -59,9 +59,9 @@ test('staff approval requires an existing control preview', async ({browser}, in
   test.setTimeout(300_000);
   const {context, page} = await isolatedAdmin(browser, info);
   try {
-    expect((await page.goto('/admin/control/step-up')).status()).toBe(200);
-    const csrf = await page.locator('main form [name=_csrf]').inputValue();
     const id = uuid7();
+    expect((await page.goto(`/admin/control/step-up?request_id=${id}`)).status()).toBe(200);
+    const csrf = await page.locator('main form [name=_csrf]').inputValue();
     const denied = await page.request.post(`/admin/control/approvals/${id}`, {
       form: {_csrf: csrf},
       headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,

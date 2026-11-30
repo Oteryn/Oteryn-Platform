@@ -216,8 +216,8 @@
     "route": "/admin/control/step-up",
     "actor": "staff",
     "method": "GET",
-    "status": 200,
-    "reason": "page, redirect alias or resource read"
+    "status": 422,
+    "reason": "step-up requires a valid request_id query parameter"
   },
   {
     "crate": "admin",
