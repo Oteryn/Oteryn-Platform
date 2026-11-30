@@ -88,12 +88,12 @@ test('roles page labels, validation, self-grant and last administrator protectio
   await expect(staff.getByText(lang === 'pl' ? 'Rola' : 'Role', { exact: true })).toHaveCount(2);
   const labels = lang === 'pl' ? [
     'UUID konta członka zespołu', 'Przypisz rolę', 'Odbierz rolę', 'Dostępne uprawnienia',
-    'Zmiany ról uprzywilejowanych wymagają odrębnego zatwierdzenia.', 'Klucz nowej roli',
+    'Nadanie roli uprzywilejowanej wymaga zatwierdzenia przez drugiego administratora.', 'Klucz nowej roli',
     'Utwórz rolę', 'Nowy zestaw uprawnień (oddzielone spacjami)',
     'Zapisz uprawnienia',
   ] : [
     'Staff account UUID', 'Assign role', 'Revoke role', 'Available permissions',
-    'Privileged role changes require separate approval.', 'New role key',
+    'A second administrator must approve a privileged grant.', 'New role key',
     'Create role', 'Replacement permissions (separated by spaces)',
     'Save permissions',
   ];
