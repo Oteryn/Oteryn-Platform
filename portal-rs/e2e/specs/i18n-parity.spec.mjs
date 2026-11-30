@@ -575,7 +575,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const ownedCharacter = `/account/characters/${encodeURIComponent(ownedCharacterName)}`;
   const coldOwnerProjection = ['achievements', 'equipment', 'outfit']
     .some(tab => route === `${ownedCharacter}/${tab}`);
-  const coldProjection = coldOwnerProjection || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
+  const coldBestiary = actor === 'player' && route === '/atlas/bestiary';
+  const coldProjection = coldOwnerProjection || coldBestiary || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
