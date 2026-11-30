@@ -393,11 +393,11 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
     .await
     .unwrap()
     .unwrap();
-    sqlx::query("DELETE FROM media WHERE id=$1")
-        .bind(id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    assert_eq!(
+        read(&pool, id, false, false).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+    news_replacement(&pool, &auth, context, &processed).await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -544,6 +544,30 @@ async fn browser_lifecycle(pool: &PgPool) {
     };
     let png = fixture(ImageFormat::Png, 640, 160);
     let make = |token: &str, alt: &str, mime: &str| make_with_image(token, alt, mime, &png);
+    let incomplete = to_bytes(
+        make(csrf, "Incomplete upload", "image/png").into_body(),
+        MAX_BYTES + 16384,
+    )
+    .await
+    .unwrap();
+    for (csrf_header, deadline) in [
+        (None, ANONYMOUS_FORM_UPLOAD_TIMEOUT),
+        (Some(csrf), AUTHENTICATED_UPLOAD_TIMEOUT),
+    ] {
+        assert_incomplete_upload_times_out(
+            app.clone(),
+            &cookie,
+            csrf_header,
+            &incomplete,
+            deadline,
+        )
+        .await;
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM media")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
     assert_eq!(
         app.clone()
             .oneshot(make("wrong", "Image", "image/png"))
@@ -1363,6 +1387,7 @@ async fn assert_incomplete_upload_times_out(
     cookie: &str,
     csrf_header: Option<&str>,
     body: &[u8],
+    deadline: Duration,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1379,14 +1404,12 @@ async fn assert_incomplete_upload_times_out(
     socket.write_all(body).await.unwrap();
     let mut status = String::new();
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        deadline + Duration::from_secs(2),
         BufReader::new(socket).read_line(&mut status),
     )
     .await;
     server.abort();
     let _ = server.await;
-    result
-        .expect("upload exceeded its three-second body deadline")
-        .unwrap();
+    result.expect("upload exceeded its body deadline").unwrap();
     assert_eq!(status.trim_end(), "HTTP/1.1 408 Request Timeout");
 }
