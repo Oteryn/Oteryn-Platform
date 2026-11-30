@@ -1,12 +1,19 @@
--- Permit a held reversal to retain an actual partial debit. The existing debt
--- view already subtracts both that debit and subsequent credit settlements.
+-- A held reversal can recover the full purchase through a payer debit and
+-- Bazaar allocation while the seller still owes debt.
 ALTER TABLE coin_purchase_reversals
-    DROP CONSTRAINT coin_purchase_reversals_check1,
     DROP CONSTRAINT coin_purchase_reversals_check,
-    ADD CONSTRAINT coin_purchase_reversals_debit_outcome_check CHECK (
-        (outcome = 'debited' AND debited = coins)
-        OR (outcome = 'held' AND debited >= 0 AND debited < coins)
-        OR (outcome = 'fenced' AND debited = 0)
+    DROP CONSTRAINT coin_purchase_reversals_check1,
+    DROP CONSTRAINT coin_purchase_reversals_check2,
+    DROP CONSTRAINT coin_purchase_reversals_check3,
+    DROP CONSTRAINT coin_purchase_reversals_outcome_check,
+    ADD CONSTRAINT coin_purchase_reversals_recovery_check CHECK (
+        bazaar_allocated BETWEEN 0 AND coins
+        AND debited BETWEEN 0 AND coins - bazaar_allocated
+        AND (
+            (outcome = 'debited' AND debited = coins - bazaar_allocated)
+            OR (outcome = 'held' AND debited < coins)
+            OR (outcome = 'fenced' AND debited = 0 AND bazaar_allocated = 0)
+        )
     );
 
 -- Purchase recovery checks for an issued character command before releasing
