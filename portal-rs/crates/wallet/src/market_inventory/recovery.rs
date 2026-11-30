@@ -66,15 +66,21 @@ pub(super) async fn fence(pool: &PgPool, publisher: &[u8], body: &Value) -> Resu
                 UNION SELECT seller FROM wallet_market_inventory WHERE publisher=$1 AND discovered_generation >= $2
                 UNION SELECT buyer FROM wallet_market_inventory WHERE publisher=$1 AND discovered_generation >= $2
                 UNION SELECT account_id FROM wallet_market_fences WHERE publisher=$1
-                UNION SELECT o.account_id FROM wallet_coin_wire_operations w
-                      JOIN wallet_operations o ON o.id=w.operation_id
-                      WHERE w.publisher=$1 AND w.route='market/settlements'
+                UNION SELECT a.seller FROM wallet_market_take_admissions a
+                      WHERE a.publisher=$1 AND a.reservation_id IS NOT NULL
+                        AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
+                UNION SELECT a.buyer FROM wallet_market_take_admissions a
+                      WHERE a.publisher=$1 AND a.reservation_id IS NOT NULL
+                        AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
+                UNION SELECT o.account_id FROM wallet_market_historical_receipts h
+                      JOIN wallet_operations o ON o.id=h.operation_id
+                      WHERE h.publisher=$1
                         AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=o.id)
-                UNION SELECT o.counterparty_id FROM wallet_coin_wire_operations w
-                      JOIN wallet_operations o ON o.id=w.operation_id
-                      WHERE w.publisher=$1 AND w.route='market/settlements'
+                UNION SELECT o.counterparty_id FROM wallet_market_historical_receipts h
+                      JOIN wallet_operations o ON o.id=h.operation_id
+                      WHERE h.publisher=$1
                         AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=o.id)
-            ) affected ORDER BY account",
+            ) affected WHERE account IS NOT NULL ORDER BY account",
         )
         .bind(publisher).bind(inventory_floor).bind(&requested).fetch_all(&mut *tx).await?;
         for account in &affected {
@@ -134,9 +140,13 @@ pub(super) async fn reopen(pool: &PgPool, publisher: &[u8], body: &Value) -> Res
                  WHERE g.operation_id=i.operation_id AND g.generation=$2 AND g.kind='terminal'
              )
          ) OR EXISTS (
-             SELECT FROM wallet_coin_wire_operations w
-             WHERE w.publisher=$1 AND w.route='market/settlements'
-               AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=w.operation_id)
+             SELECT FROM wallet_market_historical_receipts h
+             WHERE h.publisher=$1
+               AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=h.operation_id)
+         ) OR EXISTS (
+             SELECT FROM wallet_market_take_admissions a
+             WHERE a.publisher=$1 AND a.reservation_id IS NOT NULL
+               AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
          )",
     )
     .bind(publisher).bind(&requested_generation).bind(floor).fetch_one(&mut *tx).await?;
@@ -220,15 +230,29 @@ pub(super) async fn no_settlement(
     }
     scope.restoring()?;
     lock_fenced_accounts(&mut tx, publisher, &requested_generation, &intent).await?;
+    if !prior && wallet_has_operation(&mut tx, intent.key).await? {
+        let receipt =
+            adopt_historical(&mut tx, publisher, &requested_generation, &intent, &bytes).await?;
+        tx.commit().await?;
+        return Ok(receipt);
+    }
+    if !platform_admission_consistent(&mut tx, publisher, &intent).await? {
+        return Err(Refusal::MarketEvidenceIncomplete.into());
+    }
+    let take = if intent.parent.is_some() {
+        take_reserve_matches(&mut tx, publisher, &intent, true).await?
+    } else {
+        None
+    };
+    if take == Some(false) {
+        return Err(Refusal::MarketEvidenceIncomplete.into());
+    }
     // A lookup miss is only negative evidence under the settlement key lock
     // and the authenticated current checkpoint, with both wallets fenced.
     if !prior {
         insert_intent(&mut tx, publisher, &intent, &requested_generation, &bytes).await?;
     }
-    if wallet_has_operation(&mut tx, intent.key).await?
-        || !platform_admission_consistent(&mut tx, publisher, &intent).await?
-    {
-        tx.commit().await?;
+    if wallet_has_operation(&mut tx, intent.key).await? {
         return Err(Refusal::MarketEvidenceIncomplete.into());
     }
     let intent_digest = hex_digest(&mut tx, &bytes).await?;
@@ -239,13 +263,10 @@ pub(super) async fn no_settlement(
         &intent_digest,
     ))?;
     let (release_id, release_receipt) = if let Some(parent) = intent.parent {
-        match check_take_reserve(&mut tx, publisher, &intent).await {
-            Err(Error::Refused(refusal)) => {
-                // A Game-only fill with an unproven reserve stays unresolved.
-                tx.commit().await?;
-                return Err(refusal.into());
-            }
-            result => result?,
+        if take.is_none() {
+            // Retain the Game-only fill as unresolved if its reserve is absent.
+            tx.commit().await?;
+            return Err(Refusal::MarketEvidenceIncomplete.into());
         }
         let operation = Uuid::now_v7();
         let mut release_tx = tx.begin().await?;
@@ -285,6 +306,62 @@ pub(super) async fn no_settlement(
         .settlement_disposition()?;
     tx.commit().await?;
     Ok(value)
+}
+
+async fn adopt_historical(
+    db: &mut PgConnection,
+    publisher: &[u8],
+    generation: &str,
+    intent: &Intent<'_>,
+    bytes: &[u8],
+) -> Result<Value, Error> {
+    // The missing gold-side fields come from the authenticated authority.
+    // Every Wallet-side field must match the immutable operation and wire
+    // binding. An unindexed or conflicting operation keeps the fence closed.
+    let exact: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM wallet_market_historical_receipts h
+             JOIN wallet_market_settlement_receipts w USING (operation_id,publisher)
+             JOIN wallet_operations o ON o.id=h.operation_id
+             JOIN wallet_operations r ON r.id=o.reference_id
+             LEFT JOIN wallet_market_take_admissions a ON a.reservation_id=r.id
+             WHERE h.operation_id=$1 AND h.publisher=$2 AND w.request_digest=sha256($3)
+               AND o.kind='settlement' AND o.account_id=$4 AND o.counterparty_id=$5
+               AND o.reference_id=$6 AND o.amount=$7 AND r.kind='reserve' AND r.account_id=$4
+               AND CASE WHEN r.reason ~ '^gold-price:[1-9][0-9]{0,18}$'
+                   THEN substring(r.reason FROM 12)::numeric <= $8::bigint ELSE false END
+               AND (w.version=1 OR EXISTS (
+                    SELECT FROM wallet_coin_wire_operations rw WHERE rw.operation_id=r.id
+                      AND rw.publisher=$2 AND rw.route='market/offers'
+               ))
+               AND a.parent_take_id IS NOT DISTINCT FROM $9
+               AND ($9 IS NULL OR (a.publisher=$2 AND a.seller=$4 AND a.offer_id=$10
+                    AND a.coins=$7 AND a.price=$8 AND a.generation<=$11
+                    AND (a.buyer IS NULL OR a.buyer=$5)))
+         )",
+    )
+    .bind(intent.key)
+    .bind(publisher)
+    .bind(settlement_request(intent)?)
+    .bind(intent.seller)
+    .bind(intent.buyer)
+    .bind(intent.reservation)
+    .bind(intent.coins)
+    .bind(intent.price)
+    .bind(intent.parent)
+    .bind(intent.offer)
+    .bind(&intent.generation)
+    .fetch_one(&mut *db)
+    .await?;
+    if !exact {
+        return Err(Refusal::MarketEvidenceIncomplete.into());
+    }
+    insert_intent(db, publisher, intent, generation, bytes).await?;
+    record_commit(db, intent.key).await?;
+    lookup(db, publisher, generation, intent.key)
+        .await?
+        .ok_or_else(|| Refusal::MarketEvidenceIncomplete.into())
+        .and_then(|evidence| evidence.settlement_disposition())
 }
 
 async fn release_reserve(

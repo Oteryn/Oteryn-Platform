@@ -70,6 +70,7 @@ pub(crate) async fn lock_key(
     key: Uuid,
     required: bool,
 ) -> Result<bool, Error> {
+    crate::native_intent::lock_operation_in(db, key).await?;
     if !required
         && !sqlx::query_scalar::<_, bool>(
             "SELECT to_regclass('wallet_market_operation_keys') IS NOT NULL",
@@ -83,12 +84,6 @@ pub(crate) async fn lock_key(
         .bind(key)
         .execute(&mut *db)
         .await?;
-    sqlx::query(
-        "SELECT operation_id FROM wallet_market_operation_keys WHERE operation_id=$1 FOR UPDATE",
-    )
-    .bind(key)
-    .fetch_one(db)
-    .await?;
     Ok(true)
 }
 
@@ -123,7 +118,7 @@ pub(crate) async fn reject_tombstone(db: &mut PgConnection, key: Uuid) -> Result
     Ok(())
 }
 
-pub(crate) async fn reject_legacy_claim(db: &mut PgConnection, key: Uuid) -> Result<(), Error> {
+async fn reject_fill_claim(db: &mut PgConnection, key: Uuid) -> Result<(), Error> {
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT FROM wallet_market_inventory WHERE operation_id=$1)",
     )
@@ -131,6 +126,100 @@ pub(crate) async fn reject_legacy_claim(db: &mut PgConnection, key: Uuid) -> Res
     .fetch_one(db)
     .await?
     {
+        return Err(Refusal::IdempotencyConflict.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn reject_non_settlement_claim(
+    db: &mut PgConnection,
+    key: Uuid,
+    allow_take: bool,
+) -> Result<(), Error> {
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('wallet_market_inventory') IS NOT NULL")
+        .fetch_one(&mut *db)
+        .await?
+    {
+        reject_fill_claim(db, key).await?;
+        if !allow_take
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM wallet_market_take_admissions WHERE parent_take_id=$1)",
+            )
+            .bind(key)
+            .fetch_one(db)
+            .await?
+        {
+            return Err(Refusal::IdempotencyConflict.into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_issuance(
+    db: &mut PgConnection,
+    key: Uuid,
+    route: &str,
+    publisher: &[u8],
+) -> Result<(), Error> {
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT to_regclass('wallet_market_historical_receipts') IS NOT NULL",
+    )
+    .fetch_one(&mut *db)
+    .await?
+    {
+        return Ok(());
+    }
+    reject_non_settlement_claim(db, key, route == "market/offers").await?;
+    let store_claim: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM store_purchase_requests WHERE purchase_request_id=$1)
+                AND NOT EXISTS (SELECT FROM wallet_coin_wire_intents WHERE operation_id=$1 AND route=$2)",
+    )
+    .bind(key)
+    .bind(route)
+    .fetch_one(&mut *db)
+    .await?;
+    if store_claim {
+        return Err(Refusal::IdempotencyConflict.into());
+    }
+    if route == "market/offers" {
+        let scope = lock_scope(db, publisher).await?;
+        let compatible: Option<bool> = sqlx::query_scalar(
+            "SELECT consumed_at IS NOT NULL OR market_generation IS NOT DISTINCT FROM $2
+             FROM wallet_coin_wire_intents WHERE operation_id=$1",
+        )
+        .bind(key)
+        .bind(&scope.generation)
+        .fetch_optional(&mut *db)
+        .await?;
+        if compatible == Some(false) {
+            return Err(Refusal::IdempotencyConflict.into());
+        }
+        if scope.fenced && !wallet_has_operation(db, key).await? {
+            return Err(Refusal::MarketRestoreFenced.into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_offer_generation(
+    db: &mut PgConnection,
+    publisher: &[u8],
+    key: Uuid,
+) -> Result<(), Error> {
+    let scope = lock_scope(db, publisher).await?;
+    if scope.fenced {
+        return Err(Refusal::MarketRestoreFenced.into());
+    }
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM wallet_coin_wire_intents
+         WHERE operation_id=$1 AND publisher=$2 AND market_generation=$3)",
+    )
+    .bind(key)
+    .bind(publisher)
+    .bind(&scope.generation)
+    .fetch_one(db)
+    .await?;
+    if !current {
         return Err(Refusal::IdempotencyConflict.into());
     }
     Ok(())
@@ -193,6 +282,9 @@ pub(crate) async fn require_intent(
     .ok_or(Refusal::MarketEvidenceIncomplete)?;
     let value = decoded(&bytes)?;
     let intent = Intent::decode(&value)?;
+    if !platform_admission_consistent(db, publisher, &intent).await? {
+        return Err(Refusal::IdempotencyConflict.into());
+    }
     if intent.parent.is_none() {
         let matches_price: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM wallet_operations WHERE id=$1 AND kind='reserve'
@@ -208,20 +300,33 @@ pub(crate) async fn require_intent(
             return Err(Refusal::IdempotencyConflict.into());
         }
     } else {
-        check_take_reserve(db, publisher, &intent).await?;
+        require_take_reserve(db, publisher, &intent).await?;
     }
     Ok(())
 }
 
-async fn check_take_reserve(
+async fn require_take_reserve(
     db: &mut PgConnection,
     publisher: &[u8],
     intent: &Intent<'_>,
 ) -> Result<(), Error> {
-    let exact: Option<bool> = sqlx::query_scalar(
+    if take_reserve_matches(db, publisher, intent, false).await? != Some(true) {
+        return Err(Refusal::MarketEvidenceIncomplete.into());
+    }
+    Ok(())
+}
+
+async fn take_reserve_matches(
+    db: &mut PgConnection,
+    publisher: &[u8],
+    intent: &Intent<'_>,
+    releasing: bool,
+) -> Result<Option<bool>, Error> {
+    Ok(sqlx::query_scalar(
         "SELECT r.account_id=$3 AND r.amount=$4 AND r.consumed=0 AND r.status='active'
                 AND a.publisher=$2 AND a.seller=$3 AND a.coins=$4 AND a.price=$5
                 AND a.offer_id=$6 AND a.generation <= $7
+                AND (a.buyer IS NOT DISTINCT FROM $8 OR ($9 AND a.buyer IS NULL))
          FROM wallet_reservations r JOIN wallet_market_take_admissions a ON a.reservation_id=r.id
          WHERE r.id=$1 FOR UPDATE OF r",
     )
@@ -232,12 +337,10 @@ async fn check_take_reserve(
     .bind(intent.price)
     .bind(intent.offer)
     .bind(&intent.generation)
+    .bind(intent.buyer)
+    .bind(releasing)
     .fetch_optional(db)
-    .await?;
-    if exact != Some(true) {
-        return Err(Refusal::MarketEvidenceIncomplete.into());
-    }
-    Ok(())
+    .await?)
 }
 
 async fn admit_take(pool: &PgPool, publisher: &[u8], body: &Value) -> Result<Value, Error> {
@@ -262,6 +365,7 @@ async fn admit_take(pool: &PgPool, publisher: &[u8], body: &Value) -> Result<Val
         return Err(Refusal::InvalidIdentifier.into());
     }
     let mut tx = pool.begin().await?;
+    lock_key(&mut tx, parent, true).await?;
     let scope = lock_scope(&mut tx, publisher).await?;
     let prior = sqlx::query_scalar::<_, bool>(
         "SELECT publisher=$2 AND generation=$3 AND offer_id=$4 AND seller=$5 AND coins=$6 AND price=$7
@@ -280,12 +384,45 @@ async fn admit_take(pool: &PgPool, publisher: &[u8], body: &Value) -> Result<Val
         {
             return Err(Refusal::IdempotencyConflict.into());
         }
-        crate::ledger::lock(&mut tx, seller).await?;
-        check_account(&mut tx, seller).await?;
+        reject_fill_claim(&mut tx, parent).await?;
+        let proof: Option<(Uuid, Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT intent_id,session_id,settlement_buyer_id,request_digest
+             FROM wallet_coin_wire_intents
+             WHERE operation_id=$1 AND route='market/offers' AND publisher=$2 AND account_id=$3
+               AND market_generation=$4 AND settlement_buyer_id IS NOT NULL
+               AND settlement_buyer_id<>$3 AND consumed_at IS NULL",
+        )
+        .bind(parent)
+        .bind(publisher)
+        .bind(seller)
+        .bind(&scope.generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (proof, session, buyer, digest) = proof.ok_or(Refusal::MarketEvidenceIncomplete)?;
+        let reserve = encoded(&object([
+            ("operation_id", text(parent)),
+            ("seller_account_id", text(seller)),
+            ("amount", text(coins)),
+            ("gold_price", text(price)),
+            ("intent_id", text(proof)),
+            ("session_id", text(session)),
+        ]))?;
+        let exact: bool = sqlx::query_scalar("SELECT sha256($1)=$2")
+            .bind(reserve)
+            .bind(digest)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !exact {
+            return Err(Refusal::IdempotencyConflict.into());
+        }
+        for account in crate::lock_order(seller, buyer) {
+            crate::ledger::lock(&mut tx, account).await?;
+            check_account(&mut tx, account).await?;
+        }
         if sqlx::query(
             "INSERT INTO wallet_market_take_admissions
-             (parent_take_id,publisher,generation,offer_id,seller,coins,price)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+             (parent_take_id,publisher,generation,offer_id,seller,coins,price,buyer)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",
         )
         .bind(parent)
         .bind(publisher)
@@ -294,6 +431,7 @@ async fn admit_take(pool: &PgPool, publisher: &[u8], body: &Value) -> Result<Val
         .bind(seller)
         .bind(coins)
         .bind(price)
+        .bind(buyer)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -316,8 +454,9 @@ pub(crate) async fn record_take_reserve(
 ) -> Result<(), Error> {
     let prior: Option<bool> = sqlx::query_scalar(
         "SELECT COALESCE(a.publisher=$2 AND a.generation=s.generation AND a.seller=$3
-                AND a.coins=$4 AND a.price=$5,false)
+                AND a.coins=$4 AND a.price=$5 AND i.settlement_buyer_id=a.buyer,false)
          FROM wallet_market_take_admissions a JOIN wallet_market_scopes s USING (publisher)
+         JOIN wallet_coin_wire_intents i ON i.operation_id=a.parent_take_id
          WHERE a.parent_take_id=$1",
     )
     .bind(key)
@@ -330,7 +469,11 @@ pub(crate) async fn record_take_reserve(
     match prior {
         Some(false) => Err(Refusal::IdempotencyConflict.into()),
         Some(true) => {
-            sqlx::query("UPDATE wallet_market_take_admissions SET reservation_id=$1 WHERE parent_take_id=$1")
+            sqlx::query(
+                "UPDATE wallet_market_take_admissions
+                 SET reservation_id=$1, inventory_sequence=nextval('wallet_market_inventory_inventory_sequence_seq')
+                 WHERE parent_take_id=$1",
+            )
                 .bind(key).execute(db).await?;
             Ok(())
         }
@@ -340,12 +483,23 @@ pub(crate) async fn record_take_reserve(
 
 pub(crate) async fn record_commit(db: &mut PgConnection, key: Uuid) -> Result<(), Error> {
     let rows = sqlx::query(
-        "INSERT INTO wallet_market_commits (operation_id,receipt_digest)
-         SELECT operation_id,sha256(receipt) FROM wallet_coin_wire_operations WHERE operation_id=$1",
+        "WITH committed AS (
+             SELECT operation_id,publisher,request_digest,receipt
+             FROM wallet_market_settlement_receipts WHERE operation_id=$1
+         ), retired AS (
+             UPDATE wallet_coin_wire_intents i SET consumed_at=clock_timestamp()
+             FROM committed w JOIN wallet_operations o ON o.id=w.operation_id
+             WHERE i.operation_id=w.operation_id AND i.route='market/settlements'
+               AND i.publisher=w.publisher AND i.account_id=o.account_id
+               AND i.request_digest=w.request_digest AND i.consumed_at IS NULL
+         )
+         INSERT INTO wallet_market_commits (operation_id,receipt_digest)
+         SELECT operation_id,sha256(receipt) FROM committed",
     )
     .bind(key)
     .execute(db)
-    .await?.rows_affected();
+    .await?
+    .rows_affected();
     if rows != 1 {
         return Err(Refusal::MarketEvidenceIncomplete.into());
     }
@@ -408,6 +562,9 @@ async fn publish_intent(pool: &PgPool, publisher: &[u8], body: &Value) -> Result
         for account in crate::lock_order(intent.seller, intent.buyer) {
             crate::ledger::lock(&mut tx, account).await?;
             check_account(&mut tx, account).await?;
+        }
+        if intent.parent.is_some() {
+            require_take_reserve(&mut tx, publisher, &intent).await?;
         }
         insert_intent(&mut tx, publisher, &intent, &intent.generation, &bytes).await?;
     }
@@ -476,12 +633,17 @@ async fn platform_admission_consistent(
     publisher: &[u8],
     intent: &Intent<'_>,
 ) -> Result<bool, Error> {
-    let settlement = encoded(&object([
-        ("operation_id", text(intent.key)),
-        ("reservation_id", text(intent.reservation)),
-        ("buyer_account_id", text(intent.buyer)),
-        ("amount", text(intent.coins)),
-    ]))?;
+    let occupied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM wallet_market_take_admissions WHERE parent_take_id=$1)
+          OR EXISTS (SELECT FROM store_purchase_requests WHERE purchase_request_id=$1)",
+    )
+    .bind(intent.key)
+    .fetch_one(&mut *db)
+    .await?;
+    if occupied {
+        return Ok(false);
+    }
+    let settlement = settlement_request(intent)?;
     let compatible: Option<bool> = sqlx::query_scalar(
         "SELECT route='market/settlements' AND publisher=$2 AND account_id=$3
                 AND request_digest=sha256($4) AND consumed_at IS NULL
@@ -494,6 +656,15 @@ async fn platform_admission_consistent(
     .fetch_optional(db)
     .await?;
     Ok(compatible != Some(false))
+}
+
+fn settlement_request(intent: &Intent<'_>) -> Result<Vec<u8>, Error> {
+    encoded(&object([
+        ("operation_id", text(intent.key)),
+        ("reservation_id", text(intent.reservation)),
+        ("buyer_account_id", text(intent.buyer)),
+        ("amount", text(intent.coins)),
+    ]))
 }
 
 async fn wallet_has_operation(db: &mut PgConnection, key: Uuid) -> Result<bool, Error> {
@@ -536,7 +707,7 @@ const EVIDENCE_QUERY: &str =
 
 const EVIDENCE_JOINS: &str = "FROM wallet_market_inventory i
      LEFT JOIN wallet_market_commits c USING (operation_id)
-     LEFT JOIN wallet_coin_wire_operations w ON w.operation_id=c.operation_id
+     LEFT JOIN wallet_market_settlement_receipts w ON w.operation_id=c.operation_id
      LEFT JOIN wallet_market_dispositions d ON d.operation_id=i.operation_id
      LEFT JOIN wallet_market_gold_evidence a ON a.operation_id=i.operation_id
              AND a.generation=$2 AND a.kind='gold_absent'
@@ -638,6 +809,44 @@ async fn lookup(
         .await?)
 }
 
+#[derive(sqlx::FromRow)]
+struct UnlinkedEntry {
+    inventory_sequence: i64,
+    operation_id: Uuid,
+    offer_id: Uuid,
+    generation: Option<String>,
+    seller: Uuid,
+    buyer: Option<Uuid>,
+    coins: i64,
+    price: Option<i64>,
+    receipt: Vec<u8>,
+}
+
+impl UnlinkedEntry {
+    fn response(self) -> Result<Value, Error> {
+        let receipt = decoded(&self.receipt)?;
+        if let Some(generation) = self.generation {
+            Ok(object([
+                ("state", text("reserved_take")),
+                ("parent_take_id", text(self.operation_id)),
+                ("offer_id", text(self.offer_id)),
+                ("seller_account_id", text(self.seller)),
+                ("buyer_account_id", self.buyer.map_or(Value::Null, text)),
+                ("quantity", text(self.coins)),
+                ("price", self.price.map_or(Value::Null, text)),
+                ("generation", text(generation.trim_start_matches('0'))),
+                ("platform_receipt", receipt),
+            ]))
+        } else {
+            Ok(object([
+                ("state", text("historical_settlement")),
+                ("operation_id", text(self.operation_id)),
+                ("platform_receipt", receipt),
+            ]))
+        }
+    }
+}
+
 async fn page(pool: &PgPool, publisher: &[u8], query: &str) -> Result<Value, Error> {
     let (mut after, mut limit, mut requested_generation) = (None, None, None);
     for parameter in query.split('&') {
@@ -683,24 +892,56 @@ async fn page(pool: &PgPool, publisher: &[u8], query: &str) -> Result<Value, Err
         .bind(limit + 1)
         .fetch_all(&mut *tx)
         .await?;
+    let extra: Vec<UnlinkedEntry> = sqlx::query_as(
+        "SELECT a.inventory_sequence,a.parent_take_id AS operation_id,a.offer_id,
+                a.generation,a.seller,a.buyer,a.coins,a.price,w.receipt
+         FROM wallet_market_take_admissions a
+         JOIN wallet_coin_wire_operations w ON w.operation_id=a.reservation_id
+         WHERE a.publisher=$1 AND a.generation <= $2 AND a.inventory_sequence>$3
+           AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
+         UNION ALL
+         SELECT h.inventory_sequence,h.operation_id,o.reference_id,NULL,o.account_id,
+                o.counterparty_id,o.amount,NULL,w.receipt
+         FROM wallet_market_historical_receipts h
+         JOIN wallet_market_settlement_receipts w USING (operation_id,publisher)
+         JOIN wallet_operations o ON o.id=h.operation_id
+         WHERE h.publisher=$1 AND h.inventory_sequence>$3
+           AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=h.operation_id)
+         ORDER BY inventory_sequence LIMIT $4",
+    )
+    .bind(publisher)
+    .bind(&requested_generation)
+    .bind(after.unwrap_or(0))
+    .bind(limit + 1)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
+    let mut rows = rows
+        .into_iter()
+        .map(|row| (row.inventory_sequence, row.evidence.response()))
+        .chain(
+            extra
+                .into_iter()
+                .map(|row| (row.inventory_sequence, row.response())),
+        )
+        .collect::<Vec<_>>();
+    rows.sort_unstable_by_key(|(sequence, _)| *sequence);
     let mut entries = Vec::new();
     let mut encoded_length = 0;
-    for row in rows.iter().take(limit as usize) {
-        let entry = row.evidence.response()?;
+    let mut last_sequence = 0;
+    let row_count = rows.len();
+    for (sequence, entry) in rows.into_iter().take(limit as usize) {
+        let entry = entry?;
         // Bound the page by bytes as well as by rows.
         encoded_length += encoded(&entry)?.len() + 1;
         if encoded_length > 60_000 {
             break;
         }
+        last_sequence = sequence;
         entries.push(entry);
     }
-    let cursor = if rows.len() > entries.len() {
-        let last = entries
-            .len()
-            .checked_sub(1)
-            .ok_or(Refusal::MarketEvidenceIncomplete)?;
-        text(rows[last].inventory_sequence)
+    let cursor = if row_count > entries.len() {
+        text(last_sequence)
     } else {
         Value::Null
     };

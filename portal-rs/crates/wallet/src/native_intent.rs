@@ -12,7 +12,7 @@ use oteryn_internal_api::{
     coins_v2::{self as v2, object, text},
     guard::{self, IdentityMap, JsonRule, PublisherKey, RoutePolicy},
 };
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction};
 use std::{future::Future, sync::Arc};
 use uuid::Uuid;
 
@@ -24,13 +24,10 @@ pub fn enabled() -> bool {
 }
 
 /// Fence issuance and the first effect across the private coin and Store routes.
-pub async fn lock_operation_in(
-    tx: &mut Transaction<'_, Postgres>,
-    operation: Uuid,
-) -> Result<(), sqlx::Error> {
+pub async fn lock_operation_in(db: &mut PgConnection, operation: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 431))")
         .bind(operation)
-        .execute(&mut **tx)
+        .execute(db)
         .await?;
     Ok(())
 }
@@ -165,7 +162,7 @@ pub fn coin_issuer(
     identities: IdentityMap,
     auth: impl Authenticator,
 ) -> Router {
-    issuer(
+    v2::unavailable_adapter(issuer(
         COIN_PATH,
         v2::GROUP,
         enabled,
@@ -180,7 +177,7 @@ pub fn coin_issuer(
                 }
             }
         },
-    )
+    ))
 }
 
 async fn issue_coin(
@@ -256,6 +253,13 @@ impl IssueRequest {
         }
         let mut tx = pool.begin().await?;
         lock_operation_in(&mut tx, scope.operation).await?;
+        crate::market_inventory::check_issuance(
+            &mut tx,
+            scope.operation,
+            scope.route,
+            self.publisher.as_bytes(),
+        )
+        .await?;
         if !crate::value_eligible_in(&mut tx, scope.account).await? {
             return Err(Refusal::AccountDenied.into());
         }
@@ -397,8 +401,11 @@ impl IssueRequest {
             } else {
                 None
             };
-            let totp_ok =
-                factor == "totp" && auth.verify_totp(&mut tx, scope.account, &code).await?;
+            let mut confirmation = tx.begin().await?;
+            let totp_ok = factor == "totp"
+                && auth
+                    .verify_totp(&mut confirmation, scope.account, &code)
+                    .await?;
             ready = sqlx::query(
                 "UPDATE wallet_coin_wire_intents SET confirmed_at=clock_timestamp(), confirmation_digest=NULL
                  WHERE operation_id=$1 AND expires_at>clock_timestamp() AND confirmed_at IS NULL
@@ -407,9 +414,14 @@ impl IssueRequest {
             .bind(scope.operation)
             .bind(totp_ok)
             .bind(email)
-            .execute(&mut *tx)
+            .execute(&mut *confirmation)
             .await?
             .rows_affected() == 1;
+            if ready {
+                confirmation.commit().await?;
+            } else {
+                confirmation.rollback().await?;
+            }
         }
         tx.commit().await?;
         if ready {

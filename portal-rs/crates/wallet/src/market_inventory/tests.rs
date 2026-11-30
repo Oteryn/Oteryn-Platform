@@ -22,6 +22,32 @@ impl Market {
         } else {
             reservation
         };
+        let session = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,
+                native_generation,game_generation)
+             SELECT $1,id,'game','fixture',native_security_generation,game_auth_generation
+             FROM accounts WHERE id=$2",
+        )
+        .bind(session)
+        .bind(db.sender)
+        .execute(&db.pool)
+        .await?;
+        let intent = Uuid::now_v7();
+        let body = format!(
+            r#"{{"operation_id":"{reservation}","seller_account_id":"{}","amount":"10","gold_price":"15","intent_id":"{intent}","session_id":"{session}"}}"#,
+            db.sender
+        );
+        approve_buyer(
+            &db,
+            reservation,
+            "market/offers",
+            intent,
+            Some(session),
+            &body,
+            manual_buy.then_some(db.buyer),
+        )
+        .await?;
         if manual_buy {
             let admission = format!(
                 r#"{{"parent_take_id":"{reservation}","offer_id":"{offer}","seller_account_id":"{}","quantity":"10","price":"15","generation":"1"}}"#,
@@ -46,31 +72,6 @@ impl Market {
                 .await?
             );
         }
-        let session = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,
-                native_generation,game_generation)
-             SELECT $1,id,'game','fixture',native_security_generation,game_auth_generation
-             FROM accounts WHERE id=$2",
-        )
-        .bind(session)
-        .bind(db.sender)
-        .execute(&db.pool)
-        .await?;
-        let intent = Uuid::now_v7();
-        let body = format!(
-            r#"{{"operation_id":"{reservation}","seller_account_id":"{}","amount":"10","gold_price":"15","intent_id":"{intent}","session_id":"{session}"}}"#,
-            db.sender
-        );
-        approve(
-            &db,
-            reservation,
-            "market/offers",
-            intent,
-            Some(session),
-            &body,
-        )
-        .await?;
         let reserved = call(&router, &format!("{BASE}/offers"), Some(&body), true).await?;
         assert_eq!(reserved.0, StatusCode::OK, "{reserved:?}");
         Ok(Self {
@@ -941,4 +942,383 @@ async fn legacy_fresh_settlement_checks_recovery_under_wallet_lock() -> TestResu
         .await?;
     assert_eq!(consumed, 3);
     db.close().await
+}
+
+#[derive(Clone, Copy)]
+struct NativeAuth {
+    session: native_intent::Session,
+    expire_during_totp: bool,
+}
+
+impl native_intent::Authenticator for NativeAuth {
+    async fn session(&self, bearer: &str) -> Option<native_intent::Session> {
+        (bearer == "test-session").then_some(self.session)
+    }
+
+    async fn verify_totp(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        code: &str,
+    ) -> Result<bool, sqlx::Error> {
+        assert_eq!(code, "123456");
+        let written = sqlx::query("UPDATE account_mfa_totp SET last_step=100 WHERE account_id=$1 AND last_step<100")
+            .bind(actor).execute(&mut *db).await?.rows_affected();
+        if self.expire_during_totp {
+            sqlx::query("UPDATE confirmation_clock SET ts=ts+interval '11 minutes'")
+                .execute(db)
+                .await?;
+        }
+        Ok(written == 1)
+    }
+}
+
+fn identities() -> TestResult<oteryn_internal_api::guard::IdentityMap> {
+    Ok(wire::identities(vec![(
+        "PORTAL_GAME_COINS_IDENTITIES".into(),
+        format!(r#"{{"{PEER}":[]}}"#),
+    )])?)
+}
+
+async fn issue(
+    router: &Router,
+    request: Value,
+    confirmation: Option<&str>,
+) -> TestResult<(StatusCode, Value)> {
+    let mut fields = vec![("request", request)];
+    if let Some(code) = confirmation {
+        fields.push(("confirmation", text(code)));
+    }
+    let mut request = Request::post(native_intent::COIN_PATH)
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer test-session")
+        .body(Body::from(json(&object(fields))?))?;
+    request
+        .extensions_mut()
+        .insert(VerifiedClient::from_verified_tls13_http11(Identity::san(PEER)?));
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 2048).await?;
+    Ok((status, canonical::decode(&bytes, 2048, 8)?))
+}
+
+fn transfer_request(db: &Fixture, operation: Uuid) -> Value {
+    object([
+        ("operation_id", text(operation)),
+        ("sender_account_id", text(db.sender)),
+        ("recipient_account_id", text(db.buyer)),
+        ("amount", text(3)),
+    ])
+}
+
+#[tokio::test]
+async fn all_new_coin_routes_return_canonical_disabled_body_on_merged_router() -> TestResult {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://127.0.0.1:1/unused")?;
+    let ledger = Ledger::new(
+        pool.clone(),
+        WalletFlags { enabled: true },
+        DatabasePolicy,
+        DatabasePolicy,
+        DatabasePolicy,
+    );
+    let auth = NativeAuth {
+        session: native_intent::Session { account: Uuid::nil(), family: Uuid::nil() },
+        expire_during_totp: false,
+    };
+    for (enabled, identities) in [(false, identities()?), (true, Default::default())] {
+        let app = ledger.clone().coin_v2_router(enabled, identities.clone()).merge(
+            native_intent::coin_issuer(pool.clone(), enabled, identities, auth),
+        );
+        for (path, body) in [
+            (native_intent::COIN_PATH.to_owned(), Some("{}")),
+            (format!("{BASE}/inventory"), None),
+        ].into_iter().chain(
+            ["gold-intent", "reserve-take", "gold-outcome", "fence", "reopen", "no-settlement", "reverse"]
+                .into_iter().map(|suffix| (format!("{BASE}/inventory/{suffix}"), Some("{}")))
+        ) {
+            assert_eq!(
+                call(&app, &path, body, true).await?,
+                (StatusCode::SERVICE_UNAVAILABLE, v2_fixture("unavailable.json")?.into_bytes()),
+                "{path}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_confirmation_rolls_back_the_totp_step() -> TestResult {
+    let db = Fixture::open().await?;
+    sqlx::raw_sql(
+        "CREATE TABLE confirmation_clock AS SELECT clock_timestamp() AS ts;
+         CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+         AS 'SELECT ts FROM confirmation_clock';"
+    ).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('01','hex'),true)")
+        .bind(db.sender).execute(&db.pool).await?;
+    let session = wire_session(&db).await?;
+    let request = transfer_request(&db, Uuid::now_v7());
+    let router = |expire_during_totp| -> TestResult<Router> {
+        Ok(native_intent::coin_issuer(db.pool.clone(), true, identities()?, NativeAuth {
+            session: native_intent::Session { account: db.sender, family: session },
+            expire_during_totp,
+        }))
+    };
+    let first = router(true)?;
+    let challenge = issue(&first, request.clone(), None).await?;
+    assert_eq!(challenge.0, StatusCode::CONFLICT);
+    assert_eq!(field(&challenge.1, "factor")?, "totp");
+    assert_eq!(issue(&first, request.clone(), Some("123456")).await?, challenge);
+    let last_step = || sqlx::query_scalar::<_, i64>("SELECT last_step FROM account_mfa_totp WHERE account_id=$1")
+        .bind(db.sender).fetch_one(&db.pool);
+    assert_eq!(last_step().await?, -1);
+    assert_eq!(issue(&router(false)?, request, Some("123456")).await?.0, StatusCode::OK);
+    assert_eq!(last_step().await?, 100);
+    db.close().await
+}
+
+#[tokio::test]
+async fn fill_key_cannot_be_claimed_by_coin_or_store_writers() -> TestResult {
+    let market = Market::open(false).await?;
+    let key = Uuid::now_v7();
+    market.ok("inventory/gold-intent", Some(&market.intent(key, 3))).await?;
+    let auth = NativeAuth {
+        session: native_intent::Session { account: market.db.sender, family: wire_session(&market.db).await? },
+        expire_during_totp: false,
+    };
+    let issuer = native_intent::coin_issuer(market.db.pool.clone(), true, identities()?, auth);
+    let transfer = transfer_request(&market.db, key);
+    let refusal = issue(&issuer, transfer.clone(), None).await?;
+    assert_eq!(refusal.0, StatusCode::CONFLICT);
+    assert_eq!(field(&refusal.1, "result")?, "idempotency_conflict");
+    let legacy = call(&market.router, "/internal/v1/coins/transfers", Some(&json(&transfer)?), true).await?;
+    assert_eq!(legacy.0, StatusCode::CONFLICT);
+    let cancel = object([
+        ("operation_id", text(key)),
+        ("seller_account_id", text(market.db.sender)),
+        ("reservation_id", text(market.reservation)),
+    ]);
+    assert_eq!(market.request("cancellations", Some(&cancel)).await?.0, StatusCode::CONFLICT);
+    // Store decisions can claim an ID even in refusal cases without a debit.
+    let result = sqlx::query(
+        "INSERT INTO store_purchase_requests(purchase_request_id,account_id,request_bytes,
+             request_digest,result,answer_bytes) VALUES($1,$2,'{}',repeat('a',64),'STALE_QUOTE','{}')"
+    ).bind(key).bind(market.db.sender).execute(&market.db.pool).await;
+    let Err(error) = result else {
+        return Err("Store must share the inventory key namespace".into());
+    };
+    assert_eq!(error.as_database_error().and_then(|error| error.code()).as_deref(), Some("23505"));
+    market.ok("settlements", Some(&market.prepare(key, 3))).await?;
+    market.db.close().await
+}
+
+#[tokio::test]
+async fn v1_fresh_settlement_respects_world_fence_without_affected_accounts() -> TestResult {
+    let db = Fixture::open().await?;
+    let ledger = Ledger::new(db.pool.clone(), WalletFlags { enabled: true }, DatabasePolicy, DatabasePolicy, DatabasePolicy);
+    provision_scope(&db).await?;
+    let reservation = Uuid::now_v7();
+    ledger.reserve_offer(reservation, db.sender, 10, 15).await?;
+    let market = Market { router: db.router(false, true)?, db, reservation, offer: reservation };
+    let legacy = "/internal/v1/coins/market/settlements";
+    let key = Uuid::now_v7();
+    let fresh = json(&market.prepare(key, 3))?;
+    let fence = |next, restored| object([
+        ("generation", text(next)), ("restored_generation", text(restored)), ("accounts", Value::Array(vec![])),
+    ]);
+    market.ok("inventory/fence", Some(&fence(2, 1))).await?;
+    assert_eq!(call(&market.router, legacy, Some(&fresh), true).await?, (StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE.to_vec()));
+    market.ok("inventory/reopen", Some(&reopen_body())).await?;
+    let committed = call(&market.router, legacy, Some(&fresh), true).await?;
+    assert_eq!(committed.0, StatusCode::OK);
+    market.ok("inventory/fence", Some(&fence(3, 2))).await?;
+    let replay = call(&market.router, legacy, Some(&fresh), true).await?;
+    assert_eq!(replay.0, StatusCode::OK);
+    assert_eq!(canonical::decode(&committed.1, 8192, 8)?.get("receipt"), canonical::decode(&replay.1, 8192, 8)?.get("receipt"));
+    let page = market.page(3, 10, "0").await?;
+    assert_eq!(field(&entries(&page)?[0], "state")?, "historical_settlement");
+    let Value::Object(mut intent) = market.intent(key, 3) else {
+        return Err("expected intent object".into());
+    };
+    intent[3].1 = text(2);
+    let adopt = object([("generation", text(3)), ("intent", Value::Object(intent))]);
+    let adopted = market.ok("inventory/no-settlement", Some(&adopt)).await?;
+    assert_eq!(field(&adopted, "result")?, "committed");
+    assert_eq!(call(&market.router, legacy, Some(&fresh), true).await?, replay);
+    market.db.close().await
+}
+
+#[tokio::test]
+async fn orphan_manual_buy_reserve_is_listed_and_must_be_resolved() -> TestResult {
+    let market = Market::open(true).await?;
+    let fence = object([
+        ("generation", text(2)),
+        ("restored_generation", text(1)),
+        ("accounts", Value::Array(vec![])),
+    ]);
+    market.ok("inventory/fence", Some(&fence)).await?;
+    let page = market.page(2, 1, "0").await?;
+    let [parent] = entries(&page)? else {
+        return Err("orphan reserve should be discoverable without a child".into());
+    };
+    assert_eq!(field(parent, "state")?, "reserved_take");
+    assert_eq!(field(parent, "parent_take_id")?, market.reservation.to_string());
+    assert_eq!(field(parent, "buyer_account_id")?, market.db.buyer.to_string());
+    market.assert_reopen_blocked().await?;
+    let child = Uuid::now_v7();
+    let tombstone = tombstone_request(market.intent(child, 10));
+    let first = market.ok("inventory/no-settlement", Some(&tombstone)).await?;
+    assert_eq!(field(&first, "result")?, "no_settlement");
+    assert_eq!(market.ok("inventory/no-settlement", Some(&tombstone)).await?, first);
+    market.assert_reopen_blocked().await?;
+    let page = market.page(2, 1, "0").await?;
+    let ack = outcome(&market, &entries(&page)?[0], "no_settlement", 2).await?;
+    market.ok("inventory/gold-outcome", Some(&ack)).await?;
+    market.ok("inventory/reopen", Some(&reopen_body())).await?;
+    market.db.close().await
+}
+
+async fn offer_proof(db: &Fixture) -> TestResult<(Uuid, String)> {
+    let (key, proof, session) = (Uuid::now_v7(), Uuid::now_v7(), wire_session(db).await?);
+    let body = format!(
+        r#"{{"operation_id":"{key}","seller_account_id":"{}","amount":"10","gold_price":"15","intent_id":"{proof}","session_id":"{session}"}}"#,
+        db.sender
+    );
+    approve(db, key, "market/offers", proof, Some(session), &body).await?;
+    Ok((key, body))
+}
+
+#[tokio::test]
+async fn dedicated_buy_admission_requires_buyer_and_gold_intent_cannot_change_it() -> TestResult {
+    let market = Market::open(true).await?;
+    let (unbound, _) = offer_proof(&market.db).await?;
+    let admission = object([
+        ("parent_take_id", text(unbound)),
+        ("offer_id", text(Uuid::now_v7())),
+        ("seller_account_id", text(market.db.sender)),
+        ("quantity", text(10)), ("price", text(15)), ("generation", text(1)),
+    ]);
+    assert_eq!(market.request("inventory/reserve-take", Some(&admission)).await?.0, StatusCode::CONFLICT);
+    let third = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'third@example.invalid','test','active','en')")
+        .bind(third).execute(&market.db.pool).await?;
+    let fill = Uuid::now_v7();
+    let Value::Object(mut fields) = market.intent(fill, 10) else {
+        return Err("expected object".into());
+    };
+    fields[5].1 = text(third);
+    assert_eq!(market.request("inventory/gold-intent", Some(&Value::Object(fields))).await?.0, StatusCode::CONFLICT);
+    market.commit_lost_response(fill, 10).await?;
+    market.db.close().await
+}
+
+#[tokio::test]
+async fn fresh_offer_requires_a_provisioned_scope_and_current_proof() -> TestResult {
+    let db = Fixture::open().await?;
+    let router = db.router(true, true)?;
+    let offers = format!("{BASE}/offers");
+    let (_, unscoped) = offer_proof(&db).await?;
+    assert_eq!(call(&router, &offers, Some(&unscoped), true).await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    provision_scope(&db).await?;
+    let (_, stale) = offer_proof(&db).await?;
+    let (_, committed) = offer_proof(&db).await?;
+    assert_eq!(call(&router, &offers, Some(&committed), true).await?.0, StatusCode::OK);
+    let market = Market { db, router, reservation: Uuid::nil(), offer: Uuid::nil() };
+    market.fence().await?;
+    market.ok("inventory/reopen", Some(&reopen_body())).await?;
+    assert_eq!(call(&market.router, &offers, Some(&stale), true).await?.0, StatusCode::CONFLICT);
+    assert_eq!(call(&market.router, &offers, Some(&committed), true).await?.0, StatusCode::OK);
+    let (_, current) = offer_proof(&market.db).await?;
+    assert_eq!(call(&market.router, &offers, Some(&current), true).await?.0, StatusCode::OK);
+    market.db.close().await
+}
+
+#[tokio::test]
+async fn upgrade_exposes_and_adopts_the_exact_historical_receipt() -> TestResult {
+    let db = Fixture::open_at(Some(20261201120000)).await?;
+    provision_scope(&db).await?;
+    let reservation = Uuid::now_v7();
+    let key = Uuid::now_v7();
+    let ledger = Ledger::new(db.pool.clone(), WalletFlags { enabled: true }, DatabasePolicy, DatabasePolicy, DatabasePolicy);
+    let reserved = ledger.reserve_offer(reservation, db.sender, 10, 15).await?;
+    let result = ledger.settle(key, reservation, db.buyer, 3).await?;
+    let market = Market { router: db.router(true, true)?, db, reservation, offer: reservation };
+    let request = market.prepare(key, 3);
+    let receipt = object([
+        ("operation_id", text(key)), ("kind", text("settlement")), ("account_id", text(market.db.sender)),
+        ("counterparty_account_id", text(market.db.buyer)), ("amount", text(3)),
+        ("transferable_after", text(90)), ("pending_after", text(0)), ("reserved_after", text(7)),
+        ("occurred_at", text(wire_timestamp(result.occurred_at))),
+    ]);
+    let publisher = [vec![1, PEER.len().try_into()?], PEER.as_bytes().to_vec()].concat();
+    let offer_request = object([
+        ("operation_id", text(reservation)),
+        ("seller_account_id", text(market.db.sender)),
+        ("amount", text(10)),
+        ("gold_price", text(15)),
+        ("intent_id", text(Uuid::now_v7())),
+        ("session_id", text(Uuid::now_v7())),
+    ]);
+    let offer_receipt = object([
+        ("operation_id", text(reservation)),
+        ("kind", text("reserve")),
+        ("account_id", text(market.db.sender)),
+        ("counterparty_account_id", Value::Null),
+        ("amount", text(10)),
+        ("transferable_after", text(90)),
+        ("pending_after", text(0)),
+        ("reserved_after", text(10)),
+        ("occurred_at", text(wire_timestamp(reserved.occurred_at))),
+    ]);
+    sqlx::query(
+        "INSERT INTO wallet_coin_wire_operations(operation_id,version,route,publisher,request_digest,receipt)
+         VALUES($1,2,'market/offers',$2,sha256($3),$4)",
+    ).bind(reservation).bind(&publisher).bind(canonical::encode(&offer_request)?)
+      .bind(canonical::encode(&offer_receipt)?).execute(&market.db.pool).await?;
+    sqlx::query(
+        "INSERT INTO wallet_coin_wire_operations(operation_id,version,route,publisher,request_digest,receipt)
+         VALUES($1,2,'market/settlements',$2,sha256($3),$4)",
+    ).bind(key).bind(publisher).bind(canonical::encode(&request)?).bind(canonical::encode(&receipt)?)
+      .execute(&market.db.pool).await?;
+    oteryn_db::migrate(&market.db.pool).await?;
+    market.fence().await?;
+    let page = market.page(2, 10, "0").await?;
+    let [historical] = entries(&page)? else { return Err("historical receipt missing".into()); };
+    assert_eq!(field(historical, "state")?, "historical_settlement");
+    assert_eq!(historical.get("platform_receipt"), Some(&receipt));
+    market.assert_reopen_blocked().await?;
+    assert_eq!(market.request("inventory/no-settlement", Some(&tombstone_request(market.intent(key, 4)))).await?.0, StatusCode::CONFLICT);
+    let adoption = tombstone_request(market.intent(key, 3));
+    let adopted = market.ok("inventory/no-settlement", Some(&adoption)).await?;
+    assert_eq!(field(&adopted, "result")?, "committed");
+    assert_eq!(adopted.get("receipt"), Some(&receipt));
+    assert_eq!(market.ok("inventory/no-settlement", Some(&adoption)).await?, adopted);
+    let replay = market.ok("settlements", Some(&request)).await?;
+    assert_eq!(replay.get("receipt"), Some(&receipt));
+    market.assert_reopen_blocked().await?;
+    let page = market.page(2, 10, "0").await?;
+    let ack = outcome(&market, &entries(&page)?[0], "committed", 2).await?;
+    market.ok("inventory/gold-outcome", Some(&ack)).await?;
+    market.ok("inventory/reopen", Some(&reopen_body())).await?;
+    market.db.close().await
+}
+
+#[tokio::test]
+async fn historical_pending_settlement_intent_allows_only_matching_new_inventory() -> TestResult {
+    let market = Market::open(false).await?;
+    let key = Uuid::now_v7();
+    let exact = market.prepare(key, 3);
+    approve(&market.db, key, "market/settlements", Uuid::now_v7(), None, &json(&exact)?).await?;
+    assert_eq!(market.request("inventory/gold-intent", Some(&market.intent(key, 4))).await?.0, StatusCode::CONFLICT);
+    assert_eq!(market.request("settlements", Some(&exact)).await?.0, StatusCode::CONFLICT);
+    market.ok("inventory/gold-intent", Some(&market.intent(key, 3))).await?;
+    assert_eq!(field(&market.ok("settlements", Some(&exact)).await?, "result")?, "ok");
+    let consumed: bool = sqlx::query_scalar(
+        "SELECT consumed_at IS NOT NULL FROM wallet_coin_wire_intents WHERE operation_id=$1",
+    )
+    .bind(key)
+    .fetch_one(&market.db.pool)
+    .await?;
+    assert!(consumed);
+    market.db.close().await
 }

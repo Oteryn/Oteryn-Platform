@@ -181,6 +181,13 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
             .await
         }
     };
+    sqlx::query(
+        "INSERT INTO wallet_market_scopes(publisher,authority,world,generation)
+         VALUES ($1,'game','world','00000000000000000001')",
+    )
+    .bind(&publisher)
+    .execute(&pool)
+    .await?;
     let reserve = |offer, amount| {
         let intent = Uuid::now_v7();
         let body = format!(
@@ -247,13 +254,6 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
     );
 
     let trade = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO wallet_market_scopes(publisher,authority,world,generation)
-         VALUES ($1,'game','world','00000000000000000001')",
-    )
-    .bind(&publisher)
-    .execute(&pool)
-    .await?;
     let digest = "a".repeat(64);
     let (status, evidence) = post(
         "/internal/v2/coins/market/inventory/gold-intent",
