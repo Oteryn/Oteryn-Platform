@@ -46,6 +46,11 @@ for (const path of ['crates/', 'templates/']) readCatalogs(new URL(path, workspa
 // catalog. Approve the exact rendered prose on its own route.
 const gameSignIn = 'Production game sign-in is awaiting release approval. Once it opens, start the official client, sign in through your browser and select a character in the client.';
 const startSignIn = 'Open the client, choose Sign in and follow the sign-in prompts. Use your portal account and complete any account verification before trying again.';
+const systemSignInDescriptions = [
+  ['OTERYN_ACCOUNT_LOGIN', 'Enables account sign-in.'],
+  ['OTERYN_ACCOUNT_PASSKEYS', 'Enables passkey management and sign-in.'],
+  ['OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED', 'Enables remembered devices for native sign-in.'],
+];
 const signInProse = [
   ['/account', 'Game sign-in'],
   ['/account', gameSignIn],
@@ -58,6 +63,12 @@ const signInProse = [
   ['/en/start', startSignIn],
   ['/en/start', `${startSignIn} Create account Sign in`],
   ['/en/start', `${startSignIn} My account`],
+  ['/admin/native-login', 'Production game sign-in is blocked'],
+  ['/admin/native-login', 'U7 · Per-scope production sign-in policy (Platform)'],
+  ...systemSignInDescriptions.flatMap(([flag, description]) => [
+    ['/admin/system', description],
+    ['/admin/system', flag + description],
+  ]),
   ['/oauth/authorize', 'Authorize game sign-in'],
 ];
 
@@ -549,6 +560,7 @@ const fragments = new Set(['/announcements/ticker', '/today/widget']);
 // Requests for unavailable assets that negotiate an HTML refusal keep the
 // document contract. This list covers resources served outside the HTML shell.
 const resources = new Map([
+  ['/admin/system/data', 'application/json'],
   ['/admin/analytics/data', 'application/json'],
   ['/admin/operations/rate-limits.csv', 'text/csv'],
   ['/admin/analytics/creatures/data', 'application/json'],
@@ -601,6 +613,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   }
   if (actor === 'player') {
     if (route === '/mfa/challenge') pathname = `/${lang}/`;
+    if (route === '/mfa/disable') pathname = `/${lang}/mfa`;
     if (route === '/register') pathname = '/account';
     if (route === '/account/security') pathname = `/${lang}/password/change`;
   }
@@ -1349,7 +1362,11 @@ for (const { actor, group } of crawls) {
         expect.soft(navigation.status(), target).toBe(probe.status());
         await assertRouteResponse(navigation, url.pathname, contract);
         const localizedPath = /^\/(pl|en)(?:\/|$)/u.exec(contract.pathname)?.[1];
-        const editorialLocale = /^\/admin\/(?:pages\/[^/]+|wiki\/articles\/[^/]+\/preview)\/(pl|en)$/u
+        const editedLocale = /^\/admin\/pages\/[^/]+\/(pl|en)$/u.exec(contract.pathname)?.[1];
+        if (editedLocale) {
+          await expect(page.locator('main > p').first().locator('span')).toHaveText(`/ ${editedLocale}`);
+        }
+        const editorialLocale = /^\/admin\/wiki\/articles\/[^/]+\/preview\/(pl|en)$/u
           .exec(contract.pathname)?.[1];
         const documentLocale = localizedPath ?? editorialLocale ?? locale;
         await assertDocument(page, documentLocale, target, actor);
