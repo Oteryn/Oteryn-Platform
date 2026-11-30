@@ -81,6 +81,13 @@ struct Page {
     policy: String,
     family: String,
 }
+
+impl Page {
+    fn text(&self, key: &str) -> String {
+        oteryn_ui::text(self.lang, key)
+    }
+}
+
 pub(crate) const OVERVIEW_ROUTE: &str = "/admin/analytics";
 
 pub(crate) fn view_authorizer<A: AccountStateReader>(
@@ -439,11 +446,11 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
     if request.uri().path().ends_with("/data") {
         return axum::Json(json!({"state":state,"cells":cells})).into_response();
     }
-    let english = request
-        .headers()
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("en"));
+    let lang = crate::web::page_language(
+        request.headers(),
+        request.extensions().get::<oteryn_ui::Chrome>(),
+    );
+    let english = lang == "en";
     let title = match (request.uri().path().trim_end_matches("/data"), english) {
         ("/admin/analytics/creatures", true) => "Creature and boss deaths by world",
         ("/admin/analytics/creatures", false) => "Zgony stworzeń i bossów według świata",
@@ -457,7 +464,7 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
         (_, false) => "Przegląd analityki administratora",
     };
     let page = Page {
-        lang: if english { "en" } else { "pl" },
+        lang,
         title,
         state,
         empty_message: if expired {
