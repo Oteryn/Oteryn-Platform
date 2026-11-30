@@ -247,6 +247,24 @@ async fn pg_market_offer_reports_pending_and_partially_fills_mature_reserve() ->
     );
 
     let trade = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO wallet_market_scopes(publisher,authority,world,generation)
+         VALUES ($1,'game','world','00000000000000000001')",
+    )
+    .bind(&publisher)
+    .execute(&pool)
+    .await?;
+    let digest = "a".repeat(64);
+    let (status, evidence) = post(
+        "/internal/v2/coins/market/inventory/gold-intent",
+        format!(r#"{{"operation_id":"{trade}","authority":"game","world":"world","generation":"1","seller_account_id":"{seller}","buyer_account_id":"{buyer}","seller_actor_id":"123","buyer_actor_id":"456","offer_id":"{offer}","reservation_id":"{offer}","parent_take_id":null,"quantity":"15","price":"10","gold_amount":"150","hold_source":"take_escrow","gold_debit":"150","seller_gold_credit":"150","fees":"0","price_improvement":"0","hold_evidence_digest":"{digest}"}}"#),
+    ).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&evidence)
+    );
     let body = format!(
         r#"{{"operation_id":"{trade}","reservation_id":"{offer}","buyer_account_id":"{buyer}","amount":"15"}}"#
     );

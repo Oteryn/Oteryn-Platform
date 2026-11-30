@@ -233,6 +233,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         self.check_wire_claim(&mut tx, key, replayed, !browser, wire)
             .await?;
         if !replayed {
+            market_inventory::check_account(&mut tx, sender).await?;
+            market_inventory::check_account(&mut tx, recipient).await?;
             if browser {
                 outgoing::check_browser_transfer(&mut tx, sender, amount, self.coin_maturity)
                     .await?;
@@ -898,6 +900,9 @@ pub(crate) async fn entry(
     available: i64,
     reserved: i64,
 ) -> Result<(), Error> {
+    if available < 0 || (available == 0 && reserved < 0) {
+        market_inventory::check_account(tx, account).await?;
+    }
     balance(tx, account).await?.apply(available, reserved)?;
     insert_entry(tx, key, account, available, reserved).await
 }
@@ -1077,6 +1082,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if claim(tx, &operation).await? {
             return receipt(tx, key, true).await;
         }
+        market_inventory::check_account(tx, account).await?;
         let spend = if own_use {
             crate::debt::check_spendable_balance_in(tx, account).await?;
             outgoing::check_provider_loss(tx, account).await?;
@@ -1167,6 +1173,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         if status != "active" {
             return Err(Refusal::ReservationSettled.into());
+        }
+        if !RECONCILE || capture {
+            market_inventory::check_account(tx, account).await?;
         }
         let as_of = maturity::clock_if(tx, self.coin_maturity).await?;
         if capture && !RECONCILE && !same_account_reservation(tx, reservation).await? {
@@ -1306,6 +1315,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         let reason = gold_price.map(|price| format!("gold-price:{price}"));
         let mut tx = self.pool.begin().await?;
+        if let Some(wire) = wire {
+            market_inventory::lock_publisher(&mut tx, wire.call.publisher.as_bytes()).await?;
+        }
         self.active(&mut tx, account).await?;
         lock(&mut tx, account).await?;
         let replayed = claim(
@@ -1327,6 +1339,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             self.allowed(&mut tx, account).await?;
         }
         if !replayed {
+            if let Some(wire) = wire {
+                market_inventory::check_world(&mut tx, wire.call.publisher.as_bytes()).await?;
+            }
+            market_inventory::check_account(&mut tx, account).await?;
             check_wire_recovery(&mut tx, account, Some(amount), wire).await?;
             crate::debt::check_payer_in(&mut tx, account).await?;
             let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
@@ -1371,6 +1387,17 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if !replayed {
             self.commit_wire_receipt(&mut tx, key, account, wire)
                 .await?;
+            if let Some(wire) = wire {
+                market_inventory::record_take_reserve(
+                    &mut tx,
+                    wire.call.publisher.as_bytes(),
+                    key,
+                    account,
+                    amount,
+                    gold_price,
+                )
+                .await?;
+            }
         }
         let result = receipt(&mut tx, key, replayed).await?;
         tx.commit().await?;
@@ -1391,6 +1418,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         valid_id(buyer)?;
         positive(amount)?;
         let mut tx = self.pool.begin().await?;
+        let market_key = market_inventory::lock_key(&mut tx, trade, wire.is_some()).await?;
+        if market_key {
+            market_inventory::reject_tombstone(&mut tx, trade).await?;
+        }
+        if let Some(wire) = wire {
+            market_inventory::lock_publisher(&mut tx, wire.call.publisher.as_bytes()).await?;
+        }
         // Resolve an existing key before the reservation lookup: changing a
         // used trade to a nonexistent reservation is still a payload conflict.
         let prior = sqlx::query("SELECT account_id,COALESCE(kind='settlement' AND reference_id=$2 AND counterparty_id=$3 AND amount=$4,false) AS same FROM wallet_operations WHERE id=$1")
@@ -1435,6 +1469,32 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         self.allowed(&mut tx, seller).await?;
         self.allowed(&mut tx, buyer).await?;
         if !replayed {
+            market_inventory::check_account(&mut tx, seller).await?;
+            market_inventory::check_account(&mut tx, buyer).await?;
+            if let Some(wire) = wire {
+                market_inventory::require_intent(
+                    &mut tx,
+                    wire.call.publisher.as_bytes(),
+                    trade,
+                    reservation,
+                    seller,
+                    buyer,
+                    amount,
+                )
+                .await?;
+            } else {
+                if market_key {
+                    market_inventory::reject_legacy_claim(&mut tx, trade).await?;
+                }
+                if self.legacy_coin_wire {
+                    match outgoing::check(&mut tx, seller).await {
+                        Err(Error::Refused(
+                            Refusal::SensitiveHold { .. } | Refusal::OutgoingFrozen,
+                        )) => return Err(Refusal::Disabled.into()),
+                        result => result?,
+                    }
+                }
+            }
             check_wire_recovery(&mut tx, seller, None, wire).await?;
             crate::debt::check_payer_in(&mut tx, seller).await?;
             let row = sqlx::query("SELECT amount-consumed AS remaining,status FROM wallet_reservations WHERE id=$1 FOR UPDATE").bind(reservation).fetch_one(&mut *tx).await?;
@@ -1459,6 +1519,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if !replayed {
             self.commit_wire_receipt(&mut tx, trade, seller, wire)
                 .await?;
+            if wire.is_some() {
+                market_inventory::record_commit(&mut tx, trade).await?;
+            }
         }
         let result = receipt(&mut tx, trade, replayed).await?;
         tx.commit().await?;
@@ -2001,6 +2064,9 @@ mod bazaar_disposition_tests {
 #[cfg(test)]
 mod coin_wire_tests {
     use super::*;
+    mod market_tests {
+        include!("market_inventory/tests.rs");
+    }
     use crate::wire::{self, DatabasePolicy};
     use axum::{
         Router,
@@ -2596,6 +2662,20 @@ mod coin_wire_tests {
         );
         approve(&db, offer, "market/offers", intent, Some(session), &reserve).await?;
         let fill = Uuid::now_v7();
+        market_tests::provision_scope(&db).await?;
+        let gold_intent =
+            market_tests::json(&market_tests::market_intent(&db, fill, offer, offer, 5))?;
+        assert_eq!(
+            call(
+                &router,
+                "/internal/v2/coins/market/inventory/gold-intent",
+                Some(&gold_intent),
+                true
+            )
+            .await?
+            .0,
+            StatusCode::OK,
+        );
         let settlement = format!(
             r#"{{"operation_id":"{fill}","reservation_id":"{offer}","buyer_account_id":"{}","amount":"5"}}"#,
             db.buyer
@@ -2909,6 +2989,7 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
         H: 'static,
     {
         let ledger = Arc::new(self.with_coin_maturity(true));
+        let inventory = market_inventory::router(ledger.pool.clone(), enabled, identities.clone());
         v2::router(enabled, identities, move |call| {
             let ledger = Arc::clone(&ledger);
             async move {
@@ -2918,6 +2999,7 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
                 }
             }
         })
+        .merge(inventory)
     }
 
     async fn execute_coin_v2(&self, call: Call) -> Result<Response, Error> {
@@ -3403,7 +3485,7 @@ fn wire_timed_refusal(
     )
 }
 
-fn wire_error(error: Error) -> Response {
+pub(crate) fn wire_error(error: Error) -> Response {
     let (status, code) = match error {
         Error::Refused(Refusal::CoinsPendingMaturity {
             transferable,
@@ -3415,6 +3497,13 @@ fn wire_error(error: Error) -> Response {
                 transferable,
                 eligible_at,
             );
+        }
+        Error::Refused(Refusal::MarketRestoreFenced) => {
+            (StatusCode::CONFLICT, "market_restore_fenced")
+        }
+        Error::Refused(Refusal::MarketNoSettlement) => (StatusCode::CONFLICT, "no_settlement"),
+        Error::Refused(Refusal::MarketEvidenceIncomplete) => {
+            (StatusCode::CONFLICT, "market_evidence_incomplete")
         }
         Error::Refused(Refusal::InsufficientFunds | Refusal::ReservationSettled) => {
             (StatusCode::CONFLICT, "insufficient_transferable")

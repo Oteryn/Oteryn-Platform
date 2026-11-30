@@ -159,6 +159,12 @@ pub enum Refusal {
     SensitiveHold { until: OffsetDateTime },
     #[error("completed transfer was not found")]
     TransferMissing,
+    #[error("wallet scope is fenced for Game restore")]
+    MarketRestoreFenced,
+    #[error("market settlement was permanently tombstoned")]
+    MarketNoSettlement,
+    #[error("market restore evidence is incomplete")]
+    MarketEvidenceIncomplete,
 }
 impl Refusal {
     /// Stable machine code of the debt lock refusal.
