@@ -1666,8 +1666,8 @@
     "route": "/{lang}/account/hunts/{id}",
     "actor": "player",
     "method": "GET",
-    "status": 404,
-    "reason": "missing fixture reference is refused"
+    "status": 503,
+    "reason": "cold hunt journal authority cannot resolve a hunt ID"
   },
   {
     "crate": "playerdata",
@@ -1722,8 +1722,8 @@
     "route": "/{lang}/atlas/places",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 200,
+    "reason": "owner can manage participation while aggregate data is unresolved"
   },
   {
     "crate": "playerdata",
