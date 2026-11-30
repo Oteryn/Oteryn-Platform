@@ -16,8 +16,8 @@ spec = importlib.util.spec_from_file_location('offsite_backup', HERE / 'offsite-
 backup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(backup)
 
-ACCESS = 'synthetic-access-key'
-SECRET = 'synthetic-secret-key'
+SYNTHETIC_A = 'synthetic-access-key'
+SYNTHETIC_B = 'synthetic-secret-key'
 ENDPOINT = 'https://synthetic-r2.invalid'
 
 RCLONE = r'''
@@ -72,7 +72,7 @@ def fake_tools(root):
     config = root / 'config'
     config.mkdir(mode=0o700)
     for name, value in {
-        'access-key-id': ACCESS, 'secret-access-key': SECRET, 'endpoint': ENDPOINT,
+        'access-key-id': SYNTHETIC_A, 'secret-access-key': SYNTHETIC_B, 'endpoint': ENDPOINT,
         'bucket': 'oteryn-backups', 'age-recipient': 'age1' + 'q' * 58,
     }.items():
         file = config / name
@@ -140,7 +140,7 @@ class OffsiteBackup(unittest.TestCase):
             self.assertEqual(backup.run_job('offsite-backup', backup.sync), code, err.getvalue())
         raw = (self.state / 'offsite-backup.json').read_text()
         log = out.getvalue() + err.getvalue() + raw + (self.bin / 'argv').read_text()
-        for value in (SECRET, ACCESS, ENDPOINT):
+        for value in (SYNTHETIC_B, SYNTHETIC_A, ENDPOINT):
             self.assertNotIn(value, log)
         self.assertEqual(json.loads(raw)['ok'], code == 0)
         return json.loads(raw)

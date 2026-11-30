@@ -1,4 +1,4 @@
-import {createHash, randomUUID} from 'node:crypto';
+import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test, expect} from '../fixtures.mjs';
 import {seededMfaAccount, seededLogin, query} from '../staff-rbac-helpers.mjs';
@@ -36,8 +36,10 @@ test('staff confirm, close and reopen signup with bilingual reasons and change h
   });
   try {
     await query('UPDATE registration_abuse_policy SET enabled=true WHERE singleton');
-    const candidate = {email: `signup-${randomUUID()}@local.test`, password: password()};
-    const prefix = createHash('sha1').update(candidate.password).digest('hex').toUpperCase().slice(0, 5);
+    // Range lookups use the SHA-1 k-anonymity prefix the password range table stores.
+    const phrase = `Local!${randomBytes(18).toString('hex')}`;
+    const candidate = {email: `signup-${randomUUID()}@local.test`, password: phrase};
+    const prefix = createHash('sha1').update(phrase).digest('hex').toUpperCase().slice(0, 5);
     await query(`INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact)
       VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())
       ON CONFLICT(prefix) DO UPDATE SET suffixes=EXCLUDED.suffixes,expires_at=EXCLUDED.expires_at,
