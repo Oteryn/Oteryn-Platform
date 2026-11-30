@@ -2657,17 +2657,6 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         wire: Option<&CoinWireMutation>,
     ) -> Result<(), Error> {
         let Some(wire) = wire else {
-            if self.coin_maturity {
-                sqlx::query(
-                    "INSERT INTO wallet_coin_legacy_unavailable(operation_id)
-                     SELECT operation_id FROM wallet_maturity_receipts
-                     WHERE operation_id=$1 AND account_id=$2 AND pending>0",
-                )
-                .bind(key)
-                .bind(account)
-                .execute(&mut **tx)
-                .await?;
-            }
             return Ok(());
         };
         if wire.route != Mutation::Cancel
@@ -2738,24 +2727,6 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
     pub(crate) async fn legacy_wire_receipt_visible(&self, key: Uuid) -> Result<bool, Error> {
         let mut connection = self.pool.acquire().await?;
         Ok(!versioned_wire_operation(&mut connection, key).await?)
-    }
-
-    pub(crate) async fn legacy_wire_receipt_unavailable(&self, key: Uuid) -> Result<bool, Error> {
-        let mut connection = self.pool.acquire().await?;
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT to_regclass('wallet_coin_legacy_unavailable') IS NOT NULL",
-        )
-        .fetch_one(&mut *connection)
-        .await?
-        {
-            return Ok(false);
-        }
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM wallet_coin_legacy_unavailable WHERE operation_id=$1)",
-        )
-        .bind(key)
-        .fetch_one(&mut *connection)
-        .await?)
     }
 }
 

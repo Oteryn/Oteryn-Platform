@@ -1036,8 +1036,8 @@ On a disposable PostgreSQL 18.6 schema, migration 20261130070000 attempts to dro
 **Evidence**
 
 - `portal-rs/migrations/20261129190000_integration_wallet_maturity_fixes.sql:6`
-- `portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:8`
-- `portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql:25`
+- [`20261130060000_wallet_reversal_recovery_constraint.sql:8`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8)
+- [`20261130070000_bazaar_reversal_routing.sql:25`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L25)
 - `portal-rs/crates/characters/src/services/tests.rs:75`
 
 **Implementation sketch**

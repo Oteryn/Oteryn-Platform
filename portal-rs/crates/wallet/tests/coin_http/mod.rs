@@ -1273,3 +1273,107 @@ async fn postgres_legacy_market_fences_new_seller_reserves() {
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_v1_market_receipts_survive_pending_inventory_and_rollback() {
+    use super::maturity::{maturity_clock, maturity_db, seed_purchase};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    for issuance in [true, false] {
+        let db = maturity_db().await.expect("PostgreSQL is required");
+        let (seller, buyer, _, _) = ids();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+             VALUES($1,'seller@example.test','fixture','active','en')",
+        )
+        .bind(seller)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let legacy = db.ledger(&[seller, buyer]);
+        fund(&legacy, seller, 100).await;
+        assert_eq!(
+            call(
+                app(legacy.clone(), enabled()),
+                "/internal/v1/coins/market/offers",
+                Some(fixture("offers-request.json")),
+                true,
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let purchased_at = maturity_clock(&db).await;
+        let purchase_id = id();
+        seed_purchase(
+            &db,
+            &legacy,
+            seller,
+            40,
+            oteryn_wallet::PurchaseCapture {
+                purchase_id,
+                provider: "fixture",
+                capture_id: &purchase_id.to_string(),
+                method_code: "fixture:card",
+                purchased_at,
+                sandbox: false,
+            },
+            oteryn_wallet::PurchasePolicy {
+                revision: "fixture",
+                hold_days: 30,
+                trust_age_days: 90,
+                trust_purchases: 3,
+                method_allows_trust: false,
+                trusted_at_quote: false,
+            },
+        )
+        .await;
+        let router = app(legacy.clone().with_coin_maturity(issuance), enabled());
+        let mut committed = Vec::new();
+        for (route, available, reserved) in
+            [("settlements", "70", "20"), ("cancellations", "90", "0")]
+        {
+            let path = format!("/internal/v1/coins/market/{route}");
+            let mut request = parse(&fixture(&format!("{route}-request.json")));
+            let key = id();
+            set(&mut request, "operation_id", Value::String(key.to_string()));
+            let raw = canonical::encode(&request).unwrap();
+            let (status, first) = call(router.clone(), &path, Some(raw.clone()), true).await;
+            assert_eq!(status, StatusCode::OK, "{route}, issuance={issuance}");
+            let parsed = parse(&first);
+            let receipt = parsed.get("receipt").unwrap();
+            assert_eq!(member(receipt, "transferable_after"), available);
+            assert_eq!(member(receipt, "non_transferable_after"), "0");
+            assert_eq!(member(receipt, "reserved_after"), reserved);
+            // A node running the old code could already have retained a marker.
+            sqlx::query("INSERT INTO wallet_coin_legacy_unavailable(operation_id) VALUES($1)")
+                .bind(key)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            committed.push((path, key, raw, first));
+        }
+        sqlx::query("UPDATE test_maturity_clock SET ts=$1")
+            .bind(purchased_at + time::Duration::days(31))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(legacy.maturity_balance(seller).await.unwrap().pending, 0);
+        for (path, key, raw, first) in committed {
+            let lookup = format!("/internal/v1/coins/operations/{key}");
+            assert_eq!(
+                call(router.clone(), &lookup, None, true).await,
+                (StatusCode::OK, first.clone()),
+            );
+            let mut expected = parse(&first);
+            set(&mut expected, "result", Value::String("replay".into()));
+            assert_eq!(
+                call(router.clone(), &path, Some(raw), true).await,
+                (StatusCode::OK, canonical::encode(&expected).unwrap()),
+            );
+        }
+        assert_eq!(legacy.balance(seller).await.unwrap().available, 130);
+        assert_eq!(legacy.balance(buyer).await.unwrap().available, 10);
+        db.close().await;
+    }
+}

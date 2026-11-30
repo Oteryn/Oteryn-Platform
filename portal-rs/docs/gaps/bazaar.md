@@ -37,7 +37,7 @@
 | [BAZAAR-33](#bazaar-33) | Auction and offer notification delivery channels | important | L | Game (native client) + owner (preferences) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:432` |
 | [BAZAAR-34](#bazaar-34) | Bazaar sales never populate character statistics | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:456` |
 | [BAZAAR-35](#bazaar-35) | Hireling loot and bound minigame reward tradeability coverage | important | M | Game | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:566` |
-| [BAZAAR-36](#bazaar-36) | Reversal migrations cannot be applied together on clean PostgreSQL | blocker-for-launch | M | Owner (merged migration remediation) | `portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:3` |
+| [BAZAAR-36](#bazaar-36) | Reversal migrations cannot be applied together on clean PostgreSQL | blocker-for-launch | M | Owner (merged migration remediation) | [`20261130060000_wallet_reversal_recovery_constraint.sql:3`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L3) |
 | [BAZAAR-37](#bazaar-37) | Browser create and owner resume qualification | important | M | No | `portal-rs/crates/bazaar/src/game/runtime/browser.rs:936` |
 | [BAZAAR-38](#bazaar-38) | Mounted scoped bidding and winner payment qualification | important | M | No | `portal-rs/crates/bazaar/src/game/runtime/browser.rs:979` |
 | [BAZAAR-39](#bazaar-39) | Qualified maturity and restore evidence | blocker-for-launch | L | Game + owner | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:94` |
@@ -343,7 +343,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 **Reversal migrations cannot be applied together on clean PostgreSQL.** The earlier Wallet migration drops coin_purchase_reversals_debit_outcome_check and adds coin_purchase_reversals_recovery_check. The later Bazaar migration unconditionally drops the former name again. On PostgreSQL 18.6 the unmodified migration chain returned SQLSTATE 42704 at 20261130070000. It prevents fresh Portal migration and the full-schema Bazaar fixtures from reaching their assertions.
 
-**Evidence** `portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:3–10` · `portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql:23–30` · `portal-rs/crates/bazaar/src/game/authority_tests.rs:2284–2312`
+**Evidence** [`20261130060000_wallet_reversal_recovery_constraint.sql:3–10`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L3-L10) · [`20261130070000_bazaar_reversal_routing.sql:23–30`](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L23-L30) · `portal-rs/crates/bazaar/src/game/authority_tests.rs:2284–2312`
 
 **Implementation** Approve a forward-only repair that works before the failing migration and accounts for any tracked databases that already applied one or either migration. Preserve the stricter recovery conservation rule and event identity history. Qualify from empty and staged schema states without altering either merged migration. Own a new compatibility migration, DB migration tests, the reversal test fixture and rollout runbook.
 

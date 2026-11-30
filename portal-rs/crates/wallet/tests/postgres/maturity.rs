@@ -16,7 +16,7 @@ async fn maturity_migration_tracks_purchase_lots_and_allocations() {
     assert_eq!(tables, (true, true));
 }
 
-async fn maturity_db() -> Option<Database> {
+pub(super) async fn maturity_db() -> Option<Database> {
     let db = Database::open_with_clock(None, true).await?;
     // Shadow only this schema's database clock, so a real transfer can run
     // at the exact microsecond of maturity without sleeping or racing a timer.
@@ -32,14 +32,14 @@ async fn maturity_db() -> Option<Database> {
     Some(db)
 }
 
-async fn maturity_clock(db: &Database) -> time::OffsetDateTime {
+pub(super) async fn maturity_clock(db: &Database) -> time::OffsetDateTime {
     sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&db.pool)
         .await
         .unwrap()
 }
 
-async fn seed_purchase(
+pub(super) async fn seed_purchase(
     db: &Database,
     ledger: &TestLedger,
     account: Uuid,
