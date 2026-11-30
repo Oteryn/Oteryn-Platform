@@ -1,4 +1,4 @@
-use super::{Error, Filters, KINDS};
+use super::{Error, Filters, kind_key};
 use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{self, CheckContext, MutationAuthorization, MutationCheck, Permission},
@@ -158,7 +158,7 @@ pub(super) async fn apply(
             "mail.outbox.retried",
             "failed",
         ),
-        Action::RetryKind(kind) if KINDS.contains(&kind) => (
+        Action::RetryKind(kind) if kind_key(kind).is_some() => (
             None,
             None,
             Some(kind),

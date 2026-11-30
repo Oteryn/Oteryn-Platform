@@ -25,10 +25,13 @@ class Refusal(ValueError):
 
 def parse(command):
     words = command.split()
-    if words in (['status'], ['logs']):
-        return words
+    if words and words[0] in ('status', 'logs'):
+        if len(words) == 1 or (len(words) == 2 and SHA_RE.fullmatch(words[1])):
+            return words
+        raise Refusal('status and logs accept only a full lowercase SHA')
     if not words or words[0] != 'deploy' or len(words) not in (2, 3, 4, 5):
-        raise Refusal('allowed: status | logs | deploy <sha> [specs/<file>.spec.mjs] [--pg-tests a,b]')
+        raise Refusal('allowed: status [sha] | logs [sha] | deploy <sha> '
+                      '[--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]')
     argv, rest = ['deploy'], words[1:]
     sha = rest.pop(0)
     if not SHA_RE.fullmatch(sha):
@@ -36,10 +39,13 @@ def parse(command):
     argv.append(sha)
     if rest and rest[0] != '--pg-tests':
         spec = rest.pop(0)
-        if '..' in spec.split('/') or not SPEC_RE.fullmatch(spec):
+        if spec not in ('--deploy-only', '--full-suite') and (
+                '..' in spec.split('/') or not SPEC_RE.fullmatch(spec)):
             raise Refusal('spec must be a specs/<file>.spec.mjs path')
         argv.append(spec)
     if rest:
+        if '--deploy-only' in argv:
+            raise Refusal('--pg-tests requires qualification')
         if len(rest) != 2 or rest[0] != '--pg-tests' or not CRATES_RE.fullmatch(rest[1]):
             raise Refusal('--pg-tests requires comma-separated crate names')
         argv += rest

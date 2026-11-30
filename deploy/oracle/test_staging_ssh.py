@@ -37,6 +37,13 @@ class StagingSsh(unittest.TestCase):
         self.assertEqual(parse(f'deploy {SHA} specs/a/b.spec.mjs --pg-tests oteryn-db'),
                          ['deploy', SHA, 'specs/a/b.spec.mjs', '--pg-tests', 'oteryn-db'])
 
+    def test_forwards_exact_sha_status_and_logs(self):
+        for command in ('status', 'logs'):
+            with self.subTest(command=command), \
+                    patch.object(self.ssh.subprocess, 'run', return_value=completed(2)) as run:
+                self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'{command} {SHA}'}), 2)
+                self.assertEqual(run.call_args.args[0][-2:], [command, SHA])
+
     def test_refuses_everything_else(self):
         for command in (
             '', 'bash', 'status; id', 'logs extra', 'deploy', f'deploy {SHA.upper()}',

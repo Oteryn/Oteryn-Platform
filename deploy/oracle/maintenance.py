@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import tempfile
 import time
@@ -15,6 +16,8 @@ EDGE = 'oteryn-oracle-edge-edge-1'
 MARKER = '/config/portal-maintenance'
 BACKUP_TIMEOUT = 300
 RESTORE_TIMEOUT = 600
+START_TIMEOUT = 60
+ARCHIVE_TIMEOUT = 120
 
 # Work on the same filesystem as PGDATA. The verified plain backup includes
 # the WAL needed to recover to the cut without depending on an archive server.
@@ -38,7 +41,41 @@ scratch=$(mktemp -d "$parent/.portal-restore.XXXXXXXX")
 trap 'test -z "$scratch" || rm -rf -- "$scratch"' EXIT
 test ! -e "$PGDATA/postmaster.pid"
 tar -xf - -C "$scratch"
-pg_verifybackup "$scratch"
+pg_verifybackup "$scratch" >&2
+
+# Recover only to the end of this online backup. The recovery signal makes
+# PostgreSQL fork a timeline, and the streamed WAL suffices for this cut.
+backup_timeline=$(sed -n 's/^START TIMELINE: //p' "$scratch/backup_label")
+test "$backup_timeline" -ge 1
+if test -f "$scratch/postgresql.auto.conf"; then
+    cp -p "$scratch/postgresql.auto.conf" "$scratch/.portal-auto.conf"
+fi
+cat >> "$scratch/postgresql.auto.conf" <<'CONF'
+
+restore_command = '/bin/false'
+recovery_target = 'immediate'
+recovery_target_timeline = 'current'
+recovery_target_action = 'promote'
+CONF
+touch "$scratch/recovery.signal"
+
+# Carry forward timeline history, including from interrupted/retried restores,
+# without allowing recovery to consume any WAL from the discarded cluster.
+for history in "$PGDATA"/pg_wal/*.history "$parent"/.portal-displaced.*/pg_wal/*.history; do
+    test -f "$history" || continue
+    name=${history##*/}
+    if test -e "$scratch/pg_wal/$name"; then
+        cmp -s "$history" "$scratch/pg_wal/$name"
+    else
+        cp -p "$history" "$scratch/pg_wal/$name"
+    fi
+done
+printf '%08X\n' "$backup_timeline"
+for history in "$scratch"/pg_wal/*.history; do
+    test -f "$history" || continue
+    name=${history##*/}
+    printf '%s\n' "${name%.history}"
+done
 sync -f "$scratch"
 trap - EXIT
 if test -e "$PGDATA"; then
@@ -109,6 +146,7 @@ class PostgresRestorePoint:
     def __init__(self, info):
         self.container = info['Id']
         self.image = info['Image']
+        self.require_archive = False
         self.data = next((entry[7:] for entry in info['Config']['Env'] if entry.startswith('PGDATA=')), '')
         data = PurePosixPath(self.data)
         mounts = {PurePosixPath(mount['Destination']): mount for mount in info['Mounts']}
@@ -126,12 +164,17 @@ class PostgresRestorePoint:
         return run(self.command('sh', '-ec', LOCAL_SQL, 'sh', statement),
                    output=True, timeout=15).strip()
 
-    def preflight(self, run):
+    def preflight(self, run, *, require_archive=False):
         data = self.sql(run, "SELECT current_setting('data_directory') WHERE "
                         "NOT pg_is_in_recovery() AND NOT EXISTS (SELECT 1 FROM pg_tablespace "
                         "WHERE spcname NOT IN ('pg_default', 'pg_global'))")
         if data != self.data:
             raise ValueError('Portal PostgreSQL must be a primary at PGDATA without custom tablespaces')
+        if require_archive and self.sql(run, "SELECT current_setting('archive_mode') <> 'off' AND "
+                                        "(current_setting('archive_command') <> '' OR "
+                                        "current_setting('archive_library') <> '')") != 't':
+            raise ValueError('Portal PostgreSQL must have a configured WAL archive')
+        self.require_archive = require_archive
         run(self.command('sh', '-ec', 'test "$(realpath "$PGDATA")" = "$PGDATA" && '
                          'test -w "${PGDATA%/*}" && test -z "$(find "$PGDATA" -type l -print -quit)"'),
             timeout=15)
@@ -152,18 +195,57 @@ class PostgresRestorePoint:
         if inspect(self.container)['State']['Running']:
             raise ValueError('Portal PostgreSQL is still running')
         with path.open('rb') as archive:
-            subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none', '--user', 'postgres',
-                            '--volumes-from', self.container, '-e', 'PGDATA=' + self.data,
-                            '--entrypoint', 'sh', self.image, '-ec', RESTORE],
-                           stdin=archive, check=True, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE, text=True, timeout=RESTORE_TIMEOUT)
+            result = subprocess.run(
+                ['docker', 'run', '--rm', '-i', '--network', 'none', '--user', 'postgres',
+                 '--volumes-from', self.container, '-e', 'PGDATA=' + self.data,
+                 '--entrypoint', 'sh', self.image, '-ec', RESTORE],
+                stdin=archive, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=RESTORE_TIMEOUT)
+        last_timeline = max(int(timeline, 16) for timeline in result.stdout.splitlines())
         run(['docker', 'start', self.container], timeout=30)
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + START_TIMEOUT
         while time.monotonic() < deadline:
             try:
                 if self.sql(run, 'SELECT NOT pg_is_in_recovery()') == 't':
-                    return
+                    break
             except subprocess.SubprocessError:
                 pass
             time.sleep(1)
-        raise ValueError('restored Portal PostgreSQL did not become ready')
+        else:
+            raise ValueError('restored Portal PostgreSQL did not become ready')
+
+        wal = self.sql(run, 'SELECT pg_walfile_name(pg_switch_wal())')
+        if not re.fullmatch(r'[0-9A-F]{24}', wal):
+            raise ValueError('restored Portal PostgreSQL returned an invalid WAL filename')
+        timeline = wal[:8]
+        if int(timeline, 16) <= last_timeline:
+            raise ValueError('restored Portal PostgreSQL reused a timeline')
+        archiving = self.sql(run, 'SHOW archive_mode') != 'off'
+        if self.require_archive and not archiving:
+            raise ValueError('restored Portal PostgreSQL does not have WAL archiving enabled')
+        if archiving:
+            self.wait_archived(run, timeline + '.history', wal)
+
+        # Restore the cluster's persistent settings after promotion.
+        run(self.command('sh', '-ec', """
+            if test -f "$PGDATA/.portal-auto.conf"; then
+                mv -f "$PGDATA/.portal-auto.conf" "$PGDATA/postgresql.auto.conf"
+            else
+                rm -f "$PGDATA/postgresql.auto.conf"
+            fi
+            sync -f "$PGDATA"
+        """), timeout=15)
+        if self.sql(run, 'SELECT pg_reload_conf()') != 't':
+            raise ValueError('restored Portal PostgreSQL settings did not reload')
+
+    def wait_archived(self, run, history, wal):
+        deadline = time.monotonic() + ARCHIVE_TIMEOUT
+        while time.monotonic() < deadline:
+            archived = self.sql(run, f"""
+                SELECT (pg_stat_file('pg_wal/archive_status/{history}.done', true)).size IS NOT NULL
+                   AND (pg_stat_file('pg_wal/archive_status/{wal}.done', true)).size IS NOT NULL
+            """)
+            if archived == 't':
+                return
+            time.sleep(1)
+        raise ValueError('restored Portal PostgreSQL history and WAL did not archive')
