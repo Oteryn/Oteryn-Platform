@@ -208,7 +208,7 @@ impl Edit {
         let blocked: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM account_backup_emails WHERE account_id=$1 AND lower(email)=$2)
                 OR EXISTS (SELECT FROM account_email_changes WHERE account_id=$1 AND kind='primary'
-                  AND applied_at IS NOT NULL AND reverted_at IS NULL AND revert_until>clock_timestamp())"
+                  AND applied_at IS NOT NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND revert_until>clock_timestamp())"
         )
         .bind(id)
         .bind(&self.value)

@@ -1147,3 +1147,137 @@ async fn resend_queues_fresh_link_when_existing_link_is_near_expiry() -> Result 
     assert_eq!(verify::consume(&db.pool, &original).await?, None);
     db.close().await
 }
+
+#[tokio::test]
+async fn duplicate_signup_does_not_queue_mail_for_a_closed_account() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = create(&db).await?;
+    // Historical closures can still have a deliverable primary address.
+    sqlx::query("UPDATE accounts SET status='closed',email_verified_at=NULL WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let refused =
+        register::register(&db.pool, input(), &ConsentConfig::default(), "en", None).await?;
+    assert_eq!(refused, None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM outbox WHERE kind='email.account_exists'"
+        )
+        .fetch_one(&db.pool)
+        .await?,
+        0
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn duplicate_signup_holds_the_recipient_row_until_commit() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recipient = create(&db).await?;
+    let mut signup = db.pool.begin().await?;
+    assert!(
+        Accounts::create(&mut signup, &input().email, "unused", "en")
+            .await?
+            .is_none()
+    );
+    let Err(conflict) = sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE NOWAIT")
+        .bind(recipient)
+        .execute(&db.pool)
+        .await
+    else {
+        return Err("Duplicate signup released the recipient row before commit".into());
+    };
+    assert_eq!(
+        conflict
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("55P03")
+    );
+    signup.rollback().await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn disposal_removes_queued_and_terminal_mail_from_duplicate_signup() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    const WORLD: &str = "01934f10-7c02-7001-805b-3b1122334401";
+    sqlx::query("INSERT INTO world_status(id,name) VALUES($1::text::uuid,'Test World')")
+        .bind(WORLD)
+        .execute(&db.pool)
+        .await?;
+    let app = db.app();
+    let fields = [
+        ("character_name", "aldric"),
+        ("world", WORLD),
+        ("sex", "Female"),
+        ("vocation", "Monk"),
+    ];
+    for _ in 0..3 {
+        let (cookie, csrf, _) = credentials(&app).await?;
+        assert_eq!(
+            submit(&app, &cookie, &csrf, &fields).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    let account: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)='new@example.test'")
+            .fetch_one(&db.pool)
+            .await?;
+    let character_signup =
+        std::env::var("OTERYN_CHARACTER_CREATE_WEB_ENABLED").as_deref() == Ok("true");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?,
+        i64::from(character_signup)
+    );
+    let jobs: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM outbox WHERE kind='email.account_exists' AND payload->>'account_id'=$1::uuid::text ORDER BY id",
+    )
+    .bind(account)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(jobs.len(), 2);
+    sqlx::query("UPDATE outbox SET state='done' WHERE id=$1")
+        .bind(jobs[0])
+        .execute(&db.pool)
+        .await?;
+
+    let mut closure = db.pool.begin().await?;
+    sqlx::query("UPDATE accounts SET status='closed',email='terminated+'||id,email_verified_at=NULL WHERE id=$1")
+        .bind(account)
+        .execute(&mut *closure)
+        .await?;
+    let closure_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+         VALUES($1,now()-interval '46 days',now()-interval '31 days',now()-interval '31 days')
+         RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&mut *closure)
+    .await?;
+    closure.commit().await?;
+
+    oteryn_identity::termination::retention::Retention(db.pool.clone())
+        .run(10)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE id=ANY($1)")
+            .bind(&jobs)
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposed_at IS NOT NULL FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure_id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    db.close().await
+}
