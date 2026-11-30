@@ -15,7 +15,7 @@ test('editorial news: create bilingual publication, edit, read and delete',async
  await assertShell(page);
  const date=new Date(Date.now()-60_000).toISOString();
  await submit(page,'main form',{slug:key,title:'English browser news',body:'## Editorial content\n\nPublished through the staff form.',published_at:date,title_pl:'Polskie wiadomości przeglądarkowe',body_pl:'## Treść redakcyjna\n\nPublikacja przez formularz zespołu.',translation_published_at:date});
- await expect(page).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit$/);
+ await expect(page).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit\?lang=(?:pl|en)$/);
  const edit=new URL(page.url()).pathname;
  await assertShell(page);
  await submit(page,'main form:not([action$="/delete"])',{body:'## Editorial content\n\nEdited through the staff form.',body_pl:'## Treść redakcyjna\n\nAktualizacja przez formularz zespołu.'});

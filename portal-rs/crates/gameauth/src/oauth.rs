@@ -578,7 +578,9 @@ pub async fn revoke_account(
 /// Public ticket consumers must verify the current account and family on every use.
 /// Only `game:ticket` tokens verify here.
 pub async fn verify_access(pool: &PgPool, config: &Config, token: &str) -> Result<Uuid, Error> {
-    verify_scoped(pool, config, token, TICKET_SCOPE).await
+    verify_scoped(pool, config, token, TICKET_SCOPE)
+        .await
+        .map(|(account, _)| account)
 }
 /// Account-services consumers (native coin purchases) verify the current account
 /// and family on every use. Only `game:account-services` tokens verify here.
@@ -587,7 +589,9 @@ pub async fn verify_account_services(
     config: &Config,
     token: &str,
 ) -> Result<Uuid, Error> {
-    verify_scoped(pool, config, token, ACCOUNT_SERVICES_SCOPE).await
+    verify_account_services_session(pool, config, token)
+        .await
+        .map(|(account, _)| account)
 }
 /// Verify an access token issued for the Platform account-read endpoints.
 pub async fn verify_account_read(
@@ -595,7 +599,18 @@ pub async fn verify_account_read(
     config: &Config,
     token: &str,
 ) -> Result<Uuid, Error> {
-    verify_scoped(pool, config, token, ACCOUNT_READ_SCOPE).await
+    verify_scoped(pool, config, token, ACCOUNT_READ_SCOPE)
+        .await
+        .map(|(account, _)| account)
+}
+
+/// Authenticate the native actor and return its server-side OAuth family as well.
+pub async fn verify_account_services_session(
+    pool: &PgPool,
+    config: &Config,
+    token: &str,
+) -> Result<(Uuid, Uuid), Error> {
+    verify_scoped(pool, config, token, ACCOUNT_SERVICES_SCOPE).await
 }
 
 async fn verify_scoped(
@@ -603,7 +618,7 @@ async fn verify_scoped(
     config: &Config,
     token: &str,
     scope: &'static str,
-) -> Result<Uuid, Error> {
+) -> Result<(Uuid, Uuid), Error> {
     if !config.enabled {
         return Err(Error::Disabled);
     }
@@ -626,7 +641,7 @@ async fn verify_scoped(
         return revoke_family(tx, account, row.get("id"), "family_generation_stale").await;
     }
     tx.commit().await?;
-    Ok(account)
+    Ok((account, row.get("id")))
 }
 pub use oauth_http::secure_response;
 

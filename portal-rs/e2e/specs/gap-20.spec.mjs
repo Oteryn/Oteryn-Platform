@@ -90,7 +90,10 @@ test('the player sees pending and finalized requests stay visible to staff', asy
       return staff.locator('[data-closure-game="closure-game-finalized"]').count();
     }, {timeout: 90_000}).toBe(1);
     expect(await staff.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    expect((await page.goto(path)).status()).toBe(403);
+    const revoked = await page.request.get(path, {maxRedirects: 0});
+    expect(revoked.status()).toBe(303);
+    expect(revoked.headers().location).toBe(`/${lang}/login`);
+    expect((await db.query('SELECT 1 FROM web_sessions WHERE account_id=$1', [id])).rows).toEqual([]);
   } finally {
     await staffContext.close();
     await db.end();

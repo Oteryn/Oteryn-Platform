@@ -135,9 +135,9 @@ test('ratified Game agent results render in every ops read view', async ({page},
     expect(request.operation_version).toBe(1);
     expect(request.kind).toBe('query');
     expect(request.actor.admin_id).toBe(actor);
-    expect(request.target).toEqual({
-      world_id: target === worldId ? worldId : null,
-      node_id: target === worldId ? null : nodeId,
+    expect(request.target, `${operation} scope`).toEqual({
+      world_id: operation === 'world.get' ? target : ['world.list', 'admin.ledger.query'].includes(operation) ? worldId : null,
+      node_id: operation === 'node.get' ? target : ['ops.overview.get', 'node.list'].includes(operation) ? nodeId : null,
       character_id: null,
       account_ref: null,
     });

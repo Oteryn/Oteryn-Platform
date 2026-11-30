@@ -1,7 +1,7 @@
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { messages, missingId, probe, seedPlayer, visit } from '../public-depth-helpers.mjs';
+import { messages, missingId, probe, seedPlayer, visit, withAtlasPublication } from '../public-depth-helpers.mjs';
 
 const entityKinds = ['items', 'creatures', 'npcs', 'spells', 'quests', 'loot', 'achievements', 'areas'];
 
@@ -124,7 +124,7 @@ test('wiki places filters reject unsupported options and keep recommendations un
   }
 });
 
-test('atlas private markers and reports enforce actor ownership and persist valid changes', async ({ page, browser }, info) => {
+test('atlas private markers and reports enforce actor ownership and persist valid changes', async ({ page, browser }, info) => withAtlasPublication(async version => {
   const lang = info.project.metadata.locale;
   const markers = '/atlas/private-markers';
   const reports = '/atlas/map-reports';
@@ -142,7 +142,7 @@ test('atlas private markers and reports enforce actor ownership and persist vali
     return { origin, 'x-csrf-token': state.csrf_token };
   };
   const authorized = await headers(page.request);
-  const point = { x: 100, y: 101, floor: 7 };
+  const point = { version, x: 100, y: 101, floor: 7 };
   const marker = { ...point, text: 'Private route waypoint' };
   expect((await page.request.post(markers, { headers: { origin }, data: marker })).status()).toBe(403);
   expect((await page.request.post(markers, { headers: authorized, data: { ...marker, text: ' ' } })).status()).toBe(422);
@@ -177,7 +177,7 @@ test('atlas private markers and reports enforce actor ownership and persist vali
   for (const query of ['class=%00', 'difficulty=%00', 'stars=6']) {
     await visit(page, `${bestiary}?${query}`, 400);
   }
-});
+}));
 
 test('atlas hunting aggregates refuse missing data while private participation persists', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
@@ -189,7 +189,8 @@ test('atlas hunting aggregates refuse missing data while private participation p
   expect(initial.status()).toBe(200);
   expect(initial.headers()['cache-control']).toContain('no-store');
   expect(await initial.json()).toEqual({ participating: false });
-  await visit(page, path, 503);
+  await visit(page, path, 200, { message: messages('crates/playerdata/src/places', lang).unavailable });
+  await expect(page.locator('main .places li')).toHaveCount(0);
   await visit(page, `${path}?world=local`, 400);
   expect((await page.request.get(`${preference}?participating=true`)).status()).toBe(400);
 

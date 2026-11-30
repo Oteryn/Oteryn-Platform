@@ -93,7 +93,7 @@ fn contract_fixtures_and_closed_receipt_members() {
     ] {
         let raw = fixture(name);
         let v = val(&raw);
-        head(&v, "PublishStoreDeliveryReceiptV1").unwrap();
+        head(&v, "PublishStoreDeliveryReceiptV1", 1).unwrap();
         receipt(&v).unwrap();
         assert!(decode(&[raw.clone(), b"\n".to_vec()].concat(), 1024).is_err());
         assert!(receipt(&val(&change(&raw, "result_code", text("UNKNOWN")))).is_err());

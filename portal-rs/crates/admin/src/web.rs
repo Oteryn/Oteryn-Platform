@@ -987,8 +987,15 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         Err(Error::Denied) => None,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let world_daily_link = if navigation.is_some() {
-        match s.auth.check(context, Permission::GameWorldRead).await {
+    let world_daily_link = if navigation
+        .as_ref()
+        .is_some_and(|Extension(nav)| nav.console_enabled)
+    {
+        match s
+            .auth
+            .check_console_section(context, crate::console::Operation::Worlds)
+            .await
+        {
             Ok(()) => Some(text(lang, "world-daily")),
             Err(Error::Denied) => None,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),

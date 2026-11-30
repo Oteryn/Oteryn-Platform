@@ -78,6 +78,7 @@ test('approved account grant reads the owner and leaves journal data unavailable
   const lang = info.project.metadata.locale;
   const owner = seedAccount(lang);
   const other = seedAccount(lang);
+  await login(page, lang, owner);
   const db = pool();
   try {
     for (const [account, subject, read] of [
@@ -95,7 +96,6 @@ test('approved account grant reads the owner and leaves journal data unavailable
     await db.end();
   }
 
-  await login(page, lang, owner);
   expect((await page.goto(`/${lang}/account/privacy`)).status()).toBe(200);
   const dashboard = await openAccountDestination(page, `/${lang}/account/dashboard`);
   expect(dashboard.status()).toBe(503);

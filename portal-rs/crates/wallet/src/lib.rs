@@ -7,6 +7,7 @@ mod domain;
 mod eligibility;
 pub use eligibility::{safe_return_in, value_eligible_in, value_eligible_snapshot_in};
 mod ledger;
+mod market_inventory;
 mod outgoing;
 pub use debt::{check_payer_in, credit_in, debit_in, outstanding_debt, unlocked_in};
 pub use domain::*;
@@ -40,4 +41,5 @@ pub mod admin_view;
 pub mod bazaar_funding;
 pub mod view;
 
+pub mod native_intent;
 pub mod op_auth;

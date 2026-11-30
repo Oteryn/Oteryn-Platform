@@ -303,7 +303,7 @@ fn render(
 #[derive(askama::Template)]
 #[template(
     config = "../ui/askama.toml",
-    source = "{% extends \"layout.html\" %}{% block title %}{{ title }}{% endblock %}{% block content %}{{ content|safe }}{% endblock %}",
+    source = "{% extends \"layout.html\" %}{% block title %}{{ title }}{% endblock %}{% block status_notices %}{% endblock %}{% block content %}{{ content|safe }}{% endblock %}",
     ext = "html"
 )]
 struct WizardPage {

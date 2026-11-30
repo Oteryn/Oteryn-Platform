@@ -561,6 +561,10 @@ pub(crate) async fn disposition(
                     a.coins - COALESCE((
                         SELECT sum(d.coins)::bigint FROM wallet_lot_allocations d
                         WHERE d.source_operation_id=a.operation_id AND d.source_position=a.position
+                          AND NOT EXISTS (
+                              SELECT FROM wallet_operations r WHERE r.reference_id=d.operation_id
+                                AND r.kind='market_reversal' AND r.reason='restore-reservation'
+                          )
                     ),0) AS unused
              FROM wallet_lot_allocations a WHERE a.operation_id=$1
          ), prefix AS (

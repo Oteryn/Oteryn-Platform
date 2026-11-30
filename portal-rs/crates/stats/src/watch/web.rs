@@ -279,7 +279,7 @@ fn render(page: impl Template) -> Result<Response, StatusCode> {
     );
     response.headers_mut().insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,

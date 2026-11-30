@@ -161,6 +161,10 @@ body.op-shell::before {
 .op-shell :is(.op-shell__page, main.op-main) :where(p:not([class]), .op-lead) { max-width: 76ch; }
 .op-shell :is(.op-shell__page, main.op-main) :where(pre, code) { font-family: var(--op-font-mono); }
 .op-shell :is(.op-shell__page, main.op-main) pre { max-width: 100%; overflow: auto; }
+.op-shell :is(.op-shell__page, main.op-main) .op-table-wrap[tabindex="0"] > pre {
+  max-width: none;
+  overflow: visible;
+}
 .op-shell :is(.op-shell__page, main.op-main) img { max-width: 100%; height: auto; }
 
 .op-shell :is(.op-shell__page, main.op-main) .op-card,
@@ -297,6 +301,29 @@ body.op-shell::before {
   .op-shell :is(.op-shell__page, main.op-main) label > input:is([type="checkbox"], [type="radio"]) {
     flex: none;
     margin-inline-end: .5rem;
+  }
+  :is(.world-directory, .journal).op-stack,
+  :is(.world-directory, .journal) .op-stack {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .world-directory .op-badge {
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+  .world-directory dl {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  }
+  .world-directory-controls nav,
+  .world-directory-controls .op-button {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    white-space: normal;
+  }
+  .editorial-copy li > a {
+    display: inline-flex;
+    align-items: center;
+    min-inline-size: var(--op-target);
+    min-block-size: var(--op-target);
   }
   /* Standalone modules sometimes have no dedicated table scroller. */
   .op-shell :is(.op-shell__page, main.op-main) table:not(.op-table-wrap table) {

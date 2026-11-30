@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { test, expect } from '../fixtures.mjs';
 import { login } from '../helpers.mjs';
-import { seedPlayer, visit } from '../public-depth-helpers.mjs';
+import { messages, seedPlayer, visit } from '../public-depth-helpers.mjs';
 import { assertShell } from '../shell.mjs';
 
 test('a player records a private weekly note and downloads it while reports are unavailable', async ({ page, browser }, info) => {
@@ -74,8 +74,8 @@ test('Atlas keeps participation controls usable when cohort evidence is unavaila
   const lang = info.project.metadata.locale;
   const places = `/${lang}/atlas/places`;
   await login(page, lang, await seedPlayer(lang));
-  await visit(page, places, 503);
-  await assertShell(page, { status: 503 });
+  await visit(page, places, 200, { message: messages('crates/playerdata/src/places', lang).unavailable });
+  await assertShell(page);
   const form = page.locator('main form');
   for (const participating of [true, false]) {
     await form.locator(`input[name=participating][value="${participating}"]`).check();

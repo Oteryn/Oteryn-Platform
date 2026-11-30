@@ -1,9 +1,9 @@
 import { randomInt } from 'node:crypto';
-import { messages } from '../public-depth-helpers.mjs';
+import { messages, withAtlasPublication } from '../public-depth-helpers.mjs';
 import { test, expect } from '../fixtures.mjs';
 import { action, seededAccount, seededLogin, seededStaff } from '../staff-rbac-helpers.mjs';
 
-test('Atlas reports appear in staff moderation and return decisions to their reporter', async ({ page, browser }, info) => {
+test('Atlas reports appear in staff moderation and return decisions to their reporter', async ({ page, browser }, info) => withAtlasPublication(async version => {
   const lang = info.project.metadata.locale;
   const origin = new URL(info.project.use.baseURL).origin;
   const history = `/${lang}/support/reports`;
@@ -22,7 +22,7 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
     const { csrf_token } = await markers.json();
     const headers = { origin, 'x-csrf-token': csrf_token };
     const intake = '/atlas/map-reports';
-    const report = { x: randomInt(1, 65536), y: randomInt(1, 65536), floor: 7, text: 'A map correction from the Atlas browser flow.' };
+    const report = { version, x: randomInt(1, 256), y: randomInt(1, 256), floor: 7, text: 'A map correction from the Atlas browser flow.' };
     expect((await page.request.post(intake, { headers: { origin }, data: report })).status()).toBe(403);
     expect((await page.request.post(intake, { headers, data: { ...report, x: -1 } })).status()).toBe(422);
     expect((await page.request.post(intake, { headers, data: { ...report, text: 'a'.repeat(2001) } })).status()).toBe(422);
@@ -88,7 +88,7 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
   } finally {
     await Promise.all([staffContext.close(), otherContext.close()]);
   }
-});
+}));
 
 test('i18n-parity for the reports page', () => {
   for (const [directory, required] of [

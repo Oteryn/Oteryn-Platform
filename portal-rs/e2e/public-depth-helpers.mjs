@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { expect } from './fixtures.mjs';
-import { disposableDatabaseUrl, login, password, waitForWikiBudget } from './helpers.mjs';
+import { disposableDatabaseUrl, login, password, pool, waitForWikiBudget } from './helpers.mjs';
 
 import { enrollMfa, loginWithRecoveryCode, query } from './staff-rbac-helpers.mjs';
 
@@ -86,6 +86,42 @@ export async function seedWorld() {
   const name = `Registry ${worldId.slice(-12)}`;
   await seed('world', { worldId, name, region: 'local' });
   return { id: worldId, name };
+}
+
+// Annotation writes require an active, exact map version and coordinates in
+// its checked-in floor-7 manifest. The other Atlas tests use a cold publication.
+export async function withAtlasPublication(exercise) {
+  const db = pool();
+  const connection = await db.connect();
+  let version;
+  try {
+    await connection.query('BEGIN');
+    const { rows: [active] } = await connection.query(
+      'SELECT version_id FROM world_active_version WHERE singleton FOR UPDATE',
+    );
+    expect(active.version_id, 'the fixture starts with an unpublished Atlas').toBeNull();
+    const { rows: [map] } = await connection.query(
+      "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id",
+    );
+    await connection.query('UPDATE world_active_version SET version_id=$1 WHERE singleton', [map.id]);
+    await connection.query('COMMIT');
+    version = map.id;
+    await exercise(version);
+  } finally {
+    try {
+      if (version) {
+        const reset = await connection.query(
+          'UPDATE world_active_version SET version_id=NULL WHERE singleton AND version_id=$1', [version],
+        );
+        expect(reset.rowCount, 'the fixture owns the active publication').toBe(1);
+      } else {
+        await connection.query('ROLLBACK');
+      }
+    } finally {
+      connection.release();
+      await db.end();
+    }
+  }
 }
 
 export async function seedEditor(browser, info) {

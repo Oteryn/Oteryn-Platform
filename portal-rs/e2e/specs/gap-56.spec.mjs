@@ -22,7 +22,7 @@ test('article replies go from reader submission through review and removal', asy
       slug, title: 'Discussion article', body: 'Article to discuss.', published_at: published,
       title_pl: 'Artykuł do dyskusji', body_pl: 'Artykuł do omówienia.', translation_published_at: published,
     });
-    await expect(editor).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit$/);
+    await expect(editor).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit\?lang=(?:pl|en)$/);
 
     await seededLogin(page, lang, await seededAccount(lang));
     await page.goto(article);

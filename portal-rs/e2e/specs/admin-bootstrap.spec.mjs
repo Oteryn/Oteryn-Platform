@@ -18,17 +18,20 @@ test('operator grants a role and the invited account accepts it from email', asy
   ], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}));
   invitee.recoveryCode = recoveryCodes[0];
   const secondRecipient = await seededAccount(lang);
-  const grant = () => execFileSync(process.env.PORTAL_E2E_BINARY, [
-    'admin-cli', 'staff', 'grant-role', '--email', inviter.email, '--role', 'platform_admin',
+  const grant = role => execFileSync(process.env.PORTAL_E2E_BINARY, [
+    'admin-cli', 'staff', 'grant-role', '--email', inviter.email, '--role', role,
   ], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}).trim();
 
-  expect(grant()).toBe('Role granted');
-  expect(grant()).toBe('Role already assigned');
+  expect(() => grant('platform_admin')).toThrow('access denied');
+  expect(grant('support')).toBe('Role granted');
+  expect(grant('support')).toBe('Role already assigned');
   expect(await query(
     "SELECT actor_source FROM audit_log WHERE action='rbac.role.granted' AND target=$1",
     [inviter.id],
   )).toEqual([{actor_source: 'operator-cli'}]);
 
+  // Provision the privileged inviter independently of the operator CLI under test.
+  await query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'", [inviter.id]);
   const context = await browser.newContext({
     baseURL: process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443', ignoreHTTPSErrors: true,
     locale: lang, viewport: info.project.use.viewport, extraHTTPHeaders: browserHeaders,

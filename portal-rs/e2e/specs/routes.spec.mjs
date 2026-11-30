@@ -20,7 +20,14 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
      await context.addCookies(staffCookies);
    }
  }else await context.addCookies(cookies);
- const target=sample(row.route,lang);
+ let target=sample(row.route,lang);
+ if (row.route==='/admin/control/step-up' && row.method==='GET') {
+   expect((await page.request.get(target)).status()).toBe(422);
+   target+='?request_id=019a541b-a000-7000-8000-000000000001';
+ }
+ if (row.route==='/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}') {
+   target=`/atlas/tiles/${'0'.repeat(40)}/7/1/0/0.webp`;
+ }
  if (row.route.endsWith('/account/characters/{name}/profile')) {
    // Keep the ownership feed current with a portfolio on a separate fixture account.
    const owner = await seededAccount(lang);
