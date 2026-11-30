@@ -595,8 +595,10 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const ownedCharacter = `/account/characters/${encodeURIComponent(ownedCharacterName)}`;
   const coldOwnerProjection = ['achievements', 'equipment', 'outfit']
     .some(tab => route === `${ownedCharacter}/${tab}`);
+  const coldBestiary = /^\/atlas\/bestiary\/[a-f0-9-]+$/u.test(route);
   const coldBank = /^\/panel\/history\/[^/]+\/bank$/u.test(route);
-  const coldProjection = coldOwnerProjection || coldBank || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
+  const coldProjection = coldOwnerProjection || coldBestiary || coldBank
+    || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
@@ -980,6 +982,17 @@ async function publishOwnershipFixture(route, fields) {
 
 const unixSeconds = () => String(Math.floor(Date.now() / 1000));
 
+async function publishAccountCharacters(account, characters) {
+  const reply = await publishOwnershipFixture('', {
+    operation: 'PublishAccountCharactersV1',
+    account_id: account,
+    projection_revision: '1',
+    source_observed_at: unixSeconds(),
+    characters,
+  });
+  expect(reply, 'account character snapshot').toEqual({ contract_version: 1, result: 'accepted' });
+}
+
 async function publishOwnership(email) {
   const [character] = await query(`
     SELECT a.id AS account_id, uuidv7() AS character_id, w.id AS world_id
@@ -988,19 +1001,12 @@ async function publishOwnership(email) {
     ORDER BY w.id LIMIT 1
   `, [email]);
   expect(character, 'local harness world for the ownership fixture').toBeDefined();
-  const reply = await publishOwnershipFixture('', {
-    operation: 'PublishAccountCharactersV1',
-    account_id: character.account_id,
-    projection_revision: '1',
-    source_observed_at: unixSeconds(),
-    characters: [{
-      character_id: character.character_id,
-      world_id: character.world_id,
-      name: ownedCharacterName,
-      availability: 'AVAILABLE',
-    }],
-  });
-  expect(reply, 'owned character snapshot').toEqual({ contract_version: 1, result: 'accepted' });
+  await publishAccountCharacters(character.account_id, [{
+    character_id: character.character_id,
+    world_id: character.world_id,
+    name: ownedCharacterName,
+    availability: 'AVAILABLE',
+  }]);
   // The listing also requires a current, accepted ownership baseline.
   await query(`INSERT INTO pd_ownership_baselines
     (character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
@@ -1258,6 +1264,7 @@ for (const { actor, group } of crawls) {
       if (group === 'commerce') {
         const order = await seedCheckout(page, locale, account.email);
         checkout = checkoutPrefix + order.id;
+        await publishAccountCharacters(order.payer_account_id, []);
       }
       if (group === 'account') await publishOwnership(account.email);
     }
@@ -1306,8 +1313,9 @@ for (const { actor, group } of crawls) {
           ownedProfileChecked = true;
         }
         const ownerBestiary = `/${locale}/atlas/bestiary`;
+        const collection = /^\/(?:en|pl)\/collection(?:\/|$)/u.test(url.pathname);
         const needsOwnership = actor === 'player' && (accountOverview || missingOwnedProfile
-          || [ownedProfile, localizedOwnedProfile, ownerBestiary].includes(url.pathname));
+          || collection || [ownedProfile, localizedOwnedProfile, ownerBestiary].includes(url.pathname));
         if (needsOwnership) await ensureFreshOwnership();
         const probe = await page.request.get(url.href, { headers: { accept: 'text/html', 'accept-language': locale } });
         if (missingOwnedProfile) {
