@@ -1477,13 +1477,14 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     };
     let can_grant =
         s.grant_confirmation && s.auth.check(context, Permission::GrantRoles).await.is_ok();
+    let panel_navigation = panel_navigation(&s.pool, &s.auth, context, lang).await;
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let tr = |key| message(&translations, key);
     oteryn_web::render(&Page {
         section_links,
-        panel_navigation: panel_navigation(&s.pool, &s.auth, context, lang).await,
+        panel_navigation,
         privileged_grants,
         grant_viewer: context.account,
         next_grant,
