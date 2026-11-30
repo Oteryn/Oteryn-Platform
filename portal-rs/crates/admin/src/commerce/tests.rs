@@ -3824,3 +3824,110 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
     assert!(!html.contains("ch_fixture"));
     h.close().await;
 }
+
+#[tokio::test]
+async fn postgres_configured_commerce_refunds_verified_uncredited_sandbox_orders() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL is required");
+    let mut effects = domain_effects(h.pool.clone(), flags(), Some(h.effects().payments));
+    effects.payments.coin_refunds =
+        oteryn_payments::refund_policy::Dispatch::configured(h.pool.clone(), |key| {
+            Some(
+                match key {
+                    "OTERYN_REFUNDS_ENABLED" | "PORTAL_COIN_PURCHASES_ENABLED" => "true",
+                    "OTERYN_ENV" => "testing",
+                    "OTERYN_PUBLIC_ORIGIN" => "https://example.test",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        });
+    assert!(effects.payments.coin_refunds.is_some());
+    let commerce = Commerce::new(h.pool.clone(), Authority(h.pool.clone()), effects, flags());
+    let payment = Uuid::now_v7();
+    // Durable state left by verified sandbox success when the Wallet ceiling
+    // prevents the credit, including the original provider event.
+    sqlx::query(
+        "WITH intent AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES ($1,$2,'test','test:' || $1::uuid::text,100,'PLN','succeeded') RETURNING id
+         ), verified AS (
+             INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+             SELECT uuidv7(),'test','coin-checkout:' || id || ':paid',id,'succeeded' FROM intent
+         ), quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+             VALUES (uuidv7(),$2,uuidv7(),100,100,'PLN',2,'testing',now()) RETURNING id,package_id
+         )
+         INSERT INTO coin_purchase_orders
+             (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,
+              environment,payment_intent_id,state,code,review_required,sandbox_captured_at)
+         SELECT uuidv7(),$2,uuidv7(),id,package_id,100,100,'PLN',2,'testing',$1,
+                'processing','COIN_ORDER_PROCESSING',true,now() FROM quote",
+    )
+    .bind(payment)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let proposer = context(&h.pool, h.actor).await;
+    let approver = context(&h.pool, h.second).await;
+    assert!(
+        commerce
+            .submit(
+                proposer,
+                request(payment, Command::RefundCoins { coins: 50 })
+            )
+            .await
+            .is_err()
+    );
+
+    let refund = request(payment, Command::Refund);
+    assert!(
+        commerce
+            .submit(proposer, refund.clone())
+            .await
+            .unwrap()
+            .pending
+    );
+    assert_eq!(h.count("commerce_refunds").await, 0);
+    assert!(
+        !commerce
+            .approve(approver, refund.request_id)
+            .await
+            .unwrap()
+            .pending
+    );
+    assert!(
+        commerce
+            .approve(approver, refund.request_id)
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert_eq!(h.count("commerce_refunds").await, 1);
+    let mut tx = h.pool.begin().await.unwrap();
+    assert!(
+        oteryn_payments::approved_refund_in(&mut tx, payment)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let jobs = oteryn_db::outbox::claim(&h.pool, 10, 60).await.unwrap();
+    let [job] = jobs.as_slice() else {
+        panic!("expected one refund job");
+    };
+    assert_eq!(job.kind, "commerce.refund");
+    let delivery = RefundDelivery {
+        pool: h.pool.clone(),
+        adapter: h.effects().payments,
+    };
+    delivery.run(job).await.unwrap();
+    delivery.run(job).await.unwrap();
+    let (state, _, reference) = refund_row(&h, refund.request_id).await;
+    assert_eq!(state, "done");
+    assert!(reference.is_some());
+    assert_eq!(h.count("wallet_operations").await, 0);
+    assert_eq!(h.count("coin_purchase_reversals").await, 0);
+    h.close().await;
+}

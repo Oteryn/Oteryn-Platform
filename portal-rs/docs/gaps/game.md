@@ -1031,7 +1031,7 @@ Qualify the authorized Game and Platform revisions for all public families throu
 
 ## GAME-58 · Base migration chain prevents clean launch and PostgreSQL qualification
 
-The migration fold resolved this failure on fresh databases. [Current folded migration](../../migrations/20261130070000_bazaar_reversal_routing.sql).
+The migration fold resolved this failure on fresh databases. [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9).
 
 On a disposable PostgreSQL 18.6 schema, migration 20261130070000 attempts to drop coin_purchase_reversals_debit_outcome_check after 20261130060000 removed it. SQLSTATE 42704 interrupts the chain and prevents some scoped cases from reaching their application assertions, including rename reservation and restore cases. This is a demonstrated base failure.
 

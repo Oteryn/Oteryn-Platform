@@ -227,8 +227,6 @@ fn receipt(r: Receipt) -> Response {
                         r.counterparty_account_id.map_or(Value::Null, text),
                     ),
                     ("amount", text(r.amount)),
-                    // One coin class (owner decision 2026-11-12): the coin-wire-v1
-                    // members stay; transferable is the whole balance.
                     ("transferable_after", text(r.available_after)),
                     ("non_transferable_after", text(0)),
                     ("reserved_after", text(r.reserved_after)),
@@ -482,13 +480,19 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
 
 async fn legacy_receipt<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     ledger: &Ledger<A, B, H>,
-    r: Receipt,
+    mut r: Receipt,
 ) -> Result<Response, Error> {
-    if ledger
-        .legacy_wire_receipt_unavailable(r.operation_id)
-        .await?
+    let mut db = ledger.pool.acquire().await?;
+    if let Some(snapshot) =
+        crate::purchase_maturity_receipt_in(&mut db, r.operation_id, r.account_id).await?
     {
-        return Ok(failure("unavailable"));
+        if snapshot.pending > 0 && !matches!(r.kind.as_str(), "settlement" | "release") {
+            return Ok(failure("unavailable"));
+        }
+        // Outstanding v1 obligations must reconcile. Keep the deprecated
+        // class at zero and report the operation-time transferable amount.
+        r.available_after = snapshot.transferable;
+        r.reserved_after = snapshot.reserved;
     }
     Ok(receipt(r))
 }

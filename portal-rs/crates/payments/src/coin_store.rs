@@ -1582,10 +1582,7 @@ impl CoinPurchases {
         tx: &mut Transaction<'static, Postgres>,
         order: &OrderRow,
     ) -> Result<Option<String>, CoinError> {
-        if self.provider.sandbox()
-            && crate::storage::native_test_refunds_enabled()
-            && crate::storage::approved_refund_in(tx, order.intent).await?
-        {
+        if self.provider.sandbox() && crate::storage::approved_refund_in(tx, order.intent).await? {
             return Ok(Some("purchase_refund_approved".to_owned()));
         }
         sqlx::query("INSERT INTO wallet_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING")
@@ -1651,7 +1648,7 @@ impl CoinPurchases {
                         SELECT DISTINCT ON(dispute_id) dispute_id,status,capture_id
                         FROM stripe_dispute_revisions WHERE order_id=$1
                         ORDER BY dispute_id,provider_time DESC,
-                                 (status IN ('won','lost','withdrawn')) DESC,event_id
+                                 (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
                     ) latest
                     WHERE status IN ('open','inquiry') OR capture_id<>$2
                        OR (status='lost' AND NOT EXISTS (
@@ -2301,6 +2298,57 @@ pub(super) mod cutover_tests {
                 character_id: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn sandbox_credit_retries_respect_approved_refunds_with_issuance_off() -> TestResult {
+        let mut fixture = Fixture::open().await?;
+        fixture.service.coin_maturity = false;
+        let payer = fixture.payer;
+        let request = fixture.request().await?;
+        let order = fixture.service.create_order(payer, &request).await?;
+        fixture.service.checkout(payer, order.order_id).await?;
+        // Start from a verified capture held for review and an approved
+        // Commerce refund waiting for the existing provider worker.
+        sqlx::query(
+            "WITH held AS (
+                 UPDATE coin_purchase_orders SET state='processing',review_required=true,
+                     checkout_url=NULL,code=$2 WHERE id=$1 RETURNING payment_intent_id
+             ), intent AS (
+                 UPDATE payment_intents SET state='succeeded' WHERE id=(SELECT payment_intent_id FROM held)
+                 RETURNING id,account_id,amount,currency
+             ), verified AS (
+                 INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+                 SELECT uuidv7(),'test','coin-checkout:' || id || ':paid',id,'succeeded' FROM intent
+             ), approval AS (
+                 INSERT INTO commerce_operations
+                     (id,actor_id,target_id,command,reason_sha256,requires_approval,approved_by,result)
+                 SELECT uuidv7(),uuidv7(),id,'{}',repeat('0',64),true,uuidv7(),jsonb_build_object('queued',true)
+                 FROM intent RETURNING id,target_id
+             )
+             INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,provider)
+             SELECT a.id,i.id,i.account_id,i.amount,i.currency,'test'
+             FROM approval a JOIN intent i ON i.id=a.target_id",
+        )
+        .bind(order.order_id)
+        .bind(REVIEW_CODE)
+        .execute(&fixture.pool)
+        .await?;
+
+        assert!(matches!(
+            fixture.service.reconcile(payer, request.request_id).await,
+            Err(CoinError::Conflict)
+        ));
+        assert_eq!(
+            fixture
+                .service
+                .order(payer, request.request_id)
+                .await?
+                .state,
+            OrderState::Processing
+        );
+        assert_eq!(fixture.service.balance(payer).await?.available_coins, 0);
+        fixture.close().await
     }
 
     #[tokio::test]

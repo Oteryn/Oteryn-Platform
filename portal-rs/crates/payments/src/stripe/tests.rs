@@ -292,6 +292,10 @@ impl Harness {
     }
 
     async fn in_mode(timeouts: usize, sandbox: bool) -> TestResult<Self> {
+        Self::in_mode_at(timeouts, sandbox, None).await
+    }
+
+    async fn in_mode_at(timeouts: usize, sandbox: bool, version: Option<i64>) -> TestResult<Self> {
         // Missing PostgreSQL is a test failure. These cases must execute.
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
@@ -313,7 +317,11 @@ impl Harness {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         let payer = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
@@ -1131,7 +1139,14 @@ fn settings(provider: &StripeProvider) -> TestResult<CoinSettings> {
 
 impl Harness {
     async fn qualified(remote: Arc<QualifiedRemote>) -> TestResult<(Self, StripeProvider)> {
-        let mut harness = Self::in_mode(0, remote.sandbox).await?;
+        Self::qualified_at(remote, None).await
+    }
+
+    async fn qualified_at(
+        remote: Arc<QualifiedRemote>,
+        version: Option<i64>,
+    ) -> TestResult<(Self, StripeProvider)> {
+        let mut harness = Self::in_mode_at(0, remote.sandbox, version).await?;
         let mut provider = provider(harness.pool.clone(), harness.mock.clone(), remote.sandbox);
         provider.merchant = Some(MERCHANT.into());
         provider.transport = remote;
@@ -1537,8 +1552,11 @@ async fn postgres_stripe_review_fences_wrong_merchant_and_dead_inbox_entries() -
     .fetch_all(&h.pool)
     .await?;
     assert_eq!(review, ["merchant_mismatch", "unresolved_event"]);
-    h.assert_state(&order, OrderState::AwaitingPayment, 0)
-        .await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    let public = h.coins.order(h.payer, order.request_id).await?;
+    assert!(public.review_required);
+    assert_eq!(public.code, crate::coin::REVIEW_CODE);
+    assert_eq!(public.checkout_url, None);
     let mut recovered_config = provider.clone();
     recovered_config.transport = Arc::new(QualifiedRemote::default());
     let other = h.new_order().await?;
@@ -2116,6 +2134,189 @@ async fn postgres_qualified_cumulative_reversal_excludes_the_voluntary_refund() 
     .fetch_all(&h.pool)
     .await?;
     assert_eq!(deltas, [25, 10, 25]);
+    h.close().await
+}
+
+struct StaleMerchantCheck {
+    observed: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+impl Transport for StaleMerchantCheck {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.uri().path(), "/v1/account");
+            self.observed.notify_one();
+            self.resume.notified().await;
+            Ok(br#"{"id":"acct_other"}"#.to_vec())
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review() -> TestResult {
+    let remote = Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::BeforeCommit),
+        ..QualifiedRemote::default()
+    });
+    let (h, mut worker) = Harness::qualified_at(remote.clone(), Some(20261130200000)).await?;
+    let order = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+
+    let stale = Arc::new(StaleMerchantCheck {
+        observed: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    worker.transport = stale.clone();
+    let browser = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), stale.observed.notified()).await?;
+        let result = h.start(&order).await;
+        stale.resume.notify_one();
+        result
+    };
+    let (recovered, started) = tokio::join!(h.run_recovery(&worker), browser);
+    recovered?;
+    started?;
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM stripe_checkout_requests WHERE order_id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(status, "bound");
+    let timestamp = webhook::now()?;
+    h.deliver(
+        &qualified_event(
+            session(&order, "review_race", "completed", "unpaid"),
+            timestamp,
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "review_race_capture",
+            timestamp,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+
+    let unbound = h.new_order().await?;
+    // Install the same durable pending attempt left by a provider timeout.
+    sqlx::query(
+        "WITH started AS (
+             UPDATE coin_purchase_orders SET stripe_checkout_started_at=now()-interval '23 hours'
+             WHERE id=$1 RETURNING id
+         ) INSERT INTO stripe_checkouts(order_id) SELECT id FROM started",
+    )
+    .bind(unbound.order_id)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO stripe_checkout_requests
+             (order_id,environment,merchant,request_key,minor_units,currency,request_body,created_at)
+         VALUES ($1,$2,$3,$1,499,'PLN','fixture',now()-interval '23 hours')",
+    )
+    .bind(unbound.order_id)
+    .bind(&worker.environment)
+    .bind(MERCHANT)
+    .execute(&h.pool)
+    .await?;
+    worker.transport = remote;
+    h.run_recovery(&worker).await?;
+    h.run_recovery(&worker).await?;
+    let public = h.coins.order(h.payer, unbound.request_id).await?;
+    assert_eq!(public.state, OrderState::Processing);
+    assert!(public.review_required);
+    assert_eq!(public.code, crate::coin::REVIEW_CODE);
+    assert_eq!(public.checkout_url, None);
+    assert_eq!(public.revision, unbound.revision + 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE action='stripe.payment_review' AND target=$1",
+        )
+        .bind(unbound.order_id.to_string())
+        .fetch_one(&h.pool)
+        .await?,
+        1
+    );
+    // Recreate both stored forms of review from before the fix and upgrade.
+    sqlx::query("UPDATE stripe_checkout_requests SET status='review' WHERE order_id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    sqlx::query(
+        "UPDATE coin_purchase_orders SET state='awaiting_payment',review_required=false,
+             checkout_url=$2,code='COIN_ORDER_AWAITING_PAYMENT' WHERE id=$1",
+    )
+    .bind(unbound.order_id)
+    .bind(unbound.checkout_url)
+    .execute(&h.pool)
+    .await?;
+    oteryn_db::migrate(&h.pool).await?;
+    let repaired: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM stripe_checkout_requests WHERE order_id IN ($1,$2) ORDER BY (order_id=$1) DESC",
+    )
+    .bind(order.order_id)
+    .bind(unbound.order_id)
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(repaired, ["bound", "review"]);
+    let public = h.coins.order(h.payer, unbound.request_id).await?;
+    assert_eq!(public.state, OrderState::Processing);
+    assert!(public.review_required);
+    assert_eq!(public.code, crate::coin::REVIEW_CODE);
+    assert_eq!(public.checkout_url, None);
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_prevented_stripe_dispute_is_journaled_without_debit() -> TestResult {
+    let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    let timestamp = webhook::now()?;
+    h.deliver(
+        &qualified_event(
+            session(&order, "prevented_bind", "completed", "unpaid"),
+            timestamp,
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    h.deliver(
+        &charge_capture(&order, "prevented_capture", timestamp, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let mut prevented = qualified_event(
+        dispute(&order, "prevented", "closed", "prevented"),
+        timestamp,
+    );
+    prevented["data"]["object"]["charge"] = json!(format!("ch_{}", order.order_id.simple()));
+    prevented["data"]["object"]["reason"] = json!("fraudulent");
+    assert_eq!(
+        h.deliver(&prevented, StatusCode::OK).await?["outcome"],
+        "ignored"
+    );
+    assert_eq!(h.deliver(&prevented, StatusCode::OK).await?["replay"], true);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM stripe_dispute_revisions WHERE event_id='evt_prevented'",
+        )
+        .fetch_one(&h.pool)
+        .await?,
+        "prevented"
+    );
+    h.assert_state(&order, OrderState::Paid, 100).await?;
     h.close().await
 }
 

@@ -205,7 +205,7 @@ async fn all_migrations_apply_with_existing_purchase_reversals() -> TestResult {
 }
 
 async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
-    MIGRATOR.run_to(20261130060000, pool).await?;
+    MIGRATOR.run_to(20261129190000, pool).await?;
 
     let payer: sqlx::types::Uuid = sqlx::query_scalar("SELECT uuidv7()")
         .fetch_one(pool)

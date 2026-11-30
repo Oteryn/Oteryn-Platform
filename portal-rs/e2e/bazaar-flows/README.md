@@ -63,4 +63,6 @@ fails because the Wallet recovery migration drops
 tries to drop it again. For the local browser run, the disposable databases
 temporarily received a copy of the existing recovery check under the missing
 name. The unmodified Bazaar migration then replaced that temporary constraint.
-[Wallet recovery migration](../../migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8) · [Bazaar reversal migration](../../migrations/20261130070000_bazaar_reversal_routing.sql#L25)
+[Historical Wallet recovery migration](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8) · [Historical Bazaar reversal migration](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L25)
+
+The current migration chain carries the recovery constraint in the [folded Wallet migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9).

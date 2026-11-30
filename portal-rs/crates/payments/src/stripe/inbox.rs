@@ -118,6 +118,7 @@ pub(super) fn dispute_status(status: &str) -> Option<&'static str> {
         "warning_needs_response" | "warning_under_review" => "inquiry",
         "won" => "won",
         "lost" => "lost",
+        "prevented" => "prevented",
         "warning_closed" | "withdrawn" => "withdrawn",
         _ => return None,
     })
@@ -930,7 +931,7 @@ impl Service {
             "SELECT (SELECT capture_id FROM stripe_capture_evidence WHERE order_id=$1),
                     EXISTS (
                      SELECT FROM stripe_dispute_revisions WHERE environment=$2 AND merchant=$3
-                       AND dispute_id=$4 AND order_id=$1 AND status IN ('won','withdrawn')
+                       AND dispute_id=$4 AND order_id=$1 AND status IN ('won','withdrawn','prevented')
                        AND provider_time >= $5
                     )",
         )

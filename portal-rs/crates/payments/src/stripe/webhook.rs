@@ -262,7 +262,13 @@ pub(super) fn parse(body: &[u8], live: bool) -> Result<Event, Error> {
                 ("charge.dispute.closed", "won") => true,
                 ("charge.dispute.closed", "lost")
                 | ("charge.dispute.created", "needs_response" | "under_review") => false,
-                (_, "warning_needs_response" | "warning_under_review" | "warning_closed") => {
+                (
+                    _,
+                    "warning_needs_response"
+                    | "warning_under_review"
+                    | "warning_closed"
+                    | "prevented",
+                ) => {
                     return Ok(Event {
                         id: envelope.id,
                         kind: envelope.kind,

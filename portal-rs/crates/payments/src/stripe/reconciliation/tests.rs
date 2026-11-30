@@ -15,6 +15,7 @@ const MERCHANT: &str = "acct_fixture";
 struct StripeMock {
     calls: AtomicUsize,
     bad_merchant: AtomicBool,
+    prevented: AtomicBool,
     unavailable: AtomicBool,
 }
 
@@ -61,7 +62,7 @@ impl Transport for StripeMock {
                 "/v1/charges/ch_older" => charge("older", 499, 200),
                 "/v1/disputes" => list(vec![
                     json!({
-                        "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln","status":"needs_response","livemode":false,
+                        "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln","status":if self.prevented.load(Ordering::Relaxed) { "prevented" } else { "needs_response" },"livemode":false,
                     }),
                     json!({
                         "id":"dp_pending","charge":"ch_mismatch","amount":499,"currency":"pln","status":"lost","livemode":false,
@@ -344,6 +345,19 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
             .await?,
         0
     );
+    mock.prevented.store(true, Ordering::Relaxed);
+    job.scan(Window {
+        start: window.start + Duration::hours(2),
+        end: window.end + Duration::hours(2),
+    })
+    .await?;
+    let prevented: String = sqlx::query_scalar(
+        "SELECT provider_evidence->'fact'->>'status' FROM payment_reconciliation_discrepancies
+         WHERE reference='dp_match' AND reason='status_mismatch'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(prevented, "prevented");
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

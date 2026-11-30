@@ -7,7 +7,11 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{StripeProvider, webhook::Service};
-use crate::{Amount, Error, coin::CoinSettings, coin_store::CoinPurchases};
+use crate::{
+    Amount, Error,
+    coin::{CoinSettings, REVIEW_CODE},
+    coin_store::CoinPurchases,
+};
 
 #[derive(sqlx::FromRow)]
 struct CheckoutRequest {
@@ -55,16 +59,16 @@ impl StripeProvider {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound)?;
-        sqlx::query("INSERT INTO stripe_checkouts(order_id) VALUES($1) ON CONFLICT DO NOTHING")
-            .bind(order)
-            .execute(&mut *tx)
-            .await?;
         if !started {
             if !policy.as_deref().is_some_and(|policy| {
                 crate::coin_store::MaturityQuote::matches_stripe(policy, merchant)
             }) {
                 return Err(Error::InvalidInput);
             }
+            sqlx::query("INSERT INTO stripe_checkouts(order_id) VALUES($1) ON CONFLICT DO NOTHING")
+                .bind(order)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "INSERT INTO stripe_checkout_requests
                     (order_id,environment,merchant,request_key,minor_units,currency,request_body)
@@ -155,6 +159,14 @@ impl StripeProvider {
         .bind(order)
         .fetch_one(&mut *tx)
         .await?;
+        if status == "bound" {
+            let bound: Option<String> =
+                sqlx::query_scalar("SELECT session_id FROM stripe_checkouts WHERE order_id=$1")
+                    .bind(order)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            return bound.ok_or(Error::Unavailable);
+        }
         if status == "review" {
             return Err(Error::Unavailable);
         }
@@ -223,6 +235,7 @@ impl StripeProvider {
 
     async fn review_checkout(&self, order: Uuid, reason: &str) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         flag_checkout(&mut tx, order, reason).await?;
         tx.commit().await?;
         Ok(())
@@ -231,13 +244,22 @@ impl StripeProvider {
 
 async fn flag_checkout(db: &mut PgConnection, order: Uuid, reason: &str) -> Result<(), Error> {
     let changed = sqlx::query(
-        "UPDATE stripe_checkout_requests SET status='review' WHERE order_id=$1 AND status<>'review'",
+        "UPDATE stripe_checkout_requests SET status='review' WHERE order_id=$1 AND status='pending'",
     )
     .bind(order)
     .execute(&mut *db)
     .await?
     .rows_affected();
     if changed == 1 {
+        sqlx::query(
+            "UPDATE coin_purchase_orders SET state='processing',review_required=true,
+                 checkout_url=NULL,code=$2,revision=revision+1,updated_at=now()
+             WHERE id=$1 AND state='awaiting_payment'",
+        )
+        .bind(order)
+        .bind(REVIEW_CODE)
+        .execute(&mut *db)
+        .await?;
         review(db, &order.to_string(), json!({"reason": reason})).await?;
     }
     Ok(())
