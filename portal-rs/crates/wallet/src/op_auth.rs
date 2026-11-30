@@ -601,8 +601,16 @@ mod tests {
             "{held:?}"
         );
         let mut tx = pool.begin().await?;
-        crate::lift_recovery_hold_in(&mut tx, Uuid::now_v7(), sender, recipient, "Reviewed")
-            .await?;
+        let reviewed = crate::recovery_events_in(&mut tx, sender).await?;
+        crate::lift_recovery_hold_in(
+            &mut tx,
+            Uuid::now_v7(),
+            sender,
+            recipient,
+            "Reviewed",
+            &reviewed,
+        )
+        .await?;
         crate::freeze_outgoing_in(
             &mut tx,
             Uuid::now_v7(),

@@ -21,7 +21,7 @@ pub(crate) async fn check(connection: &mut PgConnection, account: Uuid) -> Resul
     )
     .bind(account)
     .bind(hours != 0)
-    .fetch_one(connection)
+    .fetch_one(&mut *connection)
     .await?;
     if frozen {
         return Err(Refusal::OutgoingFrozen.into());
@@ -31,6 +31,36 @@ pub(crate) async fn check(connection: &mut PgConnection, account: Uuid) -> Resul
         if until > now {
             return Err(Refusal::SensitiveHold { until }.into());
         }
+    }
+    check_provider_loss(connection, account).await
+}
+
+/// Keep spend authorization fenced while verified principal loss cannot be
+/// assigned, including disputes that need separate debit proof. Bazaar waits
+/// already fence the source lot and must leave the existing handoff completable.
+pub(crate) async fn check_provider_loss(db: &mut PgConnection, account: Uuid) -> Result<(), Error> {
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM coin_purchase_orders o
+            JOIN stripe_capture_evidence c ON c.order_id=o.id
+            JOIN stripe_verified_events e ON e.environment=c.environment AND e.merchant=c.merchant
+            WHERE o.payer_account_id=$1 AND o.state='paid'
+              AND NOT EXISTS (SELECT FROM bazaar_reversal_waits w WHERE w.order_id=o.id)
+              AND e.outcome IN ('pending','review','rejected','illegal_transition')
+              AND e.effect->>'payment_intent'=c.payment_intent
+              AND e.effect->'amount'->>'currency'=c.currency
+              AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND c.minor_units
+              AND ((e.effect->'action'->'Refund'->>'capture'=c.capture_id
+                    AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=c.minor_units)
+                OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
+                    AND e.effect->'action'->'Dispute'->>'status'='lost'))
+        )",
+    )
+    .bind(account)
+    .fetch_one(db)
+    .await?;
+    if pending {
+        return Err(Refusal::PurchaseEvidenceRequired.into());
     }
     Ok(())
 }
@@ -167,28 +197,48 @@ pub async fn unfreeze_outgoing_in(
     Ok(())
 }
 
-/// Lift the recovery hold for recorded events in the caller's staff authorization
-/// transaction. A later credential change can start a fresh hold.
+/// List the events covered by a staff review snapshot.
+pub async fn recovery_events_in(
+    db: &mut PgConnection,
+    account: Uuid,
+) -> Result<Vec<String>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT event_key FROM wallet_credential_changes c
+         WHERE c.account_id=$1 AND NOT EXISTS (
+             SELECT FROM wallet_lifted_credential_events lifted
+             WHERE lifted.account_id=$1 AND lifted.event_key=c.event_key
+         ) ORDER BY event_key",
+    )
+    .bind(account)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Lift only the credential events present in the review snapshot.
 pub async fn lift_recovery_hold_in(
     tx: &mut Transaction<'_, Postgres>,
     request: Uuid,
     account: Uuid,
     actor: Uuid,
     reason: &str,
+    reviewed: &[String],
 ) -> Result<(), Error> {
     validate_reason(reason)?;
     lock_target(tx, account).await?;
     sqlx::query(
         "WITH lifted AS (
             INSERT INTO wallet_lifted_credential_events (account_id,event_key)
-            SELECT account_id,event_key FROM wallet_credential_changes WHERE account_id=$1
+            SELECT account_id,event_key FROM wallet_credential_changes
+            WHERE account_id=$1 AND event_key=ANY($5)
             ON CONFLICT DO NOTHING RETURNING event_key
          )
          INSERT INTO audit_log (actor,action,target,before,after,request_id)
          VALUES ($2,'wallet.recovery_hold_lifted',$1::uuid::text,'null',
-                 jsonb_build_object('reason',$3::text,'credential_events_lifted',(SELECT count(*) FROM lifted)),$4)",
+                 jsonb_build_object('reason',$3::text,'credential_events_lifted',(SELECT count(*) FROM lifted),
+                    'reviewed_event_keys',$5::text[],
+                    'lifted_event_keys',ARRAY(SELECT event_key FROM lifted ORDER BY event_key)),$4)",
     )
-    .bind(account).bind(actor).bind(reason).bind(request)
+    .bind(account).bind(actor).bind(reason).bind(request).bind(reviewed)
     .execute(&mut **tx).await?;
     Ok(())
 }

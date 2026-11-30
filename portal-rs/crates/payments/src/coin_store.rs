@@ -31,7 +31,7 @@ use crate::{
 const SANDBOX_METHOD: &str = "test:sandbox";
 
 #[derive(Serialize, Deserialize)]
-struct MaturityQuote {
+pub(crate) struct MaturityQuote {
     revision: String,
     method_holds: BTreeMap<String, i16>,
     trust_age_days: i32,
@@ -127,6 +127,20 @@ impl MaturityQuote {
             trusted_at_quote,
             trust_methods,
             stripe_merchant: stripe_merchant.map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn matches_stripe(policy: &str, merchant: &str) -> bool {
+        serde_json::from_str::<Self>(policy).is_ok_and(|policy| {
+            policy.stripe_merchant.as_deref() == Some(merchant)
+                && (1..=128).contains(&policy.revision.len())
+                && !policy.revision.chars().any(char::is_control)
+                && policy.trust_age_days >= 0
+                && policy.trust_purchases > 0
+                && policy
+                    .method_holds
+                    .values()
+                    .all(|days| matches!(days, 30 | 180))
         })
     }
 
@@ -401,7 +415,7 @@ pub(super) enum CoinProvider {
 }
 
 impl CoinProvider {
-    fn merchant(&self) -> Option<&str> {
+    pub(super) fn merchant(&self) -> Option<&str> {
         match self {
             Self::Stripe(provider) => provider.merchant(),
             Self::Sandbox(_) => None,
@@ -582,8 +596,8 @@ impl CoinPurchases {
     async fn payable(&self, payer: Uuid, order: Uuid, stage: &str) -> Result<bool, CoinError> {
         let mut connection = self.pool.acquire().await?;
         let restriction = self.restriction(&mut connection, payer).await?;
-        let has_policy: bool = sqlx::query_scalar(
-            "SELECT q.maturity_policy IS NOT NULL
+        let policy: Option<String> = sqlx::query_scalar(
+            "SELECT q.maturity_policy::text
              FROM coin_purchase_orders o JOIN coin_purchase_quotes q ON q.id=o.quote_id
              WHERE o.id=$1 AND o.payer_account_id=$2",
         )
@@ -591,9 +605,18 @@ impl CoinPurchases {
         .bind(payer)
         .fetch_one(&mut *connection)
         .await?;
-        let restriction = restriction.or_else(|| {
-            (self.coin_maturity && !has_policy).then(|| "purchase_requote_required".to_owned())
-        });
+        let has_policy = policy.is_some();
+        let requote = match self.provider.merchant() {
+            Some(merchant) => {
+                !self.coin_maturity
+                    || !policy
+                        .as_deref()
+                        .is_some_and(|policy| MaturityQuote::matches_stripe(policy, merchant))
+            }
+            None => self.coin_maturity && !has_policy,
+        };
+        let restriction =
+            restriction.or_else(|| requote.then(|| "purchase_requote_required".to_owned()));
         drop(connection);
         match restriction {
             None => Ok(has_policy),
@@ -932,6 +955,15 @@ impl CoinPurchases {
             return Err(CoinError::NotFound);
         }
         let mut tx = self.pool.begin().await?;
+        if self.provider.merchant().is_some() {
+            // Serialize payer reconciliation with the signed checkout inbox.
+            sqlx::query(
+                "SELECT order_id FROM stripe_checkout_requests WHERE order_id=$1 FOR UPDATE",
+            )
+            .bind(found.order.order_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         let provider = self.provider.name();
         let account = crate::storage::prepare_intent_account(&mut tx, found.intent, provider)
             .await
@@ -1579,20 +1611,21 @@ impl CoinPurchases {
             .await?;
         let stripe_merchant = self.provider.merchant();
         if policy.is_none() && !self.coin_maturity && stripe_merchant.is_none() {
-            return self.credit_legacy(tx, order).await;
+            return self.credit_coins(tx, order, order.order.coins).await;
         }
         let Some(policy) = policy else {
             return Ok(Some("purchase_capture_or_policy_missing".to_owned()));
         };
         let policy: MaturityQuote =
             serde_json::from_str(&policy).map_err(|_| CoinError::Unavailable)?;
+        let mut coins = order.order.coins;
         let (capture_id, purchased_at, method) = if let Some(merchant) = stripe_merchant {
             if !self.coin_maturity || policy.stripe_merchant.as_deref() != Some(merchant) {
                 return Ok(Some("purchase_capture_or_policy_missing".to_owned()));
             }
-            let evidence: Option<(String, OffsetDateTime, String, String, String)> =
+            let evidence: Option<(String, OffsetDateTime, String, String, String, String)> =
                 sqlx::query_as(
-                    "SELECT c.capture_id,c.captured_at,c.method,c.market,c.authentication
+                    "SELECT c.capture_id,c.captured_at,c.method,c.market,c.authentication,c.payment_intent
                  FROM stripe_capture_evidence c JOIN stripe_checkouts s USING(order_id)
                  WHERE c.order_id=$1 AND c.environment=$2 AND c.merchant=$3
                    AND c.minor_units=$4 AND c.currency=$5 AND s.payment_intent=c.payment_intent",
@@ -1604,42 +1637,66 @@ impl CoinPurchases {
                 .bind(&order.order.price.currency)
                 .fetch_optional(&mut **tx)
                 .await?;
-            let Some((id, timestamp, method, market, authentication)) = evidence else {
+            let Some((id, timestamp, method, market, authentication, payment_intent)) = evidence
+            else {
                 return Ok(Some("purchase_capture_or_policy_missing".to_owned()));
             };
             if method == "unknown" || market == "unknown" {
                 return Ok(Some("purchase_capture_method_unverified".to_owned()));
             }
+            crate::stripe::lock_financial_evidence(tx, &payment_intent).await?;
             let disputed: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT FROM (
-                        SELECT DISTINCT ON(dispute_id) status,capture_id
+                        SELECT DISTINCT ON(dispute_id) dispute_id,status,capture_id
                         FROM stripe_dispute_revisions WHERE order_id=$1
                         ORDER BY dispute_id,provider_time DESC,
                                  (status IN ('won','lost','withdrawn')) DESC,event_id
                     ) latest
-                    WHERE status IN ('open','inquiry','lost') OR capture_id<>$2
+                    WHERE status IN ('open','inquiry') OR capture_id<>$2
+                       OR (status='lost' AND NOT EXISTS (
+                           SELECT FROM coin_capture_reversals r
+                           WHERE r.order_id=$1 AND r.phase='lost' AND r.dispute_id=latest.dispute_id
+                       ))
                  ) OR EXISTS (
                     SELECT FROM stripe_verified_events e JOIN stripe_checkouts s ON s.order_id=$1
-                    WHERE e.environment=$3 AND e.merchant=$4 AND e.outcome='pending'
+                    WHERE e.environment=$3 AND e.merchant=$4 AND e.outcome IN ('pending','review','rejected','illegal_transition')
                       AND e.effect->>'payment_intent'=s.payment_intent
-                      AND (e.effect->'action' ? 'Refund'
-                        OR (e.effect->'action'->'Dispute'->>'status' IN ('open','inquiry','lost')
-                           AND NOT EXISTS (
-                              SELECT FROM stripe_dispute_revisions d
-                              WHERE d.environment=e.environment AND d.merchant=e.merchant
-                                AND d.event_id=e.event_id
-                           )))
+                      AND e.effect->'amount'->>'currency'=$5
+                      AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND $6
+                      AND ((e.effect->'action'->'Refund'->>'capture'=$2
+                            AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=$6)
+                        OR (e.effect->'action'->'Dispute'->>'capture'=$2
+                            AND (e.effect->'action'->'Dispute'->>'status'='lost'
+                              OR (e.effect->'action'->'Dispute'->>'status' IN ('open','inquiry')
+                                AND NOT EXISTS (
+                                   SELECT FROM stripe_dispute_revisions d
+                                   WHERE d.environment=e.environment AND d.merchant=e.merchant
+                                     AND d.event_id=e.event_id
+                                )))))
                  )",
             )
             .bind(order.order.order_id)
             .bind(&id)
             .bind(&order.environment)
             .bind(merchant)
+            .bind(&order.order.price.currency)
+            .bind(order.order.price.minor_units)
             .fetch_one(&mut **tx)
             .await?;
             if disputed {
                 return Ok(Some("purchase_capture_disputed".to_owned()));
+            }
+            coins -= super::withheld_capture_coins(
+                tx,
+                order.order.order_id,
+                order.order.price.minor_units,
+                coins,
+            )
+            .await
+            .map_err(|_| CoinError::Unavailable)?;
+            if coins == 0 {
+                return Ok(Some("purchase_capture_reversed".to_owned()));
             }
             (
                 id,
@@ -1676,7 +1733,7 @@ impl CoinPurchases {
                 }
                 Err(_) => return Err(CoinError::Unavailable),
             };
-        if let Some(reason) = self.credit_legacy(tx, order).await? {
+        if let Some(reason) = self.credit_coins(tx, order, coins).await? {
             return Ok(Some(reason));
         }
         lot.record_in(tx, order.intent)
@@ -1685,14 +1742,15 @@ impl CoinPurchases {
         Ok(None)
     }
 
-    async fn credit_legacy(
+    async fn credit_coins(
         &self,
         tx: &mut Transaction<'static, Postgres>,
         order: &OrderRow,
+        coins: i64,
     ) -> Result<Option<String>, CoinError> {
         match self
             .host
-            .credit_in(tx, order.intent, order.payer, order.order.coins)
+            .credit_in(tx, order.intent, order.payer, coins)
             .await
         {
             Ok(()) => Ok(None),

@@ -338,7 +338,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
             },
         ),
         ("unfreeze-outgoing", Command::UnfreezeOutgoing),
-        ("lift-recovery-hold", Command::LiftRecoveryHold),
         ("reverse-transfer", Command::ReverseTransfer),
         ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
