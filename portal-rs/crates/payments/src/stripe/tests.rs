@@ -1528,8 +1528,11 @@ async fn postgres_stripe_review_fences_wrong_merchant_and_dead_inbox_entries() -
     .fetch_all(&h.pool)
     .await?;
     assert_eq!(review, ["merchant_mismatch", "unresolved_event"]);
-    h.assert_state(&order, OrderState::AwaitingPayment, 0)
-        .await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    let public = h.coins.order(h.payer, order.request_id).await?;
+    assert!(public.review_required);
+    assert_eq!(public.code, crate::coin::REVIEW_CODE);
+    assert_eq!(public.checkout_url, None);
     let mut recovered_config = provider.clone();
     recovered_config.transport = Arc::new(QualifiedRemote::default());
     let other = h.new_order().await?;

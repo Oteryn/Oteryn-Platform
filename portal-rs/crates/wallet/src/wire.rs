@@ -486,8 +486,11 @@ async fn legacy_receipt<A: AccountStateReader, B: TransferBlockCheck, H: AuditHo
     if let Some(snapshot) =
         crate::purchase_maturity_receipt_in(&mut db, r.operation_id, r.account_id).await?
     {
-        // V1 has no pending field and requires its deprecated class to stay
-        // zero. Use the operation-time spendable projection for the receipt.
+        if snapshot.pending > 0 && !matches!(r.kind.as_str(), "settlement" | "release") {
+            return Ok(failure("unavailable"));
+        }
+        // Outstanding v1 obligations must reconcile. Keep the deprecated
+        // class at zero and report the operation-time transferable amount.
         r.available_after = snapshot.transferable;
         r.reserved_after = snapshot.reserved;
     }
