@@ -2116,7 +2116,14 @@ async fn verified_prediction_and_standings_lifecycle() -> TestResult {
     )
     .await?;
     advance_watermarks(&db, &c, "3").await?;
-    assert_eq!(league.overview(Some(player)).await?.active.len(), 1);
+    assert_eq!(
+        league
+            .overview(Some(player), crate::browser::landing_deadline())
+            .await?
+            .active
+            .len(),
+        1
+    );
     let form = |revision: &str, choice: &str| {
         serde_json::from_value::<predictions::Form>(serde_json::json!({
             "_csrf": "",
@@ -2154,8 +2161,16 @@ async fn verified_prediction_and_standings_lifecycle() -> TestResult {
         (a, b),
         (Ok(()), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(()))
     ));
-    assert!(league.overview(Some(other)).await?.choices.is_empty());
-    let first = league.overview(Some(player)).await?;
+    assert!(
+        league
+            .overview(Some(other), crate::browser::landing_deadline())
+            .await?
+            .choices
+            .is_empty()
+    );
+    let first = league
+        .overview(Some(player), crate::browser::landing_deadline())
+        .await?;
     assert_eq!(first.choices.values().collect::<Vec<_>>(), ["completed"]);
 
     while runtime::now()? < closing_time {
@@ -2200,7 +2215,9 @@ async fn verified_prediction_and_standings_lifecycle() -> TestResult {
     enqueue_publication(&db, &c, &standings).await?;
     advance_watermarks(&db, &c, "3").await?;
     for _ in 0..2 {
-        let overview = league.overview(Some(player)).await?;
+        let overview = league
+            .overview(Some(player), crate::browser::landing_deadline())
+            .await?;
         assert!(overview.active.is_empty());
         let mut decisions = overview.decisions.into_iter();
         let Some(schema::Snapshot::Season(season)) = decisions.next() else {
@@ -2234,7 +2251,9 @@ async fn verified_prediction_and_standings_lifecycle() -> TestResult {
         Err(Error::Unavailable)
     ));
     assert!(matches!(
-        league.overview(Some(player)).await,
+        league
+            .overview(Some(player), crate::browser::landing_deadline())
+            .await,
         Err(Error::Unavailable)
     ));
     db.close().await

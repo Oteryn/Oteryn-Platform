@@ -5,6 +5,8 @@ use super::{
 use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Bound pool admission and each transaction's database waits.
 pub(super) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
@@ -222,28 +224,52 @@ impl<A: Authority> League<A> {
     /// Read the projection using the store's clock. The existing route passes
     /// its request timestamp for compatibility with this signature.
     pub async fn read(&self, _request_time: u64) -> Result<Vec<Snapshot>> {
-        tokio::time::timeout(std::time::Duration::from_secs(3), self.read_inner())
+        self.read_with_clock(crate::browser::landing_deadline(), self.read_clock)
             .await
-            .map_err(|_| Error::Unavailable)?
     }
-    async fn read_inner(&self) -> Result<Vec<Snapshot>> {
-        if !self.flags.ready() || !self.flags.public {
-            return Err(Error::Unavailable);
+
+    pub(super) async fn read_with_clock(
+        &self,
+        deadline: Instant,
+        clock: impl FnOnce() -> Result<u64>,
+    ) -> Result<Vec<Snapshot>> {
+        self.check_public_policy()?;
+        oteryn_db::with_transaction_deadline(
+            &self.pool,
+            deadline,
+            Duration::from_millis(400),
+            Duration::from_secs(2),
+            async |tx| {
+                let (fence, watermarks, now) = self.serving_fence_with_clock(tx, clock).await?;
+                self.read_decisions(tx, fence, watermarks, now).await
+            },
+        )
+        .await
+    }
+
+    pub(super) fn check_public_policy(&self) -> Result<()> {
+        if self.flags.ready() && self.flags.public {
+            Ok(())
+        } else if self.flags.invalid_policy {
+            Err(Error::InvalidPolicy)
+        } else {
+            Err(Error::MissingGameData)
         }
-        let mut tx = begin(&self.pool).await?;
-        let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
-        let snapshots = self.read_decisions(&mut tx, fence, watermarks, now).await?;
-        tx.commit().await?;
-        Ok(snapshots)
     }
 
     pub(super) async fn serving_fence(
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(Fence, [u64; 2], u64)> {
-        if !self.flags.ready() || !self.flags.public {
-            return Err(Error::Unavailable);
-        }
+        self.serving_fence_with_clock(tx, self.read_clock).await
+    }
+
+    async fn serving_fence_with_clock(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        clock: impl FnOnce() -> Result<u64>,
+    ) -> Result<(Fence, [u64; 2], u64)> {
+        self.check_public_policy()?;
 
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
@@ -258,7 +284,7 @@ impl<A: Authority> League<A> {
         .execute(&mut **tx)
         .await?;
         // Check freshness at the time we can read the locked projection.
-        let now = (self.read_clock)()?;
+        let now = clock()?;
         let (fence, [events, seasons]) = self.authority.serving_fence(tx, now).await?;
         if !fence.valid(now) {
             return Err(Error::Unavailable);

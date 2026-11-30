@@ -11,6 +11,7 @@ use axum::{
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_web::{
+    BoundedBrowserRead,
     csrf::CsrfConfig,
     ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, SessionLayer, SignedInSession},
@@ -275,15 +276,6 @@ fn public_router<A: Authority + 'static>(
             sample,
         }))
 }
-#[cfg(test)]
-pub(super) fn router_with_clock<A: Authority + 'static>(
-    league: League<A>,
-    _request_clock: fn() -> i64,
-) -> Router {
-    // Compatibility for the projection-lock test: the store owns the read clock.
-    router(league)
-}
-
 pub fn configured_router(pool: PgPool) -> Router {
     let flags = super::config::owner_flags(super::config::enabled());
     let authority = super::runtime::GameAuthority::configured();
@@ -331,28 +323,43 @@ async fn page<A: Authority>(
     Path(lang): Path<String>,
     State(state): State<Arc<Surface<A>>>,
     Extension(limiter): Extension<RateLimiter>,
-    source: std::result::Result<Option<ClientSource>, StatusCode>,
+    (source, budget): (
+        std::result::Result<Option<ClientSource>, StatusCode>,
+        Option<Extension<BoundedBrowserRead>>,
+    ),
     signed_in: Option<Extension<SignedInSession>>,
 ) -> Response {
     if !matches!(lang.as_str(), "pl" | "en") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Err(status) = limit(&limiter, source).await {
-        return Page::new(&lang, None, None).response(status);
-    }
+    let source = match source {
+        Ok(source) => source,
+        Err(status) => return Page::new(&lang, None, None).response(status),
+    };
+    let deadline = budget.map_or_else(crate::browser::landing_deadline, |Extension(budget)| {
+        budget.0
+    });
     let Ok(now) = u64::try_from((state.clock)()) else {
         return Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let Ok(_slot) = state.read_slots.try_acquire() else {
+    let Ok(Ok(_slot)) = tokio::time::timeout_at(deadline, state.read_slots.acquire()).await else {
         return Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE);
     };
+    if let Some(ClientSource(ip)) = source
+        && let Err(denial) = limiter
+            .check_public_game_data(Keys::source(ip), BoundedBrowserRead(deadline))
+            .await
+    {
+        return Page::new(&lang, None, None).response(denial.status());
+    }
     let session = signed_in.map(|Extension(value)| value);
     let mut overview = state
         .league
-        .overview(session.as_ref().map(|s| s.account_id))
+        .overview(session.as_ref().map(|s| s.account_id), deadline)
         .await;
     if state.sample
-        && let Ok(samples) = read_samples(&state.league.pool, now).await
+        && let Ok(Ok(samples)) =
+            tokio::time::timeout_at(deadline, read_samples(&state.league.pool, now)).await
     {
         match &mut overview {
             Ok(overview) => overview.decisions.extend(samples),
@@ -376,6 +383,9 @@ async fn page<A: Authority>(
             }
             page.response(StatusCode::OK)
         }
+        Err(Error::MissingGameData) => oteryn_ui::missing_game_data(
+            Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE),
+        ),
         Err(_) => Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
