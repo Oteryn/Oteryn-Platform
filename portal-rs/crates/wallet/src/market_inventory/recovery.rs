@@ -61,20 +61,36 @@ pub(super) async fn fence(pool: &PgPool, publisher: &[u8], body: &Value) -> Resu
             inventory_floor = inventory_floor.min(previous);
         }
         let affected: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT account FROM (
-                SELECT unnest($3::uuid[]) AS account
-                UNION SELECT seller FROM wallet_market_inventory WHERE publisher=$1 AND discovered_generation >= $2
-                UNION SELECT buyer FROM wallet_market_inventory WHERE publisher=$1 AND discovered_generation >= $2
-                UNION SELECT account_id FROM wallet_market_fences WHERE publisher=$1
-                UNION SELECT o.account_id FROM wallet_coin_wire_operations w
-                      JOIN wallet_operations o ON o.id=w.operation_id
-                      WHERE w.publisher=$1 AND w.route='market/settlements'
-                        AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=o.id)
-                UNION SELECT o.counterparty_id FROM wallet_coin_wire_operations w
-                      JOIN wallet_operations o ON o.id=w.operation_id
-                      WHERE w.publisher=$1 AND w.route='market/settlements'
-                        AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=o.id)
-            ) affected ORDER BY account",
+            "WITH wire_market AS (
+                 SELECT o.account_id, o.counterparty_id, w.route,
+                        NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=o.id) AS unadopted
+                 FROM wallet_coin_wire_operations w JOIN wallet_operations o ON o.id=w.operation_id
+                 WHERE w.publisher=$1 AND w.route LIKE 'market/%'
+             ), related AS (
+                 SELECT seller AS account FROM wallet_market_inventory WHERE publisher=$1
+                 UNION SELECT buyer FROM wallet_market_inventory WHERE publisher=$1
+                 UNION SELECT seller FROM wallet_market_take_admissions WHERE publisher=$1 AND reservation_id IS NOT NULL
+                 UNION SELECT buyer FROM wallet_market_take_admissions WHERE publisher=$1 AND reservation_id IS NOT NULL
+                 UNION SELECT account_id FROM wire_market
+                 UNION SELECT counterparty_id FROM wire_market
+                 UNION SELECT o.account_id FROM wallet_coin_wire_v1_operations w
+                       JOIN wallet_operations o ON o.id=w.operation_id
+                       WHERE w.publisher=$1 AND w.route LIKE 'market/%'
+                 UNION SELECT o.counterparty_id FROM wallet_coin_wire_v1_operations w
+                       JOIN wallet_operations o ON o.id=w.operation_id
+                       WHERE w.publisher=$1 AND w.route LIKE 'market/%'
+             )
+             SELECT account FROM (
+                 SELECT account FROM related WHERE account=ANY($3::uuid[])
+                 UNION SELECT seller FROM wallet_market_inventory WHERE publisher=$1 AND discovered_generation >= $2
+                 UNION SELECT buyer FROM wallet_market_inventory WHERE publisher=$1 AND discovered_generation >= $2
+                 UNION SELECT seller FROM wallet_market_take_admissions WHERE publisher=$1 AND reservation_id IS NOT NULL
+                 UNION SELECT buyer FROM wallet_market_take_admissions WHERE publisher=$1 AND reservation_id IS NOT NULL
+                 UNION SELECT account_id FROM wallet_market_fences WHERE publisher=$1
+                       AND account_id IN (SELECT account FROM related)
+                 UNION SELECT account_id FROM wire_market WHERE route='market/settlements' AND unadopted
+                 UNION SELECT counterparty_id FROM wire_market WHERE route='market/settlements' AND unadopted
+             ) affected WHERE account IS NOT NULL ORDER BY account",
         )
         .bind(publisher).bind(inventory_floor).bind(&requested).fetch_all(&mut *tx).await?;
         for account in &affected {
@@ -134,6 +150,12 @@ pub(super) async fn reopen(pool: &PgPool, publisher: &[u8], body: &Value) -> Res
                  WHERE g.operation_id=i.operation_id AND g.generation=$2 AND g.kind='terminal'
              )
          ) OR EXISTS (
+             SELECT FROM wallet_market_take_admissions a
+             WHERE a.publisher=$1 AND a.reservation_id IS NOT NULL AND NOT EXISTS (
+                 SELECT FROM wallet_market_inventory i
+                 WHERE i.parent_take_id=a.parent_take_id AND i.discovered_generation <= $2
+             )
+         ) OR EXISTS (
              SELECT FROM wallet_coin_wire_operations w
              WHERE w.publisher=$1 AND w.route='market/settlements'
                AND NOT EXISTS (SELECT FROM wallet_market_commits c WHERE c.operation_id=w.operation_id)
@@ -172,9 +194,13 @@ async fn lock_fenced_accounts(
     publisher: &[u8],
     generation: &str,
     intent: &Intent<'_>,
+    require_buyer: bool,
 ) -> Result<(), Error> {
     for account in crate::lock_order(intent.seller, intent.buyer) {
         ledger::lock(db, account).await?;
+        if !require_buyer && account == intent.buyer {
+            continue;
+        }
         let fenced: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM wallet_market_fences
                             WHERE publisher=$1 AND generation=$2 AND account_id=$3)",
@@ -201,7 +227,7 @@ pub(super) async fn no_settlement(
     let intent = Intent::decode(intent_body)?;
     let bytes = encoded(intent_body)?;
     let mut tx = pool.begin().await?;
-    lock_key(&mut tx, intent.key, true).await?;
+    lock_inventory_key(&mut tx, intent.key).await?;
     let scope = lock_scope(&mut tx, publisher).await?;
     scope.bind(&intent)?;
     let prior = prior_intent(&mut tx, publisher, intent.key, &bytes).await?;
@@ -219,17 +245,39 @@ pub(super) async fn no_settlement(
         return Err(Refusal::MarketEvidenceIncomplete.into());
     }
     scope.restoring()?;
-    lock_fenced_accounts(&mut tx, publisher, &requested_generation, &intent).await?;
-    // A lookup miss is only negative evidence under the settlement key lock
-    // and the authenticated current checkpoint, with both wallets fenced.
+    // The seller's fenced scope and the original operation lock authorize the
+    // negative decision. A Game-only buyer may have no Platform market row.
+    lock_fenced_accounts(&mut tx, publisher, &requested_generation, &intent, false).await?;
     if !prior {
-        insert_intent(&mut tx, publisher, &intent, &requested_generation, &bytes).await?;
+        check_claim(&mut tx, intent.key, false).await?;
     }
     if wallet_has_operation(&mut tx, intent.key).await?
         || !platform_admission_consistent(&mut tx, publisher, &intent).await?
     {
-        tx.commit().await?;
         return Err(Refusal::MarketEvidenceIncomplete.into());
+    }
+    if !prior {
+        if let Some(parent) = intent.parent {
+            let incompatible: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM wallet_market_take_admissions WHERE parent_take_id=$1
+                     AND (publisher<>$2 OR seller<>$3 OR (buyer IS NOT NULL AND buyer<>$4)
+                          OR offer_id<>$5 OR coins<>$6 OR price<>$7 OR generation>$8))",
+            )
+            .bind(parent)
+            .bind(publisher)
+            .bind(intent.seller)
+            .bind(intent.buyer)
+            .bind(intent.offer)
+            .bind(intent.coins)
+            .bind(intent.price)
+            .bind(&intent.generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            if incompatible {
+                return Err(Refusal::MarketEvidenceIncomplete.into());
+            }
+        }
+        insert_intent(&mut tx, publisher, &intent, &requested_generation, &bytes).await?;
     }
     let intent_digest = hex_digest(&mut tx, &bytes).await?;
     let tombstone = encoded(&disposition(
@@ -239,7 +287,7 @@ pub(super) async fn no_settlement(
         &intent_digest,
     ))?;
     let (release_id, release_receipt) = if let Some(parent) = intent.parent {
-        match check_take_reserve(&mut tx, publisher, &intent).await {
+        match check_take_reserve(&mut tx, publisher, &intent, true).await {
             Err(Error::Refused(refusal)) => {
                 // A Game-only fill with an unproven reserve stays unresolved.
                 tx.commit().await?;
@@ -373,7 +421,7 @@ pub(super) async fn publish_outcome(
     }
     let bytes = encoded(body)?;
     let mut tx = pool.begin().await?;
-    lock_key(&mut tx, key, true).await?;
+    lock_inventory_key(&mut tx, key).await?;
     let scope = lock_scope(&mut tx, publisher).await?;
     let evidence = lookup(&mut tx, publisher, &requested_generation, key)
         .await?
@@ -405,7 +453,7 @@ pub(super) async fn publish_outcome(
         ("committed", None) if evidence.gold_absence.is_none() => evidence.platform_receipt_digest,
         ("gold_absent", None) if evidence.gold_outcome.is_none() => {
             scope.restoring()?;
-            lock_fenced_accounts(&mut tx, publisher, &requested_generation, &intent).await?;
+            lock_fenced_accounts(&mut tx, publisher, &requested_generation, &intent, true).await?;
             evidence.platform_receipt_digest
         }
         ("no_settlement", Some("no_settlement")) | ("reversed", Some("reversed")) => {
@@ -458,7 +506,7 @@ pub(super) async fn reverse(pool: &PgPool, publisher: &[u8], body: &Value) -> Re
     let requested_generation = generation(string(requested_generation)?)?;
     let absence = digest(absence)?;
     let mut tx = pool.begin().await?;
-    lock_key(&mut tx, key, true).await?;
+    lock_inventory_key(&mut tx, key).await?;
     let scope = lock_scope(&mut tx, publisher).await?;
     let evidence = lookup(&mut tx, publisher, &requested_generation, key)
         .await?
@@ -496,7 +544,7 @@ pub(super) async fn reverse(pool: &PgPool, publisher: &[u8], body: &Value) -> Re
         return Err(Refusal::MarketEvidenceIncomplete.into());
     }
     scope.restoring()?;
-    lock_fenced_accounts(&mut tx, publisher, &requested_generation, &intent).await?;
+    lock_fenced_accounts(&mut tx, publisher, &requested_generation, &intent, true).await?;
     let operation = Uuid::now_v7();
     let restored = reverse_wallet(&mut tx, &intent, operation).await?;
     let receipt = reversal(

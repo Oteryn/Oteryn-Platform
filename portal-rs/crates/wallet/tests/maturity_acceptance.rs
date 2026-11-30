@@ -93,11 +93,19 @@ async fn approve_offer(db: &Database, operation: Uuid, seller: Uuid) -> TestResu
     );
     let publisher = [vec![1, PEER.len().try_into()?], PEER.as_bytes().to_vec()].concat();
     sqlx::query(
+        "INSERT INTO wallet_market_scopes(publisher,authority,world,generation)
+         VALUES ($1,'game','maturity-test','00000000000000000001')
+         ON CONFLICT (publisher) DO NOTHING",
+    )
+    .bind(&publisher)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
         "INSERT INTO wallet_coin_wire_intents(operation_id,intent_id,route,publisher,
-             account_id,security_generation,session_id,request_digest,expires_at)
+             account_id,security_generation,session_id,request_digest,expires_at,market_generation)
          SELECT $1,$2,'market/offers',$3,id,native_security_generation,$4,sha256($5),
-                clock_timestamp()+interval '10 minutes'
-         FROM accounts WHERE id=$6",
+                clock_timestamp()+interval '10 minutes',s.generation
+         FROM accounts JOIN wallet_market_scopes s ON s.publisher=$3 WHERE id=$6",
     )
     .bind(operation)
     .bind(intent)

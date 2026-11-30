@@ -12,7 +12,7 @@ use oteryn_internal_api::{
     coins_v2::{self as v2, object, text},
     guard::{self, IdentityMap, JsonRule, PublisherKey, RoutePolicy},
 };
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction};
 use std::{future::Future, sync::Arc};
 use uuid::Uuid;
 
@@ -165,7 +165,7 @@ pub fn coin_issuer(
     identities: IdentityMap,
     auth: impl Authenticator,
 ) -> Router {
-    issuer(
+    v2::adapt_unavailable(issuer(
         COIN_PATH,
         v2::GROUP,
         enabled,
@@ -180,7 +180,7 @@ pub fn coin_issuer(
                 }
             }
         },
-    )
+    ))
 }
 
 async fn issue_coin(
@@ -256,6 +256,13 @@ impl IssueRequest {
         }
         let mut tx = pool.begin().await?;
         lock_operation_in(&mut tx, scope.operation).await?;
+        let is_offer = scope.route == "market/offers";
+        let market = if is_offer {
+            crate::market_inventory::find_offer_scope(&mut tx, self.publisher.as_bytes()).await?
+        } else {
+            None
+        };
+        crate::market_inventory::check_claim(&mut tx, scope.operation, is_offer).await?;
         if !crate::value_eligible_in(&mut tx, scope.account).await? {
             return Err(Refusal::AccountDenied.into());
         }
@@ -319,6 +326,22 @@ impl IssueRequest {
             context: "",
         };
         if existing.is_none() {
+            if is_offer {
+                let generation = market.as_ref().ok_or(Refusal::Disabled)?.current()?;
+                crate::market_inventory::check_offer_admission(
+                    &mut tx,
+                    &crate::market_inventory::OfferAdmission {
+                        key: scope.operation,
+                        publisher: self.publisher.as_bytes(),
+                        generation,
+                        seller: scope.account,
+                        coins: scope.amount,
+                        price: ledger::wire_amount(&value, "gold_price")?,
+                        buyer: self.buyer,
+                    },
+                )
+                .await?;
+            }
             // The mutation evaluates recovery with the actual funding policy and balance.
             let step_up = binding.needs_step_up_with_native(&mut tx, true).await?;
             let factor = match (step_up, totp) {
@@ -339,11 +362,12 @@ impl IssueRequest {
                 "INSERT INTO wallet_coin_wire_intents
                  (operation_id,intent_id,route,publisher,account_id,security_generation,
                   session_id,request_digest,expires_at,settlement_buyer_id,native_factor,
-                  confirmation_digest,confirmed_at)
+                  confirmation_digest,confirmed_at,market_generation)
                  SELECT $1,$2,$3,$4,$5,$6,$7,sha256($8),clock_timestamp()+interval '10 minutes',
                         $9,$10,sha256(convert_to($11::uuid::text,'UTF8')),
-                        CASE WHEN $10='none' THEN clock_timestamp() END
+                        CASE WHEN $10='none' THEN clock_timestamp() END,$12
                  WHERE NOT EXISTS(SELECT FROM wallet_operations WHERE id=$1)
+                   AND NOT EXISTS(SELECT FROM store_purchase_requests WHERE purchase_request_id=$1)
                  ON CONFLICT (operation_id) DO NOTHING",
             )
             .bind(scope.operation)
@@ -357,6 +381,7 @@ impl IssueRequest {
             .bind(self.buyer)
             .bind(factor)
             .bind(email)
+            .bind(market.as_ref().map(|scope| scope.generation.as_str()))
             .execute(&mut *tx)
             .await?;
             if inserted.rows_affected() != 1 {
@@ -368,7 +393,8 @@ impl IssueRequest {
         }
         let (factor, confirmed, live): (String, bool, bool) = sqlx::query_as(
             "SELECT native_factor, confirmed_at IS NOT NULL,
-                    consumed_at IS NOT NULL OR (expires_at>clock_timestamp() AND security_generation=$9)
+                    consumed_at IS NOT NULL OR (expires_at>clock_timestamp() AND security_generation=$9
+                         AND (route<>'market/offers' OR COALESCE(market_generation=$10,false)))
              FROM wallet_coin_wire_intents
              WHERE operation_id=$1 AND intent_id=$2 AND route=$3 AND publisher=$4 AND account_id=$5
                AND session_id=$6 AND request_digest=sha256($7)
@@ -384,6 +410,7 @@ impl IssueRequest {
         .bind(&bytes)
         .bind(self.buyer)
         .bind(generation)
+        .bind(market.as_ref().and_then(|scope| scope.current().ok()))
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Refusal::IdempotencyConflict)?;
@@ -397,8 +424,11 @@ impl IssueRequest {
             } else {
                 None
             };
-            let totp_ok =
-                factor == "totp" && auth.verify_totp(&mut tx, scope.account, &code).await?;
+            let mut confirmation = tx.begin().await?;
+            let totp_ok = factor == "totp"
+                && auth
+                    .verify_totp(&mut confirmation, scope.account, &code)
+                    .await?;
             ready = sqlx::query(
                 "UPDATE wallet_coin_wire_intents SET confirmed_at=clock_timestamp(), confirmation_digest=NULL
                  WHERE operation_id=$1 AND expires_at>clock_timestamp() AND confirmed_at IS NULL
@@ -407,9 +437,14 @@ impl IssueRequest {
             .bind(scope.operation)
             .bind(totp_ok)
             .bind(email)
-            .execute(&mut *tx)
+            .execute(&mut *confirmation)
             .await?
             .rows_affected() == 1;
+            if ready {
+                confirmation.commit().await?;
+            } else {
+                confirmation.rollback().await?;
+            }
         }
         tx.commit().await?;
         if ready {

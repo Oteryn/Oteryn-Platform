@@ -218,9 +218,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             TransferChannel::Legacy(call) => Some(call),
             _ => None,
         };
-        if wire.is_some() || legacy.is_some() {
-            native_intent::lock_operation_in(&mut tx, key).await?;
-        }
+        native_intent::lock_operation_in(&mut tx, key).await?;
         let [first, second] = lock_order(sender, recipient);
         let first_state = self.accounts.state(&mut tx, first).await;
         let second_state = self.accounts.state(&mut tx, second).await;
@@ -616,9 +614,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         valid_id(account)?;
         valid_key(reservation)?;
         let mut tx = self.pool.begin().await?;
-        if wire.is_some() || legacy.is_some() {
-            native_intent::lock_operation_in(&mut tx, key).await?;
-        }
+        native_intent::lock_operation_in(&mut tx, key).await?;
         if !capture {
             check_wire_reservation(&mut tx, reservation, wire).await?;
         }
@@ -982,6 +978,9 @@ async fn claim(tx: &mut Transaction<'_, Postgres>, op: &Operation<'_>) -> Result
         .bind(op.key).bind(op.kind).bind(op.account).bind(op.counterparty).bind(op.amount).bind(op.reference).bind(op.reason)
         .execute(&mut **tx).await?.rows_affected();
     if inserted == 1 {
+        if !matches!(op.kind, "reserve" | "settlement") {
+            market_inventory::check_claim(tx, op.key, false).await?;
+        }
         return Ok(false);
     }
     if !replay_claim(tx, op).await? {
@@ -1139,6 +1138,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if claim(tx, &operation).await? {
             return receipt(tx, key, true).await;
         }
+        market_inventory::check_claim(tx, key, false).await?;
         market_inventory::check_account(tx, account).await?;
         let spend = if own_use {
             crate::debt::check_spendable_balance_in(tx, account).await?;
@@ -1384,12 +1384,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         }
         let reason = gold_price.map(|price| format!("gold-price:{price}"));
         let mut tx = self.pool.begin().await?;
-        if wire.is_some() || legacy.is_some() {
-            native_intent::lock_operation_in(&mut tx, key).await?;
-        }
-        if let Some(wire) = wire {
-            market_inventory::lock_publisher(&mut tx, wire.call.publisher.as_bytes()).await?;
-        }
+        native_intent::lock_operation_in(&mut tx, key).await?;
+        let scope = if let Some(wire) = wire {
+            market_inventory::find_offer_scope(&mut tx, wire.call.publisher.as_bytes()).await?
+        } else {
+            None
+        };
         self.active(&mut tx, account).await?;
         lock(&mut tx, account).await?;
         let replayed = claim(
@@ -1411,8 +1411,36 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             self.allowed(&mut tx, account).await?;
         }
         if !replayed {
+            market_inventory::check_claim(&mut tx, key, wire.is_some()).await?;
             if let Some(wire) = wire {
-                market_inventory::check_world(&mut tx, wire.call.publisher.as_bytes()).await?;
+                let scope = scope.ok_or(Refusal::Disabled)?;
+                let generation = scope.current()?;
+                let proof: Option<(Option<String>, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT market_generation,settlement_buyer_id FROM wallet_coin_wire_intents
+                     WHERE operation_id=$1",
+                )
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((Some(issued), buyer)) = proof else {
+                    return Err(Refusal::InvalidIdentifier.into());
+                };
+                if issued != generation {
+                    return Err(Refusal::IdempotencyConflict.into());
+                }
+                market_inventory::check_offer_admission(
+                    &mut tx,
+                    &market_inventory::OfferAdmission {
+                        key,
+                        publisher: wire.call.publisher.as_bytes(),
+                        generation,
+                        seller: account,
+                        coins: amount,
+                        price: gold_price.ok_or(Refusal::InvalidAmount)?,
+                        buyer,
+                    },
+                )
+                .await?;
             }
             market_inventory::check_account(&mut tx, account).await?;
             check_wire_recovery(&mut tx, account, Some(amount), wire).await?;
@@ -1460,16 +1488,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if !replayed {
             self.commit_wire_receipt(&mut tx, key, account, wire, legacy)
                 .await?;
-            if let Some(wire) = wire {
-                market_inventory::record_take_reserve(
-                    &mut tx,
-                    wire.call.publisher.as_bytes(),
-                    key,
-                    account,
-                    amount,
-                    gold_price,
-                )
-                .await?;
+            if wire.is_some() {
+                market_inventory::record_take_reserve(&mut tx, key).await?;
             }
         }
         let result = receipt(&mut tx, key, replayed).await?;
@@ -1503,17 +1523,18 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         valid_id(buyer)?;
         positive(amount)?;
         let mut tx = self.pool.begin().await?;
-        // Lock the operation key (native advisory lock, then inventory row),
-        // then the publisher, then accounts in lock_order.
-        if wire.is_some() || legacy.is_some() {
-            native_intent::lock_operation_in(&mut tx, trade).await?;
-        }
-        let market_key = market_inventory::lock_key(&mut tx, trade, wire.is_some()).await?;
-        if market_key {
+        // Acquire the operation key, publisher, and accounts in that order.
+        native_intent::lock_operation_in(&mut tx, trade).await?;
+        let market_schema = market_inventory::schema_exists(&mut tx).await?;
+        if market_schema {
             market_inventory::reject_tombstone(&mut tx, trade).await?;
         }
-        let publisher_locked = if let Some(wire) = wire {
-            market_inventory::lock_publisher(&mut tx, wire.call.publisher.as_bytes()).await?
+        let publisher = wire
+            .map(|wire| wire.call.as_ref())
+            .or(legacy)
+            .map(|call| call.publisher.as_bytes());
+        let publisher_locked = if let Some(publisher) = publisher.filter(|_| market_schema) {
+            market_inventory::lock_publisher(&mut tx, publisher).await?
         } else {
             false
         };
@@ -1579,8 +1600,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 .await?;
                 check_settlement_scope(&mut tx, reservation, seller, buyer, wire).await?;
             } else {
-                if market_key {
-                    market_inventory::reject_legacy_claim(&mut tx, trade).await?;
+                market_inventory::check_claim(&mut tx, trade, false).await?;
+                if let Some(publisher) = publisher.filter(|_| publisher_locked) {
+                    market_inventory::check_world(&mut tx, publisher).await?;
                 }
                 if self.legacy_coin_wire {
                     match outgoing::check(&mut tx, seller).await {
@@ -1616,6 +1638,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             self.commit_wire_receipt(&mut tx, trade, seller, wire, legacy)
                 .await?;
             if wire.is_some() {
+                // Retire a matching admission left by the pre-inventory publisher.
+                sqlx::query(
+                    "UPDATE wallet_coin_wire_intents SET consumed_at=clock_timestamp()
+                     WHERE operation_id=$1 AND route='market/settlements' AND consumed_at IS NULL",
+                )
+                .bind(trade)
+                .execute(&mut *tx)
+                .await?;
                 market_inventory::record_commit(&mut tx, trade).await?;
             }
         }
@@ -2454,9 +2484,12 @@ mod coin_wire_tests {
         let peer = [vec![1, PEER.len().try_into()?], PEER.as_bytes().to_vec()].concat();
         sqlx::query(
             "INSERT INTO wallet_coin_wire_intents(operation_id,intent_id,route,publisher,
-                 account_id,security_generation,session_id,request_digest,expires_at)
+                 account_id,security_generation,session_id,request_digest,expires_at,
+                 market_generation,settlement_buyer_id)
              SELECT $1,$2,$3,$4,id,native_security_generation,$5,sha256($6),
-                    clock_timestamp()+interval '10 minutes'
+                    clock_timestamp()+interval '10 minutes',
+                    (SELECT generation FROM wallet_market_scopes WHERE publisher=$4 AND $3='market/offers'),
+                    (SELECT buyer FROM wallet_market_take_admissions WHERE parent_take_id=$1)
              FROM accounts WHERE id=$7",
         )
         .bind(key)
@@ -2770,9 +2803,9 @@ mod coin_wire_tests {
             r#"{{"operation_id":"{offer}","seller_account_id":"{}","amount":"10","gold_price":"15","intent_id":"{intent}","session_id":"{session}"}}"#,
             db.sender
         );
+        market_tests::provision_scope(&db).await?;
         approve(&db, offer, "market/offers", intent, Some(session), &reserve).await?;
         let fill = Uuid::now_v7();
-        market_tests::provision_scope(&db).await?;
         let gold_intent =
             market_tests::json(&market_tests::market_intent(&db, fill, offer, offer, 5))?;
         assert_eq!(
@@ -3012,9 +3045,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             if (legacy.is_some() || wire.is_some_and(|wire| wire.authorization.is_none()))
                 && coin_wire_schema_exists(db).await?
                 && sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT FROM wallet_coin_wire_intents WHERE operation_id=$1)",
+                    "SELECT EXISTS(SELECT FROM wallet_coin_wire_intents WHERE operation_id=$1
+                      AND NOT ($2 AND route='market/settlements' AND publisher=$3
+                               AND request_digest=sha256($4) AND consumed_at IS NULL))",
                 )
                 .bind(key)
+                .bind(wire.is_some_and(|wire| wire.route == Mutation::Settlement))
+                .bind(wire.map(|wire| wire.call.publisher.as_bytes()))
+                .bind(wire.map(|wire| wire.call.bytes.as_slice()))
                 .fetch_one(db)
                 .await?
             {
@@ -3451,12 +3489,14 @@ async fn check_settlement_scope(
            JOIN wallet_operations o ON o.id=r.id
            JOIN wallet_coin_wire_operations w ON w.operation_id=o.id
            JOIN wallet_coin_wire_intents i ON i.operation_id=o.id
+           LEFT JOIN wallet_market_take_admissions a ON a.reservation_id=r.id
            WHERE r.id=$1 AND r.account_id=$2 AND o.account_id=r.account_id
              AND o.kind='reserve' AND o.amount=r.amount AND o.reason LIKE 'gold-price:%'
              AND w.version=2 AND w.route='market/offers' AND w.publisher=$4
              AND i.route=w.route AND i.publisher=w.publisher AND i.account_id=r.account_id
              AND i.consumed_at IS NOT NULL
-             AND (i.settlement_buyer_id IS NULL OR i.settlement_buyer_id=$3))",
+             AND (i.settlement_buyer_id=$3
+                  OR (a.parent_take_id IS NULL AND i.settlement_buyer_id IS NULL)))",
     )
     .bind(reservation)
     .bind(seller)

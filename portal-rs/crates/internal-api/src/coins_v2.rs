@@ -146,17 +146,27 @@ async fn adapt(mut request: Request, next: Next) -> Response {
     }
     let response = next.run(request).await;
     match response.status() {
-        // The guard emits a bare refusal. Wallet replies already carry canonical JSON.
-        StatusCode::SERVICE_UNAVAILABLE
-            if !response.headers().contains_key(header::CONTENT_TYPE) =>
-        {
-            result(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-        }
         StatusCode::BAD_REQUEST
         | StatusCode::PAYLOAD_TOO_LARGE
         | StatusCode::UNSUPPORTED_MEDIA_TYPE => invalid(),
-        _ => response,
+        _ => unavailable_response(response),
     }
+}
+
+/// Encode the guard's disabled response without changing other route replies.
+pub fn adapt_unavailable(router: Router) -> Router {
+    router.layer(middleware::from_fn(|request, next: Next| async move {
+        unavailable_response(next.run(request).await)
+    }))
+}
+
+fn unavailable_response(response: Response) -> Response {
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE
+        && !response.headers().contains_key(header::CONTENT_TYPE)
+    {
+        return result(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    }
+    response
 }
 
 async fn dispatch<F, Fut>(route: Route, request: Request, execute: F) -> Response

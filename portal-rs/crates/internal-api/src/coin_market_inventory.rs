@@ -82,7 +82,7 @@ where
         };
         app = app.merge(route);
     }
-    guard::protect_peer(app, Arc::new(identities), policy)
+    coins_v2::adapt_unavailable(guard::protect_peer(app, Arc::new(identities), policy))
 }
 
 async fn dispatch<F, Fut>(
