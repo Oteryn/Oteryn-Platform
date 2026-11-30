@@ -277,6 +277,7 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
         const expected = expectations.get(route);
         expect(expected, `GET inventory route requires a harness expectation: ${route}`).toBeDefined();
         const target = new URL(targetFor(route, locale), process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443');
+        if (route === '/news/{slug}') target.searchParams.set('lang', locale);
         const witness = `${actor} ${locale} ${route}`;
         await test.step(witness, async () => {
           if (actor === 'player' && collectionRoutes.some(owned => owned.route === route)) {

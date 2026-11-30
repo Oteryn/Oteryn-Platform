@@ -100,13 +100,6 @@ struct Options {
     media_id: Option<Uuid>,
 }
 impl Options {
-    fn lang(&self) -> &str {
-        if self.lang.as_deref() == Some("en") {
-            "en"
-        } else {
-            "pl"
-        }
-    }
     fn staff_lang(&self, chrome: Option<&oteryn_ui::Chrome>, headers: &HeaderMap) -> &'static str {
         match self.lang.as_deref() {
             Some("pl") => "pl",
