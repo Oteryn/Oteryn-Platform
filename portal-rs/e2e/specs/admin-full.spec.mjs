@@ -245,10 +245,13 @@ for (const key of [...platformRoles, ...gameRoles]) {
         const actions = await page.locator('main form[action^="/admin/commerce/"]').evaluateAll(
           forms => forms.filter(form => form.elements.namedItem('target')).map(form => form.getAttribute('action')).sort(),
         );
-        const expected = key === 'platform_admin' ? ['adjust', 'grant', 'refund', 'revoke']
-          : key === 'moderator' ? ['adjust'] : [];
+        const expected = key === 'platform_admin'
+          ? ['adjust', 'freeze-outgoing', 'grant', 'reconcile', 'refund', 'refund-coins', 'reverse-transfer', 'revoke', 'unfreeze-outgoing']
+          : ['adjust', 'freeze-outgoing', 'reverse-transfer', 'unfreeze-outgoing'];
         expect(actions).toEqual(expected.map(action => `/admin/commerce/${action}`));
-        await expect(page.locator('main a[href^="/admin/commerce/reconcile"]'))
+        await expect(page.locator(`main a[href="/admin/commerce/reconcile?lang=${lang}"]`))
+          .toHaveCount(has('payments.reconcile') ? 1 : 0);
+        await expect(page.locator('main a[href="/admin/commerce/reconciliation"]'))
           .toHaveCount(has('payments.reconcile') ? 1 : 0);
       }
       if (allowed && path.startsWith('/console/')) {
