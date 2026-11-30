@@ -72,13 +72,11 @@ struct Decision {
 
 impl Decision {
     async fn lock(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Self, Error> {
-        sqlx::query_as(
-            "SELECT * FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Error::NotFound)
+        sqlx::query_as("SELECT * FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(Error::NotFound)
     }
 
     fn audit(&self) -> Value {
@@ -460,12 +458,12 @@ pub(super) async fn enforcement_owner(
     id: Uuid,
 ) -> Result<Option<Uuid>, Error> {
     valid_id(id)?;
-    Ok(sqlx::query_scalar(
-        "SELECT account_id FROM support_enforcement_decisions WHERE id=$1",
+    Ok(
+        sqlx::query_scalar("SELECT account_id FROM support_enforcement_decisions WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?,
     )
-    .bind(id)
-    .fetch_optional(&mut **tx)
-    .await?)
 }
 
 async fn require_target_account(
