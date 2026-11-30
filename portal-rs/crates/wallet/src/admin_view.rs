@@ -1,6 +1,6 @@
 use crate::{Error, MaturityBalance, maturity};
 use sqlx::{Postgres, Row, Transaction};
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 const LOTS_PER_PAGE: usize = 100;
@@ -33,31 +33,19 @@ pub async fn read_in(
     after: Option<Uuid>,
 ) -> Result<Option<Snapshot>, Error> {
     let db = &mut **tx;
-    // Match outgoing::check's policy on this schema. A lifted event is excluded
-    // by key even when an unreviewed event has an older timestamp.
-    let hours = std::env::var("OTERYN_WALLET_SENSITIVE_HOLD_HOURS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(24);
     let guards: Option<(OffsetDateTime, bool, Option<OffsetDateTime>)> = sqlx::query_as(
         "SELECT transaction_timestamp(),
                 COALESCE(g.frozen_at IS NOT NULL AND g.unfrozen_at IS NULL, false),
-                (SELECT max(c.changed_at) FROM wallet_credential_changes c
-                 WHERE $2 AND c.account_id=a.id AND NOT EXISTS (
-                     SELECT FROM wallet_lifted_credential_events l
-                     WHERE l.account_id=c.account_id AND l.event_key=c.event_key))
+                wallet_recovery_hold_deadline(a.id)
          FROM accounts a LEFT JOIN wallet_outgoing_guards g ON g.account_id=a.id
          WHERE a.id=$1",
     )
     .bind(account)
-    .bind(hours != 0)
     .fetch_optional(&mut *db)
     .await?;
-    let Some((as_of, outgoing_frozen, changed_at)) = guards else {
+    let Some((as_of, outgoing_frozen, recovery_hold_until)) = guards else {
         return Ok(None);
     };
-    let recovery_hold_until =
-        changed_at.map(|changed| changed.saturating_add(Duration::hours(i64::from(hours))));
     let balance = maturity::balance_at(db, account, Some(as_of)).await?;
     let rows = sqlx::query(
         "SELECT purchase_id,provider,method_code,matures_at,remaining
@@ -234,7 +222,7 @@ mod tests {
         assert!(snapshot.recovery_hold_active);
         assert_eq!(
             snapshot.recovery_hold_until,
-            Some(changed_at + Duration::hours(24))
+            Some(changed_at + time::Duration::hours(24))
         );
         assert_eq!(
             snapshot

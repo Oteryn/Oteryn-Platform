@@ -2,7 +2,7 @@
 
 use sqlx::{
     PgConnection,
-    postgres::{PgPool, PgPoolOptions},
+    postgres::{PgConnectOptions, PgPool, PgPoolOptions},
 };
 
 /// Embedded migrations from `portal-rs/migrations`.
@@ -10,9 +10,14 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new()
-        .max_connections(16)
-        .connect_lazy(database_url)
+    let options: PgConnectOptions = database_url.parse()?;
+    let hold_hours = std::env::var("OTERYN_WALLET_SENSITIVE_HOLD_HOURS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(24);
+    Ok(PgPoolOptions::new().max_connections(16).connect_lazy_with(
+        options.options([("oteryn.wallet_sensitive_hold_hours", hold_hours.to_string())]),
+    ))
 }
 
 /// Applies pending migrations.

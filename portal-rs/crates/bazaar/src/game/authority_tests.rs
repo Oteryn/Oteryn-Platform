@@ -2290,6 +2290,18 @@ pub(super) struct BrowserFixture {
     directory: std::path::PathBuf,
     pub(super) runtime: runtime::Runtime,
 }
+fn fixture_escrow_status(now: u64) -> String {
+    vector("delivered_status")
+        .replace(
+            "\"projection_revision\":\"2\"",
+            "\"projection_revision\":\"1\"",
+        )
+        .replace("\"1790000002\"", &format!("\"{now}\""))
+        .replace("DELIVERED", "ESCROWED")
+        .replace("\"custody_revision\":\"2\"", "\"custody_revision\":\"1\"")
+        .replace("000000000004", "000000000002")
+}
+
 impl BrowserFixture {
     pub(super) async fn new() -> Self {
         Self::deposited_item(true).await
@@ -2383,15 +2395,7 @@ impl BrowserFixture {
                 game_enabled: false,
             },
         };
-        let status = vector("delivered_status")
-            .replace(
-                "\"projection_revision\":\"2\"",
-                "\"projection_revision\":\"1\"",
-            )
-            .replace("\"1790000002\"", &format!("\"{now}\""))
-            .replace("DELIVERED", "ESCROWED")
-            .replace("\"custody_revision\":\"2\"", "\"custody_revision\":\"1\"")
-            .replace("000000000004", "000000000002");
+        let status = fixture_escrow_status(now);
         if admit_escrow {
             outbox
                 .ingest(
@@ -2457,6 +2461,76 @@ impl BrowserFixture {
             runtime,
         }
     }
+    pub(super) async fn publish_items(&self, count: usize) -> Result<Vec<Uuid>, Error> {
+        let authority = authority();
+        let projection = Outbox {
+            settings: Settings {
+                preparation_enabled: true,
+                game_enabled: false,
+            },
+        };
+        let mut tx = self.pool.begin().await?;
+        let now = runtime::now(&mut tx).await?;
+        let mut listings = Vec::new();
+        for position in 0..count {
+            let listing = Uuid::now_v7();
+            let item = Uuid::now_v7();
+            let operation = Uuid::now_v7();
+            let custody = Uuid::now_v7();
+            let remap = |wire: String| {
+                wire.replace(&uid("20").to_string(), &listing.to_string())
+                    .replace(&uid("22").to_string(), &item.to_string())
+                    .replace(&uid("02").to_string(), &operation.to_string())
+                    .replace(&uid("23").to_string(), &custody.to_string())
+            };
+            let intent = PreparedIntent::parse(&remap(vector("escrow_intent")).replace(
+                r#""source_revision":"18""#,
+                &format!(r#""source_revision":"{}""#, 100 + position),
+            ))?;
+            let receipt = remap(vector("escrow_receipt"));
+            sqlx::query(
+                "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
+                 VALUES ($1,$2,'item','auction','coins',10001,false,now()+interval '1 day','active')",
+            ).bind(listing).bind(uid("11")).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity)
+                 VALUES ($1,'fixture-sword','v1',$2,$3,$4,1)",
+            ).bind(listing).bind(uid("12")).bind(uid("21")).bind(item).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,
+                    expected_revision,session_hash,quantity,publication_consent,input_binding)
+                 VALUES ($1,$1,$2,$3,$4,7,$5,1,true,'browser-fixture')",
+            ).bind(listing).bind(uid("12")).bind(uid("21")).bind(item)
+                .bind([1_u8;32].as_slice()).execute(&mut *tx).await?;
+            store_intent(&mut tx, &intent).await;
+            authority
+                .receive(
+                    &mut tx,
+                    &authority.config.receipt_authority,
+                    receipt.as_bytes(),
+                    now,
+                )
+                .await?;
+            assert_eq!(
+                audit_result(&authority, &mut tx, &intent, &receipt, now).await?,
+                ReceiptResult::Stored
+            );
+            let status = remap(fixture_escrow_status(now));
+            projection
+                .ingest(
+                    &mut tx,
+                    &authority.config.projection_authority,
+                    status.as_bytes(),
+                    now,
+                )
+                .await?;
+            listings.push(listing);
+        }
+        tx.commit().await?;
+        listings.sort_unstable();
+        Ok(listings)
+    }
+
     pub(super) async fn end(self) {
         self.pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
