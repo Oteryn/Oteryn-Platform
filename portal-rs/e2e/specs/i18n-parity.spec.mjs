@@ -583,9 +583,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const ownedCharacter = `/account/characters/${encodeURIComponent(ownedCharacterName)}`;
   const coldOwnerProjection = ['achievements', 'equipment', 'outfit']
     .some(tab => route === `${ownedCharacter}/${tab}`);
-  const coldBestiary = actor === 'player' && route === '/atlas/bestiary';
   const coldBank = /^\/panel\/history\/[^/]+\/bank$/u.test(route);
-  const coldProjection = coldOwnerProjection || coldBestiary || coldBank || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
+  const coldProjection = coldOwnerProjection || coldBank || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
@@ -1052,28 +1051,28 @@ async function seedCheckout(page, locale, email) {
 
 const checkoutCopy = {
   pl: {
-    title: "Zakup monet w trybie testowym",
-    description: "To płatność testowa. Żadne pieniądze nie zostaną pobrane. Monety zostaną przyznane po weryfikacji płatności.",
-    order: "Zamówienie",
-    coins: "Monety",
-    price: "Cena",
+    title: "Testowy zakup coinów",
+    description: "Płatności testowe używają testowych coinów. Nie pobieramy prawdziwych pieniędzy.",
+    order: "Numer zamówienia",
+    coins: "Coiny",
+    price: "Kwota",
     status: "Status",
-    pay: "Zakończ płatność testową",
+    pay: "Dokończ płatność testową",
     fail: "Odrzuć płatność testową",
-    return: "Możesz wrócić do gry. Gra pobierze status zamówienia i saldo monet z Oteryn.",
+    return: "Wróć do zamówień testowych",
     awaiting_payment: "Oczekuje na płatność",
-    failed: "Niepowodzenie",
+    failed: "Nieudana",
   },
   en: {
     title: "Sandbox coin checkout",
-    description: "Test payment only. No real money is charged. Coins are credited only after the payment is verified.",
-    order: "Order",
+    description: "Test payments use sandbox coins. No real money is charged.",
+    order: "Order reference",
     coins: "Coins",
-    price: "Price",
+    price: "Amount",
     status: "Status",
     pay: "Complete test payment",
-    fail: "Fail test payment",
-    return: "You can return to the game. It reads the order status and your coin balance from Oteryn.",
+    fail: "Decline test payment",
+    return: "Back to sandbox orders",
     awaiting_payment: "Awaiting payment",
     failed: "Failed",
   },
@@ -1088,14 +1087,15 @@ async function assertCheckout(page, locale, state) {
     .toHaveText(locale === 'pl' ? '4,99 PLN' : '4.99 PLN');
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('status')}$`, 'u') }).locator('+ dd'))
     .toHaveText(copy(state));
+  await expect(page.locator('main > p')).toHaveText(['description', 'return'].map(copy));
+  await expect(page.getByRole('link', { name: copy('return'), exact: true }))
+    .toHaveAttribute('href', `/${locale}/panel/payments/coin-checkout`);
   if (state === 'awaiting_payment') {
-    await expect(page.locator('main > p')).toHaveText(copy('description'));
     await expect(page.locator('main form').filter({ has: page.locator('input[name=action][value=pay]') }).getByRole('button'))
       .toHaveText(copy('pay'));
     await expect(page.locator('main form').filter({ has: page.locator('input[name=action][value=fail]') }).getByRole('button'))
       .toHaveText(copy('fail'));
   } else {
-    await expect(page.locator('main > p')).toHaveText(['description', 'return'].map(copy));
     await expect(page.locator('main form')).toHaveCount(0);
   }
 }
@@ -1292,8 +1292,9 @@ for (const { actor, group } of crawls) {
           documents.add(localizedOwnedProfile);
           ownedProfileChecked = true;
         }
-        const needsOwnership = accountOverview || missingOwnedProfile
-          || (actor === 'player' && [ownedProfile, localizedOwnedProfile].includes(url.pathname));
+        const ownerBestiary = `/${locale}/atlas/bestiary`;
+        const needsOwnership = actor === 'player' && (accountOverview || missingOwnedProfile
+          || [ownedProfile, localizedOwnedProfile, ownerBestiary].includes(url.pathname));
         if (needsOwnership) await ensureFreshOwnership();
         const probe = await page.request.get(url.href, { headers: { accept: 'text/html', 'accept-language': locale } });
         if (missingOwnedProfile) {
@@ -1327,7 +1328,7 @@ for (const { actor, group } of crawls) {
             await refusedForm(page, locale, page.locator(`main form:has(input[name=action][value=${action}])`),
               { action: 'unsupported-payment-action' }, 400);
           }
-          await test.step('failed sandbox payment return instructions', async () => {
+          await test.step('failed sandbox payment returns to account orders', async () => {
             const [response, navigation] = await Promise.all([
               posted(page, url.pathname),
               page.waitForNavigation(),
