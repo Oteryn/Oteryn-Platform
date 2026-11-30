@@ -67,6 +67,7 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
             destination,
         });
     } else if !under(unlocalized(path), "/admin")
+        && !under(unlocalized(path), "/console")
         && !path.starts_with("/static/")
         && path != "/favicon.ico"
     {
