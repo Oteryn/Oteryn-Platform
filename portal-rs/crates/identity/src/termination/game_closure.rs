@@ -277,8 +277,30 @@ impl GameBoundary {
         .await?;
         let incoming = wire::number(&projection.projection_epoch, true)?;
         let highest = wire::number(&epoch, false)?;
-        if invalid || incoming < highest {
+        if invalid {
             return Err(Error::UnknownState);
+        }
+        let existing: Option<(Vec<u8>, String, String, bool)> = sqlx::query_as(
+            "SELECT snapshot,epoch,revision,invalid FROM plat3_closure_snapshots
+             WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let replay = existing
+            .as_ref()
+            .is_some_and(|(snapshot, _, _, invalid)| !invalid && snapshot == raw);
+        if incoming < highest {
+            // Acknowledge the retained terminal publication without restoring
+            // its eligibility as proof in the current feed epoch.
+            return if replay
+                && projection.closures.first().is_some_and(|record| {
+                    matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
+                }) {
+                Ok(())
+            } else {
+                Err(Error::UnknownState)
+            };
         }
         // Cancellation, finalization and publication serialize on this account.
         // Keep collecting proof for issued resolutions until Game confirms them.
@@ -332,14 +354,6 @@ impl GameBoundary {
         .fetch_one(&mut *tx)
         .await?;
         if !has_work {
-            let replay: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM plat3_closure_snapshots WHERE account_id=$1
-                  AND NOT invalid AND snapshot=$2)",
-            )
-            .bind(account)
-            .bind(raw)
-            .fetch_one(&mut *tx)
-            .await?;
             return if replay {
                 Ok(())
             } else {
@@ -350,8 +364,6 @@ impl GameBoundary {
             sqlx::query("UPDATE plat3_closure_feed SET highest_epoch=$1,watermark=NULL,signature=NULL WHERE id=1")
                 .bind(&projection.projection_epoch).execute(&mut *tx).await?;
         }
-        let existing:Option<(Vec<u8>,String,String,bool)>=sqlx::query_as("SELECT snapshot,epoch,revision,invalid FROM plat3_closure_snapshots WHERE account_id=$1 FOR UPDATE")
-            .bind(account).fetch_optional(&mut *tx).await?;
         let mut gap = false;
         if let Some((old, epoch, revision, invalid)) = existing {
             let pair = (wire::number(&epoch, true)?, wire::number(&revision, true)?);
