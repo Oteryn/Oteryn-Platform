@@ -60,7 +60,13 @@ test('staff bootstrap, mandatory MFA, admin navigation and non-staff refusal',as
            const response=await screen.goto(path);
            const status=response.status();
            if(status===200) {
-             if(await screen.locator('html').getAttribute('lang')!==lang) failures.push(`${path}: wrong page language`);
+             // The announcements editor displays both translations together.
+             const announcements = path === '/admin/announcements';
+             const documentLang = announcements ? 'en' : lang;
+             if(await screen.locator('html').getAttribute('lang')!==documentLang) failures.push(`${path}: wrong page language`);
+             if (announcements) {
+               await expect(screen.getByRole('heading', {level: 1})).toHaveText('Announcements / Ogłoszenia');
+             }
              // assertShell also checks CSRF on every POST form.
              await assertShell(screen);
            } else {
