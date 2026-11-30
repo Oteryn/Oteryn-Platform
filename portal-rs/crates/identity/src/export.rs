@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgExecutor, PgPool};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const EXPORT_REAUTH_QUERY: &str = "continue=account-export";
@@ -121,9 +121,8 @@ impl JournalRequest {
     }
 }
 
-/// Prepare a single document using the existing personal-data snapshot. The
-/// persistent reservation is consumed by an admitted request, even if its source
-/// fails or the client disconnects. No journal payload is written to storage.
+/// Prepare the complete export before sending attachment headers. Keep only the
+/// capped Journal projection in memory while staging the ordinary stream.
 pub async fn journal_download(
     pool: &PgPool,
     config: &ExportConfig,
@@ -131,124 +130,194 @@ pub async fn journal_download(
     request: JournalRequest,
     source: &JournalExportSource,
     deadline: tokio::time::Instant,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<axum::body::Body, StatusCode> {
+    use futures_util::TryStreamExt;
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
     let owner = export_account(pool, config, session).await?;
     if request.owner != Some(owner) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let reserved = sqlx::query(
-        "INSERT INTO journal_export_requests(account_id,request_id,limited_from)
-         VALUES($1,$2,clock_timestamp())
-         ON CONFLICT(account_id) DO UPDATE SET request_id=EXCLUDED.request_id, limited_from=clock_timestamp()
-         WHERE journal_export_requests.limited_from <= clock_timestamp()-interval '24 hours'",
+    let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
+    let mut tx = pool.begin().await.map_err(unavailable)?;
+    bound_transaction(&mut tx, deadline).await?;
+    // A transaction-scoped lock excludes concurrent preparations across Portal
+    // processes, including an owner's first request (which has no cooldown row).
+    // Rollback or a dropped connection releases it without charging the window.
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1::uuid::text, 22005162001))",
     )
     .bind(owner)
-    .bind(request.id)
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if reserved.rows_affected() == 0 {
+    .map_err(unavailable)?;
+    if !admitted {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    // Take a fresh READ COMMITTED snapshot after acquiring the lock. Another
+    // delivery may have committed while the lock statement was in progress.
+    let cooling_down: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM journal_export_requests
+         WHERE account_id=$1 AND limited_from > clock_timestamp()-interval '24 hours')",
+    )
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if cooling_down {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
-    let ordinary = stream_download_until(pool, config, session, deadline).await?;
-    let ordinary = axum::body::to_bytes(ordinary, MAX_JOURNAL_EXPORT_BYTES)
+    let session_hash = Sha256::digest(session.as_bytes()).to_vec();
+    fresh_owner(&mut *tx, &session_hash, owner).await?;
+    let snapshot = source
+        .0
+        .snapshot(owner)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if ordinary.last() != Some(&b'}') {
+    let mut journal = JournalDocument(b",\"journal\":".to_vec());
+    serde_json::to_writer(&mut journal, &snapshot).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    journal.append(b"}")?;
+    drop(snapshot);
+
+    let mut ordinary = stream_download_until(pool, config, session, deadline)
+        .await?
+        .into_data_stream();
+    let mut file = journal_spool().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut size = journal.0.len();
+    let mut last = ordinary
+        .try_next()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    while let Some(next) = ordinary
+        .try_next()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        let chunk = last.replace(next).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        size += chunk.len();
+    }
+    if last.as_deref() != Some(b"}") {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let session_hash = Sha256::digest(session.as_bytes()).to_vec();
-    let pool = pool.clone();
-    let source = source.clone();
-    let (read, demand) = tokio::sync::oneshot::channel();
-    let (mut deliver, document) = tokio::sync::oneshot::channel();
-    let (consumed, release) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let prepare = async {
-            demand.await.map_err(|_| StatusCode::GONE)?;
-            fresh_owner(&pool, &session_hash, owner).await?;
-            let journal = source
-                .0
-                .snapshot(owner)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let mut document = JournalDocument(Vec::from(ordinary));
-            document.0.pop();
-            document.append(b",\"journal\":")?;
-            serde_json::to_writer(&mut document, &journal)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            document.append(b"}")?;
-            let size =
-                i64::try_from(document.0.len()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    file.flush()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    file.rewind()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let size = i64::try_from(size).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    fresh_owner(&mut *tx, &session_hash, owner).await?;
 
-            // Start the successful delivery's rolling window at handoff.
-            let mut tx = pool
-                .begin()
+    let pool = pool.clone();
+    let (read, demand) = tokio::sync::oneshot::channel();
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // Check the proof again at handoff. An unread response releases the
+        // reservation and closes the anonymous spool at the producer deadline.
+        let handoff = async move {
+            demand.await.map_err(|_| StatusCode::GONE)?;
+            // Account mutations lock the account before revoking sessions.
+            // Fence both rows in that order through the cooldown/audit commit.
+            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+                .bind(owner)
+                .fetch_one(&mut *tx)
                 .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                .map_err(unavailable)?;
+            if !sqlx::query_scalar::<_, bool>(
+                "SELECT true FROM web_sessions
+                 WHERE id_hash=$1 AND account_id=$2 FOR SHARE",
+            )
+            .bind(&session_hash)
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?
+            .unwrap_or(false)
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            fresh_owner(&mut *tx, &session_hash, owner).await?;
             let updated = sqlx::query(
-                "UPDATE journal_export_requests SET limited_from=clock_timestamp()
-                 WHERE account_id=$1 AND request_id=$2",
+                "INSERT INTO journal_export_requests(account_id,request_id,limited_from)
+                 VALUES($1,$2,clock_timestamp())
+                 ON CONFLICT(account_id) DO UPDATE SET request_id=EXCLUDED.request_id, limited_from=clock_timestamp()
+                 WHERE journal_export_requests.limited_from <= clock_timestamp()-interval '24 hours'",
             )
             .bind(owner)
             .bind(request.id)
             .execute(&mut *tx)
             .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            .map_err(unavailable)?;
             if updated.rows_affected() != 1 {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(StatusCode::TOO_MANY_REQUESTS);
             }
-            fresh_owner(&mut *tx, &session_hash, owner).await?;
             request
                 .audit(&mut *tx, "delivered", StatusCode::OK, Some(size))
                 .await?;
-            tx.commit()
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            Ok(document.0)
+            tx.commit().await.map_err(unavailable)
         };
-        let outcome = tokio::select! {
-            _ = deliver.closed() => Ok(Err(StatusCode::GONE)),
-            result = tokio::time::timeout_at(deadline, prepare) => result,
-        };
-        match outcome {
-            Ok(Ok(bytes)) => {
-                // The producer can expire the artifact even if the body stops polling.
-                let bytes = Arc::new(Mutex::new(bytes));
-                if deliver.send(Arc::downgrade(&bytes)).is_ok() {
-                    let _ = tokio::time::timeout_at(deadline, release).await;
-                }
-            }
-            failed => {
-                let status = failed
+        let outcome = tokio::time::timeout_at(deadline, handoff).await;
+        drop(permit);
+        let delivered = match outcome {
+            Ok(Ok(())) => true,
+            refused => {
+                let status = refused
                     .ok()
                     .and_then(Result::err)
                     .unwrap_or(StatusCode::GATEWAY_TIMEOUT);
                 if request.refuse(&pool, status).await.is_err() {
                     tracing::warn!("journal export refusal audit unavailable");
                 }
-                drop(deliver);
+                false
             }
-        }
+        };
+        let complete = delivered
+            && tokio::time::timeout_at(deadline, async {
+                use tokio::io::AsyncReadExt;
+                loop {
+                    let mut chunk = vec![0; 64 * 1024];
+                    let len = file.read(&mut chunk).await?;
+                    if len == 0 {
+                        return Ok::<_, std::io::Error>(sender.send(Ok(journal.0)).await.is_ok());
+                    }
+                    chunk.truncate(len);
+                    if sender.send(Ok(chunk)).await.is_err() {
+                        return Ok(false);
+                    }
+                }
+            })
+            .await
+            .is_ok_and(|result| result.unwrap_or(false));
+        let _ = status_tx.send(complete);
     });
-    Ok(axum::body::Body::from_stream(futures_util::stream::once(
-        async move {
+    Ok(axum::body::Body::from_stream(
+        futures_util::stream::once(async move {
             let _ = read.send(());
-            let bytes = document.await.ok().and_then(|bytes| bytes.upgrade());
-            let result = bytes
-                .filter(|_| tokio::time::Instant::now() < deadline)
-                .and_then(|bytes| {
-                    bytes
-                        .lock()
-                        .ok()
-                        .map(|mut bytes| std::mem::take(&mut *bytes))
-                })
-                .ok_or_else(|| std::io::Error::other("journal export failed"));
-            drop(consumed);
-            result
-        },
-    )))
+            Ok::<_, std::io::Error>(download_chunks(receiver, status_rx))
+        })
+        .try_flatten(),
+    ))
+}
+
+fn journal_spool() -> std::io::Result<tokio::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = std::env::temp_dir().join(format!("oteryn-export-{}", Uuid::now_v7()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    // Unlink before writing any account data. Closing the file releases it.
+    std::fs::remove_file(path)?;
+    Ok(tokio::fs::File::from_std(file))
 }
 
 struct JournalDocument(Vec<u8>);
@@ -311,6 +380,21 @@ pub async fn stream_download_until(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
+async fn bound_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    deadline: tokio::time::Instant,
+) -> Result<(), StatusCode> {
+    // Dropping a SQL future need not interrupt PostgreSQL. Bound the server-side
+    // transaction too, so an in-flight query cannot outlive cancellation forever.
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    sqlx::query("SELECT set_config('transaction_timeout',$1,true)")
+        .bind(format!("{}ms", remaining.as_millis().max(1)))
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(())
+}
+
 async fn prepare_download(
     pool: &PgPool,
     config: &ExportConfig,
@@ -326,14 +410,7 @@ async fn prepare_download(
         .execute(&mut *tx)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    // Dropping a SQL future need not interrupt PostgreSQL. Bound the server-side
-    // transaction too, so an in-flight query cannot outlive cancellation forever.
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    sqlx::query("SELECT set_config('transaction_timeout',$1,true)")
-        .bind(format!("{}ms", remaining.as_millis().max(1)))
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    bound_transaction(&mut tx, deadline).await?;
     let id = authorized_account(&mut *tx, session).await?;
     let account: Value = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'email',email,'email_verified_at',email_verified_at,'status',status,'display_name',display_name,'locale',locale,'mail_locale',mail_locale,'character_profiles_hidden',character_profiles_hidden,'journal_opted_out',journal_opted_out,'login_mfa_required',login_mfa_required,'public_account_association',public_account_association,'public_status_visible',public_status_visible,'created_at',created_at,'updated_at',updated_at) FROM accounts WHERE id=$1")
         .bind(id).fetch_one(&mut *tx).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -419,7 +496,16 @@ async fn prepare_download(
         // Terminal status is independent of data backpressure and owns no transaction.
         let _ = status_tx.send(matches!(outcome, Ok(Ok(()))));
     });
-    Ok(axum::body::Body::from_stream(futures_util::stream::unfold(
+    Ok(axum::body::Body::from_stream(download_chunks(
+        receiver, status_rx,
+    )))
+}
+
+fn download_chunks(
+    receiver: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    status_rx: tokio::sync::oneshot::Receiver<bool>,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+    futures_util::stream::unfold(
         (receiver, Some(status_rx)),
         |(mut receiver, mut status)| async move {
             if let Some(chunk) = receiver.recv().await {
@@ -435,7 +521,7 @@ async fn prepare_download(
             }
             None
         },
-    )))
+    )
 }
 
 fn validate_request(config: &ExportConfig, session: &str) -> Result<(), StatusCode> {
@@ -463,7 +549,7 @@ async fn session_access_by_hash<'e>(
     executor: impl PgExecutor<'e>,
     session_hash: &[u8],
 ) -> Result<(Uuid, bool), StatusCode> {
-    sqlx::query_as("SELECT a.id, COALESCE(s.sudo_until > now(), false) FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now() AND a.status='active' AND a.email_verified_at IS NOT NULL")
+    sqlx::query_as("SELECT a.id, COALESCE(s.sudo_until > statement_timestamp(), false) FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.idle_expires_at>statement_timestamp() AND s.absolute_expires_at>statement_timestamp() AND a.status='active' AND a.email_verified_at IS NOT NULL")
         .bind(session_hash)
         .fetch_optional(executor)
         .await

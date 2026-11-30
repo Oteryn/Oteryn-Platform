@@ -150,21 +150,6 @@ pub async fn protect(State(pool): State<PgPool>, mut request: Request, next: Nex
         return next.run(request).await;
     }
     let language = language(&request);
-    if request.method() == Method::POST
-        && let Some(verifier) = request.extensions().get::<Verifier>().cloned()
-    {
-        let Some(ClientIp(source)) = request.extensions().get::<ClientIp>().copied() else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        match verifier.verify_submission(&mut request, source).await {
-            Ok(()) => {}
-            Err(Rejection::Invalid) => {
-                request.extensions_mut().insert(Rejection::Invalid);
-                return next.run(request).await;
-            }
-            Err(Rejection::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    }
     let policy = match load_policy(&pool).await {
         Ok(policy) if policy.enabled => policy,
         Ok(policy) => {
@@ -188,6 +173,19 @@ pub async fn protect(State(pool): State<PgPool>, mut request: Request, next: Nex
     .await
     {
         return *response;
+    }
+    if let Some(verifier) = request.extensions().get::<Verifier>().cloned() {
+        let Some(ClientIp(source)) = request.extensions().get::<ClientIp>().copied() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match verifier.verify_submission(&mut request, source).await {
+            Ok(()) => {}
+            Err(Rejection::Invalid) => {
+                request.extensions_mut().insert(Rejection::Invalid);
+                return next.run(request).await;
+            }
+            Err(Rejection::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
     }
     let body = std::mem::replace(request.body_mut(), Body::empty());
     let bytes = match to_bytes(body, 16 * 1024).await {

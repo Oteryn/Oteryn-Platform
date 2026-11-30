@@ -266,8 +266,24 @@ impl GameBoundary {
         let mut tx = pool.begin().await?;
         let account = wire::id(&projection.account_id)?;
         lock(&mut tx, account).await?.ok_or(Error::UnknownState)?;
+        let now = now(&mut tx).await?;
+        if wire::number(&projection.source_observed_at, false)? > now + 5 {
+            return Err(Error::InvalidInput);
+        }
+        let (epoch, invalid): (String, bool) = sqlx::query_as(
+            "SELECT highest_epoch,invalid FROM plat3_closure_feed WHERE id=1 FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let incoming = wire::number(&projection.projection_epoch, true)?;
+        let highest = wire::number(&epoch, false)?;
+        if invalid || incoming < highest {
+            return Err(Error::UnknownState);
+        }
         // Cancellation, finalization and publication serialize on this account.
-        // Keep collecting proof for issued resolutions until Game has confirmed them.
+        // Keep collecting proof for issued resolutions until Game confirms them.
+        // A confirmed result can be republished unchanged in a newer epoch.
+        // The locked feed row serializes this decision with watermark advances.
         let has_work: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                  SELECT 1 FROM plat3_closure_work w
@@ -280,16 +296,39 @@ impl GameBoundary {
                                SELECT 1 FROM plat3_closure_commands c
                                JOIN plat3_closure_receipts r USING(operation_id)
                                JOIN plat3_closure_snapshots s ON s.account_id=w.account_id
+                               CROSS JOIN LATERAL (
+                                   SELECT convert_from(s.snapshot,'UTF8')::jsonb->'closures' AS closures,
+                                          convert_from(r.receipt,'UTF8')::jsonb AS receipt
+                               ) evidence
                                WHERE c.termination_id=w.termination_id
                                  AND c.command='ResolveAccountClosure'
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM plat3_closure_commands newer
+                                     WHERE newer.termination_id=c.termination_id
+                                       AND newer.command=c.command AND newer.source_revision>c.source_revision
+                                 )
                                  AND NOT w.invalid AND NOT s.invalid
-                                 AND convert_from(r.receipt,'UTF8')::jsonb->>'outcome'='COMMITTED'
-                                 AND convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0->>'operation_id'=c.operation_id::text
-                                 AND convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0->>'receipt_digest'=encode(r.receipt_sha256,'hex')
+                                 AND evidence.receipt->>'outcome'='COMMITTED'
+                                 AND evidence.closures->0->>'operation_id'=c.operation_id::text
+                                 AND evidence.closures->0->>'receipt_digest'=encode(r.receipt_sha256,'hex')
+                                 AND evidence.closures->0->>'termination_id'=t.id::text
+                                 AND evidence.closures->0->>'closure_state'=
+                                     CASE WHEN t.cancelled_at IS NOT NULL THEN 'CANCELLED'
+                                          WHEN t.finalized_at IS NOT NULL THEN 'FINALIZED' END
+                                 AND evidence.closures->0->>'closure_state'=
+                                     evidence.receipt->'result_data'->>'closure_state'
+                                 AND evidence.closures->0->>'lifecycle_generation'=
+                                     evidence.receipt->'result_data'->>'lifecycle_generation'
+                                 AND evidence.closures->0->>'proof_sha256'=
+                                     evidence.receipt->'result_data'->>'proof_sha256'
+                                 AND (s.epoch=$2 OR evidence.closures
+                                                     <> convert_from($3,'UTF8')::jsonb->'closures')
                             )))
              )",
         )
         .bind(account)
+        .bind(&projection.projection_epoch)
+        .bind(raw)
         .fetch_one(&mut *tx)
         .await?;
         if !has_work {
@@ -306,20 +345,6 @@ impl GameBoundary {
             } else {
                 Err(Error::NoPending)
             };
-        }
-        let now = now(&mut tx).await?;
-        if wire::number(&projection.source_observed_at, false)? > now + 5 {
-            return Err(Error::InvalidInput);
-        }
-        let (epoch, invalid): (String, bool) = sqlx::query_as(
-            "SELECT highest_epoch,invalid FROM plat3_closure_feed WHERE id=1 FOR UPDATE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let incoming = wire::number(&projection.projection_epoch, true)?;
-        let highest = wire::number(&epoch, false)?;
-        if invalid || incoming < highest {
-            return Err(Error::UnknownState);
         }
         if incoming > highest {
             sqlx::query("UPDATE plat3_closure_feed SET highest_epoch=$1,watermark=NULL,signature=NULL WHERE id=1")
