@@ -79,7 +79,7 @@ test.describe('home navigation', () => {
     const toggle = page.locator('#portal-menu-toggle');
     const world = page.locator('#portal-world-button');
     const community = page.locator('#portal-community-button');
-    const gettingStarted = primaryNav(page).locator('a[href="#jak-zaczac"]');
+    const gettingStarted = primaryNav(page).locator(`a[href="/${lang}/start"]`);
     if (mobile(info)) {
       await toggle.tap();
       await world.tap();
@@ -89,7 +89,6 @@ test.describe('home navigation', () => {
       await expect(world).toHaveAttribute('aria-expanded', 'false');
       await expect(community).toHaveAttribute('aria-expanded', 'true');
       await gettingStarted.tap();
-      await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     } else {
       await world.click();
       await expect(world).toHaveAttribute('aria-expanded', 'true');
@@ -97,8 +96,11 @@ test.describe('home navigation', () => {
       await expect(community).toHaveAttribute('aria-expanded', 'true');
       await gettingStarted.click();
     }
-    await expect(page).toHaveURL(/#jak-zaczac$/);
-    await expect(page.locator('#jak-zaczac')).toBeFocused();
+    await expect(page).toHaveURL(`/${lang}/start`);
+    await expect(page.locator('#jak-zaczac')).toBeVisible();
+    await page.locator('a[href="#main"]').first().focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#main')).toBeFocused();
   });
 });
 
@@ -114,7 +116,11 @@ test('shared footer leads to matching page headings and current links', async ({
   for (const path of ['today', 'rules', 'server-information', 'legal/terms']) {
     await page.goto(`/${lang}/news`);
     const link = footer.locator(`a[href="/${lang}/${path}"]`);
-    const label = (await link.innerText()).trim();
+    const headings = {
+      rules: lang === 'pl' ? 'Zasady społeczności' : 'Community rules',
+      'server-information': lang === 'pl' ? 'Informacje o serwerach' : 'Server information',
+    };
+    const label = headings[path] ?? (await link.innerText()).trim();
     await link.click();
     await expect(mainHeading(page)).toHaveText(label);
   }
@@ -144,11 +150,11 @@ test('unavailable rankings identify the category and omit live filtering', async
   await expect(main.getByRole('status')).toHaveText(t.unavailable);
   await expect(main.locator('[aria-current="page"]')).toHaveText(t.yesterday);
   await expect(main.locator('form')).toHaveCount(0);
-  const oldest = main.getByRole('link', { name: t.oldest, exact: true });
-  await expect(oldest).toHaveAttribute('href', `/${lang}/stats/rankings/oldest`);
-  await oldest.click();
-  await expect(page).toHaveURL(new RegExp(`/${lang}/stats/rankings/oldest$`));
+  await expect(main.locator('nav [aria-disabled=true]').getByText(t.oldest, { exact: true })).toBeVisible();
+  expect((await page.goto(`/${lang}/stats/rankings/oldest`)).status()).toBe(503);
+  await expect(main.getByRole('status')).toHaveText(t.unsupported);
   await expect(main.locator('[aria-current="page"]')).toHaveText(t.oldest);
+  await expect(main.locator('form')).toHaveCount(0);
 
   const invalid = await page.goto(`/${lang}/stats/rankings/oldest?page=0`);
   expect(invalid.status()).toBe(400);

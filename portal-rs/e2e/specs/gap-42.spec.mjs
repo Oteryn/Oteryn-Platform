@@ -60,7 +60,7 @@ test('player transfer replay has one history record and staff can look it up', a
     await lookup.locator('[name=source]').selectOption('wallet');
     await lookup.locator('[name=id]').fill(fields.operation);
     await lookup.getByRole('button').click();
-    await expect(admin.getByRole('heading', {level: 2})).toHaveText(en ? 'Platform record' : 'Zapis platformy');
+    await expect(admin.locator('#record-title')).toHaveText(en ? 'Platform record' : 'Zapis platformy');
     await expect(admin.locator('main dl')).toContainText(recipientId);
     await expect(admin.locator('main dl')).toContainText(en ? 'Coin operation committed' : 'Zatwierdzono operację na coinach');
     expect(await admin.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

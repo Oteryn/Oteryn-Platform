@@ -100,7 +100,7 @@ test('report triage, permanent sanction review and player appeal', async ({page,
 
     await page.goto(reportPath);
     await expect(page.getByText(reportOutcome)).toBeVisible();
-    await page.locator(`a[href="${history}"]`).click();
+    await page.locator(`main a[href="${history}"]`).click();
     await expect(page.locator('h1')).toHaveText(lang === 'pl' ? 'Historia kar' : 'Sanction history');
     await page.locator(`a[href="${appealPath}"]`).click();
     await expect(page.getByText(reason)).toBeVisible();

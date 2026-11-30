@@ -136,8 +136,8 @@ test('ratified Game agent results render in every ops read view', async ({page},
     expect(request.kind).toBe('query');
     expect(request.actor.admin_id).toBe(actor);
     expect(request.target).toEqual({
-      world_id: target === worldId ? worldId : null,
-      node_id: target === worldId ? null : nodeId,
+      world_id: ['world.list', 'world.get'].includes(operation) ? worldId : null,
+      node_id: ['db.status', 'db.migrations.list', 'world.list', 'world.get'].includes(operation) ? null : nodeId,
       character_id: null,
       account_ref: null,
     });

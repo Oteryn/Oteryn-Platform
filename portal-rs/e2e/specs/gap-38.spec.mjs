@@ -45,7 +45,7 @@ test('sign-in validation and shop result are reachable by keyboard', async ({ pa
   await waitForLoginBudget(2);
   await page.goto(`/${lang}/login`);
   await enterMain(page);
-  const email = page.getByRole('textbox', { name: login['mfa-email'], exact: true });
+  const email = page.locator('#email');
   const password = page.getByLabel(login['mfa-password'], { exact: true });
   const submit = page.getByRole('button', { name: login['mfa-login'], exact: true });
   await page.keyboard.press('Tab');

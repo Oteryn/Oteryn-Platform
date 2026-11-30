@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use oteryn_web::{
     ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter},
@@ -46,11 +46,20 @@ pub(super) fn router(db: PgPool) -> Router {
         sessions.csrf.trusted_origins = vec![origin.trim_end_matches('/').to_owned()];
     }
     Router::new()
-        .route("/{lang}/status/notices", get(notices).post(dismiss))
-        .route_layer(middleware::from_fn_with_state(
-            sessions,
-            oteryn_web::session::middleware,
-        ))
+        .route(
+            "/{lang}/status/notices",
+            get(notices).layer(middleware::from_fn_with_state(
+                sessions.clone(),
+                oteryn_web::session::passive_middleware,
+            )),
+        )
+        .route(
+            "/{lang}/status/notices",
+            post(dismiss).layer(middleware::from_fn_with_state(
+                sessions,
+                oteryn_web::session::middleware,
+            )),
+        )
         .route("/{lang}/status", get(page))
         .route("/{lang}/status/incidents/{id}", get(detail))
         .route("/{lang}/status/incidents.atom", get(feed))

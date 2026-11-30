@@ -115,8 +115,8 @@ test('a visitor finds profiles and compares observed character levels', async ({
     await page.locator('#metric').selectOption('level');
     await page.locator('main form button[type=submit]').click();
     for (const [index, name] of names.entries()) {
-      const result = page.locator('main article').filter({ has: page.getByRole('heading', { name, exact: true }) });
-      await expect(result.getByText(String(levels[index]), { exact: true })).toBeVisible();
+      const result = page.locator('main tbody tr').filter({ has: page.getByRole('rowheader', { name, exact: true }) });
+      await expect(result.getByRole('cell', { name: String(levels[index]), exact: true })).toBeVisible();
     }
     await assertWidth();
 
@@ -124,7 +124,10 @@ test('a visitor finds profiles and compares observed character levels', async ({
     await page.locator('#metric').selectOption('experience');
     await page.locator('main form button[type=submit]').click();
     const unavailable = lang === 'pl' ? 'Niedostępne' : 'Unavailable';
-    await expect(page.locator('main article').getByText(unavailable, { exact: true })).toHaveCount(2);
+    for (const name of names) {
+      const row = page.locator('main tbody tr').filter({ has: page.getByRole('rowheader', { name, exact: true }) });
+      await expect(row.getByRole('cell', { name: unavailable, exact: true })).toBeVisible();
+    }
 
     await heartbeat();
     await connection.query(

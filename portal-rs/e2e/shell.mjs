@@ -8,6 +8,10 @@ export function isHome(page) {
 }
 
 const registry = JSON.parse(fs.readFileSync(new URL('./inventory.json', import.meta.url), 'utf8')).sections;
+const additionalDestinations = [
+  '/account/security/email', '/account/privacy/delete', '/account/privacy/export',
+  '/account/dashboard', '/account/journal', '/account/badges', '/atlas/bestiary', '/wiki/places',
+];
 const shellLinks = 'header#portal-header a, #podglad-konta a, footer.foot a';
 const pathKey = path => path.replace(/^\/(pl|en)(?=\/|$)/, '').replace(/\/$/, '');
 
@@ -20,7 +24,7 @@ async function assertModuleNavigation(page) {
   const destinations = await page.locator(shellLinks).evaluateAll(nodes => nodes.map(n => n.pathname));
   const available = new Set(destinations.map(pathKey));
   const current = pathKey(new URL(page.url()).pathname);
-  const matches = registry.map(s => pathKey('/' + s.path.replace(/^\//, '')))
+  const matches = [...registry.map(s => '/' + s.path.replace(/^\//, '')), ...additionalDestinations].map(pathKey)
     .filter(path => available.has(path) && (current === path || current.startsWith(path + '/')))
     .sort((a, b) => b.length - a.length);
   if (matches.length) {

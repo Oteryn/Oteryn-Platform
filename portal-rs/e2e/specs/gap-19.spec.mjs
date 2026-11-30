@@ -74,7 +74,7 @@ test('the owner queues deletion and can follow its pending status from the accou
 
   expect((await page.goto('/account')).status()).toBe(200);
   const services = page.locator(`main a[href="${path}"]`);
-  await expect(services).toHaveText(lang === 'pl' ? 'Usługi postaci' : 'Character services');
+  await expect(services).toHaveCount(0);
   const missing = await page.request.get(path);
   expect(missing.status()).toBe(503);
   expect(await missing.text()).toContain(lang === 'pl' ? 'Niedostępne' : 'Unavailable');
@@ -92,6 +92,8 @@ test('the owner queues deletion and can follow its pending status from the accou
     deletion_scheduled_at: null, deletion_effective_at: null,
   })]);
   await tick();
+  await page.reload();
+  await expect(services).toHaveText(lang === 'pl' ? 'Usługi postaci' : 'Character services');
   await services.click();
   await expect(page.locator('main')).toContainText('Aldric Vale');
   const selector = 'form:has(input[name=action][value=schedule])';

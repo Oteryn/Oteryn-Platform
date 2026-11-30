@@ -298,6 +298,12 @@ body.op-shell::before {
     flex: none;
     margin-inline-end: .5rem;
   }
+  .world-directory-controls nav,
+  .world-directory-controls .op-button {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    white-space: normal;
+  }
   /* Standalone modules sometimes have no dedicated table scroller. */
   .op-shell :is(.op-shell__page, main.op-main) table:not(.op-table-wrap table) {
     display: block; overflow-x: auto; overscroll-behavior-x: contain;

@@ -69,7 +69,7 @@ test('staff sees saved editorial previews in both languages', async ({ page, pla
       slug, title: title.en, body: `${body.en} ${unsafe}`,
       title_pl: title.pl, body_pl: `${body.pl} ${unsafe}`,
     });
-    await expect(page).toHaveURL(/\/admin\/news\/[\da-f-]+\/edit$/);
+    await expect(page).toHaveURL(/\/admin\/news\/[\da-f-]+\/edit\?lang=(?:pl|en)$/);
     const newsEdit = new URL(page.url()).pathname;
     for (const locale of ['en', 'pl']) {
       await page.goto(newsEdit);

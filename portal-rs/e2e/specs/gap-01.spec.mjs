@@ -179,7 +179,7 @@ test('character creation follows the receipt and the refreshed account roster', 
     await expect(page.locator('main')).toContainText(langIsPl ? 'lista postaci jest niedostępna' : 'roster is unavailable');
     const rosterLink = page.getByRole('link', { name: langIsPl ? 'Otwórz listę postaci' : 'Open character roster' });
     await rosterLink.click();
-    await expect(page.locator('main a[href^="/characters/"]').filter({ hasText: name })).toHaveCount(0);
+    await expect(page.locator(`main a[href^="/${lang}/characters/"]`).filter({ hasText: name })).toHaveCount(0);
 
     const lcfa = gamePeer('lcfa');
     const portfolio = '/internal/v1/game-auth/native-account-characters';
@@ -198,7 +198,7 @@ test('character creation follows the receipt and the refreshed account roster', 
     await page.goto(statusPath);
     await expect(page.locator('main [role=status]')).toContainText(langIsPl ? 'jest już na liście' : 'now in the account roster');
     await rosterLink.click();
-    await expect(page.locator('main a[href^="/characters/"]').filter({ hasText: name })).toBeVisible();
+    await expect(page.locator(`main a[href^="/${lang}/characters/"]`).filter({ hasText: name })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     await page.goto(createPath);

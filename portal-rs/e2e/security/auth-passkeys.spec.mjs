@@ -64,6 +64,10 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
     await checkCsrf('/register/start', { password: account.password });
     await page.locator('#passkey-password').fill(account.password);
     await finish(page.locator('[data-passkey=register]'), '/register/finish');
+    await expect(page).toHaveURL(`/${lang}/login`);
+    const signIn = page.locator(`main a[href="${route}"]`);
+    await expect(signIn).toBeVisible();
+    await signIn.click();
     await expect(page.locator('[data-passkey=authenticate]')).toBeVisible();
 
     const [{ id }] = await query('SELECT id FROM account_passkeys WHERE account_id=$1', [account.id]);
@@ -102,6 +106,9 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
     await checkCsrf(`/${id}/remove`, { password: account.password });
     await page.locator('#passkey-password').fill(account.password);
     await ceremony(remove, `/${id}/remove`);
+    await expect(page).toHaveURL(`/${lang}/login`);
+    await expect(signIn).toBeVisible();
+    await signIn.click();
     await expect(page.locator('[data-passkey=authenticate]')).toBeVisible();
     expect((await query('SELECT id FROM account_passkeys WHERE account_id=$1', [account.id])).length).toBe(0);
     await expectSession(authenticated);

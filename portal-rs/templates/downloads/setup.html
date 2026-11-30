@@ -1,7 +1,7 @@
 <section class="op-panel op-stack">
   <h2>{{ chrome.text("onboarding-install") }}</h2>
   <ol>
-    <li><a href="/{{ chrome.lang }}/download">{{ chrome.text("stage-btn-download") }}</a>. {{ chrome.text("onboarding-choose-package") }}</li>
+    <li>{% if let Some(link) = chrome.link("downloads") %}<a href="{{ link.url }}">{{ chrome.text("stage-btn-download") }}</a>. {{ chrome.text("onboarding-choose-package") }}{% else %}{{ chrome.text("thais-home-client-unavailable") }}{% endif %}</li>
     <li>{{ chrome.text("onboarding-check-package") }}</li>
     <li>{{ chrome.text("onboarding-open-package") }}</li>
     <li>{{ chrome.text("onboarding-first-login") }}

@@ -42,11 +42,12 @@ for (const { kind, create, form } of entries) {
     if (kind === 'announcement') await editor.locator('[name=publication_state]').selectOption('published');
     await submit(page, form, { ...fields, ...publish, title: slug, body: original });
     if (pageEdit) await page.goto(pageEdit);
+    else if (kind === 'news') await expect(page).toHaveURL(new RegExp(`/edit\\?lang=${lang}$`));
     else await expect(page).toHaveURL(/\/edit$/);
     const edit = new URL(page.url()).pathname;
     await submit(page, form, { body: later });
     if (kind === 'news') {
-      expect((await page.goto('/admin/news?lang=pl')).status()).toBe(200);
+      expect((await page.goto(`/admin/news?lang=${lang}`)).status()).toBe(200);
       await page.getByRole('link', { name: slug, exact: true }).click();
     } else {
       expect((await page.goto(edit)).status()).toBe(200);

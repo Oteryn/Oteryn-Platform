@@ -467,8 +467,26 @@ impl SessionLayer {
 /// `Extension<SessionConfig>` and `Extension<CsrfConfig>` layers on the public router.
 pub async fn middleware(
     State(layer): State<SessionLayer>,
+    request: Request,
+    next: Next,
+) -> Response {
+    with_session(layer, request, next, true).await
+}
+
+/// Resolve a background GET without extending the lifetime of an existing session.
+pub async fn passive_middleware(
+    State(layer): State<SessionLayer>,
+    request: Request,
+    next: Next,
+) -> Response {
+    with_session(layer, request, next, false).await
+}
+
+async fn with_session(
+    layer: SessionLayer,
     mut request: Request,
     next: Next,
+    refresh: bool,
 ) -> Response {
     let mut csrf = request
         .extensions()
@@ -505,8 +523,17 @@ pub async fn middleware(
         csrf,
         pool: layer.pool,
     };
-    match run(&layer, &mut request).await {
+    let stale_cookie_must_not_rotate =
+        !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
+    match run(&layer, &mut request, refresh).await {
         Ok(session) => {
+            if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
+                return (
+                    StatusCode::NO_CONTENT,
+                    [(header::CACHE_CONTROL, "private, no-store")],
+                )
+                    .into_response();
+            }
             request.extensions_mut().insert(session.clone());
             if let Err(status) = crate::csrf::verify(&layer.csrf, &session, &mut request).await {
                 return status.into_response();
@@ -525,7 +552,11 @@ pub async fn middleware(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-async fn run(layer: &SessionLayer, request: &mut Request) -> Result<BrowserSession, sqlx::Error> {
+async fn run(
+    layer: &SessionLayer,
+    request: &mut Request,
+    refresh: bool,
+) -> Result<BrowserSession, sqlx::Error> {
     layer.config.validate()?;
     let ip = request
         .extensions()
@@ -540,17 +571,28 @@ async fn run(layer: &SessionLayer, request: &mut Request) -> Result<BrowserSessi
         .unwrap_or_default();
     let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
     if let Some(id) = cookie_id(request.headers())? {
-        let row: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
-            "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
+            sqlx::query_as(
+                "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
              RETURNING session_id,csrf_token,account_id",
-        )
-        .bind(hash(id))
-        .bind(f64::from(layer.config.idle_seconds))
-        .fetch_optional(&layer.pool)
-        .await?;
+            )
+            .bind(hash(id))
+            .bind(f64::from(layer.config.idle_seconds))
+            .fetch_optional(&layer.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT session_id,csrf_token,account_id FROM web_sessions
+                 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+                 AND absolute_expires_at>clock_timestamp()",
+            )
+            .bind(hash(id))
+            .fetch_optional(&layer.pool)
+            .await?
+        };
         if let Some((session_id, csrf, account_id)) = row {
             session.inner.lock().await.record = Some(Record {
                 session_id,

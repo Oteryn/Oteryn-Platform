@@ -74,11 +74,11 @@ test('player acknowledges a restriction and sees the staff appeal decision', asy
     const accessibility = await new AxeBuilder({page}).analyze();
     expect(accessibility.violations.filter(({impact}) => ['serious', 'critical'].includes(impact))).toEqual([]);
 
-    await action(page, 'main form[action$="/acknowledge"]');
+    await action(page, 'main form:has(input[name=action][value=acknowledge])');
     await expect(main).toContainText(lang === 'pl' ? 'Potwierdzono zapoznanie się' : 'Acknowledged');
-    const appealForm = main.locator('form[action$="/appeal"]');
+    const appealForm = main.locator('form:has(input[name=action][value=submit])');
     const fields = await appealForm.evaluate(form => Object.fromEntries(new FormData(form)));
-    const submitAppeal = message => page.request.post(`${detail}/appeal`, {
+    const submitAppeal = message => page.request.post(detail, {
       form: {...fields, message},
       maxRedirects: 0,
     });
@@ -92,7 +92,7 @@ test('player acknowledges a restriction and sees the staff appeal decision', asy
     await expect(main).toContainText(requested);
     await expect(main).toContainText(message);
     await expect(main.locator('example')).toHaveCount(0);
-    await expect(main.locator('form[action$="/appeal"]')).toHaveCount(0);
+    await expect(main.locator('form:has(input[name=action][value=submit])')).toHaveCount(0);
 
     const stale = await submitAppeal(message);
     expect(stale.status()).toBe(409);
@@ -124,7 +124,7 @@ test('player acknowledges a restriction and sees the staff appeal decision', asy
     await expect(main).toContainText(lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted');
     await expect(main).toContainText(lang === 'pl' ? 'Uchylona' : 'Revoked');
     await expect(main).toContainText(decision);
-    await expect(main.locator('form[action$="/appeal"]')).toHaveCount(0);
+    await expect(main.locator('form:has(input[name=action][value=submit])')).toHaveCount(0);
   } finally {
     await moderator.close();
   }
