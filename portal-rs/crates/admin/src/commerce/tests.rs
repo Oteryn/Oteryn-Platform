@@ -3367,6 +3367,61 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
     }
     assert_eq!(html.matches(">Reviewed wallet request</dd>").count(), 4);
     assert!(html.contains(&transfer.to_string()));
+
+    let recovery_event = async || -> Result<String, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO account_recovery_key_events(account_id,kind)
+             VALUES ($1,'used') RETURNING 'recovery-key:' || id",
+        )
+        .bind(h.target)
+        .fetch_one(&h.pool)
+        .await
+    };
+    let reviewed = recovery_event().await?;
+    let page = get_wallet(&app, &cookie, &url).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(to_bytes(page.into_body(), 200000).await?.to_vec())?;
+    let form = page
+        .split_once("action=\"/admin/commerce/lift-recovery-hold\">")
+        .and_then(|(_, rest)| rest.split_once("</form>"))
+        .ok_or("Missing lift form")?
+        .0;
+    let field = |name: &str| {
+        form.split_once(&format!("name=\"{name}\" value=\""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value)
+            .ok_or("Missing lift form field")
+    };
+    let later = recovery_event().await?;
+    let response = app.clone().oneshot(
+        HttpRequest::post("/admin/commerce/lift-recovery-hold")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "request_id={}&_csrf={}&target={}&wallet_account={}&reason=Reviewed+wallet+request",
+                field("request_id")?, field("_csrf")?, h.target, h.target
+            )))?
+    ).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let lifted: Vec<String> = sqlx::query_scalar(
+        "SELECT event_key FROM wallet_lifted_credential_events
+         WHERE account_id=$1 AND event_key=ANY($2)",
+    )
+    .bind(h.target)
+    .bind([reviewed.clone(), later])
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(lifted, [reviewed]);
+    assert!(matches!(
+        wallet
+            .transfer(Uuid::now_v7(), h.target, recipient, 1)
+            .await,
+        Err(wallet::Error::Refused(
+            wallet::Refusal::SensitiveHold { .. }
+        ))
+    ));
     h.close().await;
     Ok(())
 }
@@ -3497,12 +3552,14 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
             "{stage}: {result:?}"
         );
         let mut tx = h.pool.begin().await?;
+        let reviewed = wallet::recovery_events_in(&mut tx, h.target).await?;
         wallet::lift_recovery_hold_in(
             &mut tx,
             Uuid::now_v7(),
             h.target,
             h.actor,
             "Account review completed",
+            &reviewed,
         )
         .await?;
         tx.commit().await?;
@@ -3534,12 +3591,14 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
         ))
     ));
     let mut tx = h.pool.begin().await?;
+    let reviewed = wallet::recovery_events_in(&mut tx, h.target).await?;
     wallet::lift_recovery_hold_in(
         &mut tx,
         Uuid::now_v7(),
         h.target,
         h.actor,
         "Account review completed",
+        &reviewed,
     )
     .await?;
     tx.commit().await?;

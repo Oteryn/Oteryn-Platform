@@ -19,6 +19,7 @@ struct CheckoutRequest {
     currency: String,
     session_id: Option<String>,
     created_at: OffsetDateTime,
+    maturity_policy: Option<String>,
 }
 
 impl StripeProvider {
@@ -41,10 +42,11 @@ impl StripeProvider {
     ) -> Result<String, Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let (order, coins, started): (Uuid, i64, bool) = sqlx::query_as(
-            "SELECT id,coins,stripe_checkout_started_at IS NOT NULL FROM coin_purchase_orders
-             WHERE payment_intent_id=$1 AND environment=$2 AND state='awaiting_payment'
-               AND minor_units=$3 AND currency=$4 AND exponent=2 FOR UPDATE",
+        let (order, coins, started, policy): (Uuid, i64, bool, Option<String>) = sqlx::query_as(
+            "SELECT o.id,o.coins,o.stripe_checkout_started_at IS NOT NULL,q.maturity_policy::text
+             FROM coin_purchase_orders o JOIN coin_purchase_quotes q ON q.id=o.quote_id
+             WHERE o.payment_intent_id=$1 AND o.environment=$2 AND o.state='awaiting_payment'
+               AND o.minor_units=$3 AND o.currency=$4 AND o.exponent=2 FOR UPDATE OF o",
         )
         .bind(operation)
         .bind(&self.environment)
@@ -58,6 +60,11 @@ impl StripeProvider {
             .execute(&mut *tx)
             .await?;
         if !started {
+            if !policy.as_deref().is_some_and(|policy| {
+                crate::coin_store::MaturityQuote::matches_stripe(policy, merchant)
+            }) {
+                return Err(Error::InvalidInput);
+            }
             sqlx::query(
                 "INSERT INTO stripe_checkout_requests
                     (order_id,environment,merchant,request_key,minor_units,currency,request_body)
@@ -87,8 +94,10 @@ impl StripeProvider {
     async fn recover_checkout(&self, merchant: &str, order: Uuid) -> Result<String, Error> {
         let row: CheckoutRequest = sqlx::query_as(
             "SELECT r.order_id,r.request_key,r.request_body,r.status,r.minor_units,r.currency,
-                    r.created_at,s.session_id
+                    r.created_at,s.session_id,q.maturity_policy::text AS maturity_policy
              FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
+             JOIN coin_purchase_orders o ON o.id=r.order_id
+             JOIN coin_purchase_quotes q ON q.id=o.quote_id
              WHERE r.order_id=$1 AND r.environment=$2 AND r.merchant=$3",
         )
         .bind(order)
@@ -102,6 +111,13 @@ impl StripeProvider {
         }
         if row.status == "review" {
             return Err(Error::Unavailable);
+        }
+        if !row.maturity_policy.as_deref().is_some_and(|policy| {
+            crate::coin_store::MaturityQuote::matches_stripe(policy, merchant)
+        }) {
+            self.review_checkout(order, "purchase_requote_required")
+                .await?;
+            return Err(Error::InvalidInput);
         }
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&self.pool)

@@ -40,6 +40,7 @@ struct Page {
     after: Option<Uuid>,
     wallet: Snapshot,
     recovery_deadline: Option<String>,
+    recovery_review: Uuid,
     audit: Vec<AuditAction>,
     actions: Vec<Action>,
     csrf: String,
@@ -78,7 +79,7 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
     if !valid_id(account) || after.is_some_and(|id| !valid_id(id)) {
         return failure(locale, Error::Invalid);
     }
-    match load(&service.pool, locale, account, after).await {
+    match load(&service.pool, locale, context.account, account, after).await {
         Ok(Some(mut page)) => {
             if context.account != account {
                 let Ok(csrf) = session.csrf_token().await else {
@@ -93,7 +94,11 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
                 ]
                 .map(|key| Action {
                     key,
-                    request: Uuid::now_v7(),
+                    request: if key == "lift-recovery-hold" {
+                        page.recovery_review
+                    } else {
+                        Uuid::now_v7()
+                    },
                 })
                 .into();
             }
@@ -107,6 +112,7 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
 async fn load(
     pool: &PgPool,
     locale: Locale,
+    actor: Uuid,
     account: Uuid,
     after: Option<Uuid>,
 ) -> Result<Option<Page>, Error> {
@@ -114,7 +120,7 @@ async fn load(
     sqlx::query("SET LOCAL statement_timeout = '3s'")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
     let Some(wallet) = oteryn_wallet::admin_view::read_in(&mut tx, account, after)
@@ -139,6 +145,24 @@ async fn load(
     .bind(account.to_string())
     .fetch_all(&mut *tx)
     .await?;
+    // The request ID already carried by the form binds the snapshot to this
+    // actor, target and the same database view used to render the deadline.
+    let recovery_review = Uuid::now_v7();
+    if actor != account {
+        let events = oteryn_wallet::recovery_events_in(&mut tx, account)
+            .await
+            .map_err(wallet_action_error)?;
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             VALUES($1,'wallet.recovery_hold_reviewed',$2,'null',$3,$4)",
+        )
+        .bind(actor)
+        .bind(account.to_string())
+        .bind(json!({"event_keys":events}))
+        .bind(recovery_review)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
 
     let audit = rows
@@ -170,6 +194,7 @@ async fn load(
         after,
         wallet,
         recovery_deadline,
+        recovery_review,
         audit,
         actions: Vec::new(),
         csrf: String::new(),

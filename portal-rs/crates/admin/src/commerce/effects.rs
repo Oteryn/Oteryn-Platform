@@ -159,16 +159,30 @@ impl<
                 Ok(json!({"frozen":false}))
             }
             Command::LiftRecoveryHold => {
+                let snapshot: Value = sqlx::query_scalar(
+                    "SELECT after->'event_keys' FROM audit_log
+                     WHERE request_id=$1 AND actor=$2 AND target=$3
+                       AND action='wallet.recovery_hold_reviewed'",
+                )
+                .bind(request.request_id)
+                .bind(actor)
+                .bind(request.target.to_string())
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(Error::Invalid)?;
+                let reviewed: Vec<String> =
+                    serde_json::from_value(snapshot).map_err(|_| Error::Invalid)?;
                 wallet::lift_recovery_hold_in(
                     tx,
                     request.request_id,
                     request.target,
                     actor,
                     &request.reason,
+                    &reviewed,
                 )
                 .await
                 .map_err(wallet_action_error)?;
-                Ok(json!({"recovery_hold_lifted":true}))
+                Ok(json!({"reviewed_event_keys":reviewed}))
             }
             Command::ReverseTransfer => {
                 let receipt = wallet::reverse_transfer_in(

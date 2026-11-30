@@ -803,7 +803,16 @@ async fn outgoing_guard_holds_after_credential_changes() -> Result<(), Box<dyn s
     }
     let account = accounts[0];
     let mut tx = db.pool.begin().await?;
-    lift_recovery_hold_in(&mut tx, id(), account, actor, "Reviewed account change").await?;
+    let reviewed = recovery_events_in(&mut tx, account).await?;
+    lift_recovery_hold_in(
+        &mut tx,
+        id(),
+        account,
+        actor,
+        "Reviewed account change",
+        &reviewed,
+    )
+    .await?;
     tx.commit().await?;
     ledger.transfer(id(), account, recipient, 10).await?;
     // A later commit starts a fresh hold even if its transaction began before
@@ -1119,7 +1128,16 @@ async fn outgoing_actions_preserve_the_other_guard() -> Result<(), Box<dyn std::
     }
 
     let mut tx = db.pool.begin().await?;
-    lift_recovery_hold_in(&mut tx, id(), lift_first, actor, "Recovery review complete").await?;
+    let reviewed = recovery_events_in(&mut tx, lift_first).await?;
+    lift_recovery_hold_in(
+        &mut tx,
+        id(),
+        lift_first,
+        actor,
+        "Recovery review complete",
+        &reviewed,
+    )
+    .await?;
     tx.commit().await?;
     let after_lift = ledger.transfer(id(), lift_first, recipient, 10).await;
 

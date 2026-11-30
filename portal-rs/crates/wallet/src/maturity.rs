@@ -78,6 +78,7 @@ pub async fn unspent_purchase_coins_in(
     credit: Uuid,
 ) -> Result<i64, Error> {
     ledger::lock(db, payer).await?;
+    crate::outgoing::check_provider_loss(db, payer).await?;
     let remaining = sqlx::query_scalar(
         "SELECT remaining FROM wallet_purchase_lots
          WHERE account_id=$1 AND purchase_id=$2 AND credit_operation_id=$3",
@@ -227,6 +228,16 @@ pub async fn purchase_trust_in(
                            AND c.environment='stripe:production' AND c.environment=q.environment
                            AND c.merchant=q.merchant AND q.request_key=i.id
                      ))
+                     AND NOT EXISTS (
+                         SELECT 1 FROM wallet_lot_allocations allocation
+                         JOIN wallet_operations refund ON refund.id=allocation.operation_id
+                         JOIN audit_log payout ON payout.request_id=refund.id
+                            AND payout.action='coin_purchase.refund_dispatched'
+                         WHERE allocation.purchase_id=l.purchase_id
+                           AND refund.reference_id=l.purchase_id
+                           AND refund.account_id=l.account_id
+                           AND refund.reason='coin-purchase-refund' AND refund.amount=-allocation.coins
+                     )
                      AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
                      AND NOT EXISTS (SELECT 1 FROM coin_capture_reversals r
                                      WHERE r.order_id=l.purchase_id AND r.phase IN ('refund','lost'))
