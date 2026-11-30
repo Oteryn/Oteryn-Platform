@@ -50,6 +50,7 @@ const signInProse = new Map([
   ['/en/account/profile', 'Last browser sign-in (UTC)'],
   ['/en/legal/cookies', 'You can delete or block cookies in your browser settings. Blocking the session cookie may prevent you from signing in and submitting forms. Deleting the other cookies clears the saved language or means you have to verify your sign-in again.'],
   ['/en/legal/terms', "Keep your details current, protect your sign-in credentials and report suspected account compromise. Do not share, sell or buy accounts. Minors may use the service subject to the rules on legal capacity that apply to them. Obtain a legal representative's consent before entering into an agreement or making a purchase whenever the law requires it."],
+  ['/en/start', 'Open the client, choose Sign in and follow the sign-in prompts. Use your portal account and complete any account verification before trying again.'],
   ['/oauth/authorize', 'Authorize game sign-in'],
 ]);
 
@@ -524,13 +525,16 @@ const resources = new Map([
   ['/api/v1/stats/watches', ''],
   ['/api/v1/worlds', 'application/json'],
   ['/atlas/delivery.css', 'text/css'],
+  ['/events/upcoming.ics', 'text/calendar'],
   ['/favicon.ico', 'image/svg+xml'],
   ['/healthz', 'text/plain'],
+  ['/news/rss.xml', 'application/rss+xml'],
   ['/oauth/authorize', 'application/json'],
   ['/readyz', ''],
   ['/register/abuse.js', 'text/javascript'],
   ['/robots.txt', 'text/plain'],
   ['/sitemap.xml', 'application/xml'],
+  ['/status/incidents.atom', 'application/atom+xml'],
   ['/static/playerdata/hunts.css', 'text/css'],
 ]);
 const playerJson = new Set(['/account/journal/reports/notes/export', '/atlas/places/participation', '/atlas/private-markers']);
@@ -1367,7 +1371,7 @@ test('raw Fluent tokens distinguish leaks from approved prose', () => {
   expect(rawKeysIn(revoke, passkeys)).toEqual([]);
   expect(rawKeysIn(revoke + ' sign-in', passkeys)).toEqual(['sign-in', 'sign-in']);
   expect(rawKeysIn('Help: sign-in', '/en/atlas')).toEqual(['sign-in']);
-  for (const path of ['/en/account/profile', '/en/legal/cookies', '/en/legal/terms']) {
+  for (const path of ['/en/account/profile', '/en/legal/cookies', '/en/legal/terms', '/en/start']) {
     expect(rawKeysIn(signInProse.get(path), path)).toEqual([]);
     expect(rawKeysIn(signInProse.get(path), '/en/atlas')).toEqual(['sign-in']);
     expect(rawKeysIn('sign-in', path)).toEqual(['sign-in']);
