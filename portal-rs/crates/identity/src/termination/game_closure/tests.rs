@@ -1853,6 +1853,22 @@ async fn character_mtls_publications_reach_decoder_without_headers() -> TestResu
 
 #[tokio::test]
 async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
+    delayed_resolution_commit_resolves_original_command(true).await
+}
+
+#[tokio::test]
+async fn delayed_cancel_commit_resolves_original_command() -> TestResult {
+    delayed_resolution_commit_resolves_original_command(false).await
+}
+
+async fn delayed_resolution_commit_resolves_original_command(finalize: bool) -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use tower::ServiceExt;
+
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     let recovery = Arc::new(Recovery(AtomicU64::new(3)));
     let b = boundary(settings(), recovery.clone());
@@ -1860,7 +1876,18 @@ async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
     let account = db.account().await?;
     let (t, close) = issue(&db, &s, account).await;
     let (_, mut projection) = publish(&db, &b, &close, true).await;
-    assert!(s.finalize(account).await?);
+    let (platform_state, closure_state) = if finalize {
+        assert!(s.finalize(account).await?);
+        (PlatformState::Finalized, "FINALIZED")
+    } else {
+        s.cancel(
+            account,
+            &ActorProof(account.to_string()),
+            "termination test password",
+        )
+        .await?;
+        (PlatformState::Cancelled, "CANCELLED")
+    };
     let raw:Vec<u8>=sqlx::query_scalar("SELECT intent FROM plat3_closure_commands WHERE termination_id=$1 AND command='ResolveAccountClosure'").bind(t.id).fetch_one(&db.pool).await?;
     let resolution = Intent::parse(&raw)?;
     let mut receipt = Receipt::parse(&vectors().remove(1).1)?;
@@ -1872,7 +1899,7 @@ async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
     result.account_id = resolution.account_id.clone();
     result.termination_id = resolution.termination_id.clone();
     result.lifecycle_generation = resolution.lifecycle_generation.clone();
-    result.closure_state = "FINALIZED".into();
+    result.closure_state = closure_state.into();
     projection.projection_revision =
         (wire::number(&projection.projection_revision, true)? + 1).to_string();
     result
@@ -1911,12 +1938,28 @@ async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
         .ok_or("missing closure")?;
     assert_eq!(status.game, GameState::Unavailable);
     let snapshot = serde_json::to_vec(&projection)?;
-    b.ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
-        .await?;
+    let identity = Identity::san("closure-character")?;
+    let identities = Arc::new(IdentityMap::new(vec![Binding {
+        identity: identity.clone(),
+        group: http::GROUP.into(),
+    }])?);
+    let app = http::router(db.pool.clone(), b.clone(), String::new(), identities);
+    let publish_projection = |body: Vec<u8>| {
+        let app = app.clone();
+        let identity = identity.clone();
+        async move {
+            let request = Request::post("/internal/v1/game-auth/account-closure")
+                .header("content-type", "application/json")
+                .extension(VerifiedClient::from_verified_tls13_http11(identity))
+                .body(Body::from(body))?;
+            Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?.status())
+        }
+    };
+    assert_eq!(publish_projection(snapshot.clone()).await?, StatusCode::OK);
     let status = operator_status(&db.pool, &t.id.to_string())
         .await?
         .ok_or("missing closure")?;
-    assert_eq!(status.platform, PlatformState::Finalized);
+    assert_eq!(status.platform, platform_state);
     assert_eq!(status.game, GameState::Confirmed);
     // A newer authenticated epoch withdraws the old proof. Game can publish
     // the same terminal decision again without issuing another resolution.
@@ -1933,6 +1976,48 @@ async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
     ));
     assert_eq!(
         s.latest_status(account)
+            .await?
+            .ok_or("missing closure")?
+            .game,
+        GameState::Unavailable
+    );
+
+    // Game retries after losing the original acknowledgement. Compare the row
+    // versions as well as contents to detect any update on the replay path.
+    let publication_state = || {
+        sqlx::query_as::<_, (String, Value, String, Value)>(
+            "SELECT s.xmin::text, to_jsonb(s), f.xmin::text, to_jsonb(f)
+             FROM plat3_closure_snapshots s CROSS JOIN plat3_closure_feed f
+             WHERE s.account_id=$1 AND f.id=1",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+    };
+    let before_replay = publication_state().await?;
+    assert_eq!(
+        publish_projection(snapshot.clone()).await?,
+        StatusCode::OK,
+        "retry of the retained terminal projection after watermark advance"
+    );
+    b.ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
+        .await?;
+    let mut stale = projection.clone();
+    stale.source_observed_at = (wire::number(&stale.source_observed_at, true)? - 1).to_string();
+    assert_eq!(
+        publish_projection(serde_json::to_vec(&stale)?).await?,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the same epoch and revision with different bytes is not a replay"
+    );
+    assert_eq!(publication_state().await?, before_replay);
+    assert_eq!(
+        s.latest_status(account)
+            .await?
+            .ok_or("missing closure")?
+            .game,
+        GameState::Unavailable
+    );
+    assert_eq!(
+        operator_status(&db.pool, &t.id.to_string())
             .await?
             .ok_or("missing closure")?
             .game,
