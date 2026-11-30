@@ -2,6 +2,14 @@ import {
   bid, card, copy, expect, listing, query, startPrice, submit, test,
 } from './helpers.mjs';
 
+function maturityDate(date, lang) {
+  const options = { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric' };
+  const calendar = lang === 'pl'
+    ? date.toISOString().slice(0, 10).split('-').reverse().join('.')
+    : new Intl.DateTimeFormat('en-US', options).format(date);
+  return `${calendar}, ${date.toISOString().slice(11, 19)} UTC`;
+}
+
 test('an item bid funded only by pending coins is refused atomically', async ({ market }) => {
   const { seller, bidder, lang } = market;
   const buyer = await bidder();
@@ -20,14 +28,14 @@ test('an item bid funded only by pending coins is refused atomically', async ({ 
   await expect(page.locator('[data-payment-state]')).toHaveText(copy[lang].paid);
 
   const pending = () => query(
-    `SELECT purchase_id, remaining::int FROM wallet_purchase_lots
+    `SELECT purchase_id, remaining::int, matures_at FROM wallet_purchase_lots
       WHERE account_id=$1 AND matures_at>clock_timestamp()`, [buyer.id],
   );
   const lots = await pending();
-  expect(lots).toEqual([{ purchase_id: purchase, remaining: 1234 }]);
+  expect(lots).toEqual([{ purchase_id: purchase, remaining: 1234, matures_at: expect.any(Date) }]);
 
   const request = await bid(buyer, lot, startPrice);
-  await expect(page.getByRole('status')).toHaveText(copy[lang].immature);
+  await expect(page.getByRole('status')).toHaveText(copy[lang].immature(maturityDate(lots[0].matures_at, lang)));
   expect(await query(
     'SELECT state, leader, price::int FROM bazaar_listings WHERE id=$1', [lot.id],
   )).toEqual([{ state: 'active', leader: null, price: startPrice }]);

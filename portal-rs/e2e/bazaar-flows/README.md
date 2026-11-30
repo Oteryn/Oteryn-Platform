@@ -2,7 +2,10 @@
 
 Follow the [local launcher setup](../README.md) for disposable PostgreSQL 18.6,
 native Node, Playwright dependencies and installed Chromium. The focused config
-inherits the Polish and English projects at both viewport widths.
+inherits the Polish and English projects at both viewport widths. The binary
+wrappers below disable Turnstile in this local harness because the launcher
+enables its flag without configuring site keys. Bazaar accounts come from the
+seed CLI and sign in normally.
 
 ## Character auctions
 
@@ -18,7 +21,7 @@ then run:
 
 ```sh
 bazaar_shim=$(mktemp)
-printf '#!/bin/bash\nexport OTERYN_COIN_MATURITY_ENABLED=false\nexec %q "$@"\n' "$bazaar_binary" > "$bazaar_shim"
+printf '#!/bin/bash\nexport OTERYN_TURNSTILE_ENABLED=false\nexport OTERYN_COIN_MATURITY_ENABLED=false\nexec %q "$@"\n' "$bazaar_binary" > "$bazaar_shim"
 chmod +x "$bazaar_shim"
 PORTAL_E2E_BINARY="$bazaar_shim" OTERYN_BAZAAR_TIBIA_FUNDING=true node local.mjs
 ```
@@ -26,18 +29,21 @@ PORTAL_E2E_BINARY="$bazaar_shim" OTERYN_BAZAAR_TIBIA_FUNDING=true node local.mjs
 From another shell, use the launcher’s printed scratch path:
 
 ```sh
-node run.mjs /absolute/scratch/env.json test --config=bazaar-flows/playwright.config.mjs character-auctions.spec.mjs
+node run.mjs /absolute/scratch/env.json test --config=bazaar-flows/playwright.config.mjs character-auctions.spec.mjs scoped-bid.spec.mjs
 ```
 
 ## Immature coins
 
-Stop the first launcher and start a fresh one with the stock binary. Configure
-one sandbox coin package for the browser checkout.
+Stop the first launcher and start a fresh one with coin maturity enabled.
+Configure one sandbox coin package for the browser checkout.
 
 ```sh
 export PORTAL_COIN_PACKAGES='[{"id":"019a0000-0000-7000-8000-000000003001","title":"Bazaar test coins","coins":1234,"price":{"minor_units":250,"currency":"PLN","exponent":2},"valid_for_seconds":120}]'
 export PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET="$(openssl rand -hex 32)"
-PORTAL_E2E_BINARY="$bazaar_binary" node local.mjs
+bazaar_shim=$(mktemp)
+printf '#!/bin/bash\nexport OTERYN_TURNSTILE_ENABLED=false\nexec %q "$@"\n' "$bazaar_binary" > "$bazaar_shim"
+chmod +x "$bazaar_shim"
+PORTAL_E2E_BINARY="$bazaar_shim" node local.mjs
 ```
 
 ```sh
