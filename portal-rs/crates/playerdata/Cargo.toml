@@ -21,7 +21,7 @@ async-trait = "0.1"
 sha2 = "0.10.9"
 time = { version = "0.3", features = ["formatting"] }
 axum = "0.8.9"
-base64 = "0.22.1"
+base64 = "0.23.1"
 http-body-util = "0.1"
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "ring", "webpki-tokio"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1"] }
