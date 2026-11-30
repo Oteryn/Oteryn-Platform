@@ -270,6 +270,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         &self,
         raw: &[u8],
         publisher: &[u8],
+        catalog: &str,
     ) -> Result<Vec<u8>, Error> {
         self.enabled()?;
         let value = canonical::decode(raw, 1536, 4).map_err(|_| Error::Invalid)?;
@@ -293,7 +294,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         self.settings
             .selected_v2()
             .ok_or(Error::Unavailable)?
-            .verify_quote(&quote)?;
+            .verify_purchase_scope(catalog, &quote)?;
         let proof = native_intent::Proof {
             operation: uuid(&quote.purchase_request_id)?,
             account: uuid(&quote.account_id)?,
@@ -357,6 +358,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             let answer=row.try_get("answer_bytes")?;
             tx.commit().await?;
             return Ok(answer);
+        }
+        // A retired catalog can replay an exact decision. Only the selected
+        // capability may authorize a first decision.
+        if native.is_some() {
+            self.settings
+                .selected_v2()
+                .ok_or(Error::Unavailable)?
+                .verify_quote(request)
+                .map_err(|_| Error::Unavailable)?;
         }
         // Settlement uses the intent ID as its global wallet operation key.
         let reserved: bool =

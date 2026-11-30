@@ -1149,6 +1149,55 @@ async fn v1_fresh_settlement_respects_world_fence_without_affected_accounts() ->
 }
 
 #[tokio::test]
+async fn cancelled_manual_buy_reserve_does_not_block_restore() -> TestResult {
+    let market = Market::open(true).await?;
+    let cancel = object([
+        ("operation_id", text(Uuid::now_v7())),
+        ("seller_account_id", text(market.db.sender)),
+        ("reservation_id", text(market.reservation)),
+    ]);
+    market.ok("cancellations", Some(&cancel)).await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM wallet_reservations WHERE id=$1")
+        .bind(market.reservation)
+        .fetch_one(&market.db.pool)
+        .await?;
+    assert_eq!(status, "released");
+
+    market.fence().await?;
+    assert!(entries(&market.page(2, 10, "0").await?)?.is_empty());
+    assert_eq!(
+        field(&market.ok("inventory/reopen", Some(&reopen_body())).await?, "result")?,
+        "reopened"
+    );
+    market.db.close().await
+}
+
+#[tokio::test]
+async fn cancellation_conflicts_with_unused_native_offer_proof() -> TestResult {
+    let market = Market::open(false).await?;
+    let (key, offer) = offer_proof(&market.db).await?;
+    let cancel = object([
+        ("operation_id", text(key)),
+        ("seller_account_id", text(market.db.sender)),
+        ("reservation_id", text(market.reservation)),
+    ]);
+    let (status, refusal) = market.request("cancellations", Some(&cancel)).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(field(&refusal, "result")?, "idempotency_conflict");
+
+    let status: String = sqlx::query_scalar("SELECT status FROM wallet_reservations WHERE id=$1")
+        .bind(market.reservation)
+        .fetch_one(&market.db.pool)
+        .await?;
+    assert_eq!(status, "active");
+    assert_eq!(
+        call(&market.router, &format!("{BASE}/offers"), Some(&offer), true).await?.0,
+        StatusCode::OK
+    );
+    market.db.close().await
+}
+
+#[tokio::test]
 async fn orphan_manual_buy_reserve_is_listed_and_must_be_resolved() -> TestResult {
     let market = Market::open(true).await?;
     let fence = object([
@@ -1235,6 +1284,17 @@ async fn fresh_offer_requires_a_provisioned_scope_and_current_proof() -> TestRes
 
 #[tokio::test]
 async fn upgrade_exposes_and_adopts_the_exact_historical_receipt() -> TestResult {
+    historical_receipt_upgrade(false).await
+}
+
+#[tokio::test]
+async fn upgrade_fences_historical_receipt_accounts_in_open_checkpoint() -> TestResult {
+    historical_receipt_upgrade(true).await
+}
+
+async fn historical_receipt_upgrade(open_checkpoint: bool) -> TestResult {
+    const RESTORED: &str = "00000000000000000001";
+    const GENERATION: &str = "00000000000000000002";
     let db = Fixture::open_at(Some(20261201120000)).await?;
     provision_scope(&db).await?;
     let reservation = Uuid::now_v7();
@@ -1278,10 +1338,49 @@ async fn upgrade_exposes_and_adopts_the_exact_historical_receipt() -> TestResult
     sqlx::query(
         "INSERT INTO wallet_coin_wire_operations(operation_id,version,route,publisher,request_digest,receipt)
          VALUES($1,2,'market/settlements',$2,sha256($3),$4)",
-    ).bind(key).bind(publisher).bind(canonical::encode(&request)?).bind(canonical::encode(&receipt)?)
+    ).bind(key).bind(&publisher).bind(canonical::encode(&request)?).bind(canonical::encode(&receipt)?)
       .execute(&market.db.pool).await?;
+    let fence = object([
+        ("generation", text(2)),
+        ("restored_generation", text(1)),
+        ("accounts", Value::Array(vec![])),
+    ]);
+    if open_checkpoint {
+        sqlx::query(
+            "INSERT INTO wallet_market_checkpoints
+             (publisher,generation,restored_generation,inventory_floor,accounts)
+             VALUES ($1,$2,$3,$3,'{}')",
+        )
+        .bind(&publisher)
+        .bind(GENERATION)
+        .bind(RESTORED)
+        .execute(&market.db.pool)
+        .await?;
+        sqlx::query("UPDATE wallet_market_scopes SET generation=$2 WHERE publisher=$1")
+            .bind(&publisher)
+            .bind(GENERATION)
+            .execute(&market.db.pool)
+            .await?;
+    }
     oteryn_db::migrate(&market.db.pool).await?;
-    market.fence().await?;
+    if open_checkpoint {
+        // The original empty request still replays and both wallets are fenced.
+        assert_eq!(
+            field(&market.ok("inventory/fence", Some(&fence)).await?, "result")?,
+            "fenced"
+        );
+        let affected: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT account_id FROM wallet_market_fences WHERE publisher=$1 AND generation=$2
+             ORDER BY account_id",
+        )
+        .bind(&publisher)
+        .bind(GENERATION)
+        .fetch_all(&market.db.pool)
+        .await?;
+        assert_eq!(affected, lock_order(market.db.sender, market.db.buyer));
+    } else {
+        market.fence().await?;
+    }
     let page = market.page(2, 10, "0").await?;
     let [historical] = entries(&page)? else { return Err("historical receipt missing".into()); };
     assert_eq!(field(historical, "state")?, "historical_settlement");

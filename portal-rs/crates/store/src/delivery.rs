@@ -15,6 +15,7 @@ use wire::*;
 #[derive(Clone, Copy)]
 enum Profile<'a> {
     V1,
+    // The request names the original scope, matched against each order below.
     V2 { world: Uuid, catalog: &'a str },
 }
 impl<'a> Profile<'a> {

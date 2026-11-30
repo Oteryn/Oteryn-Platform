@@ -2491,6 +2491,84 @@ async fn db_mounted_native_store_v2_requires_exact_live_capability() {
 }
 
 #[tokio::test]
+async fn db_mounted_store_v2_drains_committed_work_after_catalog_rollover() {
+    const ISSUE: &str = "/internal/v2/products-entitlements/store/intents";
+    const BUY: &str = "/internal/v2/products-entitlements/store/purchases";
+    let mut db = Database::new().await.expect("PostgreSQL fixture required");
+    db.fund(100).await;
+    let token = native_token(&db, oteryn_gameauth::oauth::ACCOUNT_SERVICES_SCOPE).await;
+    let mut config = values();
+    config.insert("PORTAL_OAUTH_CONFIG".into(), NATIVE_OAUTH.into());
+    let old_capability = configure_store_v2(&db, &mut config);
+    let app = db.app(&config).await;
+
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        let quote = store_quote_v2(&db, Uuid::now_v7());
+        let envelope = intent_envelope(quote, []);
+        let payload = issued(
+            store_capability_call(
+                &app,
+                STORE,
+                ISSUE,
+                &envelope,
+                Some(&token),
+                Some(&old_capability),
+            )
+            .await,
+            BUY,
+        );
+        requests.push(canonical::encode(&payload).unwrap());
+    }
+    let accepted =
+        store_capability_call(&app, STORE, BUY, &requests[0], None, Some(&old_capability)).await;
+    assert_eq!(accepted.0, StatusCode::OK);
+    assert_eq!(result(&accepted.1), "ACCEPTED");
+
+    let next_price_list = PRICE_LIST.replace(r#""unit_price":"25""#, r#""unit_price":"35""#);
+    let next_revision = Catalog::parse(next_price_list.as_bytes())
+        .unwrap()
+        .revision()
+        .to_owned();
+    assert_ne!(next_revision, db.revision);
+    let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let actor = Uuid::parse_str(MODERATOR).unwrap();
+    catalog
+        .import(next_price_list.as_bytes(), actor, &Funding)
+        .await
+        .unwrap();
+    catalog
+        .activate(&next_revision, actor, &Funding)
+        .await
+        .unwrap();
+    db.revision = next_revision;
+    let new_capability = configure_store_v2(&db, &mut config);
+    assert_ne!(new_capability, old_capability);
+    let app = db.app(&config).await;
+
+    assert_eq!(
+        store_capability_call(&app, STORE, BUY, &requests[0], None, Some(&old_capability)).await,
+        accepted
+    );
+    assert_eq!(
+        store_capability_call(&app, STORE, BUY, &requests[0], None, Some(&new_capability))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        store_capability_call(&app, STORE, BUY, &requests[1], None, Some(&old_capability))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(db.available().await, 75);
+    assert_eq!(db.written().await, [1; 5]);
+    assert_store_delivery_version(&db, &app, &old_capability, &accepted.1).await;
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn db_native_coin_issuer_routes_and_binds_first_effect_and_settlement() {
     use oteryn_wallet::{native_intent::COIN_PATH, wire};
     const COINS: &str = "coins.oteryn.internal";

@@ -1,3 +1,6 @@
+-- Serialize the transition with market fence, reopen and settlement transactions.
+LOCK TABLE wallet_market_scopes IN EXCLUSIVE MODE;
+
 -- Offer proofs issued before generation was recorded require a new operation
 -- ID. Committed offers still replay using their original proof and receipt.
 ALTER TABLE wallet_coin_wire_intents ADD COLUMN market_generation text COLLATE "C";
@@ -46,6 +49,26 @@ WHERE w.route='market/settlements'
 UNION ALL
 SELECT w.operation_id,w.publisher FROM wallet_coin_wire_v1_operations w
 WHERE w.route='market/settlements';
+
+-- Keep the original checkpoint request immutable. Newly indexed receipts
+-- need derived fences in the publisher's current open generation.
+WITH affected AS MATERIALIZED (
+    SELECT DISTINCT c.publisher,c.generation,party.account_id
+    FROM wallet_market_checkpoints c
+    JOIN wallet_market_scopes s USING (publisher,generation)
+    JOIN wallet_market_historical_receipts h USING (publisher)
+    JOIN wallet_operations o ON o.id=h.operation_id
+    CROSS JOIN LATERAL (VALUES (o.account_id),(o.counterparty_id)) party(account_id)
+    WHERE c.game_checkpoint_digest IS NULL AND party.account_id IS NOT NULL
+), locked_accounts AS MATERIALIZED (
+    SELECT w.account_id FROM wallet_accounts w
+    WHERE EXISTS (SELECT FROM affected a WHERE a.account_id=w.account_id)
+    ORDER BY w.account_id FOR UPDATE
+)
+INSERT INTO wallet_market_fences(publisher,generation,account_id)
+SELECT a.publisher,a.generation,a.account_id
+FROM affected a JOIN locked_accounts USING (account_id)
+ON CONFLICT DO NOTHING;
 
 CREATE FUNCTION wallet_index_legacy_market_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -117,7 +140,8 @@ BEGIN
                 WHEN 'settlement' THEN 'market/settlements' WHEN 'store_purchase' THEN 'store/purchases'
                 ELSE '' END)
            ) THEN
-            RAISE EXCEPTION 'wallet operation key belongs to another admission' USING ERRCODE='23505';
+            RAISE EXCEPTION 'wallet operation key belongs to another admission'
+                USING ERRCODE='23505', CONSTRAINT='wallet_market_wallet_claim';
         END IF;
     ELSIF TG_TABLE_NAME='store_purchase_requests' THEN
         IF fill.operation_id IS NOT NULL OR take.parent_take_id IS NOT NULL OR EXISTS (

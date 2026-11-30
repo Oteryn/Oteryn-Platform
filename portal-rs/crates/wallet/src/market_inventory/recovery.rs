@@ -68,9 +68,11 @@ pub(super) async fn fence(pool: &PgPool, publisher: &[u8], body: &Value) -> Resu
                 UNION SELECT account_id FROM wallet_market_fences WHERE publisher=$1
                 UNION SELECT a.seller FROM wallet_market_take_admissions a
                       WHERE a.publisher=$1 AND a.reservation_id IS NOT NULL
+                        AND NOT EXISTS (SELECT FROM wallet_reservations r WHERE r.id=a.reservation_id AND r.status='released')
                         AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
                 UNION SELECT a.buyer FROM wallet_market_take_admissions a
                       WHERE a.publisher=$1 AND a.reservation_id IS NOT NULL
+                        AND NOT EXISTS (SELECT FROM wallet_reservations r WHERE r.id=a.reservation_id AND r.status='released')
                         AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
                 UNION SELECT o.account_id FROM wallet_market_historical_receipts h
                       JOIN wallet_operations o ON o.id=h.operation_id
@@ -146,6 +148,7 @@ pub(super) async fn reopen(pool: &PgPool, publisher: &[u8], body: &Value) -> Res
          ) OR EXISTS (
              SELECT FROM wallet_market_take_admissions a
              WHERE a.publisher=$1 AND a.reservation_id IS NOT NULL
+               AND NOT EXISTS (SELECT FROM wallet_reservations r WHERE r.id=a.reservation_id AND r.status='released')
                AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
          )",
     )

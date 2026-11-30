@@ -208,11 +208,12 @@ fn failure(error: Error) -> Response {
 }
 async fn handle(State(state): State<HttpState>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
+    let (parts, body) = request.into_parts();
     let profile = if matches!(
         path.as_str(),
         PENDING_V2_PATH | READ_V2_PATH | RECEIPT_V2_PATH | RECONCILE_V2_PATH
     ) {
-        if request.uri().query().is_some() {
+        if parts.uri.query().is_some() {
             return failure(Error::Invalid);
         }
         match state
@@ -220,10 +221,8 @@ async fn handle(State(state): State<HttpState>, request: Request) -> Response {
             .settings()
             .selected_v2()
             .ok_or(Error::Unavailable)
-            .and_then(|capability| {
-                capability.verify_header(request.headers())?;
-                capability.delivery_scope()
-            }) {
+            .and_then(|capability| capability.delivery_scope(&parts.headers))
+        {
             Ok((world, catalog)) => Profile::V2 { world, catalog },
             Err(error) => return failure(error),
         }
@@ -235,7 +234,7 @@ async fn handle(State(state): State<HttpState>, request: Request) -> Response {
     } else {
         512
     };
-    let raw = match to_bytes(request.into_body(), max).await {
+    let raw = match to_bytes(body, max).await {
         Ok(raw) => raw,
         Err(_) => return failure(Error::Invalid),
     };

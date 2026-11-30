@@ -982,7 +982,15 @@ pub(crate) async fn insert_entry(
 async fn claim(tx: &mut Transaction<'_, Postgres>, op: &Operation<'_>) -> Result<bool, Error> {
     let inserted = sqlx::query("INSERT INTO wallet_operations (id, kind, account_id, counterparty_id, amount, reference_id, reason) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
         .bind(op.key).bind(op.kind).bind(op.account).bind(op.counterparty).bind(op.amount).bind(op.reference).bind(op.reason)
-        .execute(&mut **tx).await?.rows_affected();
+        .execute(&mut **tx).await
+        .map_err(|error| match error.as_database_error() {
+            Some(db) if db.is_unique_violation()
+                && db.constraint() == Some("wallet_market_wallet_claim") =>
+            {
+                Error::Refused(Refusal::IdempotencyConflict)
+            }
+            _ => error.into(),
+        })?.rows_affected();
     if inserted == 1 {
         return Ok(false);
     }

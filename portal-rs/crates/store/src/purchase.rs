@@ -151,7 +151,7 @@ impl Settings {
             })
     }
 }
-/// The Store peers preselect one maturity-v2 scope in deployment configuration.
+/// The Store peers preselect one maturity-v2 scope for fresh work.
 /// The authenticated Game peer sends `oteryn-store-capability` with
 /// `oteryn.store.maturity.v2/<world_id>/<catalog_revision>`.
 #[derive(Debug, Clone, Deserialize)]
@@ -165,18 +165,30 @@ pub struct V2Capability {
 }
 impl V2Capability {
     pub(crate) fn verify_header(&self, headers: &::http::HeaderMap) -> Result<(), Error> {
+        if self.header_catalog(headers)? != self.catalog_revision {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn header_catalog<'a>(
+        &self,
+        headers: &'a ::http::HeaderMap,
+    ) -> Result<&'a str, Error> {
         let mut values = headers.get_all("oteryn-store-capability").iter();
         let scope = values
             .next()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("oteryn.store.maturity.v2/"))
             .and_then(|value| value.split_once('/'));
-        if scope != Some((self.world_id.as_str(), self.catalog_revision.as_str()))
-            || values.next().is_some()
-        {
-            return Err(Error::Unavailable);
+        match scope {
+            Some((world, catalog))
+                if world == self.world_id && hex64(catalog) && values.next().is_none() =>
+            {
+                Ok(catalog)
+            }
+            _ => Err(Error::Unavailable),
         }
-        Ok(())
     }
 
     fn verify_quote(&self, quote: &PurchaseRequest) -> Result<(), Error> {
@@ -187,8 +199,21 @@ impl V2Capability {
         Ok(())
     }
 
-    pub(crate) fn delivery_scope(&self) -> Result<(Uuid, &str), Error> {
-        Ok((uuid(&self.world_id)?, &self.catalog_revision))
+    pub(crate) fn delivery_scope<'a>(
+        &self,
+        headers: &'a ::http::HeaderMap,
+    ) -> Result<(Uuid, &'a str), Error> {
+        Ok((uuid(&self.world_id)?, self.header_catalog(headers)?))
+    }
+
+    fn verify_purchase_scope(&self, catalog: &str, quote: &PurchaseRequest) -> Result<(), Error> {
+        if self.world_id == quote.world_id && catalog == quote.catalog_revision {
+            Ok(())
+        } else if catalog == self.catalog_revision {
+            Err(Error::Unauthorized)
+        } else {
+            Err(Error::Unavailable)
+        }
     }
 }
 fn source(value: &str) -> bool {

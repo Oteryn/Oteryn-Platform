@@ -898,6 +898,7 @@ async fn page(pool: &PgPool, publisher: &[u8], query: &str) -> Result<Value, Err
          FROM wallet_market_take_admissions a
          JOIN wallet_coin_wire_operations w ON w.operation_id=a.reservation_id
          WHERE a.publisher=$1 AND a.generation <= $2 AND a.inventory_sequence>$3
+           AND NOT EXISTS (SELECT FROM wallet_reservations r WHERE r.id=a.reservation_id AND r.status='released')
            AND NOT EXISTS (SELECT FROM wallet_market_inventory i WHERE i.parent_take_id=a.parent_take_id)
          UNION ALL
          SELECT h.inventory_sequence,h.operation_id,o.reference_id,NULL,o.account_id,

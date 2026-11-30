@@ -26,6 +26,9 @@ pub const PURCHASE_V2_PATH: &str = "/internal/v2/products-entitlements/store/pur
 pub const INTENT_V2_PATH: &str = "/internal/v2/products-entitlements/store/intents";
 const PURCHASE_V2_LIMIT: usize = 1536;
 
+#[derive(Clone)]
+struct PurchaseCatalog(String);
+
 struct HttpState<A, B, H, C> {
     purchases: Arc<Purchases<A, B, H, C>>,
     authenticate: Router,
@@ -202,18 +205,21 @@ where
     if auth.status() != StatusCode::NO_CONTENT {
         return auth;
     }
-    if v2
-        && let Err(error) = state
-            .purchases
-            .settings()
-            .selected_v2()
-            .ok_or(Error::Unavailable)
-            .and_then(|capability| capability.verify_header(request.headers()))
-    {
-        return failure(error);
-    }
-    if issuer {
-        return next.run(request).await;
+    if v2 {
+        let Some(capability) = state.purchases.settings().selected_v2() else {
+            return failure(Error::Unavailable);
+        };
+        if issuer {
+            return match capability.verify_header(request.headers()) {
+                Ok(()) => next.run(request).await,
+                Err(error) => failure(error),
+            };
+        }
+        let catalog = match capability.header_catalog(request.headers()) {
+            Ok(catalog) => PurchaseCatalog(catalog.to_owned()),
+            Err(error) => return failure(error),
+        };
+        request.extensions_mut().insert(catalog);
     }
     if let Err(error) = state.purchases.peer_limit().await {
         return failure(error);
@@ -320,21 +326,23 @@ where
     if path == PURCHASE_V2_PATH && request.uri().query().is_some() {
         return failure(Error::Invalid);
     }
+    let (mut parts, body) = request.into_parts();
+    let catalog = parts.extensions.remove::<PurchaseCatalog>();
     let max = body_limit(&path);
-    let raw = match to_bytes(request.into_body(), max).await {
+    let raw = match to_bytes(body, max).await {
         Ok(raw) => raw,
         Err(_) => return failure(Error::Invalid),
     };
     let result = match path.as_str() {
         PURCHASE_PATH => state.purchases.purchase(&raw).await,
-        PURCHASE_V2_PATH => match publisher {
-            Some(publisher) => {
+        PURCHASE_V2_PATH => match (publisher, catalog) {
+            (Some(publisher), Some(PurchaseCatalog(catalog))) => {
                 state
                     .purchases
-                    .purchase_native(&raw, publisher.as_bytes())
+                    .purchase_native(&raw, publisher.as_bytes(), &catalog)
                     .await
             }
-            None => Err(Error::Unauthorized),
+            _ => Err(Error::Unauthorized),
         },
         _ => state.purchases.read(&raw, path == HISTORY_PATH).await,
     };
