@@ -34,10 +34,11 @@ test('staff bootstrap, mandatory MFA, admin navigation and non-staff refusal',as
  const linked=await page.locator('nav a[href]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')).filter(h=>/^\/(?:pl\/|en\/)?admin(?:\/|$)|^\/console(?:\/|$)/.test(h)));
  // The step-up form is rendered only for a syntactically valid request ID.
  const stepUp='/admin/control/step-up?request_id=019b0760-3bc0-7000-8000-000000000001';
+ const media = `/admin/media?lang=${lang}`;
  const paths = [...new Set([
-   ...linked,
+   ...linked.map(path => path === '/admin/media' ? media : path),
    '/admin/players', '/admin/roles', `/admin/console/audit?lang=${lang}`,
-   '/admin/news', '/admin/pages', '/admin/events', '/admin/media', '/admin/wiki',
+   '/admin/news', '/admin/pages', '/admin/events', media, '/admin/wiki',
    '/admin/world', '/admin/commerce', '/admin/support/tickets', `/${lang}/admin/support/tickets`,
    '/admin/moderation/reports', '/admin/moderation/enforcement', `/admin/${lang}/bazaar`,
    stepUp, `/console/dashboard?lang=${lang}`, `/admin/console/access?lang=${lang}`,
