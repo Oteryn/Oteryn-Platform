@@ -1602,16 +1602,16 @@
     "route": "/api/v1/account/summary",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 401,
+    "reason": "enabled account API requires an OAuth bearer token"
   },
   {
     "crate": "player-api",
     "route": "/api/v1/feed",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 401,
+    "reason": "enabled account API requires an OAuth bearer token"
   },
   {
     "crate": "player-api",
