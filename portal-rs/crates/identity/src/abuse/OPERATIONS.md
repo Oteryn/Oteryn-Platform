@@ -64,8 +64,17 @@ Provide the public `OTERYN_TURNSTILE_SITE_KEY` and private
 `OTERYN_TURNSTILE_SECRET_KEY`. Serve refuses startup when either key is missing
 or blank. Configure the widget for the host from `OTERYN_PUBLIC_ORIGIN` and,
 if a dedicated staff origin is enabled, the host from `OTERYN_ADMIN_HOST`.
-Siteverify must return the exact hostname used for the form submission.
-It receives the token and the IP from the existing trusted-proxy policy.
+Siteverify receives the token and the IP from the existing trusted-proxy policy.
+
+With real secrets, Siteverify must return the exact hostname used for the form
+submission. For the three [documented Cloudflare testing secrets][test-keys]
+(always pass, always fail, and token already spent), a successful Siteverify
+response must return `example.com`. Submissions still have to use a configured
+portal hostname, and Siteverify failures are still enforced. Serve refuses to
+start with any of those secrets when `OTERYN_ENV=production`, even if Turnstile
+is disabled.
+
+[test-keys]: https://developers.cloudflare.com/turnstile/troubleshooting/testing/
 
 `OTERYN_TURNSTILE_VERIFY_URL` overrides the full Siteverify endpoint and
 defaults to `https://challenges.cloudflare.com/turnstile/v0/siteverify`.

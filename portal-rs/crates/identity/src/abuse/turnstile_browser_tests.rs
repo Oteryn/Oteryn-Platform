@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 const SITE_KEY: &str = "fixture-public-site-key";
 const SECRET: &str = "fixture-private-siteverify-key";
+const TESTING_SECRET: &str = "1x0000000000000000000000000000000AA";
+const PRODUCTION_TEST_MODE: &str = "production-testing-secret";
 const PASSWORD: &str = "a turnstile browser test password";
 const EMAIL: &str = "turnstile-existing@example.test";
 const ORIGIN: &str = "https://localhost";
@@ -49,6 +51,16 @@ fn turnstile_missing_keys_stop_startup() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn turnstile_testing_secret_stops_production_startup() -> TestResult {
+    let test = "turnstile::turnstile_testing_secret_stops_production_startup";
+    if std::env::var_os(CHILD).is_some() {
+        return run_case(test, false);
+    }
+    let dir = tempfile::tempdir()?;
+    launch_case(test, false, dir.path(), PRODUCTION_TEST_MODE)
 }
 
 pub(super) fn configure_child(command: &mut Command, mode: &str) {
@@ -100,12 +112,20 @@ pub(super) fn configure_child(command: &mut Command, mode: &str) {
         command.env_remove("OTERYN_TURNSTILE_ENABLED");
     } else if mode.starts_with("OTERYN_") {
         command.env_remove(mode);
+    } else if mode == PRODUCTION_TEST_MODE {
+        command
+            .env("OTERYN_ENV", "production")
+            .env("OTERYN_TURNSTILE_SECRET_KEY", TESTING_SECRET);
     }
 }
 
 pub(super) fn check_logs(mode: &str, stdout: &str, stderr: &str) {
     for output in [stdout, stderr] {
         assert!(!output.contains(SECRET), "secret in log output");
+        assert!(
+            !output.contains(TESTING_SECRET),
+            "testing secret in log output"
+        );
         assert!(!output.contains(PROOF), "response token in log output");
     }
     let warnings = stderr
@@ -154,6 +174,23 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
         .with_writer(std::io::stderr)
         .try_init()
         .map_err(|error| error.to_string())?;
+    if mode == PRODUCTION_TEST_MODE {
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), crate::run(crate::Role::Serve)).await;
+        let error = match result {
+            Ok(Err(error)) => error,
+            _ => return Err("serve did not refuse the production testing secret".into()),
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<oteryn_identity::abuse::turnstile::ConfigError>(),
+                Some(oteryn_identity::abuse::turnstile::ConfigError::TestingSecretInProduction)
+            ),
+            "{error}"
+        );
+        assert!(!error.to_string().contains(TESTING_SECRET));
+        return Ok(());
+    }
     if mode.starts_with("OTERYN_") {
         let result =
             tokio::time::timeout(Duration::from_secs(3), crate::run(crate::Role::Serve)).await;

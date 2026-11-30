@@ -101,6 +101,7 @@ payment-reserve-applied = Wykorzystana rezerwa licytacji
 payment-reserve-released = Zwrócona nadwyżka rezerwy licytacji
 bid-reserve = Rezerwacja oferty
 sale-commission = Prowizja
+sale-commission-rate = (stawka { $rate })
 sale-net-proceeds = Wpływy netto
 transferable-proceeds = Wpływy do przekazania
 pending-proceeds = Oczekujące wpływy
