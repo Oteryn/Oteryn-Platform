@@ -130,7 +130,15 @@ test('the owner queues deletion and can follow its pending status from the accou
   expect(orders).toHaveLength(1);
   const [order] = orders;
   expect(order).toMatchObject({ state: 'PENDING', receipt_json: null, financial_state: 'FREE' });
-  await page.locator(`main a[href="${path}#history"]`).click();
+  const status = `${path}?view=history`;
+  const [history] = await Promise.all([
+    page.waitForResponse(response => response.request().isNavigationRequest()
+      && response.request().method() === 'GET'
+      && response.url() === `${portal.origin}${status}`),
+    page.locator(`main a[href="${status}#history"]`).click(),
+  ]);
+  expect(history.status()).toBe(200);
+  await expect(page).toHaveURL(`${portal.origin}${status}#history`);
   await expect(page.locator('#history')).toHaveText(lang === 'pl' ? 'Ostatnie zgłoszenia' : 'Recent requests');
   await expect(page.locator('main')).toContainText(order.id);
   await expect(page.locator(selector)).toHaveCount(0);

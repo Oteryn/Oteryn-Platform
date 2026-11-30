@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { expect } from '../fixtures.mjs';
-import { password, pool } from '../helpers.mjs';
+import { login, password, pool } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 
 export const sessionCookie = '__Host-oteryn_session';
@@ -55,6 +55,30 @@ export async function otherBrowser(browser, info) {
     locale: info.project.use.locale,
     ignoreHTTPSErrors: true,
   });
+}
+
+export async function expectPasswordRedirect(page, lang, account, destination) {
+  const path = `/${lang}/login`;
+  let response;
+  const capture = reply => {
+    if (reply.request().isNavigationRequest() && reply.request().method() === 'POST'
+        && new URL(reply.url()).pathname === path) response = reply;
+  };
+  page.on('response', capture);
+  try {
+    await login(page, lang, account);
+    await expect.poll(() => Boolean(response), { message: `Browser submitted ${path}` }).toBe(true);
+  } finally {
+    page.off('response', capture);
+  }
+  const retry = response.headers()['retry-after'];
+  expect(response.status(), `Password login to ${destination}${retry ? ` (Retry-After ${retry}s)` : ''}`).toBe(302);
+  expect(response.headers().location, 'Password login redirect').toBe(destination);
+  await expect.poll(async () => {
+    const landing = await response.request().redirectedTo()?.response();
+    return landing && { status: landing.status(), location: landing.headers().location };
+  }, { message: `Browser followed the password login redirect to ${destination}` })
+    .toEqual({ status: 200, location: undefined });
 }
 
 export async function postForm(page, selector, values, { headers = {}, action: override } = {}) {
