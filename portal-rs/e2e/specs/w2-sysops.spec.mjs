@@ -9,7 +9,7 @@ test('staff opens System and reads live portal status', async ({page}, info) => 
   for (const path of ['/admin/system', '/admin/system/data']) {
     const response = await page.request.get(path, {maxRedirects: 0});
     expect(response.status()).toBe(303);
-    expect(response.headers().location).toBe('/login');
+    expect(response.headers().location).toBe(`/login?next=${encodeURIComponent(path)}`);
   }
   const actor = await seededStaff(page, lang, 'platform_admin');
   expect((await page.goto('/admin')).status()).toBe(200);

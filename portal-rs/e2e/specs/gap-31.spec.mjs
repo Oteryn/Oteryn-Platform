@@ -55,7 +55,7 @@ test('staff sees saved editorial previews in both languages', async ({ page, pla
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(info.project.use.viewport.width);
     const refused = await anonymous.get(path, { maxRedirects: 0 });
     expect(refused.status()).toBe(303);
-    expect(refused.headers().location).toBe('/login');
+    expect(refused.headers().location).toBe(`/login?next=${encodeURIComponent(path)}`);
     const [, base, revision] = path.match(/^(.*\/preview\/)\w+\/(\d+)$/);
     expect((await page.request.get(`${base}xx/${revision}`)).status()).toBe(404);
     expect((await page.request.get(`${base}${locale}/99999999999999`)).status()).toBe(404);

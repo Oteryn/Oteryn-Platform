@@ -36,7 +36,7 @@ export async function loginWithRecoveryCode(page,lang,account,code){
 export async function expectLoginRedirect(page,path){
  const response=await page.request.get(path,{maxRedirects:0});
  expect(response.status(),`revoked session accessing ${path}`).toBe(303);
- expect(response.headers().location).toBe('/login');
+ expect(response.headers().location).toBe(`/login?next=${encodeURIComponent(path)}`);
 }
 
 export async function isolatedAdmin(browser,info){
