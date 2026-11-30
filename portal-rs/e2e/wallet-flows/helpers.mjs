@@ -19,9 +19,9 @@ export async function ledgerEntry(account, operation, kind, available, reserved 
   )).toEqual([{ kind, available_delta: String(available), reserved_delta: String(reserved) }]);
 }
 
-const actionForm = action => `main form:has(input[name=action][value=${action}])`;
+export const actionForm = action => `main form:has(input[name=action][value=${action}])`;
 
-export async function sandboxTopUp(page, lang, account) {
+export async function sandboxOrder(page, lang, account) {
   const pl = lang === 'pl';
   await page.goto(`/${lang}/panel/payments`);
   await page.getByRole('link', { name: pl ? 'Testowy zakup coinów' : 'Sandbox coin checkout' }).click();
@@ -46,12 +46,19 @@ export async function sandboxTopUp(page, lang, account) {
      WHERE o.id=$1 AND o.payer_account_id=$2 AND o.package_id=$3
        AND p.amount=$4 AND p.currency='PLN'`, [order, account, sandboxPackage, minorUnits],
   );
-  expect(await payment()).toEqual([{
+  const pending = await payment();
+  expect(pending).toEqual([{
     state: 'awaiting_payment', coins: String(coins), id: expect.any(String),
     payment_state: 'pending', provider_reference: expect.any(String), receipt_id: null,
   }]);
+  return { ...pending[0], order, url: page.url(), payment };
+}
+
+export async function sandboxTopUp(page, lang, account) {
+  const { order, url, payment } = await sandboxOrder(page, lang, account);
   await submit(page, actionForm('pay'));
-  await expect(state).toHaveText(pl ? 'Opłacona' : 'Paid');
+  const state = page.locator('[data-payment-state]');
+  await expect(state).toHaveText(lang === 'pl' ? 'Opłacona' : 'Paid');
   await expect(page.locator(actionForm('pay'))).toHaveCount(0);
   const paid = await payment();
   expect(paid).toEqual([{
@@ -59,5 +66,18 @@ export async function sandboxTopUp(page, lang, account) {
     payment_state: 'succeeded', provider_reference: expect.any(String), receipt_id: expect.any(String),
   }]);
   await ledgerEntry(account, paid[0].id, 'top_up', coins);
-  return { ...paid[0], order };
+  return { ...paid[0], order, url };
+}
+
+const balances = {
+  pl: ['Do przekazania', 'Oczekujące', 'Zarezerwowane coiny'],
+  en: ['Transferable', 'Pending', 'Reserved coins'],
+};
+
+export async function walletBalances(page, lang, transferable, pending, reserved = 0) {
+  await expect(page.locator('html')).toHaveAttribute('lang', lang);
+  const amounts = [transferable, pending, reserved];
+  for (const [index, label] of balances[lang].entries()) {
+    await expect(value(page.locator('main'), label)).toHaveText(String(amounts[index]));
+  }
 }

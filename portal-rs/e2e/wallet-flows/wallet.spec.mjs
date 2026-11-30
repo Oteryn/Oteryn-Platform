@@ -5,17 +5,16 @@ import { otherBrowser, seedAccount, seedEntity } from '../security/auth-fixtures
 import { listing } from '../game-sim-helpers.mjs';
 import { seedCoins } from '../admin-wallet/seed.mjs';
 import { loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
-import { coins, entry, ledgerEntry, minorUnits, sandboxTopUp, value } from './helpers.mjs';
+import { coins, entry, ledgerEntry, minorUnits, sandboxTopUp, value, walletBalances as wallet } from './helpers.mjs';
 
 const copy = {
   en: {
-    transferable: 'Transferable', pending: 'Pending', reserved: 'Reserved coins', next: 'Next maturity',
+    next: 'Next maturity',
     change: 'Available / reserved change', status: 'Status', paid: 'Paid', refunded: 'Refunded',
     transfer: 'Coin transfer', inbox: 'Enter the code sent to your verified email address',
     held: 'Outgoing coins are on hold until', maturity: 'You have \u206855\u2069 transferable now.',
   },
   pl: {
-    transferable: 'Do przekazania', pending: 'Oczekujące', reserved: 'Zarezerwowane coiny',
     next: 'Najbliższe odblokowanie', change: 'Zmiana dostępnych / zarezerwowanych',
     status: 'Status', paid: 'Opłacona', refunded: 'Zwrócona', transfer: 'Przelew coinów',
     inbox: 'Wpisz kod wysłany na zweryfikowany adres e-mail',
@@ -29,13 +28,6 @@ function maturityDate(date, lang) {
     ? date.toISOString().slice(0, 10).split('-').reverse().join('.')
     : new Intl.DateTimeFormat('en-US', options).format(date);
   return `${calendar}, ${date.toISOString().slice(11, 19)} UTC`;
-}
-
-async function wallet(page, lang, transferable, pending, reserved = 0) {
-  await expect(page.locator('html')).toHaveAttribute('lang', lang);
-  for (const [key, amount] of Object.entries({ transferable, pending, reserved })) {
-    await expect(value(page.locator('main'), copy[lang][key])).toHaveText(String(amount));
-  }
 }
 
 async function transfer(page, lang, recipient, amount) {
@@ -114,17 +106,17 @@ test('a password reset holds otherwise eligible outgoing coins', async ({ page }
   await login(page, lang, { ...player, password: next });
 
   const holds = await query(
-    `SELECT (changed_at + interval '24 hours')::date::text AS deadline
+    `SELECT (changed_at + interval '24 hours') AS deadline
      FROM wallet_credential_changes WHERE account_id=$1
        AND changed_at + interval '24 hours' > clock_timestamp()`, [player.id],
   );
-  expect(holds).toEqual([{ deadline: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) }]);
+  expect(holds).toEqual([{ deadline: expect.any(Date) }]);
   await page.goto(`/${lang}/shop/history`);
   await wallet(page, lang, 80, 0);
 
   const operation = await transfer(page, lang, recipient.id, 25);
   await expect(page.getByRole('status')).toContainText(copy[lang].held);
-  await expect(page.getByRole('status')).toContainText(holds[0].deadline);
+  await expect(page.getByRole('status')).toContainText(maturityDate(holds[0].deadline, lang));
   expect(await query('SELECT id FROM wallet_operations WHERE id=$1', [operation])).toEqual([]);
   await page.goto(`/${lang}/shop/history`);
   await wallet(page, lang, 80, 0);
