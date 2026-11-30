@@ -392,12 +392,18 @@ async fn db_reports_moderation_audit_and_caps() {
         .await
         .unwrap();
     assert!(db.board.reports().await.unwrap().is_empty());
-    assert_eq!(db.board.list(&Filter::default()).await.unwrap().len(), 1);
+    assert_eq!(
+        db.board.list(&Filter::default()).await.unwrap().rows.len(),
+        1
+    );
     assert!(matches!(
         db.moderate(db.trusted.staff, id, "remove", "spam").await,
         Err(Error::Missing)
     ));
-    assert_eq!(db.board.list(&Filter::default()).await.unwrap().len(), 1);
+    assert_eq!(
+        db.board.list(&Filter::default()).await.unwrap().rows.len(),
+        1
+    );
     db.board
         .report(db.trusted.staff, id, "new report")
         .await
@@ -411,7 +417,14 @@ async fn db_reports_moderation_audit_and_caps() {
             .await
             .unwrap();
     assert_eq!(count, 2);
-    assert!(db.board.list(&Filter::default()).await.unwrap().is_empty());
+    assert!(
+        db.board
+            .list(&Filter::default())
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     for _ in 0..5 {
         db.board
             .create(db.trusted.owner, db.draft().await)
@@ -1566,7 +1579,10 @@ async fn r7_moderation_preserves_reports_filed_after_page_load() {
         .await
         .unwrap();
     assert_eq!(stale.status(), StatusCode::NOT_FOUND);
-    assert_eq!(db.board.list(&Filter::default()).await.unwrap().len(), 1);
+    assert_eq!(
+        db.board.list(&Filter::default()).await.unwrap().rows.len(),
+        1
+    );
     let statuses: Vec<(String, String)> = sqlx::query_as(
         "SELECT reason,status FROM pd_party_reports WHERE post_id=$1 ORDER BY reason",
     )

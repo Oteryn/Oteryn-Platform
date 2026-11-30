@@ -73,11 +73,11 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?;
     let path = schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
+        .max_connections(if scenario == Some("appeals") { 8 } else { 1 })
         .after_connect(move |c, _| {
             let path = path.clone();
             Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
+                sqlx::query("SELECT set_config('search_path',$1,false),set_config('application_name',$1,false)")
                     .bind(path)
                     .execute(c)
                     .await?;
@@ -122,6 +122,15 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if scenario == Some("appeals") {
+        browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
+        appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return Ok(());
+    }
     if scenario == Some("locks") {
         let path = schema.clone();
         let concurrent_pool = sqlx::postgres::PgPoolOptions::new().max_connections(8)
@@ -872,7 +881,7 @@ async fn browser_appeals(
 
     let host = "staff.test";
     let origin = format!("https://{host}");
-    let player_app = crate::appeals::web::router(pool.clone(), &origin, true);
+    let player_app = crate::appeals::support_web::router(pool.clone(), &origin, true);
     let bearer = oteryn_identity::mfa::random_token()?;
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(oteryn_identity::mfa::digest(&bearer)).bind(owner).bind(csrf).execute(pool).await?;
@@ -1194,7 +1203,7 @@ async fn browser_appeals(
         session_lock.rollback().await?;
     }
 
-    let chrome_app = crate::appeals::web::with_browser_deadline(player_app.clone().layer(
+    let chrome_app = crate::appeals::support_web::with_browser_deadline(player_app.clone().layer(
         axum::middleware::from_fn_with_state(
             oteryn_web::chrome::Shell {
                 registry: oteryn_ui::Registry::default(),

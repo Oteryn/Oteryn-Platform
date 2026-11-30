@@ -336,21 +336,7 @@ pub(super) fn configured_browser_router(
     router_with_options(pool, config, journal_enabled, password_confirmation)
 }
 
-#[cfg(test)]
-pub(super) fn router(pool: PgPool, config: ExportConfig) -> Router {
-    router_with_journal_flag(pool, config, false)
-}
-
-#[cfg(test)]
-pub(super) fn router_with_journal_flag(
-    pool: PgPool,
-    config: ExportConfig,
-    journal_enabled: bool,
-) -> Router {
-    router_with_options(pool, config, journal_enabled, navigation::sudo_enabled())
-}
-
-fn router_with_options(
+pub(super) fn router_with_options(
     pool: PgPool,
     config: ExportConfig,
     journal_enabled: bool,

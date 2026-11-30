@@ -481,6 +481,10 @@ mod tests {
                 more: true,
                 csrf: String::new(),
                 action: "/admin/announcements".into(),
+                links: vec![],
+                discovery_id: None,
+                history: String::new(),
+                history_label: String::new(),
                 version: 0,
                 fields: FIELDS
                     .iter()

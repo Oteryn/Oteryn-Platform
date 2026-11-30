@@ -47,6 +47,7 @@ impl Backend for Queue {
                     next_message: None,
                     forum_post: None,
                     enforcement: None,
+                    character_enforcement: None,
                 })
                 .collect()
         } else {
@@ -80,7 +81,7 @@ async fn pagination_admin_queue_caps_and_empty() -> Result<(), Box<dyn std::erro
         pool: pool.clone(),
         auth: Authorizer::new(pool, Active),
         backend: Queue(None),
-        game_enforcement: false,
+        tickets_mounted: true,
     });
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         for page in [1, 10000] {
@@ -209,6 +210,7 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
                 next_message: None,
                 forum_post: None,
                 enforcement: None,
+                character_enforcement: None,
             })),
         )
     };

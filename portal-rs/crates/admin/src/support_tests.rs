@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+use crate::rbac::{AccountState, AccountStateUnavailable};
 
 #[test]
 fn transitions_success_refusal_and_bad_input() {
@@ -191,6 +192,7 @@ impl Backend for TestBackend {
                 next_message: None,
                 forum_post: None,
                 appeal_status: None,
+                character_enforcement: None,
                 enforcement: Some(EnforcementDetails {
                     target: Uuid::now_v7(),
                     category: "MUTE".into(),
@@ -482,6 +484,248 @@ async fn postgres_support_atomic_audit_and_refusal() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn postgres_support_requires_current_staff_session_proof() {
+    use crate::rbac::SessionProof;
+    use sha2::{Digest, Sha256};
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return;
+    };
+    let root = PgPool::connect(&url).await.unwrap();
+    let schema = format!("t51_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await
+        .unwrap();
+    let search_path = format!("SET search_path TO {schema}");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |c, _| {
+            let query = search_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(query)).execute(c).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+    sqlx::query("CREATE TABLE support_probe (value integer)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'staff@example.invalid','unused','active','en',now())")
+        .bind(actor).execute(&pool).await.unwrap();
+    let grant = "support-test-mfa-grant";
+    let proof = SessionProof {
+        session_hash: [42; 32],
+        grant_hash: Sha256::digest(grant.as_bytes()).into(),
+    };
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+        .bind(actor)
+        .bind(&[1_u8; 32][..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) SELECT $1,account_id,generation,$2,'grant',clock_timestamp()+interval '1 hour' FROM account_mfa_totp WHERE account_id=$3")
+        .bind(proof.grant_hash.as_slice()).bind(Sha256::digest(b"unused").to_vec()).bind(actor).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,data,csrf_token,authorization_generation) SELECT $1,id,'support-test',now()+interval '1 hour',now()+interval '1 day',jsonb_build_object('mfa_grant',$2::text),repeat('a',64),native_security_generation FROM accounts WHERE id=$3")
+        .bind(proof.session_hash.as_slice()).bind(grant).bind(actor).execute(&pool).await.unwrap();
+    let auth = Authorizer::new(
+        pool.clone(),
+        crate::web::PortalIdentity::configured(pool.clone()),
+    );
+    let context = CheckContext {
+        account: actor,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: Some(proof),
+    };
+    let command = Command::Reply {
+        body: "private".into(),
+        internal: true,
+    };
+    let id = Uuid::now_v7();
+    execute(
+        &pool,
+        &auth,
+        &TestBackend::default(),
+        context,
+        id,
+        1,
+        &command,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            context,
+            id,
+            2,
+            &command
+        )
+        .await,
+        Err(Error::Conflict)
+    );
+    let without_mfa = CheckContext {
+        mfa_verified: false,
+        session_proof: None,
+        ..context
+    };
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            without_mfa,
+            id,
+            1,
+            &command
+        )
+        .await,
+        Err(Error::Denied)
+    );
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            context,
+            id,
+            1,
+            &command
+        )
+        .await,
+        Err(Error::Denied)
+    );
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='game_support'")
+        .bind(actor).execute(&pool).await.unwrap();
+    auth.check(context, Permission::Access).await.unwrap();
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            context,
+            id,
+            1,
+            &command
+        )
+        .await,
+        Err(Error::Denied)
+    );
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('support_ticket_only') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+        .bind(role)
+        .bind(Permission::ManageSupportTickets.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE account_roles SET role_id=$1 WHERE account_id=$2")
+        .bind(role)
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    auth.check(context, Permission::ManageSupportTickets)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            context,
+            id,
+            1,
+            &command
+        )
+        .await,
+        Err(Error::Denied)
+    );
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&pool).await.unwrap();
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            context,
+            id,
+            0,
+            &command
+        )
+        .await,
+        Err(Error::Invalid)
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='support.ticket_internal_note_added'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT reject_support CHECK (action NOT LIKE 'support.%') NOT VALID").execute(&pool).await.unwrap();
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            context,
+            id,
+            1,
+            &command
+        )
+        .await,
+        Err(Error::Unavailable)
+    );
+    sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1")
+        .bind(proof.grant_hash.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(
+            &pool,
+            &auth,
+            &TestBackend::default(),
+            context,
+            id,
+            1,
+            &command
+        )
+        .await,
+        Err(Error::Denied)
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM support_probe")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await
+        .unwrap();
+}
+
 async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
     use axum::{
         body::Body,
@@ -697,10 +941,6 @@ async fn disabled_routes_hide_all_support_surfaces() {
     }
 }
 
-use crate::rbac::{AccountState, AccountStateUnavailable, SessionProof};
-
-use sha2::{Digest, Sha256};
-
 #[test]
 fn terminal_appeal_decisions_require_an_outcome_within_the_limit() {
     for status in ["accepted", "rejected"] {
@@ -730,7 +970,7 @@ fn temporary_sanctions_only() {
         public_reason: "Reason".into(),
         moderator_notes: String::new(),
         effective_at: 100,
-        expires_at: 101,
+        expires_at: Some(101),
     };
     assert_eq!(command.validate(), Ok(()));
     assert_eq!(command.transition("unknown"), Err(Error::Conflict));
@@ -760,7 +1000,7 @@ fn temporary_sanctions_only() {
         public_reason,
         moderator_notes,
         effective_at,
-        expires_at: 0,
+        expires_at: Some(0),
     };
     assert_eq!(permanent.validate(), Err(Error::Invalid));
 }

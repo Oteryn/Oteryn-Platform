@@ -1,4 +1,3 @@
-use super::http::router;
 use super::{
     http::{configured_browser_router, link_available, session_cookie},
     *,
@@ -377,9 +376,10 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
 async fn ordinary_browser_export(pool: &PgPool, token: &str) -> TestResult<Value> {
     use tower::ServiceExt;
 
-    let response = router(pool.clone(), ExportConfig { enabled: true })
-        .oneshot(journal_post(token, None, true)?)
-        .await?;
+    let response =
+        http::router_with_options(pool.clone(), ExportConfig { enabled: true }, false, false)
+            .oneshot(journal_post(token, None, true)?)
+            .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
     Ok(serde_json::from_slice(&bytes)?)
@@ -539,7 +539,7 @@ async fn journal_opt_in_is_off_by_default() -> TestResult {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
     let (id, token) = journal_owner(&pool, "off", 'a').await?;
-    let app = router(pool.clone(), ExportConfig { enabled: true });
+    let app = http::router_with_options(pool.clone(), ExportConfig { enabled: true }, false, false);
     let response = app
         .clone()
         .oneshot(journal_post(&token, Some("include_journal=true"), true)?)
@@ -635,7 +635,7 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
         .execute(&pool)
         .await?;
     let source = Arc::new(TestJournalSource::default());
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(pool.clone(), ExportConfig { enabled: true }, true, false);
     let query = Some("include_journal=true");
     let opted_in = |session, csrf| journal_post(session, query, csrf);
     let unavailable = app.clone().oneshot(opted_in(&token, true)?).await?;
@@ -738,7 +738,7 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
     let (other_owner, other_token) = journal_owner(&pool, "revoked", 'd').await?;
     let revoked_source = Arc::new(TestJournalSource::default());
     let revoked =
-        http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true)
+        http::router_with_options(pool.clone(), ExportConfig { enabled: true }, true, false)
             .layer(Extension(JournalExportSource(revoked_source.clone())))
             .oneshot(opted_in(&other_token, true)?)
             .await?;
@@ -780,7 +780,7 @@ async fn journal_refusal_audit_has_source_admission() -> TestResult {
 
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(pool.clone(), ExportConfig { enabled: true }, true, false);
     let query = Some("include_journal=true");
     for _ in 0..12 {
         assert_eq!(
@@ -843,7 +843,7 @@ async fn journal_preparation_failures_return_http_error_and_allow_retry() -> Tes
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
     let (owner, token) = journal_owner(&pool, "journal-retry", 'a').await?;
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(pool.clone(), ExportConfig { enabled: true }, true, false);
     let post = || journal_post(&token, Some("include_journal=true"), true);
     for oversized in [false, true] {
         let failed = app

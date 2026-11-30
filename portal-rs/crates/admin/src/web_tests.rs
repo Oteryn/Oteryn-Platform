@@ -218,6 +218,10 @@ fn localized_responsive_labelled_template() {
             account_label: text(lang, "account"),
             role_label: text(lang, "role"),
             grant: text(lang, "grant"),
+            can_grant: true,
+            reason_label: oteryn_ui::text(lang, "staff-action-reason"),
+            reason_assignment: oteryn_ui::text(lang, "staff-action-role-assignment"),
+            step_up_label: oteryn_ui::text(lang, "staff-action-step-up"),
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
             roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
@@ -882,6 +886,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
         session_proof: None,
     };
     let panel = Panel {
+        grant_confirmation: false,
         config: PanelConfig::default(),
         required: Vec::new(),
         players_enabled: false,
@@ -890,7 +895,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
         pool: pool.clone(),
     };
     assert!(matches!(
-        revoke(&panel, context, actor, owner).await,
+        revoke(&panel, context, actor, owner, staff_actions::ROLE_REASON).await,
         Err(Error::Denied)
     ));
     assert!(matches!(
@@ -940,8 +945,8 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .await
         .unwrap();
     let (first, second) = tokio::join!(
-        revoke(&panel, context, actor, owner),
-        revoke(&panel, context, other, owner)
+        revoke(&panel, context, actor, owner, staff_actions::ROLE_REASON),
+        revoke(&panel, context, other, owner, staff_actions::ROLE_REASON)
     );
     assert_ne!(first.is_ok(), second.is_ok());
     let holders: i64 = sqlx::query_scalar("SELECT count(*) FROM account_roles WHERE role_id=$1")
@@ -962,7 +967,14 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .await
         .unwrap();
     assert!(matches!(
-        revoke(&panel, context, actor, explicit_owner).await,
+        revoke(
+            &panel,
+            context,
+            actor,
+            explicit_owner,
+            staff_actions::ROLE_REASON
+        )
+        .await,
         Err(Error::Denied)
     ));
     pool.close().await;

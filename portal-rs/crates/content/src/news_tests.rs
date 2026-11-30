@@ -644,7 +644,8 @@ async fn postgres_news_lifecycle() {
             token,
             &update_path,
             &stale,
-            "First editor"
+            "First editor",
+            "POST",
         )
         .await,
         StatusCode::FOUND
@@ -656,7 +657,8 @@ async fn postgres_news_lifecycle() {
             token,
             &update_path,
             &stale,
-            "Stale overwrite"
+            "Stale overwrite",
+            "POST",
         )
         .await,
         StatusCode::CONFLICT
@@ -668,7 +670,8 @@ async fn postgres_news_lifecycle() {
             token,
             &format!("{update_path}/delete"),
             &stale,
-            "Stale delete"
+            "Stale delete",
+            "POST",
         )
         .await,
         StatusCode::CONFLICT
@@ -689,7 +692,8 @@ async fn postgres_news_lifecycle() {
             token,
             &format!("{update_path}/delete"),
             &current,
-            "Reviewed delete"
+            "Reviewed delete",
+            "POST",
         )
         .await,
         StatusCode::FOUND
