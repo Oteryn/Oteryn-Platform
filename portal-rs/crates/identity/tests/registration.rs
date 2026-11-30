@@ -1207,7 +1207,7 @@ async fn disposal_removes_queued_and_terminal_mail_from_duplicate_signup() -> Re
         .bind(WORLD)
         .execute(&db.pool)
         .await?;
-    let app = db.app();
+    let app = oteryn_web::register::configured(db.app());
     let fields = [
         ("character_name", "aldric"),
         ("world", WORLD),
