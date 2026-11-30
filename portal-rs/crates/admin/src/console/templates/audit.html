@@ -47,7 +47,7 @@
       <ul class="op-prose">
         {% for row in rows.entries %}
         <li>
-          {{ row.details }} · <time datetime="{{ row.datetime }}">{{ row.timestamp }}</time>
+          <span>{{ row.details }}</span>{% if row.target_hidden %}<span>{{ row.target }}</span>{% else %}<code>{{ row.target }}</code>{% endif %}<span>{{ row.role_context }} · </span><time datetime="{{ row.datetime }}">{{ row.timestamp }}</time>
           {% if !row.changes.is_empty() %}
           <ul>{% for change in row.changes %}<li>{{ change }}</li>{% endfor %}</ul>
           {% endif %}

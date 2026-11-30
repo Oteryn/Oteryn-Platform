@@ -396,6 +396,9 @@ pub(crate) struct Rows {
 
 pub(crate) struct Entry {
     pub details: String,
+    pub target: String,
+    pub target_hidden: bool,
+    pub role_context: String,
     pub changes: Vec<String>,
     pub timestamp: String,
     pub datetime: String,
@@ -510,13 +513,12 @@ async fn platform_rows(
             .into_iter()
             .map(|event| Entry {
                 details: format!(
-                    "{} · {} · {} · {}{}",
-                    event.request_id,
-                    event.admin,
-                    event.operation,
-                    event.target_summary(lang),
-                    event.role_context(lang)
+                    "{} · {} · {} · ",
+                    event.request_id, event.admin, event.operation
                 ),
+                target: event.target_summary(lang).into_owned(),
+                target_hidden: event.target.is_none(),
+                role_context: event.role_context(lang),
                 changes: changes(
                     lang,
                     &event.action,
