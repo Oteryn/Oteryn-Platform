@@ -10,10 +10,10 @@ const shell = '#portal-header, #podglad-konta, footer.foot';
 const unavailableReads = new Set([
   'online', 'rankings/experience', 'guilds', 'houses', 'deaths', 'wiki', 'wiki/creatures',
   'atlas', 'atlas/delivery', 'atlas/bestiary', 'wiki/places', 'stats/guilds', 'stats/rankings/yesterday',
-  'account/journal/reports', 'account/game-logins', 'pass',
+  'account/dashboard', 'account/journal/reports', 'account/game-logins', 'pass',
 ]);
 
-async function crawlShell(page, lang) {
+async function crawlShell(page, lang, { signedIn = false } = {}) {
   const targets = await page.locator(shell).locator('a[href]').evaluateAll(anchors => anchors.map(link => ({
     url: link.href, label: link.textContent.trim() || link.getAttribute('aria-label'),
   })));
@@ -31,7 +31,12 @@ async function crawlShell(page, lang) {
     const response = await page.request.get(url, {headers: {accept: 'text/html'}});
     const section = target.pathname.replace(`/${lang}/`, '');
     expect(new URL(response.url()).origin, url).toBe(current.origin);
-    expect(response.status(), url).toBe(unavailableReads.has(section) ? 503 : 200);
+    // Guests reach a sign-in page before Bestiary reads the Game character feed.
+    const unavailable = unavailableReads.has(section) && (section !== 'atlas/bestiary' || signedIn);
+    // A direct export probe lacks both recent sudo and browser navigation metadata.
+    const exportRequiresSudo = signedIn && section === 'account/privacy/export' && !target.search;
+    const expectedStatus = exportRequiresSudo ? 403 : unavailable ? 503 : 200;
+    expect(response.status(), url).toBe(expectedStatus);
     if (target.hash) {
       expect(await response.text(), url).toContain(`id="${target.hash.slice(1)}"`);
     }
@@ -84,7 +89,7 @@ test('guest, player and staff can follow the localized portal navigation', async
   await seededLogin(page, lang, player);
   expect((await page.request.get(route('account/privacy/export'), {maxRedirects: 0})).status()).toBe(403);
   await page.goto(route('start'));
-  await crawlShell(page, lang);
+  await crawlShell(page, lang, { signedIn: true });
   await openNav(page, info);
   const menu = page.locator('.om-fallback-account');
   await menu.locator('summary').click();
@@ -130,7 +135,7 @@ test('guest, player and staff can follow the localized portal navigation', async
     await roles.click();
     await expect(screen).toHaveURL(/\/admin\/roles/);
     await screen.goto(route('start'));
-    await crawlShell(screen, lang);
+    await crawlShell(screen, lang, { signedIn: true });
   } finally {
     await staff.close();
   }
