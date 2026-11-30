@@ -225,6 +225,17 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         let raw = encode(&req.value, 1024)?;
         let quote = PurchaseRequest::decode_version(&raw, 2)?;
         self.source(&quote.source_authority)?;
+        self.settings
+            .selected_v2()
+            .ok_or(Error::Unavailable)?
+            .verify_quote(&quote)?;
+        let active: Option<String> =
+            sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+                .fetch_one(&self.pool)
+                .await?;
+        if active.as_deref() != Some(quote.catalog_revision.as_str()) {
+            return Err(Error::Unavailable);
+        }
         let amount = quote
             .unit_price
             .parse::<i64>()
@@ -279,6 +290,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let quote = PurchaseRequest::decode_version(&encode(&Value::Object(members), 1024)?, 2)?;
         self.source(&quote.source_authority)?;
+        self.settings
+            .selected_v2()
+            .ok_or(Error::Unavailable)?
+            .verify_quote(&quote)?;
         let proof = native_intent::Proof {
             operation: uuid(&quote.purchase_request_id)?,
             account: uuid(&quote.account_id)?,
@@ -335,8 +350,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 return Err(Error::Conflict.into());
             }
             if let Some(proof) = native
-                && !proof.check(&mut tx, row.try_get::<String,_>("result")? == "ACCEPTED").await
-                    .map_err(Error::from)?
+                && !can_read_decision(&mut tx, proof, row.try_get::<String,_>("result")? == "ACCEPTED").await?
             {
                 return Err(Error::Unauthorized.into());
             }
@@ -543,22 +557,48 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 {
                     return Err(Error::Funding(reason).into());
                 }
+                let (result, details) =
+                    match (native.is_some(), reason) {
+                        (
+                            true,
+                            Refusal::CoinsPendingMaturity {
+                                transferable,
+                                eligible_at,
+                            },
+                        ) => (
+                            "coins_pending_maturity",
+                            funding_details(transferable, eligible_at)?,
+                        ),
+                        (true, Refusal::SensitiveHold { until }) => {
+                            let balance = wallet
+                                .read_balance_in(&mut tx, account)
+                                .await
+                                .map_err(Error::from)?;
+                            // The Wallet preflight holds the account lock. Subtract the
+                            // pending lots in the same transaction before rolling it back.
+                            let pending: i64 = sqlx::query_scalar(
+                            "SELECT COALESCE(sum(remaining),0)::bigint FROM wallet_purchase_lots
+                             WHERE account_id=$1 AND matures_at>clock_timestamp()",
+                        ).bind(account).fetch_one(&mut *tx).await?;
+                            let transferable = balance
+                                .available
+                                .checked_sub(pending)
+                                .filter(|amount| *amount >= 0)
+                                .ok_or(Error::Unavailable)?;
+                            (
+                                "outgoing_recovery_hold",
+                                funding_details(transferable, until)?,
+                            )
+                        }
+                        (_, Refusal::InsufficientFunds | Refusal::CoinsPendingMaturity { .. }) => {
+                            ("INSUFFICIENT_BALANCE", vec![])
+                        }
+                        _ => ("ACCOUNT_RESTRICTED", vec![]),
+                    };
                 sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
                     .execute(&mut *tx)
                     .await?;
-                return finish(
-                    tx,
-                    request,
-                    raw,
-                    match reason {
-                        Refusal::InsufficientFunds | Refusal::CoinsPendingMaturity { .. } => {
-                            "INSUFFICIENT_BALANCE"
-                        }
-                        _ => "ACCOUNT_RESTRICTED",
-                    },
-                    vec![],
-                )
-                .await;
+                return finish(tx, request, raw, result, details).await;
             }
             Err(oteryn_wallet::Error::Storage(error)) => return Err(error.into()),
             Err(error) => {
@@ -647,7 +687,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .await?;
             let intent = encode(
                 &object([
-                    ("contract_version", number(1)),
+                    (
+                        "contract_version",
+                        number(u64::from(request.contract_version)),
+                    ),
                     ("operation_kind", text("DELIVER")),
                     ("issuer_authority", text("OTERYN_PLATFORM_STORE_AUTHORITY")),
                     ("source_revision", text(sequence)),
@@ -668,8 +711,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 ]),
                 4096,
             )?;
-            sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest) VALUES($1,$2,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$3,$4,$5)")
-                .bind(sequence).bind(operation).bind(entitlement).bind(&intent).bind(format!("{:x}",Sha256::digest(&intent))).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$3,$4,$5,$6)")
+                .bind(sequence).bind(operation).bind(entitlement).bind(&intent).bind(format!("{:x}",Sha256::digest(&intent))).bind(i16::from(request.contract_version)).execute(&mut *tx).await?;
         }
         for (unit, entitlement, _) in &answer_units {
             if unit.unit_kind == "PREMIUM_TIME" {
@@ -821,6 +864,56 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         Ok(bytes)
     }
 }
+// A stored decision is terminal. Authorize its read using the original proof
+// binding and the current OAuth family, independently of the first-effect clock.
+async fn can_read_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &native_intent::Proof<'_>,
+    accepted: bool,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT true FROM wallet_coin_wire_intents i
+         JOIN accounts a ON a.id=i.account_id
+         JOIN oauth_token_families f ON f.id=i.session_id AND f.account_id=a.id
+         WHERE i.operation_id=$1 AND i.account_id=$2 AND i.route=$3 AND i.publisher=$4
+           AND i.request_digest=sha256($5) AND i.intent_id=$6 AND i.session_id=$7
+           AND (i.native_factor IS NULL OR i.confirmed_at IS NOT NULL)
+           AND (i.consumed_at IS NOT NULL)=$8
+           AND f.scope='game:account-services' AND f.revoked_at IS NULL
+           AND f.expires_at>clock_timestamp()
+           AND f.native_generation=a.native_security_generation
+           AND f.game_generation=a.game_auth_generation
+         FOR SHARE OF a, f",
+    )
+    .bind(proof.operation)
+    .bind(proof.account)
+    .bind(proof.route)
+    .bind(proof.publisher)
+    .bind(proof.bytes)
+    .bind(proof.intent)
+    .bind(proof.session)
+    .bind(accepted)
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(false))
+}
+
+fn funding_details(
+    transferable: i64,
+    eligible_at: OffsetDateTime,
+) -> Result<Vec<(&'static str, Value)>, Error> {
+    let eligible_at = eligible_at
+        .to_offset(time::UtcOffset::UTC)
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        ))
+        .map_err(|_| Error::Unavailable)?;
+    Ok(vec![
+        ("transferable", text(transferable)),
+        ("eligible_at", text(eligible_at)),
+    ])
+}
+
 fn now() -> Result<i64, Error> {
     let seconds = OffsetDateTime::now_utc().unix_timestamp();
     if seconds <= 0 {
