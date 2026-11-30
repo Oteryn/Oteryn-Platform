@@ -145,7 +145,9 @@ smtp.listen(465,'127.0.0.1');
 const starttls=new SMTPServer({...tls,secure:false,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
 starttls.on('error',error=>console.error('Local SMTP error:',error.code));
 starttls.listen(587,'127.0.0.1');
-const proxy=https.createServer(tls,(req,res)=>{
+// A browser submission can spend seconds on proof of work between API probes.
+// Keep pooled Playwright connections open across that gap.
+const proxy=https.createServer({...tls,keepAliveTimeout:120_000},(req,res)=>{
  // Browser fixture controls invoke the producer, which makes the mTLS exchanges.
  if(req.url.startsWith('/__bazaar_game/')){
   void bazaarGame.control(req,res,req.url.slice('/__bazaar_game'.length));
