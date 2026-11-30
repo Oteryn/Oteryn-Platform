@@ -206,7 +206,7 @@ const shellCopy = {
   "shell-server": ["Informacje o serwerze", "Server information"],
   "shell-shop": ["Sklep", "Shop"],
   "shell-support": ["Pomoc", "Support"],
-  "shell-terms": ["Regulamin", "Terms of service"],
+  "shell-terms": ["Regulamin Oteryn", "Terms of Service"],
   "shell-tickets": ["Zgłoszenia pomocy", "Support tickets"],
   "shell-wiki": ["Wiki", "Wiki"],
   "shell-world-stats": ["Statystyki świata", "World statistics"],
@@ -241,10 +241,30 @@ const shellCopy = {
   "thais-nav-start": ["Jak zacząć", "Getting started"],
   "thais-nav-world": ["Świat gry", "Game world"],
   "worlds-title": ["Status światów", "World status"],
+  "service-status": ["Status usług", "Service status"],
+  "shell-atlas-bestiary": ["Mój bestiariusz i bossowie", "My bestiary and bosses"],
+  "shell-collection-pvp": ["Walki i zestawy kolekcji", "Collection battles and sets"],
+  "shell-downloads": ["Pobierz klienta", "Client downloads"],
+  "shell-faq": ["FAQ", "FAQ"],
+  "shell-forum": ["Forum społeczności", "Community forum"],
+  "shell-login": ["Zaloguj się", "Sign in"],
+  "shell-public-characters": ["Postacie", "Characters"],
+  "shell-stats-readiness": ["Dostępność statystyk", "Statistics availability"],
+  "shell-wiki-places": ["Miejsca polowań", "Hunting places"],
 };
 
 const shellLinkKeys = new Map(inventory.sections.map(({ path, label }) => ['/' + path.replace(/^\//u, ''), label]));
 for (const [path, key] of Object.entries({
+  '/atlas/bestiary': 'shell-atlas-bestiary',
+  '/characters': 'shell-public-characters',
+  '/collection-pvp': 'shell-collection-pvp',
+  '/download': 'shell-downloads',
+  '/faq': 'shell-faq',
+  '/forum': 'shell-forum',
+  '/start': 'thais-nav-start',
+  '/stats': 'shell-stats-readiness',
+  '/status': 'service-status',
+  '/wiki/places': 'shell-wiki-places',
   '/mfa': 'shell-mfa',
   '/account/sudo': 'shell-sudo',
   '/account/security/email': 'shell-email',
@@ -354,7 +374,7 @@ async function assertShellCopy(page, locale, target, actor) {
         key = 'home-link';
         text = link.getAttribute('aria-label');
       } else if (link.matches('.om-shop')) key = 'shell-shop';
-      else if (link.matches('.om-login')) key = link.hasAttribute('data-account-link') ? 'stage-my-account' : 'stage-login';
+      else if (link.matches('.om-login')) key = link.hasAttribute('data-account-link') ? 'stage-my-account' : 'shell-login';
       else if (link.matches('.om-mobile-only')) key = 'worlds-title';
       else if (link.closest('.foot-social')) key = 'thais-foot-twitch';
       return { pathname, hash, key, text, language: link.getAttribute('hreflang'), legal: Boolean(link.closest('footer.foot .foot-legal')) };
