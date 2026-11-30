@@ -1220,7 +1220,7 @@ async fn news_replacement(
             State(pool.clone()),
             Extension(context),
             Extension(auth.clone()),
-            Path(original),
+            (Path(original), Query(Options::default())),
             Method::POST,
             Ok(Form(DeleteForm {
                 replacement_id,
