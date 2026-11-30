@@ -1316,6 +1316,193 @@ async fn postgres_maturity_quote_precedes_checkout_confirmation() -> TestResult 
 }
 
 #[tokio::test]
+async fn postgres_scoped_auction_payment_proof_survives_rollback() -> TestResult {
+    if op_auth::enabled() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "web::tests::postgres_scoped_auction_payment_proof_survives_rollback",
+            ])
+            .env("OTERYN_COIN_OP_AUTH_ENABLED", "false")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}"
+        );
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.expect("PostgreSQL is required");
+    let (buyer, seller) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES
+         ($1,'winner@example.test','fixture','active','en',now()),
+         ($2,'seller@example.test','fixture','active','en',now())",
+    )
+    .bind(buyer)
+    .bind(seller)
+    .execute(&db.pool)
+    .await?;
+    let (cookie, csrf) = session(&db.pool, buyer).await?;
+    let hash: Vec<u8> = sqlx::query_scalar("SELECT id_hash FROM web_sessions WHERE account_id=$1")
+        .bind(buyer)
+        .fetch_one(&db.pool)
+        .await?;
+
+    for shop in [true, false] {
+        let [listing, reservation, window, payment] = std::array::from_fn(|_| Uuid::now_v7());
+        let path = format!("/en/shop/authorize-auction/{listing}");
+        let form = format!("_csrf={csrf}&action=pay&request_id={payment}");
+        let app = router(
+            db.pool.clone(),
+            Flags {
+                shop,
+                ..Flags::default()
+            },
+            Arc::new(domain(db.pool.clone())),
+            vec!["https://portal.test".into()],
+        );
+        sqlx::query(
+            "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,
+                                    state,leader,leader_max,reservation,tibia_funding)
+         VALUES($1,$2,'character','auction','coins',113,false,now()-interval '1 minute',
+                'active',$3,121,$4,true)",
+        )
+        .bind(listing)
+        .bind(seller)
+        .bind(buyer)
+        .bind(reservation)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO bazaar_auction_payment_windows
+         (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+         VALUES($1,$2,$3,113,13,now()+interval '1 hour',$4)",
+        )
+        .bind(listing)
+        .bind(buyer)
+        .bind(reservation)
+        .bind(window)
+        .execute(&db.pool)
+        .await?;
+
+        let bid = format!(
+            "_csrf={csrf}&action=bid&request_id={}&buyer_character_id={}&maximum=200",
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let response = app
+            .clone()
+            .oneshot(post_request(&path, &cookie, bid)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        if shop {
+            sqlx::query(
+                "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 SELECT buyer,'bazaar.payment_window_scoped',listing_id::text,'null',
+                        jsonb_build_object('reservation',reservation,'price',price,'deadline',deadline),
+                        forfeit_key
+                 FROM bazaar_auction_payment_windows WHERE listing_id=$1",
+            )
+            .bind(listing)
+            .execute(&db.pool)
+            .await?;
+        } else {
+            let response = app
+                .clone()
+                .oneshot(post_request(&path, &cookie, form.clone())?)
+                .await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "legacy window without a proof requirement"
+            );
+
+            // Windows predating the opening marker can still carry a scoped winning bid.
+            let bid = Uuid::now_v7();
+            let character = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO wallet_op_authorizations
+                    (operation_id,effect,sender_id,recipient_id,amount,context,session_hash,
+                     security_generation,factor,expires_at,verified_at,consumed_at)
+                 SELECT $1,'bazaar_bid',$2,$3,121,$4,$5,native_security_generation,
+                        'totp',now()+interval '10 minutes',now(),now() FROM accounts WHERE id=$2",
+            )
+            .bind(bid)
+            .bind(buyer)
+            .bind(seller)
+            .bind(format!("{listing}:{character}"))
+            .bind(&hash)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
+                 SELECT uuidv7(),id,leader,leader_max,$2::uuid::text,leader,price,ends_at
+                 FROM bazaar_listings WHERE id=$1",
+            ).bind(listing).bind(bid).execute(&db.pool).await?;
+            sqlx::query(
+                "INSERT INTO bazaar_authority_bid_requests
+                    (request_id,listing_id,buyer,character_id,maximum,funding_authorization)
+                 VALUES($1,$2,$3,$4,121,$1)",
+            )
+            .bind(bid)
+            .bind(listing)
+            .bind(buyer)
+            .bind(character)
+            .execute(&db.pool)
+            .await?;
+        }
+        let response = app
+            .clone()
+            .oneshot(post_request(&path, &cookie, form.clone())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "shop enabled: {shop}");
+        assert!(body(response).await?.contains(&path));
+        let code: String = sqlx::query_scalar(
+            "SELECT split_part(text_body,'Code: ',2) FROM email_outbox
+             WHERE account_id=$1 AND text_body LIKE '%'||$2::uuid::text||'%'",
+        )
+        .bind(buyer)
+        .bind(payment)
+        .fetch_one(&db.pool)
+        .await?;
+        let response = app
+            .oneshot(post_request(
+                &path,
+                &cookie,
+                format!("{form}&proof={code}"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            body(response)
+                .await?
+                .contains(&format!("/en/account/bazaar/{listing}/control"))
+        );
+        let binding: (Uuid, Uuid, i64, String, bool) = sqlx::query_as(
+            "SELECT sender_id,recipient_id,amount,context,verified_at IS NOT NULL
+         FROM wallet_op_authorizations WHERE operation_id=$1 AND effect='bazaar_payment'",
+        )
+        .bind(payment)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            binding,
+            (
+                buyer,
+                seller,
+                100,
+                format!("{listing}:{reservation}:113"),
+                true
+            )
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_store_checkout_proof_is_bound_to_browser_channel() -> TestResult {
     if !op_auth::enabled() {
         for maturity in ["true", "false"] {

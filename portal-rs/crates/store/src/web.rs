@@ -204,13 +204,14 @@ fn router_with_maturity(
     origins: Vec<String>,
     coin_maturity: bool,
 ) -> Router {
-    if !flags.shop && !op_auth::enabled() {
-        return Router::new();
-    }
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = origins;
-    let mut routes = Router::new();
-    if flags.top_ups && backend.test_checkout() {
+    // Existing scoped payment windows still need proof when both flags are off.
+    let mut routes = Router::new().route(
+        "/{lang}/shop/authorize-auction/{listing}",
+        axum::routing::post(authorize_auction),
+    );
+    if (flags.shop || op_auth::enabled()) && flags.top_ups && backend.test_checkout() {
         routes = routes.route(
             "/{lang}/shop/test-checkout/{intent}",
             get(checkout_page).post(checkout_post),
@@ -222,12 +223,6 @@ fn router_with_maturity(
             .route("/{lang}/shop/coins", get(coins).post(top_up))
             .route("/{lang}/shop/history", get(history))
             .route("/{lang}/shop/transfer", get(transfer_page).post(transfer));
-    }
-    if op_auth::enabled() {
-        routes = routes.route(
-            "/{lang}/shop/authorize-auction/{listing}",
-            axum::routing::post(authorize_auction),
-        );
     }
     routes
         .route_layer(middleware::from_fn_with_state(
@@ -1055,7 +1050,8 @@ async fn authorize_auction(
     Path((lang, listing)): Path<(String, Uuid)>,
     request: Request,
 ) -> Response {
-    let (actor, locale) = match mutation(&shop, &session, &lang, op_auth::enabled()).await {
+    let scoped_enabled = op_auth::enabled();
+    let (actor, locale) = match mutation(&shop, &session, &lang, true).await {
         Ok(values) => values,
         Err(response) => return *response,
     };
@@ -1076,14 +1072,31 @@ async fn authorize_auction(
     let (effect, seller, amount, context, destination) =
         match (form.action.as_str(), form.maximum, form.buyer_character_id) {
             ("pay", None, None) => {
+                // Match Bazaar's durable scope: the window opening marker or
+                // the latest winning bid's stored authorization.
                 let payment: Result<Option<(Uuid, Uuid, i64, i64)>, _> = sqlx::query_as(
                     "SELECT l.owner,p.reservation,p.price,p.price-least(p.price,p.original_reserve)
                  FROM bazaar_auction_payment_windows p JOIN bazaar_listings l ON l.id=p.listing_id
                  WHERE p.listing_id=$1 AND p.buyer=$2 AND l.state='active'
-                   AND p.deadline>clock_timestamp() AND l.leader=p.buyer AND l.tibia_funding",
+                   AND p.deadline>clock_timestamp() AND l.leader=p.buyer AND l.tibia_funding
+                   AND p.price=l.price AND p.reservation=l.reservation
+                   AND p.original_reserve<p.price AND p.price<=$4
+                   AND ($3 OR EXISTS (
+                       SELECT FROM audit_log a WHERE a.request_id=p.forfeit_key
+                         AND a.action='bazaar.payment_window_scoped'
+                         AND a.target=p.listing_id::text AND a.actor=p.buyer
+                   ) OR (
+                       SELECT r.funding_authorization IS NOT NULL FROM bazaar_bids b
+                       LEFT JOIN bazaar_authority_bid_requests r ON r.listing_id=b.listing_id
+                         AND r.request_id::text=b.idempotency_key AND r.buyer=b.account
+                       WHERE b.listing_id=p.listing_id AND b.account=p.buyer
+                       ORDER BY b.id DESC LIMIT 1
+                   ))",
                 )
                 .bind(listing)
                 .bind(actor)
+                .bind(scoped_enabled)
+                .bind(oteryn_wallet::MAX_BALANCE)
                 .fetch_optional(&shop.pool)
                 .await;
                 let Ok(Some((seller, reservation, price, amount))) = payment else {
@@ -1098,6 +1111,9 @@ async fn authorize_auction(
                 )
             }
             ("bid", Some(maximum), Some(character)) if maximum > 0 && uuid7(character) => {
+                if !scoped_enabled {
+                    return failure(locale, Error::Unavailable);
+                }
                 let seller: Result<Option<Uuid>, _> = sqlx::query_scalar(
                     "SELECT owner FROM bazaar_listings WHERE id=$1 AND currency='coins'
                  AND state='active' AND owner<>$2 AND ends_at>clock_timestamp()",
