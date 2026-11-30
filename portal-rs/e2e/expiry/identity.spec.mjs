@@ -1,4 +1,4 @@
-import { exportOptions, login, logout, submit, mailLink, password, seedPasswordRange, waitForLoginBudget } from '../helpers.mjs';
+import { exportOptions, login, logout, submit, mailLink, password, seedPasswordRange, selectSignupCharacter, waitForLoginBudget } from '../helpers.mjs';
 import { enrollMfa, unique } from '../staff-rbac-helpers.mjs';
 import { after, before, digest, expect, formPost, one, redirected, sweep, test, text } from './fixtures.mjs';
 
@@ -193,6 +193,7 @@ for (const expired of [false, true]) {
     await seedPasswordRange(pass);
     expect((await page.goto(`/${lang}/register`)).status()).toBe(200);
     await page.locator('[name=work_token]').waitFor({ state: 'attached' });
+    await selectSignupCharacter(page);
     await submit(page, 'main form', { email, password: pass, password_confirmation: pass, terms: true, privacy: true });
     await expect(page).toHaveURL(url => url.pathname === `/${lang}/register/check-inbox` && !url.search && !url.hash,
       { timeout: 90_000 });

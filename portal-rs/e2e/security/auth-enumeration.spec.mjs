@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, mailLink, password, seedPasswordRange, submit, waitForLoginBudget } from '../helpers.mjs';
+import { csrfRejected, mailLink, password, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { emailAddress, postForm, seedAccount } from './auth-fixtures.mjs';
 
@@ -39,6 +39,7 @@ test('registration gives the same confirmation for a new and an existing email',
     await seedPasswordRange(pass);
     expect((await page.goto(`/${lang}/register`)).status()).toBe(200);
     await page.locator('[name=work_token]').waitFor({ state: 'attached' });
+    await selectSignupCharacter(page);
     const submitted = page.waitForResponse(response => response.request().method() === 'POST' &&
       response.status() !== 403 && new URL(response.url()).pathname === `/${lang}/register`);
     await submit(page, 'main form', {
