@@ -482,7 +482,12 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
         [Some(bytes.len() as u64), Some(renewed_bytes.len() as u64)]
     );
     let (other_owner, other_token) = journal_owner(&pool, "revoked", 'd').await?;
-    let revoked = app.oneshot(opted_in(&other_token, true)?).await?;
+    let revoked_source = Arc::new(TestJournalSource::default());
+    let revoked =
+        http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true)
+            .layer(Extension(JournalExportSource(revoked_source.clone())))
+            .oneshot(opted_in(&other_token, true)?)
+            .await?;
     assert_eq!(revoked.status(), StatusCode::OK);
     sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
         .bind(other_owner)
@@ -494,6 +499,15 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
             .is_err()
     );
     assert_eq!(source.0.load(Ordering::Relaxed), 2);
+    assert_eq!(revoked_source.0.load(Ordering::Relaxed), 1);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM journal_export_requests WHERE account_id=$1)",
+        )
+        .bind(other_owner)
+        .fetch_one(&pool)
+        .await?
+    );
     let refusal: i32 = sqlx::query_scalar(
         "SELECT (after->>'status')::integer FROM audit_log
          WHERE actor=$1 AND action='playerdata.journal.export.refused'",
@@ -502,6 +516,131 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
     .fetch_one(&pool)
     .await?;
     assert_eq!(refusal, 403);
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_refusal_audit_has_source_admission() -> TestResult {
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let query = Some("include_journal=true");
+    for _ in 0..12 {
+        assert_eq!(
+            app.clone()
+                .oneshot(journal_post(&"f".repeat(64), query, false)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let limited = app
+        .oneshot(journal_post(&"f".repeat(64), query, false)?)
+        .await?;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key(header::RETRY_AFTER));
+    let events: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT action,count(*) FROM audit_log WHERE action LIKE 'playerdata.journal.export.%'
+         GROUP BY action ORDER BY action",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        events,
+        [
+            ("playerdata.journal.export.refused".into(), 12),
+            ("playerdata.journal.export.requested".into(), 12),
+        ]
+    );
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+struct JournalFailure(bool);
+
+impl JournalSource for JournalFailure {
+    fn snapshot(
+        &self,
+        _: Uuid,
+    ) -> futures_util::future::BoxFuture<'_, Result<JournalSnapshot, JournalSourceError>> {
+        Box::pin(async move {
+            if self.0 {
+                Ok(JournalSnapshot {
+                    g9: Value::String("j".repeat(MAX_JOURNAL_EXPORT_BYTES)),
+                    g10: Value::Null,
+                    g11: Value::Null,
+                })
+            } else {
+                Err(JournalSourceError)
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn journal_preparation_failures_return_http_error_and_allow_retry() -> TestResult {
+    use axum::Extension;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (owner, token) = journal_owner(&pool, "journal-retry", 'a').await?;
+    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let post = || journal_post(&token, Some("include_journal=true"), true);
+    for oversized in [false, true] {
+        let failed = app
+            .clone()
+            .layer(Extension(JournalExportSource(Arc::new(JournalFailure(
+                oversized,
+            )))))
+            .oneshot(post()?)
+            .await?;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!failed.headers().contains_key(header::CONTENT_DISPOSITION));
+    }
+    let app = app.layer(Extension(JournalExportSource(Arc::new(
+        TestJournalSource::default(),
+    ))));
+    sqlx::query("ALTER TABLE account_backup_emails RENAME TO fixture_unavailable")
+        .execute(&pool)
+        .await?;
+    let failed = app.clone().oneshot(post()?).await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed.headers().contains_key(header::CONTENT_DISPOSITION));
+    sqlx::query("ALTER TABLE fixture_unavailable RENAME TO account_backup_emails")
+        .execute(&pool)
+        .await?;
+    // Advance the HTTP account budget independently of the daily cooldown.
+    sqlx::query("DELETE FROM web_rate_limits")
+        .execute(&pool)
+        .await?;
+    // Two legal maximum-size attachments exceed 16 MiB once encoded as JSON.
+    sqlx::query(
+        "WITH ticket AS (
+             INSERT INTO tickets(account_id,request_key,category,subject)
+             VALUES($1,uuidv7(),'account','Large export') RETURNING id
+         )
+         INSERT INTO ticket_screenshots(ticket_id,uploader_id,request_key,mime_type,content)
+         SELECT ticket.id,$1,uuidv7(),'image/png',decode(repeat('ff',8388608),'hex')
+         FROM ticket CROSS JOIN generate_series(1,2)",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await?;
+    let ready = app.oneshot(post()?).await?;
+    assert_eq!(ready.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(ready.into_body(), 40 * 1024 * 1024).await?;
+    assert!(bytes.len() > MAX_JOURNAL_EXPORT_BYTES);
+    let document: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        document["ticket_screenshots"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(document["journal"]["g9"]["owner"], owner.to_string());
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }

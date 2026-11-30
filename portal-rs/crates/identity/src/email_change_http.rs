@@ -26,6 +26,10 @@ pub fn configured_router(pool: PgPool) -> Router {
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
         return Router::new();
     };
+    let mail_ready = matches!(
+        Worker::configured(pool.clone()),
+        Ok(Some(worker)) if worker.service.ready()
+    );
     router(
         Service {
             pool,
@@ -34,9 +38,14 @@ pub fn configured_router(pool: PgPool) -> Router {
             security: Arc::new(TransactionalSecurity(mfa)),
         },
         sessions,
+        mail_ready,
     )
 }
-pub fn router(service: Service, sessions: SessionLayer) -> Router {
+
+#[derive(Clone, Copy)]
+struct MailDeliveryReady(bool);
+
+fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router {
     if !service.ready() {
         return Router::new();
     }
@@ -72,6 +81,7 @@ pub fn router(service: Service, sessions: SessionLayer) -> Router {
                 oteryn_web::ratelimit::supply,
             ))
             .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
+            .layer(Extension(MailDeliveryReady(mail_ready)))
             .with_state(service),
     )
 }
@@ -262,7 +272,10 @@ async fn finish(
 }
 async fn request(
     State(service): State<Service>,
-    Extension(l): Extension<Language>,
+    (Extension(l), Extension(MailDeliveryReady(mail_ready))): (
+        Extension<Language>,
+        Extension<MailDeliveryReady>,
+    ),
     Extension(s): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -274,6 +287,9 @@ async fn request(
     };
     if let Err(r) = limit(l, &limiter, peer, &headers, Some(account), None).await {
         return Ok(*r);
+    }
+    if !mail_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let (outcome, recovery) = match form {
         Ok(Form(input)) => {
@@ -306,7 +322,10 @@ async fn request(
 }
 async fn recover(
     State(service): State<Service>,
-    Extension(l): Extension<Language>,
+    (Extension(l), Extension(MailDeliveryReady(mail_ready))): (
+        Extension<Language>,
+        Extension<MailDeliveryReady>,
+    ),
     Extension(s): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -334,6 +353,9 @@ async fn recover(
                 return Ok(error.response(l, false));
             }
         }
+    }
+    if !mail_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let outcome = match form {
         Ok(Form(input)) => service

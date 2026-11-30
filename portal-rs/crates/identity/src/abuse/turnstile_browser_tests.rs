@@ -335,7 +335,7 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
                     calls.lock().map_err(|_| "siteverify capture")?.len(),
                     calls_before
                 );
-                let baseline = side_effects(pool).await?;
+                let mut baseline = side_effects(pool).await?;
                 for proof in [
                     "",
                     "invalid",
@@ -368,7 +368,17 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
                         };
                         assert!(response.body.contains(error), "{path}");
                     }
+                    // Even provider refusals consume exactly one source attempt.
+                    let before = baseline[5].as_i64().ok_or("rate-limit count")?;
+                    baseline[5] = serde_json::json!(before + 1);
                     assert_eq!(side_effects(pool).await?, baseline, "{path} {proof}");
+                    if registration {
+                        // This matrix visits more refusal types than the live
+                        // registration cap allows in a single window.
+                        sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name='identity-registration-attempt'")
+                            .execute(pool).await?;
+                        baseline[5] = serde_json::json!(before);
+                    }
                 }
             }
             let proof = if mode.starts_with("off") {
@@ -427,6 +437,35 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
                         "wrong resolved IP"
                     );
                 }
+            }
+            let calls_before = calls.lock().map_err(|_| "siteverify capture")?.len();
+            for (path, policy) in [
+                ("/en/login", "identity-login-source"),
+                ("/pl/forgot-password", "identity-password-recovery-source"),
+                ("/en/register", "identity-registration-attempt"),
+            ] {
+                let page = http(address, "GET", path, "", "", "").await?;
+                let cookie = page.headers.get("set-cookie").ok_or("cookie")?
+                    .split(';').next().ok_or("session cookie")?;
+                let csrf = browser_csrf(&page.body)?;
+                let form = format!("_csrf={csrf}&cf-turnstile-response={PROOF}");
+                if path.ends_with("/register") {
+                    sqlx::query("UPDATE registration_abuse_policy SET enabled=false")
+                        .execute(pool).await?;
+                    let paused = http(address, "POST", path, cookie, csrf, &form).await?;
+                    assert_eq!(paused.status, 503);
+                    assert_eq!(calls.lock().map_err(|_| "siteverify capture")?.len(), calls_before);
+                    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+                        .execute(pool).await?;
+                }
+                assert!(sqlx::query("UPDATE web_rate_limits SET count=1000 WHERE limiter_name=$1")
+                    .bind(policy).execute(pool).await?.rows_affected() > 0);
+                let limited = http(address, "POST", path, cookie, csrf, &form).await?;
+                assert_eq!(limited.status, 429, "{path}");
+                assert!(limited.headers.contains_key("retry-after"), "{path}");
+                assert_eq!(calls.lock().map_err(|_| "siteverify capture")?.len(), calls_before);
+                sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name=$1")
+                    .bind(policy).execute(pool).await?;
             }
             stub.abort();
             let _ = stub.await;
