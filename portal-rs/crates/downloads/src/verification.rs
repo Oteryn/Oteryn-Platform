@@ -220,7 +220,7 @@ pub(crate) async fn verify(upload: Upload, trusted_root: &[u8]) -> Result<Verifi
     .into_iter()
     .min()
     .ok_or(Error::Verification)?;
-    let expires_at = OffsetDateTime::from_unix_timestamp(expires.timestamp())
+    let expires_at = OffsetDateTime::from_unix_timestamp(expires.as_second())
         .map_err(|_| Error::Verification)?;
     Ok(Verified {
         upload,
