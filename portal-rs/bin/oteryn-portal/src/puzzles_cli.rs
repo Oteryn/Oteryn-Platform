@@ -1,5 +1,5 @@
 use oteryn_admin::{audit, rbac};
-use oteryn_minigames::puzzles::{Error, Flags, Publication, Puzzles};
+use oteryn_minigames::puzzles::{CliPublication, Error, Flags, Puzzles};
 use oteryn_world::{WorldOptions, WorldStore};
 use serde_json::{Value, json};
 use std::{path::Path, process::ExitCode};
@@ -59,7 +59,7 @@ async fn run(args: &[String]) -> Result<Value, &'static str> {
     let pool = oteryn_db::lazy_pool(config.database_url()).map_err(|_| "Database")?;
     require_operator(&pool, actor).await?;
     let file = Path::new(file);
-    let publication = Publication::read(file).map_err(publication_error)?;
+    let publication = CliPublication::read(file).map_err(publication_error)?;
     let id = publication.publication_id;
     let root = file.parent().ok_or("InvalidDocument")?;
     let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });

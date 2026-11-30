@@ -58,14 +58,15 @@ impl Security for TransactionalSecurity {
                 return self.0.verify_totp_in_connection(db, account, proof).await;
             }
             let stored: Option<String> = sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL FOR UPDATE").bind(account).fetch_optional(&mut *db).await?;
-            let raw = crate::recovery_key::normalize(proof);
-            let valid = tokio::task::spawn_blocking(move || {
-                stored.is_some_and(|hash| password::verify(&raw, &hash))
-            })
-            .await
-            .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))?;
+            let valid = verify_recovery_key(stored, proof).await?;
             if valid {
-                sqlx::query("UPDATE account_recovery_keys SET used_at=now(),updated_at=now() WHERE account_id=$1").bind(account).execute(db).await?;
+                sqlx::query("UPDATE account_recovery_keys SET used_at=now(),updated_at=now() WHERE account_id=$1").bind(account).execute(&mut *db).await?;
+                sqlx::query(
+                    "INSERT INTO account_recovery_key_events(account_id,kind) VALUES($1,'used')",
+                )
+                .bind(account)
+                .execute(db)
+                .await?;
             }
             Ok(valid)
         })
@@ -81,6 +82,28 @@ impl Security for TransactionalSecurity {
         })
     }
 }
+async fn verify_recovery_key(stored: Option<String>, proof: &str) -> Result<bool, sqlx::Error> {
+    // Match the Argon2 work for accounts without a usable key, with bounded concurrency.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))?;
+    let raw = crate::recovery_key::normalize(proof);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(hash) = stored {
+            Ok(password::verify(&raw, &hash))
+        } else {
+            password::hash(&raw)
+                .map(|_| false)
+                .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))
+        }
+    })
+    .await
+    .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))?
+}
+
 /// Cancels every unapplied email change. Password reset and recovery call this
 /// with the account row locked, so a confirmation link issued before the owner
 /// recovered the account cannot install the requested address afterwards.
@@ -107,6 +130,8 @@ pub enum Outcome {
     Requested,
     Confirmed,
     Changed,
+    BackupConfirmed,
+    BackupRemoved,
     Cancelled,
     Reverted,
     Refused,
@@ -123,14 +148,33 @@ pub struct Request {
 }
 impl Request {
     fn valid(&self) -> bool {
+        !self.current_password.is_empty()
+            && self.current_password.len() <= 1024
+            && self.valid_target()
+    }
+
+    fn valid_target(&self) -> bool {
         valid_email(&normalize_email(&self.email))
             && normalize_email(&self.email) == normalize_email(&self.email_confirmation)
-            && !self.current_password.is_empty()
-            && self.current_password.len() <= 1024
             && !self.proof.is_empty()
             && self.proof.len() <= 1024
     }
 }
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct RecoveryRequest {
+    pub current_email: String,
+    pub email: String,
+    pub email_confirmation: String,
+    pub proof: String,
+}
+
+enum Requester {
+    SignedIn(crate::mutation_actor::MutationActor),
+    Recovery(String),
+}
+
 fn valid_email(email: &str) -> bool {
     email.len() <= 254 && email.is_ascii() && email_address::EmailAddress::is_valid(email)
 }
@@ -164,67 +208,113 @@ struct Change {
     expires_at: OffsetDateTime,
     revert_until: OffsetDateTime,
 }
+pub(crate) fn valid_origin(origin: &str) -> bool {
+    origin.starts_with("https://")
+        && origin.len() <= 2048
+        && !origin[8..].is_empty()
+        && !origin[8..].contains(['/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
+}
+
 impl Service {
     pub fn ready(&self) -> bool {
-        self.enabled
-            && self.origin.starts_with("https://")
-            && self.origin.len() <= 2048
-            && !self.origin[8..].is_empty()
-            && !self.origin[8..].contains(['/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
+        self.enabled && valid_origin(&self.origin)
     }
     pub async fn request(
         &self,
         account: impl Into<crate::mutation_actor::MutationActor>,
         input: Request,
     ) -> Result<Outcome, sqlx::Error> {
-        let actor = account.into();
-        let account = actor.account;
         if !self.ready() || !input.valid() {
             return Ok(Outcome::Refused);
         }
-        let new = normalize_email(&input.email);
-        let mut tx = self.pool.begin().await?;
-        // Serialize cross-account reservations without relying on check-then-insert.
-        // The address claim precedes the account row, as on registration.
-        crate::accounts::claim_lock(&mut tx, &new).await?;
-        let row: Option<(String,String,String)> = sqlx::query_as("SELECT email,password_hash,locale FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND email_change_blocked_until<=clock_timestamp() FOR UPDATE")
-            .bind(account).fetch_optional(&mut *tx).await?;
-        let Some((old, hash, locale)) = row else {
-            return Ok(Outcome::Refused);
-        };
-        if !actor.live(&mut tx).await? {
-            return Ok(Outcome::Refused);
-        }
-
-        if new == old {
-            return Ok(Outcome::Refused);
-        }
-        let password = input.current_password;
-        let verified = tokio::task::spawn_blocking(move || password::verify(&password, &hash))
+        self.request_as(Requester::SignedIn(account.into()), input)
             .await
-            .map_err(|_| sqlx::Error::Protocol("password verifier unavailable".into()))?;
-        if !verified
-            || !self
-                .security
-                .proof(&mut tx, account, input.recovery, &input.proof)
-                .await?
+    }
+
+    pub async fn recover(&self, input: RecoveryRequest) -> Result<Outcome, sqlx::Error> {
+        let current = normalize_email(&input.current_email);
+        let request = Request {
+            email: input.email,
+            email_confirmation: input.email_confirmation,
+            proof: input.proof,
+            recovery: true,
+            ..Request::default()
+        };
+        if !self.ready()
+            || !valid_email(&current)
+            || request.proof.len() > 160
+            || !request.valid_target()
         {
             return Ok(Outcome::Refused);
         }
-        if !available(&mut tx, account, &new).await? {
+        self.request_as(Requester::Recovery(current), request).await
+    }
+
+    async fn request_as(
+        &self,
+        requester: Requester,
+        input: Request,
+    ) -> Result<Outcome, sqlx::Error> {
+        let new = normalize_email(&input.email);
+        let mut tx = self.pool.begin().await?;
+        // The address claim precedes the account row, as on registration.
+        crate::accounts::claim_lock(&mut tx, &new).await?;
+        let (account, current_email) = match &requester {
+            Requester::SignedIn(actor) => (Some(actor.account), None),
+            Requester::Recovery(email) => (None, Some(email.as_str())),
+        };
+        let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
+            "SELECT id,email,password_hash,locale FROM accounts
+             WHERE (id=$1 OR lower(email)=$2) AND status='active' AND email_verified_at IS NOT NULL
+             AND email_change_blocked_until<=clock_timestamp() FOR UPDATE",
+        )
+        .bind(account)
+        .bind(current_email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((account, old, hash, locale)) = row else {
+            if current_email.is_some() {
+                tx.rollback().await?;
+                verify_recovery_key(None, &input.proof).await?;
+            }
+            return Ok(Outcome::Refused);
+        };
+        if let Requester::SignedIn(actor) = requester {
+            if !actor.live(&mut tx).await? {
+                return Ok(Outcome::Refused);
+            }
+            let password = input.current_password;
+            let verified = tokio::task::spawn_blocking(move || password::verify(&password, &hash))
+                .await
+                .map_err(|_| sqlx::Error::Protocol("password verifier unavailable".into()))?;
+            if !verified {
+                return Ok(Outcome::Refused);
+            }
+        }
+        if !self
+            .security
+            .proof(&mut tx, account, input.recovery, &input.proof)
+            .await?
+            || new == old
+            || !available(&mut tx, account, &new).await?
+        {
+            return Ok(Outcome::Refused);
+        }
+        if !input.backup && has_live_primary_revert(&mut tx, account).await? {
             return Ok(Outcome::Refused);
         }
         let kind = if input.backup { "backup" } else { "primary" };
-        // One primary change at a time: while an applied change can still be
-        // reverted, no new one is accepted, so a revert always restores the
-        // address from before the change rather than one link of a chain.
-        if !input.backup
-            && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1 AND kind='primary' AND applied_at IS NOT NULL AND reverted_at IS NULL AND revert_until>clock_timestamp())")
+        if input.recovery {
+            if !self.revoke_sessions(&mut tx, account).await? {
+                return Ok(Outcome::Refused);
+            }
+            sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
                 .bind(account)
-                .fetch_one(&mut *tx)
-                .await?
-        {
-            return Ok(Outcome::Refused);
+                .execute(&mut *tx)
+                .await?;
+            cancel_pending(&mut tx, account).await?;
+        } else {
+            sqlx::query("UPDATE account_email_changes SET cancelled_at=now(),updated_at=now() WHERE account_id=$1 AND kind=$2 AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL").bind(account).bind(kind).execute(&mut *tx).await?;
         }
         // Carry staff provenance only when the authenticated owner explicitly
         // requests the same address with their password and independent proof.
@@ -287,8 +377,15 @@ impl Service {
         // claims taken below reacquire this same lock.
         crate::accounts::claim_lock(&mut tx, &address).await?;
         // Every path locks account first, then the change, including the worker.
-        let active: Option<String> = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE").bind(account).fetch_optional(&mut *tx).await?;
-        let Some(current) = active else {
+        let active: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
+            "SELECT email,email_verified_at,
+                    email_change_blocked_until=email_verified_at+interval '72 hours'
+             FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((current, verified_at, installed_by_change)) = active else {
             return Ok(Outcome::Refused);
         };
         let change: Change = sqlx::query_as("SELECT * FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1) FOR UPDATE").bind(token_hash(token)).bind(revert).fetch_one(&mut *tx).await?;
@@ -312,12 +409,49 @@ impl Service {
                     return Ok(Outcome::Refused);
                 }
                 mark_reverted(&mut tx, change.id).await?;
-                Outcome::Reverted
+                Outcome::BackupRemoved
             } else {
-                if current != change.new_email || !self.replace(&mut tx, &change, true).await? {
+                let Some(superseded) = primary_revert_chain(
+                    &mut tx,
+                    &change,
+                    &current,
+                    verified_at,
+                    installed_by_change,
+                )
+                .await?
+                else {
+                    return Ok(Outcome::Refused);
+                };
+                if !self.replace(&mut tx, &change, true).await? {
                     return Ok(Outcome::Refused);
                 }
-                mark_reverted(&mut tx, change.id).await?;
+                if !superseded.is_empty() {
+                    sqlx::query(
+                        "UPDATE account_email_changes SET cancelled_at=now(),updated_at=now()
+                                 WHERE id=ANY($1) AND reverted_at IS NULL AND cancelled_at IS NULL",
+                    )
+                    .bind(&superseded)
+                    .execute(&mut *tx)
+                    .await?;
+                    // An ordinary reverse swap can retain the displaced
+                    // address as a backup. A compromised chain cannot.
+                    sqlx::query(
+                        "DELETE FROM account_backup_emails b USING accounts a
+                                 WHERE b.account_id=$1 AND a.id=b.account_id
+                                   AND b.verified_at=a.email_verified_at",
+                    )
+                    .bind(account)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE account_email_changes c
+                             SET reverted_at=a.email_verified_at,updated_at=a.email_verified_at
+                             FROM accounts a WHERE c.id=$1 AND a.id=c.account_id",
+                )
+                .bind(change.id)
+                .execute(&mut *tx)
+                .await?;
                 Outcome::Reverted
             }
         } else {
@@ -347,9 +481,25 @@ impl Service {
                 if !available(&mut tx, account, &change.new_email).await? {
                     return Ok(Outcome::Refused);
                 }
-                sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now()) ON CONFLICT(account_id) DO UPDATE SET email=$2,verified_at=now(),updated_at=now()") .bind(account).bind(&change.new_email).execute(&mut *tx).await?;
-                mark_applied(&mut tx, change.id).await?;
-                Outcome::Changed
+                // Use a timestamp taken after the lock waits. A primary
+                // change requested during the wait must see this as a newer backup.
+                sqlx::query(
+                    "WITH stamp AS (
+                        UPDATE account_email_changes
+                        SET applied_at=clock_timestamp(),updated_at=clock_timestamp()
+                        WHERE id=$1 RETURNING applied_at
+                     )
+                     INSERT INTO account_backup_emails(account_id,email,verified_at)
+                     SELECT $2,$3,applied_at FROM stamp
+                     ON CONFLICT(account_id) DO UPDATE SET email=EXCLUDED.email,
+                         verified_at=EXCLUDED.verified_at,updated_at=EXCLUDED.verified_at",
+                )
+                .bind(change.id)
+                .bind(account)
+                .bind(&change.new_email)
+                .execute(&mut *tx)
+                .await?;
+                Outcome::BackupConfirmed
             } else if change.apply_after <= now {
                 if !self.replace(&mut tx, &change, false).await? {
                     return Ok(Outcome::Refused);
@@ -392,17 +542,21 @@ impl Service {
             }
         }
         if !available(tx, c.account_id, email).await?
-            || !self.security.revoke(tx, c.account_id).await?
+            || !self.revoke_sessions(tx, c.account_id).await?
         {
             return Ok(false);
         }
-        sqlx::query("UPDATE accounts SET email=$2,email_verified_at=now(),email_change_blocked_until=now()+interval '72 hours',native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1").bind(c.account_id).bind(email).execute(&mut **tx).await?;
-        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+        sqlx::query("WITH stamp AS (SELECT clock_timestamp() AS applied)
+                     UPDATE accounts SET email=$2,email_verified_at=stamp.applied,
+                         email_change_blocked_until=stamp.applied+interval '72 hours',
+                         native_security_generation=native_security_generation+1,updated_at=stamp.applied
+                     FROM stamp WHERE id=$1")
             .bind(c.account_id)
+            .bind(email)
             .execute(&mut **tx)
             .await?;
         if revert {
-            // The swap itself and mark_applied share the transaction timestamp.
+            // The swap itself and mark_applied share the address installation timestamp.
             sqlx::query(
                 "DELETE FROM account_backup_emails WHERE account_id=$1 AND verified_at>$2
                  AND NOT (email=$3 AND verified_at IS NOT DISTINCT FROM $4)",
@@ -415,10 +569,25 @@ impl Service {
             .await?;
         }
         // Swapping with a verified backup preserves the previous primary as backup.
-        sqlx::query("UPDATE account_backup_emails SET email=$3,verified_at=now(),updated_at=now() WHERE account_id=$1 AND email=$2").bind(c.account_id).bind(email).bind(if revert { &c.new_email } else { &c.old_email }).execute(&mut **tx).await?;
+        sqlx::query("UPDATE account_backup_emails b SET email=$3,verified_at=a.email_verified_at,updated_at=a.email_verified_at FROM accounts a WHERE b.account_id=$1 AND b.email=$2 AND a.id=b.account_id").bind(c.account_id).bind(email).bind(if revert { &c.new_email } else { &c.old_email }).execute(&mut **tx).await?;
         sqlx::query("UPDATE account_email_changes SET cancelled_at=now(),updated_at=now() WHERE account_id=$1 AND id<>$2 AND applied_at IS NULL AND cancelled_at IS NULL").bind(c.account_id).bind(c.id).execute(&mut **tx).await?;
         Ok(true)
     }
+    async fn revoke_sessions(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: AccountId,
+    ) -> Result<bool, sqlx::Error> {
+        if !self.security.revoke(tx, account).await? {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .execute(&mut **tx)
+            .await?;
+        Ok(true)
+    }
+
     /// Worker applies only confirmed requests, with authoritative revocation available.
     pub async fn apply_due(&self) -> Result<usize, sqlx::Error> {
         if !self.ready() {
@@ -468,6 +637,24 @@ impl Service {
         Ok(count)
     }
 }
+/// Called under the account row lock before creating or applying a primary
+/// change. Keep the first revert link usable for its entire lifetime.
+async fn has_live_primary_revert(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM account_email_changes WHERE account_id=$1 AND kind='primary'
+              AND applied_at IS NOT NULL AND cancelled_at IS NULL AND reverted_at IS NULL
+              AND revert_until>clock_timestamp()
+        )",
+    )
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await
+}
+
 async fn available(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
@@ -476,12 +663,89 @@ async fn available(
     crate::accounts::address_available(tx, Some(account), email).await
 }
 async fn mark_applied(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE account_email_changes SET applied_at=now(),updated_at=now() WHERE id=$1")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "UPDATE account_email_changes c SET applied_at=a.email_verified_at,
+            updated_at=clock_timestamp()
+           FROM accounts a WHERE c.id=$1 AND a.id=c.account_id",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
+/// Trace installations made before the live-revert guard. The account lock
+/// serializes this read with applications and reverts. The final installation
+/// stamp, the intervening addresses and the original 72-hour hold all have to
+/// match. An unrelated re-verification or address reuse cannot revive a link.
+async fn primary_revert_chain(
+    tx: &mut Transaction<'_, Postgres>,
+    change: &Change,
+    current: &str,
+    verified_at: OffsetDateTime,
+    installed_by_change: bool,
+) -> Result<Option<Vec<Uuid>>, sqlx::Error> {
+    let Some(applied_at) = change.applied_at else {
+        return Ok(None);
+    };
+    if applied_at == verified_at && change.new_email == current {
+        return Ok(Some(Vec::new()));
+    }
+    let history: Vec<Change> = sqlx::query_as(
+        "SELECT * FROM account_email_changes WHERE account_id=$1 AND kind='primary'
+           AND applied_at>$2 AND applied_at<=$3 ORDER BY applied_at,id",
+    )
+    .bind(change.account_id)
+    .bind(applied_at)
+    .bind(verified_at)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut events: Vec<_> = history
+        .iter()
+        .flat_map(|entry| {
+            // A legacy revert transaction may have begun while the
+            // installation still held the account lock.
+            let revert = entry
+                .reverted_at
+                .zip(entry.applied_at)
+                .map(|(reverted, applied)| reverted.max(applied));
+            [(entry.applied_at, false, entry), (revert, true, entry)]
+        })
+        .filter_map(|(stamp, revert, entry)| stamp.map(|stamp| (stamp, revert, entry)))
+        .collect();
+    events.sort_unstable_by_key(|(stamp, revert, entry)| (*stamp, *revert, entry.id));
+    let mut installed = (&change.new_email, applied_at);
+    let mut path = vec![change.id];
+    let mut last_was_revert = false;
+    for (stamp, revert, entry) in events {
+        if stamp < installed.1 || stamp > verified_at {
+            return Ok(None);
+        }
+        if revert {
+            let Some(index) = path.iter().position(|id| *id == entry.id) else {
+                return Ok(None);
+            };
+            path.truncate(index);
+            installed = (&entry.old_email, stamp);
+        } else {
+            if &entry.old_email != installed.0
+                || entry.created_at < installed.1 + std::time::Duration::from_secs(72 * 3600)
+            {
+                return Ok(None);
+            }
+            path.push(entry.id);
+            installed = (&entry.new_email, stamp);
+        }
+        last_was_revert = revert;
+    }
+    // Older workers recorded the transaction start for reverts. A matching
+    // hold proves the current stamp is from a primary replacement.
+    let legacy_revert = last_was_revert && installed_by_change && installed.1 < verified_at;
+    Ok((!history.is_empty()
+        && installed.0 == current
+        && (installed.1 == verified_at || legacy_revert))
+        .then(|| history.into_iter().map(|entry| entry.id).collect()))
+}
+
 async fn mark_reverted(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE account_email_changes SET reverted_at=now(),updated_at=now() WHERE id=$1")
         .bind(id)
@@ -506,6 +770,11 @@ impl std::fmt::Debug for Service {
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EmailChangeRequest { redacted }")
+    }
+}
+impl std::fmt::Debug for RecoveryRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EmailRecoveryRequest { redacted }")
     }
 }
 /// Wallet adapter for D14. The wallet's independent account and feature guards

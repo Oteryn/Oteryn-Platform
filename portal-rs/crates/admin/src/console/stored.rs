@@ -115,13 +115,16 @@ impl StoredChannel {
         self.require_result_key(owner)
     }
 
+    pub(super) fn has_result_authority(&self, owner: &control::Agent) -> bool {
+        self.bindings.iter().any(|binding| {
+            binding.agent_id == owner.agent_id
+                && binding.result_key.is_some()
+                && binding.allows_agent_scope(owner)
+        })
+    }
     fn require_result_key(&self, owner: control::Agent) -> Result<control::Agent, Error> {
         // Results require configured verification keys even if transport is authenticated.
-        if !self
-            .bindings
-            .iter()
-            .any(|b| b.agent_id == owner.agent_id && b.result_key.is_some())
-        {
+        if !self.has_result_authority(&owner) {
             return Err(Error::Unavailable);
         }
         Ok(owner)

@@ -426,6 +426,18 @@ async fn db_conflict_persists_and_higher_revision_repairs_atomically() -> TestRe
     };
     let p = db.projection();
     let account = AccountId::parse(ACCOUNT)?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261105155256_t03_accounts.sql"
+    ))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,'lcfa@example.invalid','fixture','active','en',now())",
+    )
+    .bind(account.as_uuid())
+    .execute(&db.pool)
+    .await?;
     p.snapshot(Snapshot::decode(SNAPSHOT.as_bytes())?, NOW)
         .await?;
     p.watermark(Watermark::decode(WATERMARK.as_bytes())?, NOW)
@@ -433,6 +445,34 @@ async fn db_conflict_persists_and_higher_revision_repairs_atomically() -> TestRe
     assert_eq!(
         p.list_characters(account, NOW).await?.state,
         ReadState::Ready
+    );
+    assert_eq!(p.search_accounts("ALDRIC", false, NOW).await?, [account]);
+    assert_eq!(p.search_accounts("ald", true, NOW).await?, [account]);
+    assert!(p.search_accounts("ald", false, NOW).await?.is_empty());
+    assert!(p.search_accounts("ald%", true, NOW).await?.is_empty());
+    sqlx::query(
+        "WITH pending AS (
+             INSERT INTO accounts(email,password_hash,locale)
+             SELECT 'pending-'||n||'@example.invalid','fixture','en' FROM generate_series(1,51) n
+             RETURNING id
+         ), snapshots AS (
+             INSERT INTO account_character_snapshots
+                 (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+             SELECT pending.id,s.source_authority,s.projection_epoch,s.projection_revision,s.source_observed_at,s.content_digest
+             FROM pending CROSS JOIN account_character_snapshots s WHERE s.account_id=$1
+             RETURNING account_id
+         )
+         INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+         SELECT snapshots.account_id,uuidv7(),c.world_id,c.name,c.availability
+         FROM snapshots CROSS JOIN account_characters c WHERE c.account_id=$1",
+    )
+    .bind(account.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(p.search_accounts("ald", true, NOW).await?, [account]);
+    assert_eq!(
+        p.search_accounts("ald", true, NOW + 60).await,
+        Err(Error::Unavailable)
     );
     p.snapshot(
         Snapshot::decode(SNAPSHOT.replace("1790000000", "1790000004").as_bytes())?,
@@ -456,6 +496,7 @@ async fn db_conflict_persists_and_higher_revision_repairs_atomically() -> TestRe
         p.list_characters(account, NOW).await?.state,
         ReadState::Invalid
     );
+    assert!(p.search_accounts("Aldric", false, NOW).await?.is_empty());
     assert_eq!(
         p.snapshot(Snapshot::decode(SNAPSHOT.as_bytes())?, NOW)
             .await,
@@ -544,6 +585,55 @@ async fn db_epoch_raise_from_either_publication_invalidates_other_accounts() -> 
         p.list_characters(account, NOW).await?.state,
         ReadState::Ready
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn db_reads_refuse_watermark_that_expires_waiting_for_feed_lock() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let p = db.projection();
+    let account = AccountId::parse(ACCOUNT)?;
+    p.snapshot(Snapshot::decode(SNAPSHOT.as_bytes())?, NOW)
+        .await?;
+    p.watermark(Watermark::decode(WATERMARK.as_bytes())?, NOW)
+        .await?;
+    assert_eq!(
+        p.list_characters(account, NOW + 23).await?.state,
+        ReadState::Ready
+    );
+
+    let mut writer = db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *writer)
+        .await?;
+    let reading = tokio::spawn(async move { p.list_characters(account, NOW + 24).await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&db.admin).await?;
+            if blocked {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await??;
+    // The watermark had one whole second of freshness left when the read started.
+    tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_secs(1)).await;
+    writer.commit().await?;
+
+    let view = reading.await??;
+    assert_eq!(view.state, ReadState::Stale);
+    assert!(view.characters.is_empty());
     db.close().await
 }
 
@@ -995,11 +1085,7 @@ async fn db_transport_validation_after_admission() -> TestResult {
             StatusCode::BAD_REQUEST,
         ),
         (header::CONTENT_ENCODING, "gzip", StatusCode::BAD_REQUEST),
-        (
-            header::CONTENT_LENGTH,
-            "16385",
-            StatusCode::PAYLOAD_TOO_LARGE,
-        ),
+        (header::CONTENT_LENGTH, "16385", StatusCode::BAD_REQUEST),
     ] {
         let mut request = request(SNAPSHOT_PATH, SNAPSHOT, Some("character-projection"))?;
         request.headers_mut().insert(key, value.parse()?);
@@ -1007,13 +1093,20 @@ async fn db_transport_validation_after_admission() -> TestResult {
         assert_eq!(response.status(), status);
         assert!(body(response).await?.is_empty());
     }
-    let response = admitted
-        .oneshot(request(
-            WATERMARK_PATH,
-            "x".repeat(513),
-            Some("character-projection"),
-        )?)
-        .await?;
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for (path, max, raw) in [
+        (SNAPSHOT_PATH, 16384, SNAPSHOT),
+        (WATERMARK_PATH, 512, WATERMARK),
+    ] {
+        let oversized = request(path, "x".repeat(max + 1), Some("character-projection"))?;
+        let mut declared = request(path, raw, Some("character-projection"))?;
+        declared
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, (max + 1).into());
+        for request in [oversized, declared] {
+            let response = admitted.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert!(body(response).await?.is_empty());
+        }
+    }
     db.close().await
 }

@@ -1,10 +1,17 @@
 //! SSR event routes and staff adapters; request fields never supply staff identity.
-use super::*;
+mod calendar;
+mod ical;
+
+use super::{
+    repository::{AdminEvent, ZonedEvent},
+    *,
+};
+use crate::preview;
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Request, State, rejection::FormRejection},
-    http::StatusCode,
+    extract::{Path, Query, Request, State, rejection::FormRejection},
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -13,10 +20,16 @@ use oteryn_admin::{
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
     web::{PanelConfig, PortalIdentity, StaffSession},
 };
-use oteryn_web::session::BrowserSession;
+use oteryn_web::{
+    Language,
+    ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
+    session::{self, BrowserSession, SessionLayer},
+};
 use sqlx::PgPool;
 use std::sync::Arc;
-use time::{PrimitiveDateTime, format_description};
+use time::{
+    Date, PrimitiveDateTime, UtcOffset, format_description, format_description::well_known::Rfc3339,
+};
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let routes = staff_routes(pool.clone(), PortalIdentity::configured(pool.clone()));
@@ -26,6 +39,26 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
 }
 
 pub fn public_router(pool: PgPool) -> Router {
+    let mut sessions = SessionLayer::new(pool.clone());
+    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
+    let reads = Router::new()
+        .route(
+            "/{locale}/events/calendar/month",
+            get(calendar::show).post(calendar::set_zone),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            sessions,
+            session::middleware,
+        ))
+        .route("/{locale}/events/upcoming.ics", get(ical::upcoming))
+        .route("/{locale}/events/{slug}/event.ics", get(ical::single))
+        .route("/{locale}/events", get(index))
+        .route("/{locale}/events/{slug}", get(show))
+        .route_layer(middleware::from_fn(limit_events))
+        .route_layer(middleware::from_fn_with_state(
+            RateLimiter::new(pool.clone()),
+            ratelimit::supply,
+        ));
     Router::new()
         .route(
             "/events",
@@ -35,27 +68,32 @@ pub fn public_router(pool: PgPool) -> Router {
             }),
         )
         .route("/events/{slug}", get(redirect_event))
-        .route("/{locale}/events", get(index))
-        .route("/{locale}/events/{slug}", get(show))
+        .route("/events/calendar.css", get(calendar::stylesheet))
+        .merge(reads)
         .with_state(Events::new(pool))
         .layer(middleware::from_fn(headers))
 }
-async fn redirect_event(
-    State(events): State<Events>,
-    Path(slug): Path<String>,
-    headers: axum::http::HeaderMap,
+
+async fn limit_events(
+    Extension(limiter): Extension<RateLimiter>,
+    source: Option<ClientSource>,
+    request: Request,
+    next: Next,
 ) -> Response {
-    if !valid_slug(&slug) {
-        return StatusCode::NOT_FOUND.into_response();
+    // Network listeners attach the transport peer. In-process callers have no peer.
+    if let Some(ClientSource(ip)) = source
+        && let Err(denial) = limiter
+            .check(NamedPolicy::PublicGameData, &[Keys::source(ip)])
+            .await
+    {
+        let lang = if request.uri().path().starts_with("/en/") {
+            Language::En
+        } else {
+            Language::Pl
+        };
+        return denial.response(lang, false);
     }
-    let preferred = oteryn_ui::preferred_language(&headers);
-    match events.public_destination(&slug, preferred).await {
-        Ok(Some((locale, slug))) => {
-            Redirect::to(&format!("/{locale}/events/{slug}")).into_response()
-        }
-        Ok(None) => Redirect::to(&format!("/{preferred}/events/{slug}")).into_response(),
-        Err(error) => response(error),
-    }
+    next.run(request).await
 }
 async fn headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
@@ -121,26 +159,102 @@ fn response(error: Error) -> Response {
     }
     .into_response()
 }
+struct TimeLabel {
+    datetime: String,
+    display: String,
+}
+
+fn display_date(lang: &str, date: Date) -> String {
+    let (year, month, day) = date.to_calendar_date();
+    let month = u8::from(month);
+    if lang == "pl" {
+        format!("{day:02}.{month:02}.{year:04}")
+    } else {
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
+impl TimeLabel {
+    fn new(lang: &str, utc: OffsetDateTime, local: PrimitiveDateTime) -> Self {
+        let date = display_date(lang, local.date());
+        let offset = (local.assume_utc() - utc).whole_seconds();
+        let offset_minutes = offset.unsigned_abs() / 60;
+        let sign = if offset < 0 { '-' } else { '+' };
+        let display = format!(
+            "{date} {:02}:{:02} (UTC{sign}{:02}:{:02})",
+            local.hour(),
+            local.minute(),
+            offset_minutes / 60,
+            offset_minutes % 60,
+        );
+        Self {
+            datetime: utc
+                .to_offset(UtcOffset::UTC)
+                .format(&Rfc3339)
+                .unwrap_or_default(),
+            display,
+        }
+    }
+}
+
+async fn viewer_zone(events: &Events, headers: &HeaderMap) -> Result<String, Error> {
+    match calendar::cookie_zone(headers) {
+        Some(name) => Ok(events
+            .time_zones(Some(name))
+            .await?
+            .pop()
+            .unwrap_or_else(|| "UTC".to_owned())),
+        None => Ok("UTC".to_owned()),
+    }
+}
+
+struct EventCard {
+    event: PublicEvent,
+    start: TimeLabel,
+    end: TimeLabel,
+}
+
+impl EventCard {
+    fn new(lang: &str, row: ZonedEvent) -> Self {
+        Self {
+            start: TimeLabel::new(lang, row.event.starts_at, row.local_start),
+            end: TimeLabel::new(lang, row.event.ends_at, row.local_end),
+            event: row.event,
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "events/public.html", config = "src/events/askama.toml")]
 struct PublicPage<'a> {
     lang: &'a str,
     title: String,
+    zone: String,
+    calendar_label: String,
+    zone_label: String,
+    export_label: String,
     empty: String,
-    events: Vec<PublicEvent>,
+    events: Vec<EventCard>,
     detail: bool,
+    preview_notice: String,
     next: u64,
     next_label: String,
     more: bool,
 }
+
 async fn index(
     State(events): State<Events>,
     Path(lang): Path<String>,
-    axum::extract::Query(q): axum::extract::Query<crate::Pagination>,
+    headers: HeaderMap,
+    Query(q): Query<crate::Pagination>,
 ) -> Response {
     if let Err(e) = locale(&lang) {
         return response(e);
     }
+    let zone = match viewer_zone(&events, &headers).await {
+        Ok(zone) => zone,
+        Err(e) => return response(e),
+    };
     const PAGE_SIZE: usize = 200;
     match events
         .public_page(
@@ -148,6 +262,7 @@ async fn index(
             None,
             q.offset(PAGE_SIZE as i64),
             PAGE_SIZE as i64 + 1,
+            &zone,
         )
         .await
     {
@@ -157,38 +272,101 @@ async fn index(
             oteryn_web::render(&PublicPage {
                 lang: &lang,
                 title: text(&lang, "events"),
+                calendar_label: text(&lang, "calendar"),
+                zone_label: text(&lang, "time-zone"),
+                export_label: text(&lang, "export-upcoming"),
+                zone,
                 empty: text(&lang, "empty"),
                 more,
                 next: q.next(),
                 next_label: text(&lang, "next"),
-                events: rows,
+                events: rows
+                    .into_iter()
+                    .map(|row| EventCard::new(&lang, row))
+                    .collect(),
                 detail: false,
+                preview_notice: String::new(),
             })
         }
         Err(e) => response(e),
     }
 }
+async fn redirect_event(
+    State(events): State<Events>,
+    Path(slug): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !valid_slug(&slug) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let preferred = oteryn_ui::preferred_language(&headers);
+    match events.public_destination(&slug, preferred).await {
+        Ok(Some((locale, slug))) => {
+            Redirect::to(&format!("/{locale}/events/{slug}")).into_response()
+        }
+        Ok(None) => Redirect::to(&format!("/{preferred}/events/{slug}")).into_response(),
+        Err(error) => response(error),
+    }
+}
 async fn show(
     State(events): State<Events>,
     Path((lang, slug)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     if locale(&lang).is_err() || !valid_slug(&slug) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match events.public(&lang, Some(&slug)).await {
-        Ok(rows) if rows.len() == 1 => oteryn_web::render(&PublicPage {
-            lang: &lang,
-            title: rows[0].title.clone(),
-            empty: String::new(),
-            events: rows,
-            detail: true,
-            more: false,
-            next: 0,
-            next_label: String::new(),
-        }),
-        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+    let zone = match viewer_zone(&events, &headers).await {
+        Ok(zone) => zone,
+        Err(e) => return response(e),
+    };
+    match events.public_page(&lang, Some(&slug), 0, 1, &zone).await {
+        Ok(mut rows) => match rows.pop() {
+            Some(row) => oteryn_web::render(&PublicPage {
+                lang: &lang,
+                title: row.event.title.clone(),
+                calendar_label: text(&lang, "calendar"),
+                zone_label: text(&lang, "time-zone"),
+                export_label: text(&lang, "export-event"),
+                zone,
+                empty: String::new(),
+                events: vec![EventCard::new(&lang, row)],
+                detail: true,
+                preview_notice: String::new(),
+                next_label: String::new(),
+                next: 0,
+                more: false,
+            }),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
         Err(e) => response(e),
     }
+}
+fn detail(lang: &str, event: PublicEvent, preview_notice: String) -> Response {
+    let local_start = time::PrimitiveDateTime::new(event.starts_at.date(), event.starts_at.time());
+    let local_end = time::PrimitiveDateTime::new(event.ends_at.date(), event.ends_at.time());
+    oteryn_web::render(&PublicPage {
+        lang,
+        title: event.title.clone(),
+        zone: String::new(),
+        calendar_label: String::new(),
+        zone_label: String::new(),
+        export_label: String::new(),
+        empty: String::new(),
+        events: vec![EventCard::new(
+            lang,
+            ZonedEvent {
+                event,
+                local_start,
+                local_end,
+            },
+        )],
+        detail: true,
+        preview_notice,
+        next_label: String::new(),
+        next: 0,
+        more: false,
+    })
 }
 struct Staff<A> {
     auth: Authorizer<A>,
@@ -220,6 +398,10 @@ fn staff_routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> R
         .route("/admin/events/create", get(create::<A>))
         .route("/admin/events/{id}/edit", get(edit::<A>))
         .route(
+            "/admin/events/{id}/preview/{locale}/{revision}",
+            get(preview::<A>),
+        )
+        .route(
             "/admin/events/{id}",
             axum::routing::put(save_existing::<A>).post(save_existing::<A>),
         )
@@ -239,7 +421,7 @@ struct AdminList {
     lang: &'static str,
     title: String,
     create: String,
-    rows: Vec<(Uuid, String, i64)>,
+    rows: Vec<AdminEvent>,
 }
 async fn admin_index<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
@@ -247,19 +429,21 @@ async fn admin_index<A: AccountStateReader>(
     axum::extract::Query(q): axum::extract::Query<crate::Pagination>,
 ) -> Response {
     let lang = crate::staff_language(&h);
-    match s.events.list_page(q.offset(200)).await {
-        Ok(rows) => oteryn_web::render(&AdminList {
-            next: q.next(),
-            next_label: text(lang, "next"),
-            more: rows.len() == 200,
-            lang,
-            title: text(lang, "events"),
-            create: text(lang, "create"),
-            rows: rows
-                .into_iter()
-                .map(|e| (e.id, text(lang, &e.status), e.lock_version))
-                .collect(),
-        }),
+    match s.events.list_page(q.offset(200), lang).await {
+        Ok(mut rows) => {
+            for row in &mut rows {
+                row.status = text(lang, &row.status);
+            }
+            oteryn_web::render(&AdminList {
+                next: q.next(),
+                more: rows.len() == 200,
+                lang,
+                title: text(lang, "events"),
+                create: text(lang, "create"),
+                next_label: text(lang, "next"),
+                rows,
+            })
+        }
         Err(e) => response(e),
     }
 }
@@ -347,6 +531,7 @@ struct AdminForm {
     can_publish: bool,
     status: String,
     labels: Vec<String>,
+    links: Vec<(String, String, String)>,
 }
 async fn form<A: AccountStateReader>(
     s: &Staff<A>,
@@ -401,7 +586,22 @@ async fn form<A: AccountStateReader>(
         Err(oteryn_admin::rbac::Error::Denied) => false,
         Err(e) => return response(e.into()),
     };
+    let links = match (id, form.lock_version) {
+        (Some(id), Some(revision)) => {
+            let base = format!("/admin/events/{id}");
+            [
+                ("en", &form.en_title, &form.en_body),
+                ("pl", &form.pl_title, &form.pl_body),
+            ]
+            .into_iter()
+            .filter(|(_, title, body)| preview::complete(title, body))
+            .map(|(locale, _, _)| preview::link(&base, locale, revision))
+            .collect()
+        }
+        _ => vec![],
+    };
     oteryn_web::render(&AdminForm {
+        links,
         lang,
         title: text(lang, "events"),
         csrf,
@@ -452,6 +652,18 @@ async fn edit<A: AccountStateReader>(
 ) -> Response {
     form(&s, c, session, h, Some(id)).await
 }
+async fn preview<A: AccountStateReader>(
+    State(s): State<Arc<Staff<A>>>,
+    Extension(_): Extension<CheckContext>,
+    Path((id, lang, revision)): Path<(Uuid, String, i64)>,
+) -> Result<Response, StatusCode> {
+    let lang = preview::locale(&lang)?;
+    Ok(match s.events.preview(id, lang, revision).await {
+        Ok(event) => preview::response(detail(lang, event, preview::notice(lang)), lang),
+        Err(error) => response(error),
+    })
+}
+
 type MutationForm<T> = Result<Form<T>, FormRejection>;
 
 fn mutation_form<T>(

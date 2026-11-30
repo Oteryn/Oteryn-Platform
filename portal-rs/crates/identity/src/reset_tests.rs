@@ -1,6 +1,8 @@
 use super::*;
+
 #[path = "reset_test_db.rs"]
 mod db;
+
 fn input(email: &str, token: &str) -> Input {
     Input {
         email: email.into(),
@@ -9,6 +11,7 @@ fn input(email: &str, token: &str) -> Input {
         password_confirmation: "new secure password".into(),
     }
 }
+
 /// The reset harness with a cached complete, clean range for the fixture password.
 async fn open() -> Result<Option<db::Database>, Box<dyn std::error::Error>> {
     let Some(db) = db::Database::open().await? else {
@@ -17,18 +20,22 @@ async fn open() -> Result<Option<db::Database>, Box<dyn std::error::Error>> {
     crate::breach::tests::allow(&db.pool, "new secure password").await?;
     Ok(Some(db))
 }
+
 fn key() -> DeliveryKey {
     DeliveryKey([17; 32])
 }
+
 async fn account(pool: &PgPool) -> Result<AccountId, sqlx::Error> {
     sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at) VALUES ('reset@example.test','old','en','active',now()) RETURNING id").fetch_one(pool).await
 }
+
 async fn token(pool: &PgPool) -> Result<String, Box<dyn std::error::Error>> {
     let p:serde_json::Value=sqlx::query_scalar("SELECT payload FROM outbox WHERE kind='email.password-reset' ORDER BY created_at DESC LIMIT 1").fetch_one(pool).await?;
     key()
         .open(&serde_json::from_value::<Vec<u8>>(p["ciphertext"].clone())?)
         .ok_or_else(|| "invalid delivery ciphertext".into())
 }
+
 #[test]
 fn input_and_ciphertext_refusals() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!input("bad", &"a".repeat(64)).valid());
@@ -53,6 +60,7 @@ fn input_and_ciphertext_refusals() -> Result<(), Box<dyn std::error::Error>> {
     assert!(DeliveryKey([18; 32]).open(&key().seal("secret")?).is_none());
     Ok(())
 }
+
 #[tokio::test]
 async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = open().await? else {
@@ -92,6 +100,7 @@ async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::E
     assert_eq!(n, 1);
     db.close().await
 }
+
 #[tokio::test]
 async fn refusal_matrix_and_generic_requests() -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = open().await? else {
@@ -157,6 +166,7 @@ async fn refusal_matrix_and_generic_requests() -> Result<(), Box<dyn std::error:
     assert_eq!(h, "old");
     db.close().await
 }
+
 #[tokio::test]
 async fn breached_or_unchecked_password_keeps_the_token() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -225,7 +235,7 @@ async fn replacement_and_concurrent_use() -> Result<(), Box<dyn std::error::Erro
     account(p).await?;
     request(p, "reset@example.test", &key()).await?;
     let old = token(p).await?;
-    sqlx::query("UPDATE account_password_resets SET created_at=now()-interval '61 seconds'")
+    sqlx::query("UPDATE account_password_resets SET created_at=now()-interval '61 minutes',expires_at=now()-interval '1 minute'")
         .execute(p)
         .await?;
     request(p, "reset@example.test", &key()).await?;
@@ -636,6 +646,26 @@ async fn removed_backup_ineligible_after_lock_wait() -> Result<(), Box<dyn std::
             .fetch_one(pool)
             .await?;
     assert!(!queued, "queued reset for removed backup");
+    db.close().await
+}
+
+#[tokio::test]
+async fn reset_requests_preserve_live_link_past_cooldown() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    request(&db.pool, "reset@example.test", &key()).await?;
+    let original = token(&db.pool).await?;
+    sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '2 minutes' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    request(&db.pool, "reset@example.test", &key()).await?;
+    assert_eq!(token(&db.pool).await?, original);
+    assert_eq!(
+        complete(&db.pool, input("reset@example.test", &original)).await?,
+        Completion::Completed
+    );
+    request(&db.pool, "reset@example.test", &key()).await?;
+    assert_ne!(token(&db.pool).await?, original);
     db.close().await
 }
 

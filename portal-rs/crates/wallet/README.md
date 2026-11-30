@@ -19,8 +19,12 @@ Every mutation accepts a caller-retained UUIDv7 operation key. A global operatio
 record binds the key to its complete payload. Concurrent exact replay returns the
 original operation ID without repeating entries or auditing. Changed payloads or
 cross-operation key reuse return `IdempotencyConflict`. Failed operations roll back
-the claim and all entries. Replays still require an active account; a transfer
-replay reports a prior committed result even if a transfer block was added later.
+the claim and all entries. Direct transfers and market settlements recheck both
+parties' transfer permission even on exact replay. `reserve_offer` rechecks the
+payer's permission. These paths require active accounts and an explicit
+`Allowed` result. Safe returns and trusted reservation reconciliation use their
+own account eligibility rules. A committed paid top-up can replay after the
+account becomes ineligible.
 
 `reserve` moves available coins to reserved and uses the operation ID as the
 reservation ID. `release` restores all reserved coins; `capture` consumes them in
@@ -29,8 +33,10 @@ full. The legacy capture consumes the remaining reserve once, with exact operati
 concurrent fills and release serialize on account and reservation locks. It does
 not implement gold movement or Bazaar fees. `reserve_offer` binds gold price into
 idempotency without moving gold.
-All methods own their transaction; a future purchase/settlement integration that
-needs a shared transaction must add that composition explicitly before activation.
+Standalone mutation methods own their transactions. `adjust_in`, `reserve_in`,
+`settle_in` and `reconcile_reservation_in` use the caller's transaction. The caller
+commits after all related writes succeed and rolls back the whole transaction on
+any error.
 
 Identity adapters receive the transaction connection and must read authoritative
 state, locking identity rows as appropriate to serialize security changes. Only
@@ -57,8 +63,9 @@ deletes and truncation of entries and financial operation records.
 
 PostgreSQL tests create isolated, randomly named schemas and apply all migrations.
 They read `PORTAL_TEST_DATABASE_URL`; if unset, each prints a skip notice and
-returns. With the URL set, twelve tests exercise concurrency, idempotency, account
-and block denial, reservations, auditing, immutable history, bad input and overflow.
+returns. With the URL set, the tests exercise concurrency, idempotency, account and
+block denial, reservations, auditing, immutable history, receipt upgrades, bad input
+and overflow.
 Run `cargo test --locked -p oteryn-wallet -- --nocapture` to see skip notices.
 No browser testing applies because this task exposes only a Rust API.
 
@@ -77,10 +84,10 @@ top-up. The historical `wallet_entries.coin_class` column (migration
 `20261109071943_t125_coin_classes`) is retired by
 `20261112100012_wallet_single_coin`: new entries take its default and balances,
 receipts and history ignore it, so rows of either class count. Every
-mutation now returns a complete original receipt; `operation` reconstructs that
-receipt from immutable entries through the operation's entry sequence, so later
-activity cannot change a replay. UUID ordering is used only for compatibility with
-the original pre-sequence schema in the existing additive-upgrade harness.
+mutation returns a complete receipt. `operation` reconstructs later receipts
+through the operation's entry sequence and verified pre-T29 receipts through the
+operation's entry UUID within the original cohort. Later activity cannot change these
+receipts. Both UUID and numeric history retain their existing cursor identities.
 History includes the direction-aware counterparty. The coin wire keeps its
 `coin-wire-v1` members: `transferable` and `transferable_after` carry the whole
 available balance, `non_transferable` and `non_transferable_after` are `0` and
@@ -114,3 +121,35 @@ on this consumer-only wire. See the accepted coin wire contract for bounds, erro
 bodies and Game-side name resolution and gold ownership. Two additional PostgreSQL
 HTTP tests round-trip fixtures through real handlers; a transport test proves
 default-off and missing verified peer refusals without a database.
+
+## Receipt order at the T29 cutover
+
+T29 (migration `20261105220208`) assigned sequences to the existing ledger in heap
+order. It recorded no cutover boundary. The receipt-order migration leaves the
+boundary empty until the cutover table owner verifies a complete pre-T29 inventory
+from the same database lineage. Until then, databases with `entry_sequence` keep
+using sequence order.
+
+For a nonempty upgrade from before T29, stop Wallet writes and export every
+`wallet_entries.id` before running T29. Record the snapshot provenance and keep
+writes stopped through the cutover evidence import. For an already-upgraded
+database, verify the backup or point-in-time snapshot still has the pre-T29
+schema and includes every entry committed before T29. A snapshot from an earlier
+point requires evidence that no further Wallet writes occurred before T29. A
+timestamp, a UUID cutoff or a sequence count alone cannot establish the cohort.
+
+After applying the receipt-order migration, use a single `psql` session as the
+`wallet_receipt_cutover` table owner to import the verified one-column CSV and
+record its evidence reference. Set the `evidence_ref` psql variable to a non-secret
+reference to the verified snapshot and cutover record.
+
+```sql
+BEGIN;
+CREATE TEMP TABLE wallet_pre_sequence_entries (id uuid PRIMARY KEY) ON COMMIT DROP;
+\copy wallet_pre_sequence_entries (id) FROM 'wallet-pre-t29-entries.csv' WITH (FORMAT csv)
+INSERT INTO wallet_receipt_cutover (evidence_ref) VALUES (:'evidence_ref');
+COMMIT;
+```
+
+The insert requires the inventory to match the entire initial sequence prefix
+exactly. It records the boundary once and leaves the ledger rows untouched.

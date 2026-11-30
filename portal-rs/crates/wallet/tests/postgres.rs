@@ -58,6 +58,13 @@ struct Database {
 }
 impl Database {
     async fn open() -> Option<Self> {
+        Self::open_at(None).await
+    }
+    async fn open_at(version: Option<i64>) -> Option<Self> {
+        Self::open_with_clock(version, false).await
+    }
+
+    async fn open_with_clock(version: Option<i64>, fixed_clock: bool) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL wallet test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -85,8 +92,20 @@ impl Database {
             .connect(&url)
             .await
             .unwrap();
-        oteryn_db::migrate(&migrator).await.unwrap();
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR
+                .run_to(version, &migrator)
+                .await
+                .unwrap();
+        } else {
+            oteryn_db::migrate(&migrator).await.unwrap();
+        }
         migrator.close().await;
+        let search_path = if fixed_clock {
+            format!("SET search_path TO {schema}, pg_catalog")
+        } else {
+            search_path
+        };
         let pool = PgPoolOptions::new()
             .max_connections(25)
             .after_connect(move |conn, _| {
@@ -122,6 +141,8 @@ impl Database {
             },
             Audit(true),
         )
+        .with_coin_maturity(false)
+        .with_coin_wire_v2_required(false)
     }
     async fn close(self) {
         self.pool.close().await;
@@ -149,6 +170,201 @@ async fn fund(ledger: &TestLedger, account: Uuid, amount: i64) {
         .adjust(id(), account, amount, id(), "Test grant")
         .await
         .unwrap();
+}
+
+async fn record_receipt_cutover(pool: &PgPool, entries: &[Uuid]) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "CREATE TEMP TABLE wallet_pre_sequence_entries (id uuid PRIMARY KEY) ON COMMIT DROP",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO wallet_pre_sequence_entries SELECT unnest($1::uuid[])")
+        .bind(entries)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO wallet_receipt_cutover (evidence_ref) VALUES ('upgrade fixture')")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+async fn seed_receipt_entry(
+    conn: &mut PgConnection,
+    account: Uuid,
+    key: Uuid,
+    entry: Uuid,
+    kind: &str,
+    available: i64,
+    reserved: i64,
+) {
+    sqlx::query(
+        "WITH operation AS (
+             INSERT INTO wallet_operations (id, account_id, kind, amount)
+             VALUES ($1,$2,$3,abs($4::bigint)) RETURNING id
+         )
+         INSERT INTO wallet_entries (id, operation_id, account_id, available_delta, reserved_delta)
+         SELECT $5, id, $2, $4, $6 FROM operation",
+    )
+    .bind(key)
+    .bind(account)
+    .bind(kind)
+    .bind(available)
+    .bind(entry)
+    .bind(reserved)
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_preserves_verified_legacy_wallet_receipts() {
+    let sequence_migration = 20261105220208;
+    let previous = oteryn_db::MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .filter(|version| *version < sequence_migration)
+        .max()
+        .unwrap();
+    let Some(db) = Database::open_at(Some(previous)).await else {
+        return;
+    };
+    let (account, credit, reserve) = (id(), id(), id());
+    let credit_entry = Uuid::from_u128(20);
+    let reserve_entry = Uuid::from_u128(30);
+    sqlx::query("INSERT INTO wallet_accounts (account_id) VALUES ($1)")
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Insert the reserve entry first so the sequence backfill reverses UUID order.
+    let mut conn = db.pool.acquire().await.unwrap();
+    seed_receipt_entry(&mut conn, account, reserve, reserve_entry, "reserve", -5, 5).await;
+    seed_receipt_entry(
+        &mut conn,
+        account,
+        credit,
+        credit_entry,
+        "adjustment",
+        20,
+        0,
+    )
+    .await;
+    drop(conn);
+    sqlx::query("INSERT INTO wallet_reservations (id, account_id, amount) VALUES ($1,$2,5)")
+        .bind(reserve)
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let ledger = db.ledger(&[account]);
+    let legacy_receipts = || async {
+        [
+            ledger.operation(reserve).await.unwrap().unwrap(),
+            ledger.operation(credit).await.unwrap().unwrap(),
+        ]
+    };
+    let before = legacy_receipts().await;
+    assert_eq!(
+        (before[0].available_after, before[0].reserved_after),
+        (15, 5)
+    );
+    assert_eq!(
+        (before[1].available_after, before[1].reserved_after),
+        (20, 0)
+    );
+    let uuid_page = HistoryPage {
+        before: Some(reserve_entry),
+        limit: 1,
+    };
+    let uuid_history = ledger.history(account, uuid_page).await.unwrap();
+    let snapshot: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM wallet_entries ORDER BY id")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+
+    // The database-wide migration lock can wait behind other test schemas.
+    let mut connection = db.pool.acquire().await.unwrap();
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    oteryn_db::MIGRATOR.run(&mut *connection).await.unwrap();
+    connection.close().await.unwrap();
+
+    let sequence_rows: Vec<(Uuid, i64)> =
+        sqlx::query_as("SELECT id, entry_sequence FROM wallet_entries ORDER BY entry_sequence")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sequence_rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [reserve_entry, credit_entry]
+    );
+    let numeric_page = NumericHistoryPage {
+        before: u64::try_from(sequence_rows[1].1).unwrap(),
+        limit: 1,
+    };
+    let unverified = ledger.operation(reserve).await.unwrap().unwrap();
+    assert_eq!(
+        (unverified.available_after, unverified.reserved_after),
+        (-5, 5)
+    );
+
+    let (post, actor) = (id(), id());
+    let post_receipt = ledger
+        .adjust(post, account, 10, actor, "After T29")
+        .await
+        .unwrap();
+    assert_eq!(
+        (post_receipt.available_after, post_receipt.reserved_after),
+        (25, 5)
+    );
+    let (later, later_entry) = (id(), Uuid::from_u128(10));
+    let mut conn = db.pool.acquire().await.unwrap();
+    seed_receipt_entry(&mut conn, account, later, later_entry, "adjustment", 7, 0).await;
+    drop(conn);
+
+    let error = record_receipt_cutover(&db.pool, &[reserve_entry, later_entry])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    assert_eq!(ledger.operation(reserve).await.unwrap(), Some(unverified));
+    record_receipt_cutover(&db.pool, &snapshot).await.unwrap();
+
+    assert_eq!(legacy_receipts().await, before);
+    fund(&ledger, account, 3).await;
+    assert_eq!(legacy_receipts().await, before);
+    let replay = ledger
+        .adjust(post, account, 10, actor, "After T29")
+        .await
+        .unwrap();
+    assert_eq!(
+        replay,
+        Receipt {
+            replayed: true,
+            ..post_receipt
+        }
+    );
+    let latest = ledger.operation(later).await.unwrap().unwrap();
+    assert_eq!((latest.available_after, latest.reserved_after), (32, 5));
+    assert_eq!(
+        ledger.history(account, uuid_page).await.unwrap(),
+        uuid_history
+    );
+    let mut tx = db.pool.begin().await.unwrap();
+    let numeric_history = ledger
+        .numeric_history_in(&mut tx, account, numeric_page)
+        .await
+        .unwrap();
+    assert_eq!(numeric_history.len(), 1);
+    assert_eq!(numeric_history[0].operation_id, reserve);
+    assert_eq!(numeric_history[0].sequence, sequence_rows[0].1);
+    tx.commit().await.unwrap();
+    db.close().await;
 }
 
 #[tokio::test]
@@ -348,7 +564,8 @@ async fn blocks_and_unknown_accounts_fail_closed() {
                 unknown: false,
             },
             Audit(true),
-        );
+        )
+        .with_coin_wire_v2_required(false);
         refused(
             denied.transfer(id(), a, b, 1).await,
             Refusal::TransferBlocked,
@@ -363,7 +580,8 @@ async fn blocks_and_unknown_accounts_fail_closed() {
             unknown: true,
         },
         Audit(true),
-    );
+    )
+    .with_coin_wire_v2_required(false);
     refused(
         unknown.transfer(id(), a, b, 1).await,
         Refusal::TransferStateUnknown,
@@ -387,7 +605,8 @@ async fn blocks_and_unknown_accounts_fail_closed() {
             unknown: false,
         },
         Audit(true),
-    );
+    )
+    .with_coin_wire_v2_required(false);
     refused(
         inactive.transfer(id(), a, b, 1).await,
         Refusal::AccountDenied,
@@ -512,6 +731,7 @@ async fn history_pagination_and_immutable_entries() {
         "wallet_operations",
         "wallet_adjustments",
         "wallet_transfers",
+        "wallet_receipt_cutover",
     ] {
         assert!(
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
@@ -1208,3 +1428,6 @@ async fn exact_replays_revalidate_current_transfer_permission() {
         started.elapsed().as_secs_f64()
     );
 }
+
+#[path = "postgres/maturity.rs"]
+mod maturity;

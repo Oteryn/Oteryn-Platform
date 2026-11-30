@@ -141,6 +141,99 @@ impl Database {
     }
 }
 #[tokio::test]
+async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    for enabled in [false, true] {
+        let app = mount(
+            crate::web::public_router(pool.clone()),
+            EntityState::new(pool.clone(), enabled),
+        )
+        .fallback(oteryn_web::redirects::redirect);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/wiki/getting-started-guide?page=2&secret=hidden")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/pl/wiki/articles/getting-started-guide?page=2"
+        );
+        for path in ["/wiki/bad%2Fslug", "/en/wiki/getting-started-guide"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn entity_editorial_binding_and_markdown_share_a_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    db.entity("items", "first", json!({"name":"First"}), true, true)
+        .await;
+    let guide: Uuid = sqlx::query_scalar("INSERT INTO wiki_guides(id,entity_key,status,published_at) VALUES(uuidv7(),'items:first','published',now()) RETURNING id")
+        .fetch_one(&db.pool).await?;
+    sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+                 VALUES(uuidv7(),$1,1,'en','Title','same-slug','','First editorial text',uuidv7(),''),
+                       (uuidv7(),$1,2,'en','Title','same-slug','','Second editorial text',uuidv7(),'')")
+        .bind(guide).execute(&db.pool).await?;
+    // Pause the first editorial read inside its PostgreSQL statement snapshot.
+    sqlx::raw_sql("ALTER TABLE wiki_revisions RENAME TO fixture_revisions;
+        CREATE FUNCTION fixture_editorial_gate(value text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(hashtextextended(current_schema(),180));
+            RETURN value;
+        END $$;
+        CREATE VIEW wiki_revisions AS
+        SELECT guide_id, version, locale, title, summary,
+               fixture_editorial_gate(slug) AS slug, fixture_editorial_gate(markdown) AS markdown
+        FROM fixture_revisions;").execute(&db.pool).await?;
+    let mut gate = db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(),180))")
+        .execute(&mut *gate)
+        .await?;
+    let app = db.app(true);
+    let mut request = Request::get("/en/wiki/items/first").body(Body::empty())?;
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:12345".parse::<std::net::SocketAddr>()?,
+    ));
+    let response = tokio::spawn(app.oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND $1=ANY(pg_blocking_pids(pid)))")
+                .bind(blocker).fetch_one(&db.pool).await?;
+            if waiting { return Ok::<_, sqlx::Error>(()); }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await??;
+    sqlx::query("UPDATE wiki_guides SET entity_key='items:second',revision_version=2 WHERE id=$1")
+        .bind(guide)
+        .execute(&db.pool)
+        .await?;
+    gate.commit().await?;
+    let response = response.await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("First editorial text"));
+    assert!(!html.contains("Second editorial text"));
+    let (status, html) = db.get("/en/wiki/items/first", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("editorial text"));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_entity_editorial_publication_and_locales() {
     let Some(db) = Database::open().await else {
         return;
@@ -203,6 +296,99 @@ async fn postgres_entity_editorial_publication_and_locales() {
     assert!(!db.get(url, true).await.1.contains("Published prose"));
     db.close().await;
 }
+#[tokio::test]
+async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
+    use oteryn_world::catalog::CatalogStore;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let Some(mut db) = Database::open().await else {
+        return;
+    };
+    db.entity(
+        "items",
+        "legacy",
+        json!({"name":"Harbor legacy item"}),
+        true,
+        true,
+    )
+    .await;
+    let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let context = CheckContext {
+        account: actor,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    let repo = crate::repository::Repository::new(db.pool.clone(), Active);
+    for state in ["published", "draft", "withdrawn"] {
+        let translations = ["en", "pl"].map(|locale| domain::Translation {
+            locale: locale.into(),
+            title: format!("Harbor {state} guide"),
+            slug: format!("harbor-{state}"),
+            summary: "Harbor directions".into(),
+            markdown: "Follow the coast to the harbor.".into(),
+        });
+        let id = repo.create(context, &translations, None, "").await.unwrap();
+        if state != "draft" {
+            repo.transition(context, id, 1, domain::Action::Submit)
+                .await
+                .unwrap();
+            repo.transition(context, id, 2, domain::Action::Publish)
+                .await
+                .unwrap();
+        }
+        if state == "withdrawn" {
+            repo.transition(context, id, 3, domain::Action::Unpublish)
+                .await
+                .unwrap();
+        }
+    }
+
+    for (ready, lang) in [(false, "pl"), (true, "en")] {
+        db.catalog = Some(
+            CatalogStore::new(db.pool.clone(), None)
+                .with_readiness(Arc::new(AtomicBool::new(ready))),
+        );
+        for path in ["wiki", "wiki/search?q=Harbor"] {
+            let (status, body) = db.get(&format!("/{lang}/{path}"), true).await;
+            assert_eq!(status, StatusCode::OK, "{path}, catalogue ready = {ready}");
+            assert!(body.contains(&format!("/{lang}/wiki/articles/harbor-published")));
+            assert!(body.contains(&t(lang, "unavailable")));
+            assert!(!body.contains(&t(lang, "version")));
+            for hidden in ["harbor-draft", "harbor-withdrawn", "Harbor legacy item"] {
+                assert!(!body.contains(hidden), "exposed {hidden}");
+            }
+        }
+        for path in [
+            "wiki/items",
+            "wiki/items/legacy",
+            "wiki/search?kind=items&q=Harbor",
+        ] {
+            let (status, body) = db.get(&format!("/{lang}/{path}"), true).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert!(!body.contains("harbor-published"));
+        }
+    }
+
+    sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name='wiki-search'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for _ in 0..30 {
+        assert_eq!(db.get("/en/wiki", true).await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        db.get("/en/wiki/search?q=Harbor", true).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_refuses_hidden_inactive_missing_and_disabled() {
     let Some(db) = Database::open().await else {
@@ -750,15 +936,17 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
     let Some(db) = Database::open().await else {
         return;
     };
-    for kind in ["items", "creatures"] {
-        db.entity(
-            kind,
+    for (kind, key, encoded_key, selector) in [
+        ("items", "oteryn:item.ore", "oteryn%3Aitem.ore", "item"),
+        (
+            "creatures",
             "test:key/with space",
-            json!({"name":"Visible entity"}),
-            true,
-            true,
-        )
-        .await;
+            "test%3Akey%2Fwith%20space",
+            "creature",
+        ),
+    ] {
+        db.entity(kind, key, json!({"name":"Visible entity"}), true, true)
+            .await;
         let mut state = EntityState::new(db.pool.clone(), true);
         state.delivery = true;
         let app = mount(crate::web::public_router(db.pool.clone()), state).merge(
@@ -768,7 +956,7 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 WorldOptions { enabled: true },
             ),
         );
-        let uri = format!("/en/wiki/{kind}/test%3Akey%2Fwith%20space");
+        let uri = format!("/en/wiki/{kind}/{encoded_key}");
         let response = app
             .clone()
             .oneshot(
@@ -789,8 +977,8 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 .to_vec(),
         )
         .unwrap();
-        let link =
-            oteryn_atlas::delivery::wiki_map_link("en", kind, "test:key/with space").unwrap();
+        let link = oteryn_atlas::delivery::wiki_map_link("en", kind, key).unwrap();
+        assert_eq!(link, format!("/en/atlas/delivery?{selector}={encoded_key}"));
         assert!(
             html.contains(&format!("href=\"{link}\"")),
             "missing map action"
@@ -807,9 +995,8 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 .to_vec(),
         )
         .unwrap();
-        let selector = if kind == "items" { "item" } else { "creature" };
         assert!(html.contains(&format!("name=\"{selector}\"")));
-        assert!(html.contains("value=\"test:key/with space\""));
+        assert!(html.contains(&format!("value=\"{key}\"")));
         // Default-off state does not expose a map action.
         let (_, html) = db.get(&uri, true).await;
         assert!(!html.contains("Show on map"));

@@ -1001,6 +1001,7 @@ async fn postgres_tick_completes_approved_invalidation_once() -> TestResult {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: bidder,
                     amount: 150,
                     currency: crate::Currency::Coins,

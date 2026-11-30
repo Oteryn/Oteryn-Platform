@@ -55,7 +55,7 @@ impl<
                     .ok_or(Error::Conflict)?;
                 Ok(json!({"before":balance.available,"after":after,"amount":amount}))
             }
-            Command::Refund | Command::Reconcile => {
+            Command::Refund | Command::RefundCoins { .. } | Command::Reconcile => {
                 self.payments.inspect(connection, request).await
             }
             _ => Ok(json!(null)),
@@ -133,7 +133,72 @@ impl<
                     })?;
                 Ok(json!({"operation":result.operation_id}))
             }
-            Command::Reconcile | Command::Refund => self.payments.apply(tx, request).await,
+            Command::FreezeOutgoing { ref reason_code } => {
+                wallet::freeze_outgoing_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    reason_code,
+                    &request.reason,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"frozen":true}))
+            }
+            Command::UnfreezeOutgoing => {
+                wallet::unfreeze_outgoing_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    &request.reason,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"frozen":false}))
+            }
+            Command::LiftRecoveryHold => {
+                let snapshot: Value = sqlx::query_scalar(
+                    "SELECT after->'event_keys' FROM audit_log
+                     WHERE request_id=$1 AND actor=$2 AND target=$3
+                       AND action='wallet.recovery_hold_reviewed'",
+                )
+                .bind(request.request_id)
+                .bind(actor)
+                .bind(request.target.to_string())
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(Error::Invalid)?;
+                let reviewed: Vec<String> =
+                    serde_json::from_value(snapshot).map_err(|_| Error::Invalid)?;
+                wallet::lift_recovery_hold_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    &request.reason,
+                    &reviewed,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"reviewed_event_keys":reviewed}))
+            }
+            Command::ReverseTransfer => {
+                let receipt = wallet::reverse_transfer_in(
+                    tx,
+                    request.request_id,
+                    request.target,
+                    actor,
+                    &request.reason,
+                )
+                .await
+                .map_err(wallet_action_error)?;
+                Ok(json!({"operation":receipt.operation_id}))
+            }
+            Command::Reconcile | Command::Refund | Command::RefundCoins { .. } => {
+                self.payments.apply(tx, request).await
+            }
         }
     }
 }
@@ -152,8 +217,9 @@ pub(super) fn reason_digest(hex: &str) -> Result<[u8; 32], Error> {
         return Err(Error::Invalid);
     }
     let mut digest = [0; 32];
-    for (slot, [high, low]) in digest.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        *slot = (nibble(*high)? << 4) | nibble(*low)?;
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (slot, &[high, low]) in digest.iter_mut().zip(pairs) {
+        *slot = (nibble(high)? << 4) | nibble(low)?;
     }
     Ok(digest)
 }
@@ -298,7 +364,11 @@ impl TestPaymentAdapter {
             return Err(Error::Conflict);
         }
         match intent.state {
-            IntentState::Succeeded => ensure_uncredited(&mut tx, intent.id).await?,
+            IntentState::Succeeded => self
+                .payments
+                .ensure_refundable_credit_in(&mut tx, &intent)
+                .await
+                .map_err(payment_error)?,
             IntentState::Refunded => {
                 record_dispatch(
                     &mut tx,
@@ -387,19 +457,6 @@ async fn release_refund(pool: &PgPool, operation: Uuid, attempt: Uuid) -> Result
     tx.commit().await?;
     Ok(())
 }
-// The caller holds the payment intent lock, which wallet delivery also acquires.
-async fn ensure_uncredited(connection: &mut sqlx::PgConnection, intent: Uuid) -> Result<(), Error> {
-    let credited: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='top_up')",
-    )
-    .bind(intent)
-    .fetch_one(connection)
-    .await?;
-    if credited {
-        return Err(Error::Conflict);
-    }
-    Ok(())
-}
 impl PaymentActions for TestPaymentAdapter {
     async fn inspect(
         &self,
@@ -418,7 +475,10 @@ impl PaymentActions for TestPaymentAdapter {
             if intent.state != IntentState::Succeeded {
                 return Err(Error::Conflict);
             }
-            ensure_uncredited(connection, intent.id).await?;
+            self.payments
+                .ensure_refundable_credit_in(connection, &intent)
+                .await
+                .map_err(payment_error)?;
         }
         Ok(
             json!({"account":intent.account_id,"amount":intent.amount.minor_units,"currency":intent.amount.currency,"state":intent.state}),
@@ -445,7 +505,10 @@ impl PaymentActions for TestPaymentAdapter {
                 if intent.state != IntentState::Succeeded {
                     return Err(Error::Conflict);
                 }
-                ensure_uncredited(tx, intent.id).await?;
+                self.payments
+                    .ensure_refundable_credit_in(tx, &intent)
+                    .await
+                    .map_err(payment_error)?;
                 let inserted = sqlx::query("INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,provider) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                     .bind(request.request_id).bind(intent.id).bind(intent.account_id).bind(intent.amount.minor_units).bind(&intent.amount.currency).bind(self.provider.name()).execute(&mut **tx).await?.rows_affected();
                 if inserted != 1 {

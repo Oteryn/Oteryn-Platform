@@ -1,0 +1,303 @@
+"""Run with the pinned monitoring tools and Caddy on PATH."""
+from contextlib import ExitStack, contextmanager, redirect_stderr
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import socketserver
+import ssl
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+import unittest
+from unittest.mock import patch
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location('discord_forward', HERE / 'discord-forward.py')
+discord = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(discord)
+METRICS_TOKEN = 'synthetic-metrics-token'
+WEBHOOK_TOKEN = 'synthetic-webhook-token'
+
+
+def eventually(query, timeout=20):
+    deadline = time.monotonic() + timeout
+    result = None
+    while time.monotonic() < deadline:
+        try:
+            result = query()
+            if result:
+                return result
+        except (OSError, urllib.error.HTTPError):
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f'condition did not converge; last result: {result!r}')
+
+
+@contextmanager
+def server(handler, cls=ThreadingHTTPServer):
+    with cls(('127.0.0.1', 0), handler) as http:
+        thread = Thread(target=http.serve_forever)
+        thread.start()
+        try:
+            yield http
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def url(server, path=''):
+    return f'http://127.0.0.1:{server.server_address[1]}{path}'
+
+
+def request(server, path, *, headers=None, body=None):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url(server, path), data=body,
+                                                          headers=headers or {}), timeout=2) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, error.read()
+
+
+@contextmanager
+def daemon(directory, name, *args):
+    with (directory / f'{name}.log').open('w+') as log:
+        process = subprocess.Popen([name, *args], stdout=log, stderr=log)
+        try:
+            yield process
+        except Exception:
+            log.seek(0)
+            print(log.read())
+            raise
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def free_address():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return f'127.0.0.1:{sock.getsockname()[1]}'
+
+
+class SilentHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+class PortalFixture(SilentHandler):
+    def do_GET(self):
+        status, body = 404, b''
+        if self.path == '/healthz':
+            status = 200
+        elif self.path == '/release/worker':
+            status = self.server.worker_status
+        elif self.path == '/metrics' and self.headers.get('Authorization') == f'Bearer {METRICS_TOKEN}':
+            status, body = 200, b'portal_process_uptime_seconds 10\n'
+            if self.server.database_signal is not None:
+                body += f'portal_metrics_db_up {self.server.database_signal}\n'.encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/plain; version=0.0.4')
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class SmtpFixture(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(3)
+        self.wfile.write(b'220 submission.local ESMTP\r\n')
+        if self.rfile.readline() != b'EHLO monitoring.invalid\r\n':
+            return
+        self.wfile.write(b'250-submission.local\r\n250-STARTTLS\r\n250 SIZE 1024\r\n')
+        if self.rfile.readline() != b'STARTTLS\r\n':
+            return
+        self.wfile.write(b'220 Ready for TLS\r\n')
+        with self.server.tls.wrap_socket(self.connection, server_side=True):
+            pass
+
+
+class Monitoring(unittest.TestCase):
+    def test_discord_receiver_validates_input_and_redacts_delivery_failures(self):
+        alert = {'status': 'firing', 'labels': {'severity': 'critical', 'service': 'worker',
+                                              'instance': 'discard-private-host'},
+                 'annotations': {'summary': 'Worker stalled.', 'details': 'discard-private-detail'}}
+        body = json.dumps({'alerts': [alert, alert]}).encode()
+        with TemporaryDirectory() as temporary, server(discord.Receiver) as receiver:
+            file = Path(temporary) / 'webhook'
+            file.write_text(f'https://discord.com/api/webhooks/123/{WEBHOOK_TOKEN}\n')
+            file.chmod(0o600)
+            self.assertTrue(discord.webhook_path(file).endswith(WEBHOOK_TOKEN))
+            with patch.dict(os.environ, {'OTERYN_DISCORD_WEBHOOK_FILE': str(file)}), \
+                 patch.object(discord.http.client, 'HTTPSConnection') as connect, \
+                 redirect_stderr(StringIO()) as logs:
+                connect.return_value.getresponse.return_value.status = 204
+                self.assertEqual(request(receiver, '/notify', body=body)[0], 204)
+                method, path, sent, headers = connect.return_value.request.call_args.args
+                self.assertEqual((method, path, headers['Content-Type']),
+                                 ('POST', f'/api/webhooks/123/{WEBHOOK_TOKEN}', 'application/json'))
+                self.assertEqual(json.loads(sent), {
+                    'content': '[firing / critical] worker — Worker stalled.',
+                    'allowed_mentions': {'parse': []},
+                })
+                for bad in (b'{}', b'{"alerts":[]}', b'x' * (discord.MAX_BODY + 1)):
+                    self.assertEqual(request(receiver, '/notify', body=bad)[0], 400)
+                self.assertEqual(request(receiver, '/elsewhere', body=body)[0], 404)
+                self.assertEqual(connect.call_count, 1)
+                for code in (302, 429, 500):
+                    connect.return_value.getresponse.return_value.status = code
+                    self.assertEqual(request(receiver, '/notify', body=body)[0], 503)
+                    self.assertIn(f'Discord alert delivery failed (HTTP {code})', logs.getvalue())
+                connect.return_value.request.side_effect = OSError(WEBHOOK_TOKEN)
+                self.assertEqual(request(receiver, '/notify', body=body)[0], 503)
+                file.chmod(0o644)
+                self.assertEqual(request(receiver, '/notify', body=body)[0], 503)
+                file.chmod(0o600)
+                file.write_text(f'http://example.invalid/{WEBHOOK_TOKEN}')
+                self.assertEqual(request(receiver, '/notify', body=body)[0], 503)
+                self.assertIn('Discord alert delivery failed (configuration or transport)', logs.getvalue())
+                self.assertNotIn(WEBHOOK_TOKEN, logs.getvalue())
+
+    def test_live_alert_pipeline_fires_recovers_and_pages_when_the_origin_is_gone(self):
+        with TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            origin = stack.enter_context(server(PortalFixture))
+            origin.worker_status = 200
+            origin.database_signal = 1
+            public, private = free_address(), free_address()
+            edge = (HERE.parent / 'Caddyfile').read_text()
+            snippets = edge[edge.index('(no_robots) {'):edge.index('\noteryn.com {')]
+            apex = edge[edge.index('\noteryn.com {'):edge.index('\nwww.oteryn.com {')]
+            probe = edge[edge.index('\nhttp://:9080 {'):edge.index('\n# Native gameplay reaches')]
+            edge_config = ('{\n    admin off\n    order abort first\n}\n' + snippets + apex + probe
+                           ).replace('172.18.0.20', '127.0.0.1').replace(
+                               '\noteryn.com {', f'\nhttp://{public} {{').replace(
+                               'http://:9080', f'http://{private}').replace(
+                               'platform:8080', f'127.0.0.1:{origin.server_port}').replace(
+                               'root /config', f'root {root}')
+            (root / 'Caddyfile').write_text(edge_config)
+            edge_process = stack.enter_context(daemon(
+                root, 'caddy', 'run', '--config', root / 'Caddyfile', '--adapter', 'caddyfile'))
+            with patch('urllib.request.getproxies', return_value={}):
+                def edge_get(address, path, token=None):
+                    headers = {'Authorization': f'Bearer {token}'} if token else {}
+                    req = urllib.request.Request(f'http://{address}{path}', headers=headers)
+                    try:
+                        with urllib.request.urlopen(req, timeout=2) as response:
+                            return response.status
+                    except urllib.error.HTTPError as error:
+                        return error.code
+                eventually(lambda: edge_get(public, '/healthz') == 200)
+                self.assertEqual(edge_get(public, '/metrics', METRICS_TOKEN), 404)
+                self.assertEqual(edge_get(public, '/release/worker'), 404)
+                self.assertEqual(edge_get(private, '/metrics'), 404)
+                self.assertEqual(edge_get(private, '/metrics', 'wrong'), 404)
+                self.assertEqual(edge_get(private, '/metrics', METRICS_TOKEN), 200)
+                self.assertEqual(edge_get(private, '/release/worker'), 200)
+                self.assertEqual(edge_get(private, '/healthz'), 404)
+                marker = root / 'portal-maintenance'
+                marker.touch()
+                self.assertEqual(edge_get(public, '/healthz'), 503)
+                self.assertEqual(edge_get(private, '/metrics', METRICS_TOKEN), 200)
+                self.assertEqual(edge_get(private, '/release/worker'), 200)
+                marker.unlink()
+            smtp = stack.enter_context(server(SmtpFixture, socketserver.ThreadingTCPServer))
+            certificate, key = root / 'cert.pem', root / 'key.pem'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+                            '-out', certificate, '-keyout', key], check=True, capture_output=True)
+            smtp.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            smtp.tls.load_cert_chain(certificate, key)
+            target_dir = root / 'targets'
+            target_dir.mkdir()
+            smtp_targets = target_dir / 'smtp.json'
+            smtp_targets.write_text(json.dumps([{'targets': [f'127.0.0.1:{smtp.server_address[1]}'],
+                                                 'labels': {'module': 'smtp_starttls'}}]))
+            sink = stack.enter_context(server(discord.Receiver))
+            sent = []
+            stack.enter_context(patch.object(discord, 'deliver', side_effect=lambda body: sent.append(json.loads(body)) or 204))
+
+            prometheus_address, alertmanager_address, blackbox_address = [free_address() for _ in range(3)]
+            metrics_file = root / 'metrics-token'
+            metrics_file.write_text(METRICS_TOKEN)
+            prometheus_config = (HERE / 'prometheus.yml').read_text().replace(
+                '127.0.0.1:19093', alertmanager_address).replace('127.0.0.1:19115', blackbox_address).replace(
+                '127.0.0.1:19080', private).replace(
+                'https://oteryn.com/healthz', f'http://{public}/healthz').replace(
+                '/run/monitoring/metrics-token', str(metrics_file)).replace(
+                '/run/monitoring/targets', str(target_dir)).replace('30s', '1s').replace('8s', '900ms')
+            prometheus_config = prometheus_config.replace('      - files: [', '      - refresh_interval: 1s\n        files: [')
+            alert_config = (HERE / 'alertmanager.yml').read_text().replace(
+                'http://127.0.0.1:19094/notify', url(sink, '/notify')).replace('30s', '100ms').replace('5m', '1s')
+            rules = (HERE / 'alerts.yml').read_text().replace('for: 2m', 'for: 1s').replace('for: 5m', 'for: 1s')
+            blackbox_config = (HERE / 'blackbox.yml').read_text().replace(
+                '  smtp_starttls:\n    prober: tcp\n    timeout: 5s\n    tcp:\n',
+                f'  smtp_starttls:\n    prober: tcp\n    timeout: 5s\n    tcp:\n      tls_config:\n        ca_file: {certificate}\n')
+            for name, config in [('prometheus', prometheus_config), ('alertmanager', alert_config),
+                                 ('alerts', rules), ('blackbox', blackbox_config)]:
+                (root / (name + '.yml')).write_text(config)
+            subprocess.run(['promtool', 'check', 'config', root / 'prometheus.yml'], check=True)
+            subprocess.run(['amtool', 'check-config', root / 'alertmanager.yml'], check=True)
+            stack.enter_context(daemon(root, 'blackbox_exporter', f'--config.file={root}/blackbox.yml',
+                                       f'--web.listen-address={blackbox_address}'))
+            stack.enter_context(daemon(root, 'alertmanager', f'--config.file={root}/alertmanager.yml',
+                                       f'--web.listen-address={alertmanager_address}', '--cluster.listen-address=',
+                                       f'--storage.path={root}/alertmanager'))
+            stack.enter_context(daemon(root, 'prometheus', f'--config.file={root}/prometheus.yml',
+                                       f'--web.listen-address={prometheus_address}',
+                                       f'--storage.tsdb.path={root}/prometheus'))
+
+            def metric(expression):
+                query = urllib.parse.urlencode({'query': expression})
+                with urllib.request.urlopen(f'http://{prometheus_address}/api/v1/query?{query}', timeout=2) as response:
+                    return json.load(response)['data']['result']
+
+            def contents():
+                return '\n'.join(message['content'] for message in sent)
+
+            eventually(lambda: len(metric('probe_success == 1')) == 3
+                       and metric('portal_metrics_db_up == 1'))
+            origin.database_signal = None
+            eventually(lambda: '[firing / critical] database' in contents())
+            origin.database_signal = 1
+            eventually(lambda: '[resolved / critical] database' in contents())
+
+            origin.worker_status = 503
+            eventually(lambda: '[firing / critical] worker' in contents())
+            # Cross three evaluation/dispatch intervals without a new notification
+            # for the same firing group.
+            fired = contents().count('[firing / critical] worker')
+            eventually(lambda: metric('changes(scrape_duration_seconds{job="probe_http",service="worker"}[4s]) >= 3'))
+            self.assertEqual(contents().count('[firing / critical] worker'), fired)
+            origin.worker_status = 200
+            eventually(lambda: '[resolved / critical] worker' in contents())
+
+            smtp_targets.write_text('[]')
+            eventually(lambda: '[firing / warning] smtp' in contents())
+            origin.shutdown()
+            origin.server_close()
+            edge_process.terminate()
+            eventually(lambda: '[firing / critical] portal — Public portal' in contents()
+                       and '[firing / critical] portal — The private portal metrics scrape' in contents())
+            self.assertNotIn(METRICS_TOKEN, contents())
+            self.assertTrue(all(message['allowed_mentions'] == {'parse': []} for message in sent))
+
+
+if __name__ == '__main__':
+    missing = [tool for tool in ('prometheus', 'promtool', 'alertmanager', 'amtool', 'blackbox_exporter', 'caddy', 'openssl')
+               if shutil.which(tool) is None]
+    if missing:
+        raise SystemExit('Required monitoring qualification tools: ' + ', '.join(missing))
+    unittest.main()

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="{{ locale.0 }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ locale.text("reconciliation-title") }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <a href="/admin/commerce">{{ locale.text("back") }}</a>
+  <h1>{{ locale.text("reconciliation-title") }}</h1>
+  {% for row in rows %}
+  <article class="op-card op-stack">
+    <h2>{{ locale.text(&format!("reconciliation-kind-{}", row.kind)) }} <code>{{ row.reference }}</code></h2>
+    <p>{{ row.environment }} / {{ row.merchant }} · {{ locale.text(&format!("reconciliation-{}", row.reason)) }}</p>
+    <dl>
+      {% if let Some(evidence) = row.local_evidence %}
+      <dt>{{ locale.text("reconciliation-local") }}</dt>
+      <dd>
+        {{ evidence.0.fact.amount }} {{ evidence.0.fact.currency }}
+        {% if let Some(order) = evidence.0.order_id %}<br>{{ locale.text("status-order") }} <code>{{ order }}</code>{% endif %}
+        {% if let Some(reversal) = evidence.0.reversal_amount %}<br>{{ locale.text("reconciliation-reversal") }} {{ reversal }}{% endif %}
+        {% if let Some(binding) = evidence.0.fact.binding %}<br><code>{{ binding }}</code>{% endif %}
+        {% if let Some(status) = evidence.0.fact.status %} · {{ status }}{% endif %}
+      </dd>
+      {% endif %}
+      {% if let Some(evidence) = row.provider_evidence %}
+      <dt>{{ locale.text("reconciliation-provider") }}</dt>
+      <dd>
+        {{ evidence.0.fact.amount }} {{ evidence.0.fact.currency }}
+        {% if let Some(binding) = evidence.0.fact.binding %}<br><code>{{ binding }}</code>{% endif %}
+        {% if let Some(status) = evidence.0.fact.status %} · {{ status }}{% endif %}
+      </dd>
+      {% if let Some(statement) = evidence.0.statement %}
+      <dt>{{ locale.text("reconciliation-net") }}</dt>
+      <dd>{% if let Some(net) = statement.net %}{{ net }} {{ evidence.0.fact.currency }}{% else %}{{ locale.text("unavailable") }}{% endif %}</dd>
+      <dt>{{ locale.text("reconciliation-transactions") }}</dt><dd>{{ statement.count }}</dd>
+      <dt>SHA-256</dt><dd><code>{{ statement.digest }}</code></dd>
+      {% endif %}
+      {% endif %}
+    </dl>
+    <form method="post" action="/admin/commerce/reconciliation/{{ row.id }}/resolve" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label class="op-field">{{ locale.text("reconciliation-note") }}
+        <textarea class="op-input" name="note" required minlength="10" maxlength="500"></textarea>
+      </label>
+      <button class="op-button" type="submit">{{ locale.text("reconciliation-resolve") }}</button>
+    </form>
+  </article>
+  {% else %}
+  <p role="status">{{ locale.text("reconciliation-empty") }}</p>
+  {% endfor %}
+  {% if let Some(cursor) = next %}
+  <a href="?after={{ cursor }}">{{ locale.text("next") }}</a>
+  {% endif %}
+</main>
+</body>
+</html>

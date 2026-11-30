@@ -50,7 +50,7 @@ async fn reads_success_and_bad_input() -> TestResult {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_with(options.database(&name))
         .await?;
-    oteryn_db::MIGRATOR.run_to(20261122160700, &pool).await?;
+    oteryn_db::MIGRATOR.run_to(20261201081600, &pool).await?;
     sqlx::query(
         "WITH history AS (
            INSERT INTO accounts(email, password_hash, locale, created_at)

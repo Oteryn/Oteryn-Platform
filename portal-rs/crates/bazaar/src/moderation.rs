@@ -501,6 +501,16 @@ pub async fn execute_staff(
                 };
             }
             let (_, state) = lock_listing(tx, *listing).await?;
+            if state == State::Active
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM bazaar_auction_annulments WHERE listing_id=$1)",
+                )
+                .bind(listing)
+                .fetch_one(&mut *tx)
+                .await?
+            {
+                return Err(Error::IllegalTransition);
+            }
             // A settled listing cannot be invalidated. Holding it before dispatch
             // would prevent the very handoff needed to retire the hold.
             let blocked = state == State::AwaitingDelivery && sqlx::query_scalar::<_, bool>(
@@ -654,7 +664,8 @@ fn definition_key(s: &str) -> bool {
 async fn cancellable(tx: &mut PgConnection, listing: Uuid) -> Result<(), Error> {
     let (_, state) = lock_listing(tx, listing).await?;
     let settlement: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1)
+                                OR EXISTS(SELECT 1 FROM bazaar_auction_annulments WHERE listing_id=$1)")
             .bind(listing)
             .fetch_one(&mut *tx)
             .await?;

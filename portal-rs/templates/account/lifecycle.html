@@ -1,7 +1,20 @@
-<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>
+<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{% if unsubscribe %}<meta name="referrer" content="origin">{% endif %}<title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>
+{% let game_message = closure.as_ref().and_then(oteryn_identity::termination::status::ClosureStatus::game_message) %}
+{% let restoration_pending = game_message.unwrap_or_default() == "restoration-pending" %}
+{% if delete %}
+  {% include "account/lifecycle/status.html" %}
+  {% if !restoration_pending %}
+    {% if request_enabled %}<p>{{ self.text("explanation") }}</p>
+    {% else if !pending %}<p role="status">{{ self.text("closure-request-unavailable") }}</p>{% endif %}
+    {% if pending && action.is_empty() %}<p>{{ self.text("closure-cancel-unavailable") }}</p>{% endif %}
+    {% if !action.is_empty() %}
+      {% if let Some(path) = self.sudo_path() %}<p><a href="{{ path }}">{{ self.shell_text("shell-account-sudo") }}</a></p>{% endif %}
+    {% endif %}
+  {% endif %}
+{% endif %}
+{% if !delete || (!restoration_pending && !action.is_empty()) %}
 <form method="post" action="{{ action }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}">
 {% if delete %}
-<p role="status">{% if restoration_pending %}{{ self.text("restoration-pending") }}{% else if pending %}{{ self.text("pending") }}{% else %}{{ self.text("explanation") }}{% endif %}</p>
 <label>{{ self.text("password") }}<input class="op-input" type="password" name="current_password" autocomplete="current-password" maxlength="1024" required></label>
 {% if !pending %}<label>{{ self.text("confirmation") }}<input class="op-input" name="confirmation" pattern="TERMINATE" maxlength="9" required></label>{% endif %}
 <button class="op-button" type="submit">{% if pending %}{{ self.text("cancel") }}{% else %}{{ self.text("delete") }}{% endif %}</button>
@@ -9,7 +22,20 @@
 <p>{{ self.text("unsubscribe-info") }}</p><input type="hidden" name="token" value="{{ token }}"><button class="op-button" type="submit">{{ self.text("unsubscribe") }}</button>
 {% else %}
 <p>{{ self.text("security") }}</p>
-<fieldset><legend>{{ self.text("news") }}</legend><label><input type="checkbox" name="news_email" value="true"{% if news_email %} checked{% endif %}>{{ self.text("email") }}</label><label><input type="checkbox" name="news_portal" value="true"{% if news_portal %} checked{% endif %}>{{ self.text("portal") }}</label></fieldset>
-<fieldset><legend>{{ self.text("support") }}</legend><label><input type="checkbox" name="support_email" value="true"{% if support_email %} checked{% endif %}>{{ self.text("email") }}</label><label><input type="checkbox" name="support_portal" value="true"{% if support_portal %} checked{% endif %}>{{ self.text("portal") }}</label></fieldset>
+<label>{{ self.text("mail-language") }}<select class="op-input" name="mail_locale" required>
+<option value="pl" lang="pl"{% if mail_locale == "pl" %} selected{% endif %}>{{ self.text("polish-autonym") }}</option>
+<option value="en" lang="en"{% if mail_locale == "en" %} selected{% endif %}>{{ self.text("english-autonym") }}</option>
+</select></label>
+<fieldset><legend>{{ self.text("news") }}</legend><label><input type="checkbox" name="news_email" value="true"{% if choices.news.0 %} checked{% endif %}>{{ self.text("email") }}</label><label><input type="checkbox" name="news_portal" value="true"{% if choices.news.1 %} checked{% endif %}>{{ self.text("portal") }}</label></fieldset>
+<fieldset><legend>{{ self.text("support") }}</legend><label><input type="checkbox" name="support_email" value="true"{% if choices.support.0 %} checked{% endif %}>{{ self.text("email") }}</label><label><input type="checkbox" name="support_portal" value="true"{% if choices.support.1 %} checked{% endif %}>{{ self.text("portal") }}</label></fieldset>
+<fieldset><legend>{{ self.text("events") }}</legend><label><input type="checkbox" name="events_email" value="true"{% if choices.events %} checked{% endif %}>{{ self.text("email") }}</label></fieldset>
+<fieldset><legend>{{ self.text("forum-digest") }}</legend><label><input type="checkbox" name="forum_digest_email" value="true"{% if choices.forum_digest %} checked{% endif %}>{{ self.text("email") }}</label></fieldset>
+<fieldset><legend>{{ self.text("operational") }}</legend>
+<input type="hidden" name="operational_present" value="true">
+<label><input type="checkbox" name="operational_email" value="true"{% if choices.operational == Some(true) %} checked{% endif %}>{{ self.text("operational-opt-in") }}</label>
+</fieldset>
 <button class="op-button" type="submit">{{ self.text("save") }}</button>
-{% endif %}</form></main></body></html>
+{% endif %}</form>
+{% endif %}
+{% if !unsubscribe && self.overview_enabled() %}<p><a href="/account">{{ self.shell_text("shell-account-overview-back") }}</a></p>{% endif %}
+</main></body></html>

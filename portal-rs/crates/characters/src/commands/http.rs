@@ -70,6 +70,9 @@ pub(crate) fn router_with_inner(
 }
 async fn no_cache(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        response = guard::failure(StatusCode::BAD_REQUEST);
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store, private"),

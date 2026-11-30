@@ -24,6 +24,7 @@ tokio = { version = "1.54.1", features = ["net", "rt", "time", "sync", "rt-multi
 tower = { version = "0.5.3", features = ["util"] }
 base64 = "0.22.1"
 getrandom = "0.4.3"
+tracing = "0.1.44"
 
 [dev-dependencies]
 oteryn-identity = { path = "../identity" }
@@ -32,6 +33,7 @@ oteryn-db = { path = "../db", features = ["test-support"] }
 oteryn-gateway = { path = "../gateway" }
 tower = { version = "0.5.3", features = ["util"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry"] }
 
 [dependencies.ed25519-dalek]
 version = "2.2.0"

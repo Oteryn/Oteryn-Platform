@@ -80,9 +80,26 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     } else {
         Router::new()
     };
-    Router::new()
+    let mut router = Router::new();
+    if service.flags.payments {
+        router = router
+            .route(
+                "/admin/commerce/reconciliation",
+                get(payment_reconciliation::page::<A, E>),
+            )
+            .route(
+                "/admin/commerce/reconciliation/{id}/resolve",
+                post(payment_reconciliation::resolve::<A, E>),
+            );
+    }
+    router
         .route("/admin/commerce", get(page::<A, E>))
         .route("/admin/commerce/{action}", post(submit::<A, E>))
+        .route("/admin/commerce/wallet", get(wallet_console::page::<A, E>))
+        .route(
+            "/admin/commerce/operation-status",
+            get(super::operation_status::page::<A, E>),
+        )
         .route("/admin/commerce/approvals/{id}", post(approve::<A, E>))
         .route("/admin/commerce/cancellations/{id}", post(cancel::<A, E>))
         .with_state(service.clone())
@@ -167,6 +184,17 @@ fn enabled(name: &str) -> bool {
 pub(super) struct Locale(pub(super) &'static str);
 impl Locale {
     pub(super) fn from_headers(headers: &HeaderMap) -> Self {
+        for header in headers.get_all(axum::http::header::COOKIE) {
+            if let Ok(cookies) = header.to_str() {
+                for cookie in cookies.split(';') {
+                    match cookie.trim() {
+                        "portal_language=en" => return Self("en"),
+                        "portal_language=pl" => return Self("pl"),
+                        _ => {}
+                    }
+                }
+            }
+        }
         Self(
             if headers
                 .get("accept-language")
@@ -179,7 +207,7 @@ impl Locale {
             },
         )
     }
-    fn text(self, key: &str) -> String {
+    pub(super) fn text(self, key: &str) -> String {
         let source = if self.0 == "en" {
             include_str!("en.ftl")
         } else {
@@ -202,6 +230,7 @@ impl Locale {
             .unwrap_or_default()
     }
 }
+
 struct Action {
     key: &'static str,
     title: String,
@@ -223,6 +252,9 @@ struct Pending {
 #[derive(Template)]
 #[template(path = "commerce/page.html", config = "src/commerce/askama.toml")]
 struct Page {
+    locale: Locale,
+    qualification: Option<qualification::Qualification>,
+    reconciliation: bool,
     lang: &'static str,
     title: String,
     note: String,
@@ -241,6 +273,7 @@ struct Page {
     next_label: String,
     next: Option<Uuid>,
     csrf: String,
+    operation_status: Option<String>,
     actions: Vec<Action>,
     pending: Vec<Pending>,
     review_link: Option<String>,
@@ -249,14 +282,27 @@ struct Page {
     refund_requested: String,
     value_verified: String,
     value_withdrawn: String,
+    wallet_lookup: bool,
+    premium_lookup: bool,
+    premium_status: Option<PremiumStatus>,
 }
+struct PremiumStatus {
+    account: Uuid,
+    state: &'static str,
+    expiry: Option<String>,
+    revision: Option<i64>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueueFilter {
     after: Option<Uuid>,
+    premium_account: Option<String>,
     // Site-wide locale switch parameter carried by admin navigation links.
     #[serde(rename = "lang")]
     _lang: Option<String>,
+    intent: Option<String>,
+    event: Option<String>,
 }
 pub(super) fn format_refund_amount(minor_units: i64, currency: &str) -> String {
     // ISO 4217 currencies whose minor units differ from the usual hundredths.
@@ -275,6 +321,40 @@ pub(super) fn format_refund_amount(minor_units: i64, currency: &str) -> String {
     .display()
 }
 
+async fn premium_status(pool: &PgPool, account: Uuid) -> Result<Option<PremiumStatus>, Error> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1)")
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(None);
+    }
+    let entitlement = oteryn_store::account::premium(pool, account)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let (state, expiry, revision) = match entitlement {
+        Some(entitlement) => {
+            use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+            let expiry = OffsetDateTime::from_unix_timestamp(entitlement.until)
+                .map_err(|_| Error::Unavailable)?
+                .format(&Rfc3339)
+                .map_err(|_| Error::Unavailable)?;
+            (
+                entitlement.classify(OffsetDateTime::now_utc().unix_timestamp()),
+                Some(expiry),
+                Some(entitlement.revision),
+            )
+        }
+        None => ("no-premium", None, None),
+    };
+    Ok(Some(PremiumStatus {
+        account,
+        state,
+        expiry,
+        revision,
+    }))
+}
+
 async fn page<A: rbac::AccountStateReader, E: Effects>(
     State(s): State<Arc<Commerce<A, E>>>,
     Extension(context): Extension<rbac::CheckContext>,
@@ -283,12 +363,36 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     Query(filter): Query<QueueFilter>,
 ) -> Response {
     let locale = Locale::from_headers(&headers);
+    let intent = filter.intent.as_deref().filter(|id| !id.is_empty());
+    let event = filter.event.as_deref().filter(|id| !id.is_empty());
+    let qualification = match s
+        .auth
+        .check(context, rbac::Permission::ReconcilePayments)
+        .await
+    {
+        Ok(()) => match qualification::Qualification::load(&s.pool, locale, intent, event).await {
+            Ok(value) => Some(value),
+            Err(error) => return failure(locale, error),
+        },
+        Err(rbac::Error::Denied) if intent.is_none() && event.is_none() => None,
+        Err(error) => return failure(locale, error.into()),
+    };
     let mut actions = vec![];
     for (key, command) in [
         ("grant", Command::Grant { days: 1 }),
         ("revoke", Command::Revoke),
         ("adjust", Command::Adjust { amount: 1 }),
+        (
+            "freeze-outgoing",
+            Command::FreezeOutgoing {
+                reason_code: String::new(),
+            },
+        ),
+        ("unfreeze-outgoing", Command::UnfreezeOutgoing),
+        ("reverse-transfer", Command::ReverseTransfer),
+        ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
+        ("refund-coins", Command::RefundCoins { coins: 1 }),
     ] {
         if command.validate(s.flags).is_err() {
             continue;
@@ -315,8 +419,35 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     } else {
         None
     };
+    let wallet_lookup = actions.iter().any(|action| action.key == "freeze-outgoing");
+    let premium_lookup = actions.iter().any(|action| action.key == "grant");
+    let premium_status = if let Some(input) = filter.premium_account {
+        if !premium_lookup {
+            return failure(locale, Error::Denied);
+        }
+        let Ok(account) = Uuid::parse_str(&input) else {
+            return failure(locale, Error::Invalid);
+        };
+        if account.is_nil() || account.to_string() != input {
+            return failure(locale, Error::Invalid);
+        }
+        match premium_status(&s.pool, account).await {
+            Ok(Some(status)) => Some(status),
+            Ok(None) => {
+                return (StatusCode::NOT_FOUND, locale.text("account-not-found")).into_response();
+            }
+            Err(error) => return failure(locale, error),
+        }
+    } else {
+        None
+    };
+    let operation_status = match s.authorize(context, &Command::Reconcile).await {
+        Ok(()) => Some(locale.text("status-title")),
+        Err(Error::Denied) => None,
+        Err(error) => return failure(locale, error),
+    };
     // Apply permission predicates in SQL before exposing any queue entries.
-    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind'='refund' AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
+    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
         .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
     let mut pending = match rows.and_then(|rows| {
         rows.into_iter()
@@ -326,14 +457,20 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .get("kind")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let label_key = if kind == "refund_coins" {
+                    "refund-coins"
+                } else {
+                    kind
+                };
                 let label = if let Some(amount) = command
                     .get("amount")
                     .or_else(|| command.get("days"))
+                    .or_else(|| command.get("coins"))
                     .and_then(Value::as_i64)
                 {
-                    format!("{}: {amount}", locale.text(kind))
+                    format!("{}: {amount}", locale.text(label_key))
                 } else {
-                    locale.text(kind)
+                    locale.text(label_key)
                 };
                 let review: Value = r.try_get("review")?;
                 let amount = review.get("amount").and_then(Value::as_i64);
@@ -347,7 +484,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     refund: kind == "refund",
                     adjustment_amount: amount.filter(|_| kind == "adjust"),
                     refund_amount: amount
-                        .filter(|_| kind == "refund")
+                        .filter(|_| matches!(kind, "refund" | "refund_coins"))
                         .zip(currency)
                         .map(|(amount, currency)| format_refund_amount(amount, currency)),
                 })
@@ -368,6 +505,9 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         Err(_) => return failure(locale, Error::Unavailable),
     };
     oteryn_web::render(&Page {
+        locale,
+        reconciliation: s.flags.payments && qualification.is_some(),
+        qualification,
         lang: locale.0,
         title: locale.text("title"),
         note: locale.text("note"),
@@ -386,6 +526,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         next_label: locale.text("next"),
         next,
         csrf,
+        operation_status,
         actions,
         pending,
         review_link,
@@ -394,6 +535,9 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         refund_requested: oteryn_ui::text(locale.0, "commerce-request-refund-reason"),
         value_verified: oteryn_ui::text(locale.0, "commerce-value-approve-reason"),
         value_withdrawn: oteryn_ui::text(locale.0, "commerce-value-cancel-reason"),
+        wallet_lookup,
+        premium_lookup,
+        premium_status,
     })
 }
 #[derive(Deserialize)]
@@ -403,6 +547,8 @@ struct Input {
     reason: String,
     days: Option<u16>,
     amount: Option<i64>,
+    reason_code: Option<String>,
+    wallet_account: Option<Uuid>,
 }
 async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     State(s): State<Arc<Commerce<A, E>>>,
@@ -416,13 +562,27 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     let Ok(Form(form)) = form else {
         return failure(locale, Error::Invalid);
     };
-    let command = match (action.as_str(), form.days, form.amount) {
-        ("grant", Some(days), None) => Command::Grant { days },
-        ("revoke", None, None) => Command::Revoke,
-        ("adjust", None, Some(amount)) => Command::Adjust { amount },
-        ("refund", None, None) => Command::Refund,
+    let command = match (action.as_str(), form.days, form.amount, form.reason_code) {
+        ("grant", Some(days), None, None) => Command::Grant { days },
+        ("revoke", None, None, None) => Command::Revoke,
+        ("adjust", None, Some(amount), None) => Command::Adjust { amount },
+        ("reconcile", None, None, None) => Command::Reconcile,
+        ("refund", None, None, None) => Command::Refund,
+        ("refund-coins", None, Some(coins), None) => Command::RefundCoins { coins },
+        ("freeze-outgoing", None, None, Some(reason_code)) => {
+            Command::FreezeOutgoing { reason_code }
+        }
+        ("unfreeze-outgoing", None, None, None) => Command::UnfreezeOutgoing,
+        ("lift-recovery-hold", None, None, None) => Command::LiftRecoveryHold,
+        ("reverse-transfer", None, None, None) => Command::ReverseTransfer,
         _ => return failure(locale, Error::Invalid),
     };
+    if let Some(account) = form.wallet_account
+        && let Err(error) =
+            wallet_console::check_target(&s, context, &command, account, form.target).await
+    {
+        return failure(locale, error);
+    }
     let request = Request {
         request_id: form.request_id,
         target: form.target,
@@ -445,8 +605,13 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         };
     }
     match s.submit(context, request).await {
-        Ok(_) => Redirect::to("/admin/commerce").into_response(),
-        Err(error) => failure(locale, error),
+        Ok(_) => match form.wallet_account {
+            Some(account) => {
+                Redirect::to(&format!("/admin/commerce/wallet?account={account}")).into_response()
+            }
+            None => Redirect::to("/admin/commerce").into_response(),
+        },
+        Err(e) => failure(locale, e),
     }
 }
 
@@ -746,7 +911,7 @@ fn cancellation_audit(
 fn approval_error(error: Error) -> staff_actions::Error {
     match error {
         Error::Denied => staff_actions::Error::Forbidden,
-        Error::Invalid => staff_actions::Error::Invalid,
+        Error::Invalid | Error::RefundPolicy(_) => staff_actions::Error::Invalid,
         Error::Conflict => staff_actions::Error::Conflict,
         Error::Disabled | Error::Unavailable | Error::Storage(_) => {
             staff_actions::Error::Unavailable
@@ -818,14 +983,44 @@ async fn cancel<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     )
     .await
 }
-fn failure(locale: Locale, error: Error) -> Response {
+pub(super) fn failure(locale: Locale, error: Error) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
         Error::Disabled => (StatusCode::NOT_FOUND, "unavailable"),
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::ExceedsUnspent { .. }) => {
+            (StatusCode::CONFLICT, "refund-spent")
+        }
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::AlreadyRequested) => {
+            (StatusCode::CONFLICT, "refund-already-requested")
+        }
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::UnavailablePurchase) => {
+            (StatusCode::CONFLICT, "refund-unavailable")
+        }
+        Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::BelowMinorUnit) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "refund-below-minor-unit")
+        }
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     // Only repository-owned Fluent resources are interpolated.
     (status,axum::response::Html(format!("<!doctype html><html lang=\"{}\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><main><h1>{}</h1><a href=\"/admin/commerce\">{}</a></main></html>",locale.0,locale.text(key),locale.text("back")))).into_response()
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+    use axum::http::{HeaderValue, header};
+
+    #[test]
+    fn commerce_uses_the_selected_portal_language() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en"));
+        assert_eq!(Locale::from_headers(&headers).0, "en");
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; portal_language=pl"),
+        );
+        assert_eq!(Locale::from_headers(&headers).0, "pl");
+    }
 }

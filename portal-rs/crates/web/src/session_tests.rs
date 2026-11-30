@@ -8,13 +8,13 @@ use axum::{
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-struct Database {
-    pool: PgPool,
+pub(crate) struct Database {
+    pub(crate) pool: PgPool,
     admin: PgPool,
     schema: String,
 }
 impl Database {
-    async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+    pub(crate) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED session database test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -50,7 +50,7 @@ impl Database {
             schema,
         }))
     }
-    async fn close(self) -> TestResult {
+    pub(crate) async fn close(self) -> TestResult {
         self.pool.close().await;
         // The schema name was generated above and never includes external input.
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -208,6 +208,175 @@ async fn database_cookie_csrf_and_api_allow_list() -> TestResult {
         );
     }
     db.close().await
+}
+
+#[tokio::test]
+async fn database_rejects_duplicate_csrf_headers() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let app = app(db.pool.clone());
+    let (cookie, token) = credentials(&app).await?;
+    let request = || {
+        HttpRequest::post("/form")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://portal.test")
+            .header("x-csrf-token", &token)
+    };
+    let single = app.clone().oneshot(request().body(Body::empty())?).await?;
+    let mut duplicates = Vec::new();
+    for (name, value) in [
+        (header::ORIGIN, "https://portal.test"),
+        (header::HeaderName::from_static("x-csrf-token"), &token),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request().header(&name, value).body(Body::empty())?)
+            .await?;
+        duplicates.push((name, response.status()));
+    }
+    db.close().await?;
+    assert_eq!(single.status(), StatusCode::OK);
+    for (name, status) in duplicates {
+        assert_eq!(status, StatusCode::FORBIDDEN, "duplicate {name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn public_router_session_deadlines() -> TestResult {
+    const EXPECTED_IDLE: &str = "OTERYN_TEST_EXPECTED_SESSION_IDLE_SECONDS";
+    const DEPLOYMENT_IDLE: &str = "OTERYN_SESSION_IDLE_SECONDS";
+
+    if let Ok(expected) = std::env::var(EXPECTED_IDLE) {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(check_public_router_session_deadlines(expected.parse()?));
+    }
+
+    // Run each deployment in its own process so environment changes are isolated.
+    for (value, expected) in [
+        (None, "2700"),
+        (Some("600"), "600"),
+        (Some("invalid"), "2700"),
+        (Some("0"), "2700"),
+        (Some("86401"), "2700"),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "session::tests::public_router_session_deadlines",
+                "--nocapture",
+            ])
+            .env(EXPECTED_IDLE, expected);
+        if let Some(value) = value {
+            child.env(DEPLOYMENT_IDLE, value);
+        } else {
+            child.env_remove(DEPLOYMENT_IDLE);
+        }
+        assert!(
+            child.status()?.success(),
+            "deployment idle setting {value:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn check_public_router_session_deadlines(expected_idle: i32) -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true WHERE singleton")
+        .execute(&db.pool)
+        .await?;
+    oteryn_db::test_support::seed_final_signup_editions(
+        &db.pool,
+        oteryn_identity::consents::DEFAULT_LEGAL_VERSION,
+    )
+    .await?;
+    let app = crate::router(
+        crate::AppState {
+            db: db.pool.clone(),
+        },
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../static"),
+    );
+    let response = app
+        .clone()
+        .oneshot(HttpRequest::get("/en/register").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing session cookie")?;
+    let (name, id) = cookie.split_once('=').ok_or("missing session ID")?;
+    assert_eq!(name, COOKIE_NAME);
+    let digest = hash(id);
+    let deadlines = || async {
+        sqlx::query_as::<_, (i32, OffsetDateTime, OffsetDateTime, OffsetDateTime)>(
+            "SELECT extract(epoch FROM idle_expires_at - last_seen_at)::int,
+                    idle_expires_at, absolute_expires_at, created_at
+             FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(&digest)
+        .fetch_one(&db.pool)
+        .await
+    };
+    let (created_idle, _, absolute, created_at) = deadlines().await?;
+
+    // Make the next request refresh a live session with an earlier idle deadline.
+    sqlx::query("UPDATE web_sessions SET last_seen_at=now()-interval '10 minutes', idle_expires_at=now()+interval '1 minute' WHERE id_hash=$1")
+        .bind(&digest)
+        .execute(&db.pool)
+        .await?;
+    let refresh = || {
+        HttpRequest::get("/en/register")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let response = app.clone().oneshot(refresh()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (refreshed_idle, _, refreshed_absolute, _) = deadlines().await?;
+
+    let explicit = SessionConfig {
+        idle_seconds: 120,
+        absolute_seconds: 300,
+    };
+    let response = app
+        .clone()
+        .layer(Extension(explicit))
+        .oneshot(refresh()?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (explicit_idle, _, explicit_absolute, _) = deadlines().await?;
+
+    let cap: OffsetDateTime = sqlx::query_scalar("UPDATE web_sessions SET absolute_expires_at=now()+interval '30 seconds' WHERE id_hash=$1 RETURNING absolute_expires_at")
+        .bind(&digest)
+        .fetch_one(&db.pool)
+        .await?;
+    let response = app.oneshot(refresh()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, capped_idle, capped_absolute, _) = deadlines().await?;
+    db.close().await?;
+
+    assert_eq!((absolute - created_at).whole_seconds(), 86_400);
+    assert_eq!(
+        (created_idle, refreshed_idle),
+        (expected_idle, expected_idle),
+        "idle lifetimes at creation and after refresh"
+    );
+    assert_eq!(refreshed_absolute, absolute);
+    assert_eq!(
+        explicit_idle, 120,
+        "request-layer override must take precedence"
+    );
+    assert_eq!(explicit_absolute, absolute);
+    assert_eq!(capped_idle, cap);
+    assert_eq!(capped_absolute, cap);
+    Ok(())
 }
 
 #[tokio::test]
@@ -802,15 +971,68 @@ async fn r7_logout_revokes_rotated_row() -> TestResult {
         .header(header::COOKIE, cookie)
         .body(Body::empty())?;
     let layer = SessionLayer::new(db.pool.clone());
-    let logout = run(&layer, &mut request).await?;
     let concurrent = run(&layer, &mut request).await?;
     rotate(&concurrent, PrivilegeChange::Reissue).await?;
+    let rotated_token = concurrent
+        .inner
+        .lock()
+        .await
+        .record
+        .as_ref()
+        .ok_or("missing reissued token")?
+        .id
+        .clone();
+    let mut request = HttpRequest::get("/")
+        .header(header::COOKIE, format!("{COOKIE_NAME}={rotated_token}"))
+        .body(Body::empty())?;
+    let logout = run(&layer, &mut request).await?;
     rotate(&logout, PrivilegeChange::Logout).await?;
     let live: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions")
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(live, 0, "rotated session survived logout");
     db.close().await
+}
+
+#[tokio::test]
+async fn h175_stale_logout_preserves_concurrent_sign_in() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (account, generation): (Uuid, i64) = sqlx::query_as(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('h175-signin@example.invalid','test','active',now(),'en')
+         RETURNING id,native_security_generation",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let (cookie, _) = credentials(&app(db.pool.clone())).await?;
+    let mut request = HttpRequest::get("/")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())?;
+    let layer = SessionLayer::new(db.pool.clone());
+    // Both requests resolve the same cookie before the sign-in commits.
+    let logout = run(&layer, &mut request).await?;
+    let signin = run(&layer, &mut request).await?;
+    let old_hash = logout.identity_hash().await.ok_or("missing old token")?;
+    rotate(
+        &signin,
+        PrivilegeChange::AuthorizedLogin(account, generation),
+    )
+    .await?;
+    let new_hash = signin
+        .identity_hash()
+        .await
+        .ok_or("missing sign-in token")?;
+    assert_ne!(old_hash, new_hash);
+    rotate(&logout, PrivilegeChange::Logout).await?;
+    let surviving: Option<(Uuid, i64)> = sqlx::query_as(
+        "SELECT account_id, authorization_generation FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(new_hash)
+    .fetch_optional(&db.pool)
+    .await?;
+    db.close().await?;
+    assert_eq!(surviving, Some((account, generation)));
+    Ok(())
 }
 
 #[tokio::test]

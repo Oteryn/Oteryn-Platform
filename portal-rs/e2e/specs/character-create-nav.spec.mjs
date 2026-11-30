@@ -7,6 +7,7 @@ const routeFlags = [
   'OTERYN_CHARACTER_CREATE_WEB_ENABLED',
   'OTERYN_CHARACTER_COMMANDS_ENABLED',
   'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED',
+  'PORTAL_CHARACTER_COMMANDS_ENABLED',
 ];
 const loginFlag = 'OTERYN_ACCOUNT_LOGIN';
 
@@ -29,6 +30,7 @@ const test = browserTest.extend({
       portalOptions: {
         ...Object.fromEntries([...routeFlags, loginFlag].map(flag => [flag, String(flag !== disabledFlag)])),
         OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY: 'oteryn-game-e2e',
+        PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY: 'oteryn-game-e2e',
       },
     }, use);
   },
@@ -78,6 +80,34 @@ test('the localized account link opens the creation form', async ({ page, portal
   await expect(form).toBeVisible();
   await expect(form.locator(`select[name="world"] option[value="${world.id}"]`)).toHaveText(worldName);
   await csrfRejected(page, target);
+
+  await form.locator('[name="name"]').fill('Aldric Vale');
+  await form.locator('[name="world"]').selectOption(world.id);
+  await form.locator('[name="sex"][value="Male"]').check();
+  await form.locator('[name="vocation"][value="Knight"]').check();
+  await form.getByRole('button', { name: lang === 'pl' ? 'Utwórz postać' : 'Create character', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/${lang}/account/characters/requests/[a-f0-9-]+$`));
+  const commands = await query(
+    'SELECT intent_json FROM character_commands WHERE account_id = $1',
+    [portal.account.accountId],
+    portal.databaseURL,
+  );
+  expect(commands).toHaveLength(1);
+  expect(JSON.parse(commands[0].intent_json)).toMatchObject({
+    requested_name: 'Aldric Vale',
+    requested_sex: 'Male',
+    requested_vocation: 'Knight',
+  });
+});
+
+test('the concrete registration route takes precedence over its legacy alias', async ({ page, portal }) => {
+  await query('UPDATE registration_abuse_policy SET enabled = true WHERE singleton = true', [], portal.databaseURL);
+  const response = await page.goto('/register');
+  expect(response.request().redirectedFrom()).toBeNull();
+  expect(new URL(page.url()).pathname).toBe('/register');
+  await expect(page.getByRole('heading', {
+    name: /^(Create an account|Utwórz konto|Registration is temporarily unavailable\.|Rejestracja jest tymczasowo niedostępna\.)$/,
+  })).toBeVisible();
 });
 
 for (const flag of routeFlags) {

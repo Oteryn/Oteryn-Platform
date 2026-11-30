@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="{{ locale.0 }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ locale.text("wallet-console-title") }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav><a href="/admin/commerce">{{ locale.text("back") }}</a></nav>
+  <h1>{{ locale.text("wallet-console-title") }}</h1>
+  <p>{{ locale.text("lookup-account") }} <small>{{ account }}</small></p>
+  <dl class="op-card">
+    <dt>{{ locale.text("wallet-transferable") }}</dt><dd>{{ wallet.balance.transferable }}</dd>
+    <dt>{{ locale.text("wallet-pending") }}</dt><dd>{{ wallet.balance.pending }}</dd>
+    <dt>{{ locale.text("wallet-reserved") }}</dt><dd>{{ wallet.balance.reserved }}</dd>
+    <dt>{{ locale.text("wallet-outgoing-freeze") }}</dt>
+    <dd>{% if wallet.outgoing_frozen %}{{ locale.text("wallet-active") }}{% else %}{{ locale.text("wallet-inactive") }}{% endif %}</dd>
+    <dt>{{ locale.text("wallet-recovery-hold") }}</dt>
+    <dd>{% if wallet.recovery_hold_active %}{{ locale.text("wallet-active") }}{% else %}{{ locale.text("wallet-inactive") }}{% endif %}</dd>
+    {% if let Some(deadline) = recovery_deadline %}
+    <dt>{{ locale.text("wallet-recovery-deadline") }}</dt><dd><time datetime="{{ deadline }}">{{ deadline }}</time></dd>
+    {% endif %}
+  </dl>
+
+  <section class="op-stack" aria-labelledby="wallet-lots">
+    <h2 id="wallet-lots">{{ locale.text("wallet-lots") }}</h2>
+    {% if wallet.lots.is_empty() %}<p>{{ locale.text("wallet-no-lots") }}</p>{% endif %}
+    {% for lots in self.lot_days() %}
+    {% if let Some(first) = lots.first() %}
+    <div class="op-card op-stack">
+      <h3><time datetime="{{ Self::date(first) }}">{{ Self::date(first) }}</time></h3>
+      <ul>
+        {% for lot in lots %}
+        <li>{{ lot.remaining }} · {{ lot.provider }} / {{ lot.method_code }}<br>
+          {{ locale.text("wallet-purchase-id") }} <small>{{ lot.purchase_id }}</small></li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+    {% endfor %}
+    {% if let Some(next) = wallet.next %}
+    <a rel="next" href="/admin/commerce/wallet?account={{ account }}&amp;after={{ next }}">{{ locale.text("next") }}</a>
+    {% endif %}
+    {% if after.is_some() %}
+    <a href="/admin/commerce/wallet?account={{ account }}">{{ locale.text("wallet-first-page") }}</a>
+    {% endif %}
+  </section>
+
+  {% for action in actions %}
+  <section class="op-card op-stack" aria-labelledby="{{ action.key }}">
+    <h2 id="{{ action.key }}">{{ locale.text(action.key) }}</h2>
+    <form class="op-stack" method="post" action="/admin/commerce/{{ action.key }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="request_id" value="{{ action.request }}">
+      <input type="hidden" name="wallet_account" value="{{ account }}">
+      {% if action.key == "reverse-transfer" %}
+      <label>{{ locale.text("transfer-operation") }}
+        <input class="op-input" name="target" required maxlength="36" size="24">
+      </label>
+      {% else %}
+      <input type="hidden" name="target" value="{{ account }}">
+      {% endif %}
+      {% if action.key == "freeze-outgoing" %}
+      <label>{{ locale.text("freeze-reason-code") }}
+        <input class="op-input" name="reason_code" required maxlength="64" pattern="[a-z0-9_]+">
+      </label>
+      {% endif %}
+      <label>{{ locale.text("reason") }}
+        <textarea class="op-input" name="reason" rows="4" cols="24" minlength="10" maxlength="500" required></textarea>
+      </label>
+      <button class="op-button" type="submit">{{ locale.text(action.key) }}</button>
+    </form>
+  </section>
+  {% endfor %}
+
+  <section class="op-stack" aria-labelledby="wallet-audit">
+    <h2 id="wallet-audit">{{ locale.text("wallet-audit") }}</h2>
+    {% if audit.is_empty() %}<p>{{ locale.text("wallet-no-audit") }}</p>{% endif %}
+    <ol class="op-stack">
+      {% for event in audit %}
+      <li class="op-card op-stack">
+        <h3>{{ event.label }}</h3>
+        <time datetime="{{ event.at }}">{{ event.at }}</time>
+        <dl>
+          {% if let Some(actor) = event.actor %}
+          <dt>{{ locale.text("wallet-audit-actor") }}</dt><dd><small>{{ actor }}</small></dd>
+          {% endif %}
+          <dt>{{ locale.text("wallet-audit-target") }}</dt><dd><small>{{ event.target }}</small></dd>
+          <dt>{{ locale.text("request") }}</dt><dd><small>{{ event.request }}</small></dd>
+          {% if let Some(reason) = event.reason %}
+          <dt>{{ locale.text("reason") }}</dt><dd>{{ reason }}</dd>
+          {% endif %}
+        </dl>
+      </li>
+      {% endfor %}
+    </ol>
+  </section>
+</main>
+</body>
+</html>

@@ -1,12 +1,9 @@
 # World daily consumer
 
-T88 implements a consumer of the **PROPOSED**, unaccepted G-12 revision 2 wire profile.
-Game has no accepted `world_daily` producer. The existing gate stays closed;
-this consumer and its tests do not establish producer availability or production authority.
-See [`OTERYN_V2_WORLD_DAILY_FAMILY_CONTRACT_PROPOSAL.md`](../../../../../docs/contracts/OTERYN_V2_WORLD_DAILY_FAMILY_CONTRACT_PROPOSAL.md#L1). It adds no Game client,
-mutation, scoring or T94 outcome source. The content crate's existing Today page
-is extended through appended registration; disabled public serving preserves its
-response unchanged.
+T88 supplies the Platform consumer for the G-12 daily wire profile. Revision 3 is
+accepted. Producer and activation qualification remain pending. The editorial
+Today page remains readable when projection data is unavailable. See
+[the GAP-35 qualification record](../../../../../docs/product/GAP-35_WORLD_DAILY.md).
 
 Activation is limited to `APP_ENV=testing` or `preproduction`. All flags default
 to false. Ingest additionally requires `PORTAL_PUBLIC_PROJECTIONS_ENABLED=true`
@@ -34,7 +31,8 @@ boost widget. `/pl/today/widget` and `/en/today/widget` expose HTML fragments;
 `/pl/today/data` and `/en/today/data` expose only presentation fields. Root
 `/today` variants default to Polish and support `lang=en`. Every representation
 is no-store. The data endpoint returns 503 for unavailable evidence and 400 for
-invalid query input.
+invalid query input. A canonical UTC date filters history within the published
+coverage. The staff console exposes read-only readiness at `/admin/today`.
 
 Serving checks the global public recovery epoch, a complete configured-World
 baseline, the 30-second completeness window with one second of clock uncertainty,
@@ -53,6 +51,32 @@ not silently clear it. Reconciliation remains an authorized operator action,
 with no public clearing endpoint. Epoch raises use the existing cross-family
 public fence and make older generations unavailable. Withdrawals replace the
 whole view and prevent current facts or history from being served.
+
+## Quarantine reconciliation
+
+The Today ingest flag also enables `POST /admin/today/reconcile` on the staff
+host. Use an active built-in `platform_admin` account with staff MFA and submit
+JSON with the session's `X-CSRF-Token` header. The readiness page stays read-only.
+
+After verifying the authorized Game operator's full resync, submit the exact
+`source_authority`, `world_id`, `projection_epoch`, `projection_revision`, and
+lowercase SHA-256 `fingerprint` of the retained snapshot's canonical content
+(the ordered `world_id` and `daily` fields). Supply `resync_started_at` and
+`complete_through` as Unix seconds. Epoch, revision and time fields are decimal
+strings. The request attests to that Game resync and its cut.
+
+The Platform checks the current shared epoch, a snapshot newer than the World’s
+latest contradictory pair, and a full retained snapshot baseline observed
+within the submitted cut for all configured Worlds. The cut must be fresh and
+covered by the accepted family watermark. The current data for each World may
+be a withdrawal. If a legacy quarantine has only a boolean, the next newer
+publication first records the old pair as its reconciliation floor.
+
+A successful request returns 204 and atomically clears that World's quarantine
+with a `today.quarantine.reconciled` audit record. A stale, incomplete, mismatched,
+or already reconciled cut returns 409. Serving still applies its usual
+freshness, catalogue visibility, withdrawal and baseline checks, including any
+other quarantined Worlds.
 
 The worker expires stored content after 30 days, retaining only minimal replay
 and conflict fences and a SHA-256 content identity. Conflicting payloads and raw

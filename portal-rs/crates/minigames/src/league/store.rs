@@ -5,19 +5,21 @@ use super::{
 use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
-use std::time::Duration;
-use tokio::time::Instant;
 
 /// Bound pool admission and each transaction's database waits.
 pub(super) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
     let mut tx = tokio::time::timeout(std::time::Duration::from_millis(250), pool.begin())
         .await
         .map_err(|_| Error::Unavailable)??;
-    tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        sqlx::raw_sql("SET LOCAL lock_timeout = '100ms'; SET LOCAL statement_timeout = '2s'")
-            .execute(&mut *tx),
-    )
+    tokio::time::timeout(std::time::Duration::from_millis(250), async {
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout = '2s'")
+            .execute(&mut *tx)
+            .await?;
+        Ok::<(), sqlx::Error>(())
+    })
     .await
     .map_err(|_| Error::Unavailable)??;
     Ok(tx)
@@ -134,6 +136,7 @@ impl<A: Authority> League<A> {
         let subject = schema::id(s.subject())?;
         let old = sqlx::query("SELECT wire,epoch::text,revision::text,recovery_generation::text,record_hash,content_hash,final_state,finalized_at,quarantined FROM league_subjects WHERE authority=$1 AND family=$2 AND world_id=$3 AND subject_id=$4 FOR UPDATE")
             .bind(s.authority()).bind(s.family()).bind(world).bind(subject).fetch_optional(&mut *tx).await?;
+        let mut same_observation = false;
         if let Some(old) = &old {
             if old
                 .try_get::<Option<i64>, _>("finalized_at")?
@@ -164,12 +167,13 @@ impl<A: Authority> League<A> {
                 return Err(Error::Unavailable);
             }
             if !recovery && next_revision < old_revision {
-                return Err(Error::Conflict);
+                return Err(Error::Superseded);
             }
             if !recovery && next_revision > old_revision.saturating_add(1) {
                 return Err(Error::MissingPredecessor);
             }
-            let conflict = if !recovery && next_revision == old_revision {
+            same_observation = !recovery && next_revision == old_revision;
+            let conflict = if same_observation {
                 content_hash != old.try_get::<String, _>("content_hash")?
             } else if record_hash == old.try_get::<String, _>("record_hash")? {
                 false
@@ -203,7 +207,11 @@ impl<A: Authority> League<A> {
         }
         sqlx::query("INSERT INTO league_receipts(envelope_id,transaction_id,ordinal,event_count,fingerprint) VALUES($1,$2,$3,$4,$5)")
             .bind(d.envelope_id).bind(d.transaction_id).bind(d.ordinal as i32).bind(d.count as i32).bind(fingerprint).execute(&mut *tx).await?;
-        // Same pair/content may have a new audit envelope; preserve first immutable audit.
+        if same_observation {
+            tx.commit().await?;
+            return Ok(());
+        }
+        // A recovery generation can reuse the pair; keep the first immutable audit.
         sqlx::query("INSERT INTO league_audit(envelope_id,authority,family,world_id,subject_id,epoch,revision,recovery_generation,wire,payload,signature,received_at,occurred_at_unix_ms) VALUES($1,$2,$3,$4,$5,$6::numeric,$7::numeric,$8::numeric,$9,$10,$11,$12,$13) ON CONFLICT(authority,family,world_id,subject_id,epoch,revision) DO NOTHING")
             .bind(d.envelope_id).bind(s.authority()).bind(s.family()).bind(world).bind(subject).bind(s.epoch()).bind(s.revision()).bind(d.recovery_generation.to_string()).bind(d.wire).bind(d.payload).bind(d.signature).bind(i64::try_from(now).map_err(|_| Error::Invalid)?).bind(d.occurred_at_unix_ms).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO league_subjects(authority,family,world_id,subject_id,epoch,revision,recovery_generation,wire,content_hash,record_hash,final_state,finalized_at) VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7::numeric,$8,$9,$10,$11,$12) ON CONFLICT(authority,family,world_id,subject_id) DO UPDATE SET epoch=EXCLUDED.epoch,recovery_generation=EXCLUDED.recovery_generation,revision=EXCLUDED.revision,wire=EXCLUDED.wire,content_hash=EXCLUDED.content_hash,record_hash=EXCLUDED.record_hash,final_state=EXCLUDED.final_state,finalized_at=COALESCE(league_subjects.finalized_at,EXCLUDED.finalized_at)")
@@ -219,51 +227,60 @@ impl<A: Authority> League<A> {
             .map_err(|_| Error::Unavailable)?
     }
     async fn read_inner(&self) -> Result<Vec<Snapshot>> {
-        self.check_public_policy()?;
+        if !self.flags.ready() || !self.flags.public {
+            return Err(Error::Unavailable);
+        }
         let mut tx = begin(&self.pool).await?;
+        let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
+        let snapshots = self.read_decisions(&mut tx, fence, watermarks, now).await?;
+        tx.commit().await?;
+        Ok(snapshots)
+    }
+
+    pub(super) async fn serving_fence(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<(Fence, [u64; 2], u64)> {
+        if !self.flags.ready() || !self.flags.public {
+            return Err(Error::Unavailable);
+        }
+
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
             sqlx::query("SELECT set_config('lock_timeout', $1, true)")
                 .bind(timeout)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
         sqlx::query(
             "SELECT pg_advisory_xact_lock_shared('league_subjects'::regclass::oid::int, 94000003)",
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         // Check freshness at the time we can read the locked projection.
         let now = (self.read_clock)()?;
-        let fence = self.authority.fence(&mut tx, now).await?;
+        let (fence, [events, seasons]) = self.authority.serving_fence(tx, now).await?;
         if !fence.valid(now) {
             return Err(Error::Unavailable);
         }
-        let rows = self.read_projection(&mut tx, now, fence, None).await?;
-        tx.commit().await?;
-        Ok(rows)
-    }
-
-    async fn read_projection(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        now: u64,
-        fence: Fence,
-        deadline: Option<Instant>,
-    ) -> Result<Vec<Snapshot>> {
         // Check feed-wide completeness independently of the serving bound.
-        if let Some(deadline) = deadline {
-            oteryn_db::check_deadline(deadline)?;
-        }
-        let incomplete: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM league_subjects s WHERE (s.finalized_at IS NULL OR s.finalized_at>$1) AND NOT EXISTS(SELECT 1 FROM league_feed_withdrawals w WHERE w.authority=s.authority AND w.family=s.family AND w.world_id=s.world_id AND w.subject_id=s.subject_id AND w.withdrawn) AND (s.quarantined OR s.epoch<>$2::numeric OR s.recovery_generation<>$3::numeric OR (convert_from(s.wire,'UTF8')::jsonb->>'source_observed_at')::numeric>$4::numeric OR NOT EXISTS(SELECT 1 FROM league_audit a WHERE a.authority=s.authority AND a.family=s.family AND a.world_id=s.world_id AND a.subject_id=s.subject_id AND a.epoch=s.epoch AND a.revision=s.revision AND octet_length(a.signature)>0 AND a.occurred_at_unix_ms/1000>$1)))")
+        let incomplete: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM league_subjects s WHERE (s.finalized_at IS NULL OR s.finalized_at>$1) AND NOT EXISTS(SELECT 1 FROM league_feed_withdrawals w WHERE w.authority=s.authority AND w.family=s.family AND w.world_id=s.world_id AND w.subject_id=s.subject_id AND w.withdrawn) AND (s.quarantined OR s.epoch<>$2::numeric OR s.recovery_generation<>$3::numeric OR (convert_from(s.wire,'UTF8')::jsonb->>'source_observed_at')::numeric>CASE s.family WHEN 'world_event_outcome' THEN $4::numeric WHEN 'guild_season' THEN $5::numeric ELSE 0 END OR NOT EXISTS(SELECT 1 FROM league_audit a WHERE a.authority=s.authority AND a.family=s.family AND a.world_id=s.world_id AND a.subject_id=s.subject_id AND a.epoch=s.epoch AND a.revision=s.revision AND octet_length(a.signature)>0 AND a.occurred_at_unix_ms/1000>$1)))")
             .bind(i64::try_from(now.saturating_sub(90*86400)).map_err(|_| Error::Invalid)?)
-            .bind(fence.epoch.to_string()).bind(fence.recovery_generation.to_string()).bind(fence.complete_through.to_string()).fetch_one(&mut **tx).await?;
+            .bind(fence.epoch.to_string()).bind(fence.recovery_generation.to_string())
+            .bind(events.to_string()).bind(seasons.to_string()).fetch_one(&mut **tx).await?;
         if incomplete {
             return Err(Error::Unavailable);
         }
-        if let Some(deadline) = deadline {
-            oteryn_db::check_deadline(deadline)?;
-        }
+        Ok((fence, [events, seasons], now))
+    }
+
+    pub(super) async fn read_decisions(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        fence: Fence,
+        [events, seasons]: [u64; 2],
+        now: u64,
+    ) -> Result<Vec<Snapshot>> {
         let rows = sqlx::query("SELECT family,wire,quarantined,epoch::text,recovery_generation::text,content_hash,record_hash,EXISTS(SELECT 1 FROM league_audit a WHERE a.authority=league_subjects.authority AND a.family=league_subjects.family AND a.world_id=league_subjects.world_id AND a.subject_id=league_subjects.subject_id AND a.epoch=league_subjects.epoch AND a.revision=league_subjects.revision AND octet_length(a.signature)>0 AND a.occurred_at_unix_ms / 1000 > $1) AS audit_available FROM league_subjects WHERE (finalized_at IS NULL OR finalized_at > $1) AND NOT EXISTS(SELECT 1 FROM league_feed_withdrawals w WHERE w.authority=league_subjects.authority AND w.family=league_subjects.family AND w.world_id=league_subjects.world_id AND w.subject_id=league_subjects.subject_id AND w.withdrawn) ORDER BY authority,family,world_id,subject_id LIMIT $2")
             .bind(i64::try_from(now.saturating_sub(90*86400)).map_err(|_| Error::Invalid)?).bind(SERVING_LIMIT as i64).fetch_all(&mut **tx).await?;
         let mut out = vec![];
@@ -282,16 +299,17 @@ impl<A: Authority> League<A> {
                 row.try_get::<String, _>("family")? == "guild_season",
                 now,
             )?;
-            if let Some(deadline) = deadline {
-                oteryn_db::check_deadline(deadline)?;
-            }
             self.authority.verify_served(tx, &s, &wire).await?;
             if schema::hash(&s.content()?) != row.try_get::<String, _>("content_hash")?
                 || schema::hash(&s.record()?) != row.try_get::<String, _>("record_hash")?
             {
                 return Err(Error::Unavailable);
             }
-            if s.observed()? > fence.complete_through {
+            let complete = match s {
+                Snapshot::Event(_) => events,
+                Snapshot::Season(_) => seasons,
+            };
+            if s.observed()? > complete {
                 return Err(Error::Unavailable);
             }
             if match &s {
@@ -421,62 +439,5 @@ pub(super) fn transition(old: &Snapshot, new: &Snapshot) -> Result<()> {
             )
         }
         _ => Err(Error::Invalid),
-    }
-}
-
-impl<A: Authority> League<A> {
-    fn check_public_policy(&self) -> Result<()> {
-        if self.flags.ready() && self.flags.public {
-            Ok(())
-        } else if self.flags.invalid_policy {
-            Err(Error::InvalidPolicy)
-        } else {
-            Err(Error::MissingGameData)
-        }
-    }
-
-    pub(super) async fn read_before(&self, deadline: Instant) -> Result<Vec<Snapshot>> {
-        self.read_with_clock(deadline, self.read_clock).await
-    }
-
-    pub(super) async fn read_with_clock(
-        &self,
-        deadline: Instant,
-        clock: impl FnOnce() -> Result<u64>,
-    ) -> Result<Vec<Snapshot>> {
-        self.check_public_policy()?;
-        let lock_timeout = Duration::from_millis(400);
-        #[cfg(test)]
-        let lock_timeout = match self.read_lock_timeout {
-            Some(timeout) => Duration::from_millis(
-                timeout
-                    .strip_suffix("ms")
-                    .ok_or(Error::Invalid)?
-                    .parse()
-                    .map_err(|_| Error::Invalid)?,
-            ),
-            None => lock_timeout,
-        };
-        oteryn_db::with_transaction_deadline(
-            &self.pool,
-            deadline,
-            lock_timeout,
-            Duration::from_secs(2),
-            async |tx| {
-                sqlx::query(
-                    "SELECT pg_advisory_xact_lock_shared('league_subjects'::regclass::oid::int, 94000003)",
-                )
-                .execute(&mut **tx)
-                .await?;
-                oteryn_db::check_deadline(deadline)?;
-                let now = clock()?;
-                let fence = self.authority.fence(tx, now).await?;
-                if !fence.valid(now) {
-                    return Err(Error::Unavailable);
-                }
-                self.read_projection(tx, now, fence, Some(deadline)).await
-            },
-        )
-        .await
     }
 }

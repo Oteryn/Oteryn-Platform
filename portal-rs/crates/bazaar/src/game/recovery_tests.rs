@@ -372,6 +372,164 @@ async fn r14_lock_replay_after_epoch_change_finishes_resync() {
     db.end().await;
 }
 
+#[tokio::test]
+async fn certified_resync_fences_conflicting_non_delivery_receipt() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = BrowserFixture::new().await;
+    let a = db.runtime.authority();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    assert!(a.fresh(&mut tx).await.unwrap());
+
+    let conflicting = vector("escrow_receipt").replace("1790000002", &(now + 1).to_string());
+    assert_eq!(
+        a.receive(
+            &mut tx,
+            &a.config.receipt_authority,
+            conflicting.as_bytes(),
+            now
+        )
+        .await
+        .unwrap(),
+        ReceiptResult::Quarantined
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(!a.fresh(&mut tx).await.unwrap());
+    assert!(matches!(
+        a.finish_resync(&mut tx, &a.config.worlds).await,
+        Err(Error::Unavailable)
+    ));
+    tx.commit().await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(!a.fresh(&mut tx).await.unwrap());
+    tx.rollback().await.unwrap();
+    db.end().await;
+}
+
+#[tokio::test]
+async fn certified_resync_rechecks_old_operations_without_rescanning_forward_traffic() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = BrowserFixture::new().await;
+    let a = db.runtime.authority();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    assert!(a.fresh(&mut tx).await.unwrap());
+    let listing = uid("30");
+    sqlx::query("INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at) VALUES($1,$2,'character','auction','coins',100,false,now())")
+        .bind(listing).bind(uid("11")).execute(&mut *tx).await.unwrap();
+    let lock = |revision| {
+        character_intent(
+            Command::Lock,
+            revision,
+            now,
+            vec![
+                ("character_id", Value::String(uid("31").to_string())),
+                ("expected_character_revision", Value::String("7".into())),
+                ("eligibility_revision", Value::String("4".into())),
+                ("snapshot_schema_version", Value::Unsigned(1)),
+            ],
+        )
+    };
+    let old = lock(101);
+    store_intent(&mut tx, &old).await;
+    // Rebuild with the privately staged command already present.
+    sqlx::query("DELETE FROM bazaar_resync_progress")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    a.finish_resync(&mut tx, &a.config.worlds).await.unwrap();
+    assert!(a.fresh(&mut tx).await.unwrap());
+
+    let receipt = |intent: &PreparedIntent| {
+        let operation = text(&intent.value, "operation_id").unwrap();
+        format!(
+            r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV1","source_authority":"oteryn:character-authority:primary","command":"LockBazaarCharacter","operation_id":"{operation}","outcome":"REJECTED","result_code":"CHAR_CMD_CHARACTER_IN_SESSION","result_data":null,"recovery_generation":"3","decided_at":"{now}"}}"#
+        )
+    };
+    let raw = receipt(&old);
+    assert_eq!(
+        a.receive(&mut tx, &a.config.receipt_authority, raw.as_bytes(), now)
+            .await
+            .unwrap(),
+        ReceiptResult::Stored
+    );
+    assert!(!a.fresh(&mut tx).await.unwrap());
+    assert!(matches!(
+        a.finish_resync(&mut tx, &a.config.worlds).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        audit(a, &mut tx, &old, &raw, now).await,
+        ReceiptResult::Stored
+    );
+    assert!(!a.fresh(&mut tx).await.unwrap());
+    a.finish_resync(&mut tx, &a.config.worlds).await.unwrap();
+    assert!(a.fresh(&mut tx).await.unwrap());
+    assert_eq!(
+        a.receive(&mut tx, &a.config.receipt_authority, raw.as_bytes(), now)
+            .await
+            .unwrap(),
+        ReceiptResult::Duplicate
+    );
+    assert_eq!(
+        audit(a, &mut tx, &old, &raw, now).await,
+        ReceiptResult::Stored
+    );
+    assert!(a.fresh(&mut tx).await.unwrap());
+
+    let outbox = Outbox {
+        settings: Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    };
+    for revision in [102, 103] {
+        let forward = lock(revision);
+        store_intent(&mut tx, &forward).await;
+        let raw = receipt(&forward);
+        assert_eq!(
+            a.receive(&mut tx, &a.config.receipt_authority, raw.as_bytes(), now)
+                .await
+                .unwrap(),
+            ReceiptResult::Stored
+        );
+        assert!(a.fresh(&mut tx).await.unwrap());
+        assert_eq!(
+            audit(a, &mut tx, &forward, &raw, now).await,
+            ReceiptResult::Stored
+        );
+        let observed = now + revision - 102;
+        let watermark = format!(
+            r#"{{"contract_version":2,"operation":"PublishBazaarWatermarkV1","source_authority":"oteryn:game:primary","projection_epoch":"3","complete_through":"{observed}","observed_at":"{observed}"}}"#
+        );
+        let result = outbox
+            .ingest(
+                &mut tx,
+                &a.config.projection_authority,
+                watermark.as_bytes(),
+                now,
+            )
+            .await
+            .unwrap();
+        if observed > now {
+            assert_eq!(result, IngestResult::Applied);
+        }
+        assert!(a.fresh(&mut tx).await.unwrap());
+        a.finish_resync(&mut tx, &a.config.worlds).await.unwrap();
+        assert!(a.fresh(&mut tx).await.unwrap());
+        let cursor: String =
+            sqlx::query_scalar("SELECT operation_cursor::text FROM bazaar_resync_progress")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(cursor, text(&old.value, "source_revision").unwrap());
+    }
+    tx.rollback().await.unwrap();
+    db.end().await;
+}
+
 async fn admit_gold_payout(db: &BrowserFixture, listing: Uuid, revision: u64) {
     let payout = newest_intent(db, listing, Command::Payout).await;
     let field = |key| text(&payout.value, key).unwrap();

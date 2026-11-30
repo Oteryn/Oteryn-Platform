@@ -2,14 +2,18 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
+    extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 use oteryn_identity::{
+    notification_preferences::{self, Choices, MailLanguage},
     sessions::NotificationAccounts as AccountState,
-    termination::{self, ActorProof, BoundaryFuture},
+    termination::{
+        self, ActorProof, BoundaryFuture,
+        status::{ClosureStatus, PlatformState},
+    },
 };
 use oteryn_web::{
     Language,
@@ -26,6 +30,7 @@ struct Services {
     pool: PgPool,
     notifications: Option<Arc<oteryn_notify::Notifications>>,
     termination: termination::Terminations,
+    game_enabled: bool,
 }
 #[derive(Debug)]
 pub(crate) struct TerminationBoundary;
@@ -37,7 +42,22 @@ impl termination::Boundary for TerminationBoundary {
         proof: &'a ActorProof,
     ) -> BoundaryFuture<'a> {
         Box::pin(async move {
-            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp() AND sudo_until>clock_timestamp() AND sudo_until<=clock_timestamp()+interval '15 minutes')").bind(Sha256::digest(proof.0.as_bytes()).to_vec()).bind(account).fetch_one(&mut **tx).await?;
+            // Evaluate expiry after the row lock has been acquired, including after any wait.
+            let valid: bool = sqlx::query_scalar(
+                "WITH locked_session AS MATERIALIZED (
+                     SELECT idle_expires_at, absolute_expires_at, sudo_until
+                     FROM web_sessions WHERE id_hash=$1 AND account_id=$2 FOR UPDATE
+                 )
+                 SELECT EXISTS(SELECT 1 FROM locked_session
+                     WHERE idle_expires_at>clock_timestamp()
+                       AND absolute_expires_at>clock_timestamp()
+                       AND sudo_until>clock_timestamp()
+                       AND sudo_until<=clock_timestamp()+interval '15 minutes')",
+            )
+            .bind(Sha256::digest(proof.0.as_bytes()).to_vec())
+            .bind(account)
+            .fetch_one(&mut **tx)
+            .await?;
             if valid {
                 Ok(())
             } else {
@@ -119,31 +139,36 @@ impl termination::Boundary for TerminationBoundary {
     }
 }
 pub fn configured_router(pool: PgPool, termination: termination::Terminations) -> Router {
-    let key = std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_KEY").unwrap_or_default();
-    let notifications = oteryn_notify::Unsubscribe::new(
-        key.into_bytes(),
-        std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL").unwrap_or_default(),
+    router(
+        pool,
+        termination,
+        oteryn_identity::navigation::game_closure_enabled(),
     )
-    .ok()
-    .map(|unsubscribe| {
-        Arc::new(oteryn_notify::Notifications {
-            pool: pool.clone(),
-            accounts: Arc::new(AccountState(pool.clone())),
-            unsubscribe,
-        })
-    });
+}
+
+fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bool) -> Router {
+    let notifications = oteryn_notify::Unsubscribe::configured()
+        .ok()
+        .map(|unsubscribe| {
+            Arc::new(oteryn_notify::Notifications {
+                pool: pool.clone(),
+                accounts: Arc::new(AccountState(pool.clone())),
+                unsubscribe,
+            })
+        });
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
         .into_iter()
         .collect();
     let mut routes = Router::new()
+        .route("/{lang}/account/notifications", get(preferences).post(save))
         .route("/{lang}/account/privacy/delete", get(deletion))
         .route(
             "/{lang}/account/privacy/delete/cancel",
             axum::routing::post(cancel),
         );
-    if termination.accepts_requests() {
+    if termination.accepts_requests() && game_enabled {
         routes = routes.route(
             "/{lang}/account/privacy/delete",
             axum::routing::post(delete),
@@ -151,16 +176,21 @@ pub fn configured_router(pool: PgPool, termination: termination::Terminations) -
     }
     if notifications.is_some() {
         routes = routes
-            .route("/{lang}/account/notifications", get(preferences).post(save))
-            .route("/{lang}/unsubscribe", get(unsubscribe_page));
+            .route("/{lang}/unsubscribe", get(unsubscribe_page))
+            .route(
+                "/{lang}/unsubscribe/confirm",
+                axum::routing::post(confirm_unsubscribe),
+            );
     }
     let mut routes = routes.route_layer(axum::middleware::from_fn_with_state(
         sessions,
         oteryn_web::session::middleware,
     ));
     if notifications.is_some() {
-        routes = routes
-            .merge(Router::new().route("/{lang}/unsubscribe", axum::routing::post(unsubscribe)));
+        routes = routes.merge(Router::new().route(
+            "/{lang}/unsubscribe",
+            axum::routing::post(one_click_unsubscribe),
+        ));
     }
     let routes = routes
         .with_state(Services {
@@ -168,9 +198,29 @@ pub fn configured_router(pool: PgPool, termination: termination::Terminations) -
             pool,
             notifications,
             termination,
+            game_enabled,
         })
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024));
     oteryn_web::ratelimit::finish_routes(routes)
+        .layer(axum::middleware::from_fn(unsubscribe_referrer))
+}
+
+async fn unsubscribe_referrer(request: Request, next: axum::middleware::Next) -> Response {
+    let unsubscribe = matches!(
+        request.uri().path(),
+        "/en/unsubscribe"
+            | "/pl/unsubscribe"
+            | "/en/unsubscribe/confirm"
+            | "/pl/unsubscribe/confirm"
+    );
+    let mut response = next.run(request).await;
+    if unsubscribe {
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            axum::http::HeaderValue::from_static("origin"),
+        );
+    }
+    response
 }
 fn text(l: Language, key: &str) -> String {
     let source = if l.code() == "en" {
@@ -206,15 +256,27 @@ struct Page {
     action: String,
     delete: bool,
     pending: bool,
-    restoration_pending: bool,
+    closure: Option<ClosureStatus>,
+    request_enabled: bool,
     unsubscribe: bool,
     token: String,
-    news_email: bool,
-    news_portal: bool,
-    support_email: bool,
-    support_portal: bool,
+    mail_locale: String,
+    choices: Choices,
 }
 impl Page {
+    fn shell_text(&self, key: &str) -> String {
+        oteryn_ui::text(&self.lang, key)
+    }
+
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
+    fn sudo_path(&self) -> Option<String> {
+        use oteryn_identity::navigation::{SudoReturn, sudo_enabled};
+        sudo_enabled().then(|| SudoReturn::Closure.sudo_path(&self.lang))
+    }
+
     fn text(&self, key: &str) -> String {
         text(
             if self.lang == "en" {
@@ -231,7 +293,6 @@ async fn page(
     s: &BrowserSession,
     action: &str,
     delete: bool,
-    pending: bool,
     unsubscribe: bool,
     token: String,
 ) -> Result<Page, StatusCode> {
@@ -240,7 +301,7 @@ async fn page(
         title: text(
             l,
             if delete {
-                "delete"
+                "closure-title"
             } else if unsubscribe {
                 "unsubscribe"
             } else {
@@ -253,14 +314,13 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         action: action.into(),
         delete,
-        pending,
-        restoration_pending: false,
+        pending: false,
+        closure: None,
+        request_enabled: false,
         unsubscribe,
         token,
-        news_email: false,
-        news_portal: true,
-        support_email: false,
-        support_portal: true,
+        mail_locale: l.code().into(),
+        choices: Choices::default(),
     })
 }
 fn render(p: Page) -> Response {
@@ -277,21 +337,13 @@ async fn preferences(
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    let mut p = page(l, &s, "", false, false, false, String::new()).await?;
-    (p.news_email, p.news_portal) = st
-        .notifications
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-        .preference(id, oteryn_notify::Category::News)
+    let mut p = page(l, &s, "", false, false, String::new()).await?;
+    let preferences = notification_preferences::current(&st.pool, id)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    (p.support_email, p.support_portal) = st
-        .notifications
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-        .preference(id, oteryn_notify::Category::Support)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    p.mail_locale = preferences.language;
+    p.choices = preferences.choices;
     Ok(render(p))
 }
 #[derive(serde::Deserialize)]
@@ -302,6 +354,11 @@ struct PreferenceInput {
     news_portal: Option<String>,
     support_email: Option<String>,
     support_portal: Option<String>,
+    events_email: Option<String>,
+    forum_digest_email: Option<String>,
+    mail_locale: Option<MailLanguage>,
+    operational_email: Option<String>,
+    operational_present: Option<String>,
 }
 fn boolean(v: Option<String>) -> Result<bool, StatusCode> {
     match v.as_deref() {
@@ -327,7 +384,7 @@ async fn rate(
     let source = limiter
         .trusted_proxies
         .client_ip(peer, headers)
-        .map_err(|e| e.response(l, false))?;
+        .map_err(|e| Box::new(e.response(l, false)))?;
     let mut keys = Keys::source(source);
     keys.account = account.map(|a| a.to_string());
     keys.token = token.map(|t| format!("{:x}", Sha256::digest(t.as_bytes())));
@@ -360,51 +417,39 @@ async fn save(
     {
         return Ok(*r);
     }
-    let mut tx = st
-        .pool
-        .begin()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if input.mail_locale.is_none()
+        && (input.events_email.is_some() || input.forum_digest_email.is_some())
+    {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let choices = Choices {
+        news: (boolean(input.news_email)?, boolean(input.news_portal)?),
+        support: (
+            boolean(input.support_email)?,
+            boolean(input.support_portal)?,
+        ),
+        events: boolean(input.events_email)?,
+        forum_digest: boolean(input.forum_digest_email)?,
+        operational: if boolean(input.operational_present)? {
+            Some(boolean(input.operational_email)?)
+        } else if input.operational_email.is_some() {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        } else {
+            None
+        },
+    };
     let actor = oteryn_identity::mutation_actor::MutationActor::browser(
         id,
         s.csrf_token()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     );
-    if !actor
-        .live(&mut tx)
+    if !notification_preferences::save(&st.pool, &actor, input.mail_locale, choices)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    for (category, email, portal) in [
-        (
-            oteryn_notify::Category::News,
-            input.news_email,
-            input.news_portal,
-        ),
-        (
-            oteryn_notify::Category::Support,
-            input.support_email,
-            input.support_portal,
-        ),
-    ] {
-        st.notifications
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-            .preferences(&mut tx, id, category, boolean(email)?, boolean(portal)?)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
-    tx.commit()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Redirect::to(&format!("/{}/account/notifications", l.code())).into_response())
 }
 #[derive(serde::Deserialize, Default)]
@@ -413,25 +458,23 @@ struct Token {
     token: String,
 }
 async fn unsubscribe_page(
-    Extension(l): Extension<Language>,
-    Extension(s): Extension<BrowserSession>,
-    axum::extract::Query(q): axum::extract::Query<Token>,
-) -> Result<Response, StatusCode> {
-    if q.token.len() > 512 {
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-    Ok(render(page(l, &s, "", false, false, true, q.token).await?))
-}
-async fn unsubscribe(
     State(st): State<Services>,
     supplied: Option<Extension<RateLimiter>>,
     Extension(l): Extension<Language>,
+    Extension(s): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<Token>,
 ) -> Result<Response, StatusCode> {
+    if q.token.is_empty() {
+        return Ok(oteryn_web::render(&Message {
+            lang: l.code(),
+            title: text(l, "unsubscribe-link-required"),
+        }));
+    }
+    unsubscribe_target(&st, &q.token)?;
     let limiter = supplied.map(|v| v.0).unwrap_or_else(|| st.limiter.clone());
-    if let Err(r) = rate(
+    if let Err(response) = rate(
         &limiter,
         &headers,
         peer,
@@ -442,6 +485,142 @@ async fn unsubscribe(
     )
     .await
     {
+        return Ok(*response);
+    }
+    let action = format!("/{}/unsubscribe/confirm", l.code());
+    Ok(render(page(l, &s, &action, false, true, q.token).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsubscribeConfirmation {
+    _csrf: String,
+    token: String,
+}
+
+async fn confirm_unsubscribe(
+    State(st): State<Services>,
+    supplied: Option<Extension<RateLimiter>>,
+    Extension(l): Extension<Language>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(input): Form<UnsubscribeConfirmation>,
+) -> Result<Response, StatusCode> {
+    let limiter = supplied.map(|v| v.0).unwrap_or_else(|| st.limiter.clone());
+    unsubscribe(&st, &limiter, l, peer, &headers, &input.token).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OneClick {
+    #[serde(rename = "List-Unsubscribe")]
+    action: String,
+}
+
+async fn one_click(request: Request, multipart: bool) -> Result<(), StatusCode> {
+    let invalid = StatusCode::UNPROCESSABLE_ENTITY;
+    let action = if multipart {
+        let mut fields = Multipart::from_request(request, &())
+            .await
+            .map_err(|_| invalid)?;
+        let field = fields
+            .next_field()
+            .await
+            .map_err(|_| invalid)?
+            .ok_or(invalid)?;
+        if field.name() != Some("List-Unsubscribe") || field.file_name().is_some() {
+            return Err(invalid);
+        }
+        let action = field.text().await.map_err(|_| invalid)?;
+        if fields.next_field().await.map_err(|_| invalid)?.is_some() {
+            return Err(invalid);
+        }
+        action
+    } else {
+        Form::<OneClick>::from_request(request, &())
+            .await
+            .map_err(|_| invalid)?
+            .0
+            .action
+    };
+    if action != "One-Click" {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+async fn one_click_unsubscribe(
+    State(st): State<Services>,
+    supplied: Option<Extension<RateLimiter>>,
+    Extension(l): Extension<Language>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    axum::extract::Query(q): axum::extract::Query<Token>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let headers = request.headers().clone();
+    if headers.contains_key(header::ORIGIN)
+        || headers.contains_key("sec-fetch-site")
+        || headers.contains_key("sec-fetch-mode")
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .filter(|kind| {
+            kind.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                || kind.eq_ignore_ascii_case("multipart/form-data")
+        })
+        .ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+    let multipart = content_type.eq_ignore_ascii_case("multipart/form-data");
+    one_click(request, multipart).await?;
+    let limiter = supplied.map(|v| v.0).unwrap_or_else(|| st.limiter.clone());
+    unsubscribe(&st, &limiter, l, peer, &headers, &q.token).await
+}
+
+fn unsubscribe_target<'a>(
+    st: &'a Services,
+    token: &str,
+) -> Result<(&'a oteryn_notify::Notifications, Uuid), StatusCode> {
+    if token.is_empty() || token.len() > 256 {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let notifications = st
+        .notifications
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let (account, _) = notifications
+        .unsubscribe
+        .verify(
+            token,
+            sqlx::types::time::OffsetDateTime::now_utc().unix_timestamp(),
+        )
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok((notifications, account))
+}
+
+async fn unsubscribe(
+    st: &Services,
+    limiter: &RateLimiter,
+    l: Language,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+    token: &str,
+) -> Result<Response, StatusCode> {
+    let (notifications, account) = unsubscribe_target(st, token)?;
+    if let Err(r) = rate(
+        limiter,
+        headers,
+        peer,
+        None,
+        l,
+        NamedPolicy::IdentityEmailToken,
+        Some(token),
+    )
+    .await
+    {
         return Ok(*r);
     }
     let mut tx = st
@@ -449,12 +628,25 @@ async fn unsubscribe(
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    st.notifications
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-        .unsubscribe(&mut tx, &q.token)
+    oteryn_db::mutation_budget(&mut tx)
         .await
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    notifications
+        .unsubscribe(&mut tx, token)
+        .await
+        .map_err(|error| {
+            if error.is::<sqlx::Error>() {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+        })?;
     tx.commit()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -474,21 +666,99 @@ async fn deletion(
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    let pending = st
-        .termination
-        .deletion_page(id)
-        .await
-        .map_err(failure)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let action = if pending {
+    let closure = st.termination.latest_status(id).await.map_err(failure)?;
+    let intake_enabled = st.termination.accepts_requests() && st.game_enabled;
+    if closure.is_none() && !intake_enabled {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let pending = closure.as_ref().is_some_and(|state| {
+        matches!(
+            state.platform,
+            PlatformState::Scheduled | PlatformState::Pending
+        )
+    });
+    let request_enabled = intake_enabled
+        && closure
+            .as_ref()
+            .is_none_or(|state| state.platform == PlatformState::Cancelled);
+    let action = if pending
+        && closure
+            .as_ref()
+            .is_some_and(|state| st.game_enabled || !state.close_issued)
+    {
         format!("/{}/account/privacy/delete/cancel", l.code())
+    } else if request_enabled {
+        format!("/{}/account/privacy/delete", l.code())
     } else {
         String::new()
     };
-    let mut page = page(l, &s, &action, true, pending, false, String::new()).await?;
-    page.restoration_pending=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM plat3_closure_work w WHERE w.account_id=$1 AND w.generation=(SELECT max(latest.generation) FROM plat3_closure_work latest WHERE latest.account_id=w.account_id) AND w.resolution='CANCEL' AND w.close_operation_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) JOIN plat3_closure_snapshots s ON s.account_id=w.account_id WHERE c.termination_id=w.termination_id AND c.command='ResolveAccountClosure' AND NOT s.invalid AND convert_from(r.receipt,'UTF8')::jsonb->'result_data'->>'closure_state'='CANCELLED' AND convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0->>'operation_id'=c.operation_id::text AND convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0->>'receipt_digest'=encode(r.receipt_sha256,'hex')))").bind(id).fetch_one(&st.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut page = page(l, &s, &action, true, false, String::new()).await?;
+    page.pending = pending;
+    page.closure = closure;
+    page.request_enabled = request_enabled;
     Ok(render(page))
 }
+
+pub fn configured_operator_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+    let routes = oteryn_admin::web::configured_guard(
+        Router::new()
+            .route("/admin/account-closure", get(operator_status))
+            .with_state(pool.clone()),
+        pool,
+        oteryn_admin::rbac::Permission::ViewAudit,
+    )?;
+    Ok(oteryn_web::ratelimit::finish_routes(routes))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClosureLookup {
+    lang: Option<String>,
+    reference: Option<String>,
+}
+
+#[derive(Template)]
+#[template(
+    path = "account/lifecycle/operator.html",
+    config = "../../templates/account/lifecycle/askama.toml"
+)]
+struct OperatorPage {
+    lang: Language,
+    reference: String,
+    closure: Option<ClosureStatus>,
+}
+
+impl OperatorPage {
+    fn text(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+}
+
+async fn operator_status(
+    State(pool): State<PgPool>,
+    Extension(lang): Extension<Language>,
+    Query(query): Query<ClosureLookup>,
+) -> Result<Response, StatusCode> {
+    let lang = match query.lang.as_deref() {
+        Some("pl") => Language::Pl,
+        Some("en") => Language::En,
+        None => lang,
+        _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+    };
+    let closure = match query.reference.as_deref() {
+        None => None,
+        Some(reference) => termination::status::operator_status(&pool, reference)
+            .await
+            .map_err(failure)?,
+    };
+    let reference = query.reference.unwrap_or_default();
+    Ok(oteryn_web::render(&OperatorPage {
+        lang,
+        reference,
+        closure,
+    }))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeleteInput {
@@ -584,12 +854,7 @@ async fn cancel(
         .cancel(id, &proof(&headers), &input.current_password)
         .await
         .map_err(failure)?;
-    let destination = if st.termination.accepts_requests() {
-        format!("/{}/account/privacy/delete", l.code())
-    } else {
-        format!("/{}/account/dashboard", l.code())
-    };
-    Ok(Redirect::to(&destination).into_response())
+    Ok(Redirect::to(&format!("/{}/account/privacy/delete", l.code())).into_response())
 }
 
 #[derive(Template)]
@@ -660,7 +925,115 @@ fn test_game_terminations(
 mod deletion_tests {
     use super::*;
     use axum::{body::Body, http::Request};
+    use std::time::Duration;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn postgres_logout_wins_before_closure_request() -> Result<(), Box<dyn std::error::Error>>
+    {
+        check_sudo_race(false).await
+    }
+
+    #[tokio::test]
+    async fn postgres_expired_sudo_wins_before_closure_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_sudo_race(true).await
+    }
+
+    async fn check_sudo_race(cancel: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        };
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = sudo_race(&pool, cancel).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        let (result, pending) = result?;
+        assert!(
+            matches!(result, Err(termination::Error::Unauthorized)),
+            "{result:?}"
+        );
+        assert_eq!(pending, cancel);
+        Ok(())
+    }
+
+    async fn sudo_race(
+        pool: &PgPool,
+        cancel: bool,
+    ) -> Result<(termination::Result<()>, bool), Box<dyn std::error::Error>> {
+        let account = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale)
+             VALUES('closure-race@example.test','!fixture','active','en') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        let password = "closure race fixture password";
+        let service = test_game_terminations(pool)?;
+        if cancel {
+            let actor = test_termination_actor(pool, account, password).await?;
+            service
+                .request(account, &actor, password, "TERMINATE")
+                .await?;
+        }
+        let actor = test_termination_actor(pool, account, password).await?;
+        let mut revocation = pool.begin().await?;
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *revocation)
+            .await?;
+        let change = if cancel {
+            "UPDATE web_sessions SET sudo_until=clock_timestamp() WHERE id_hash=$1"
+        } else {
+            "DELETE FROM web_sessions WHERE id_hash=$1"
+        };
+        assert_eq!(
+            sqlx::query(change)
+                .bind(Sha256::digest(actor.0.as_bytes()).to_vec())
+                .execute(&mut *revocation)
+                .await?
+                .rows_affected(),
+            1
+        );
+        let mutation = async {
+            if cancel {
+                service.cancel(account, &actor, password).await
+            } else {
+                service
+                    .request(account, &actor, password, "TERMINATE")
+                    .await
+                    .map(|_| ())
+            }
+        };
+        tokio::pin!(mutation);
+        let result = tokio::select! {
+            result = &mut mutation => {
+                revocation.commit().await?;
+                result
+            }
+            blocked = tokio::time::timeout(Duration::from_secs(5), wait_for_session_lock(pool, holder)) => {
+                blocked??;
+                revocation.commit().await?;
+                mutation.await
+            }
+        };
+        Ok((result, service.has_pending(account).await?))
+    }
+
+    async fn wait_for_session_lock(pool: &PgPool, holder: i32) -> Result<(), sqlx::Error> {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                               WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     #[tokio::test]
     async fn postgres_delete_with_character_creates_pending_game_closure()
@@ -717,7 +1090,7 @@ mod deletion_tests {
             ("confirmation", "TERMINATE"),
         ])?;
         let peer: SocketAddr = "127.0.0.1:12345".parse()?;
-        let response = configured_router(pool.clone(), test_game_terminations(pool)?)
+        let response = router(pool.clone(), test_game_terminations(pool)?, true)
             .layer(Extension(Language::En))
             .layer(Extension(ConnectInfo(peer)))
             .oneshot(

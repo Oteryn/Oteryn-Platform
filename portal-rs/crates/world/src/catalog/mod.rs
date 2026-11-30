@@ -1,8 +1,10 @@
 //! Verified CATALOG_EXPORT_V1 read cache with independently gated public projection.
 mod cache;
 mod json;
+mod payload;
 mod publication;
 mod refresh;
+pub(crate) mod review;
 mod transport;
 pub use cache::CachedEntity;
 pub use publication::CatalogStore;
@@ -17,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const SCHEMA_VERSION: &str = "1.0.0";
 const CAPABILITIES: [&str; 8] = [
     "achievement",
     "creature",
@@ -254,6 +257,27 @@ impl Source {
         }
         self.verify_bytes(&read_regular(&self.file, MAX_FILE_BYTES)?)
     }
+    async fn read_persisted(&self, db: &PgPool) -> Result<Candidate> {
+        let raw: Vec<u8> = sqlx::query_scalar(
+            "SELECT artifact FROM world_catalog_candidates
+             WHERE snapshot_id=$1 AND artifact_sha256=$2 AND source_revision=$3
+               AND authority_epoch=$4 AND ruleset_id=$5 AND content_profile_id=$6",
+        )
+        .bind(&self.fence.snapshot_id)
+        .bind(&self.expected_sha256)
+        .bind(&self.fence.source_revision)
+        .bind(&self.fence.authority_epoch)
+        .bind(&self.fence.ruleset_id)
+        .bind(&self.fence.content_profile_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::ProvenanceConflict)?;
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || source.verify_bytes(&raw))
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
     pub async fn fetch(&self) -> Result<Candidate> {
         if !sha(&self.expected_sha256, 64) {
             return Err(Error::InvalidInput);
@@ -360,11 +384,24 @@ fn sorted_unique<T: Ord>(values: impl IntoIterator<Item = T>) -> bool {
 }
 /// Verify both byte integrity and canonical semantic identity before any persistence.
 pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
+    let expected_sha256 = sidecar.strip_suffix(b"\n").unwrap_or_default();
+    let (snapshot, artifact_sha256) = verify_artifact(raw, expected_sha256, fence)?;
+    Ok(Candidate {
+        snapshot,
+        artifact: raw.to_vec(),
+        artifact_sha256,
+    })
+}
+fn verify_artifact(
+    raw: &[u8],
+    expected_sha256: &[u8],
+    fence: &Fence,
+) -> Result<(Snapshot, String)> {
     if raw.len() > MAX_FILE_BYTES {
         return Err(Error::CapacityExceeded);
     }
     let artifact_sha256 = format!("{:x}", Sha256::digest(raw));
-    if sidecar != format!("{artifact_sha256}\n").as_bytes() {
+    if expected_sha256 != artifact_sha256.as_bytes() {
         return Err(Error::IntegrityMismatch);
     }
     let value: Value = serde_json::from_slice::<json::Unique>(raw)
@@ -376,15 +413,17 @@ pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
             }
         })?
         .0;
-    let mut canonical = json::canonical(&value)?;
-    canonical.push(b'\n');
-    if canonical != raw {
-        return Err(Error::InvalidInput);
+    {
+        let mut canonical = json::canonical(&value)?;
+        canonical.push(b'\n');
+        if canonical != raw {
+            return Err(Error::InvalidInput);
+        }
     }
     let snapshot: Snapshot =
         serde_json::from_value(value.clone()).map_err(|_| Error::InvalidInput)?;
     if snapshot.contract_id != "oteryn.game-platform-catalog"
-        || snapshot.schema_version != "1.0.0"
+        || snapshot.schema_version != SCHEMA_VERSION
         || snapshot.content_authority_id != "oteryn-native"
     {
         return Err(Error::UnsupportedCapability);
@@ -413,7 +452,7 @@ pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
     {
         return Err(Error::IntegrityMismatch);
     }
-    let mut semantic = value.clone();
+    let mut semantic = value;
     let object = semantic.as_object_mut().ok_or(Error::InvalidInput)?;
     object.remove("snapshot_id");
     object.remove("payload_digest");
@@ -422,12 +461,9 @@ pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
     {
         return Err(Error::IntegrityMismatch);
     }
+    drop(semantic);
     validate(&snapshot)?;
-    Ok(Candidate {
-        snapshot,
-        artifact: raw.to_vec(),
-        artifact_sha256,
-    })
+    Ok((snapshot, artifact_sha256))
 }
 fn validate_timestamp(s: &str) -> Result<()> {
     if s.len() != 20
@@ -528,12 +564,14 @@ fn validate(s: &Snapshot) -> Result<()> {
     {
         return Err(Error::InvalidInput);
     }
-    let mut entities = BTreeSet::new();
+    let mut entities = BTreeMap::new();
     for e in &s.entities {
         supported(&e.capability_id)?;
         if !token(&e.r#type, 64, true)
             || !key(&e.content_key)
-            || !entities.insert(e.content_key.as_str())
+            || entities
+                .insert(e.content_key.as_str(), e.r#type.as_str())
+                .is_some()
             || !e.data.is_object()
         {
             return Err(Error::InvalidInput);
@@ -556,10 +594,10 @@ fn validate(s: &Snapshot) -> Result<()> {
             || !key(&r.relation_key)
             || !relations.insert(r.relation_key.as_str())
             || !key(&r.source)
-            || !entities.contains(r.source.as_str())
+            || !entities.contains_key(r.source.as_str())
             || r.target
                 .as_ref()
-                .is_some_and(|t| !key(t) || !entities.contains(t.as_str()))
+                .is_some_and(|t| !key(t) || !entities.contains_key(t.as_str()))
             || !r.data.is_object()
         {
             return Err(Error::InvalidInput);
@@ -571,7 +609,7 @@ fn validate(s: &Snapshot) -> Result<()> {
         supported(&t.capability_id)?;
         if !key(&t.content_key)
             || !tombstones.insert(&t.content_key)
-            || entities.contains(t.content_key.as_str())
+            || entities.contains_key(t.content_key.as_str())
             || complete.get(t.capability_id.as_str()) != Some(&"complete")
             || t.reason.is_empty()
             || t.reason.len() > 2048
@@ -579,7 +617,7 @@ fn validate(s: &Snapshot) -> Result<()> {
             return Err(Error::InvalidInput);
         }
     }
-    Ok(())
+    payload::validate(s, &entities)
 }
 impl Candidate {
     pub fn snapshot_id(&self) -> &str {
@@ -603,13 +641,29 @@ impl Candidate {
         if stored != (self.artifact_sha256.clone(), self.artifact.clone()) {
             return Err(Error::IntegrityMismatch);
         }
+        let coverage: BTreeMap<_, _> = s
+            .capability_manifest
+            .iter()
+            .zip(&s.completeness_manifest)
+            .map(|(cap, completeness)| (&cap.capability_id, [&cap.support, &completeness.state]))
+            .collect();
+        sqlx::query(
+            "INSERT INTO world_catalog_review_coverage(snapshot_id,artifact_sha256,coverage)
+             VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(&s.snapshot_id)
+        .bind(&self.artifact_sha256)
+        .bind(sqlx::types::Json(coverage))
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
         self.rebuild_cache(&mut tx).await?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         Ok(())
     }
 }
 /// Refresh is invoked in a background task by serve. Only the explicit publication
-/// switch enables complete-category projection; intake alone never grants visibility.
+/// switch and durable staff authorization enable complete-category projection.
 pub async fn read_configured(db: &PgPool) -> Result<Option<String>> {
     let Some(source) = Source::configured()? else {
         return Ok(None);

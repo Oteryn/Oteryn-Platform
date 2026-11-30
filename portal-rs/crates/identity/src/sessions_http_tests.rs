@@ -303,3 +303,87 @@ async fn audit02_shared_login_completion_deduplicates_history_and_email() -> Tes
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn session_revocation_notice_is_consumed_once() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (_, cookie, csrf, _) = fixture(&db.pool, "browser").await;
+    let app =
+        router(db.pool.clone(), SessionLayer::new(db.pool.clone())).layer(Extension(Language::En));
+    let path = "/en/account/sessions";
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("{path}/{}", uuid::Uuid::now_v7()),
+            &cookie,
+            &format!("_csrf={csrf}"),
+        ))
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], path);
+    for expect_notice in [true, false] {
+        let page = app
+            .clone()
+            .oneshot(request("GET", path, &cookie, ""))
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        assert_eq!(html.contains("role=\"status\""), expect_notice);
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn delete_session_redirect_requires_get() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (account, cookie, csrf, _) = fixture(&db.pool, "browser").await;
+    let other: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at)
+         VALUES(sha256('other'::bytea),$1,'other',$2,now()+interval '1 hour',now()+interval '2 hours') RETURNING session_id",
+    ).bind(account).bind(&csrf).fetch_one(&db.pool).await?;
+    let app =
+        router(db.pool.clone(), SessionLayer::new(db.pool.clone())).layer(Extension(Language::En));
+    let path = "/en/account/sessions";
+    let target = format!("{path}/{other}");
+    for (target, form, expected) in [
+        (target.as_str(), String::new(), StatusCode::FORBIDDEN),
+        (
+            "/en/account/sessions/bad",
+            format!("_csrf={csrf}"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            target.as_str(),
+            format!("_csrf={csrf}"),
+            StatusCode::SEE_OTHER,
+        ),
+        (path, format!("_csrf={csrf}"), StatusCode::SEE_OTHER),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request("DELETE", target, &cookie, &form))
+            .await?;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::SEE_OTHER {
+            assert_eq!(response.headers()[header::LOCATION], path);
+            assert_eq!(
+                app.clone()
+                    .oneshot(request("GET", path, &cookie, ""))
+                    .await?
+                    .status(),
+                StatusCode::OK
+            );
+        }
+    }
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(remaining, 1);
+    db.close().await
+}

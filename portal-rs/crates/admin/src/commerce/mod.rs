@@ -9,7 +9,11 @@ pub mod audit_change;
 pub mod configured;
 mod effects;
 mod http;
+mod operation_status;
+mod payment_reconciliation;
+mod qualification;
 mod reconcile;
+mod wallet_console;
 pub use configured::*;
 pub use effects::*;
 pub use http::{configured_router, router};
@@ -41,17 +45,33 @@ pub enum Command {
     Adjust {
         amount: i64,
     },
+    FreezeOutgoing {
+        reason_code: String,
+    },
+    // Keep recorded combined actions readable for commerce authorization checks.
+    #[serde(alias = "lift_outgoing")]
+    UnfreezeOutgoing,
+    LiftRecoveryHold,
+    ReverseTransfer,
     /// Review is deliberately incapable of changing payment state.
     Reconcile,
-    /// Only full refunds are supported by the current payment provider contract.
     Refund,
+    RefundCoins {
+        coins: i64,
+    },
 }
 impl Command {
     pub fn permission(&self) -> rbac::Permission {
         match self {
             Self::Grant { .. } | Self::Revoke => rbac::Permission::ManagePremiumTime,
-            Self::Adjust { .. } => rbac::Permission::ManageMarketplace,
-            Self::Reconcile | Self::Refund => rbac::Permission::ReconcilePayments,
+            Self::Adjust { .. }
+            | Self::FreezeOutgoing { .. }
+            | Self::UnfreezeOutgoing
+            | Self::LiftRecoveryHold
+            | Self::ReverseTransfer => rbac::Permission::ManageMarketplace,
+            Self::Reconcile | Self::Refund | Self::RefundCoins { .. } => {
+                rbac::Permission::ReconcilePayments
+            }
         }
     }
     fn approval(&self) -> bool {
@@ -59,7 +79,7 @@ impl Command {
         // premium grant needs four eyes. Revocation only removes value.
         matches!(
             self,
-            Self::Grant { .. } | Self::Adjust { .. } | Self::Refund
+            Self::Grant { .. } | Self::Adjust { .. } | Self::Refund | Self::RefundCoins { .. }
         )
     }
     fn validate(&self, flags: Flags) -> Result<(), Error> {
@@ -77,8 +97,13 @@ impl Command {
                 }
                 flags.wallet
             }
+            Self::FreezeOutgoing { .. }
+            | Self::UnfreezeOutgoing
+            | Self::LiftRecoveryHold
+            | Self::ReverseTransfer => flags.wallet,
             Self::Reconcile => flags.payments,
-            Self::Refund => flags.payments && flags.refunds,
+            Self::RefundCoins { coins } if *coins <= 0 => return Err(Error::Invalid),
+            Self::Refund | Self::RefundCoins { .. } => flags.payments && flags.refunds,
         };
         if flags.enabled && enabled {
             Ok(())
@@ -112,6 +137,8 @@ pub enum Error {
     Denied,
     #[error("commerce request conflicts with existing state")]
     Conflict,
+    #[error(transparent)]
+    RefundPolicy(#[from] oteryn_payments::refund_policy::Refusal),
     #[error("commerce dependency unavailable")]
     Unavailable,
     #[error("commerce storage unavailable")]
@@ -200,11 +227,23 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         rbac::mutation_budget(&mut tx).await?;
         // Serialize with T10/T10b role writers. Check both staff permissions under
         // the lock, including on idempotent replays and approval requests.
-        let owner = payment_owner(&mut tx, &request.command, request.target).await?;
+        let mut participants = vec![context.account];
+        let mut missing_transfer = false;
+        if matches!(request.command, Command::ReverseTransfer) {
+            match oteryn_wallet::transfer_parties_in(&mut tx, request.target).await {
+                Ok((sender, recipient, _)) => participants.extend([sender, recipient]),
+                Err(oteryn_wallet::Error::Refused(oteryn_wallet::Refusal::TransferMissing)) => {
+                    missing_transfer = true;
+                }
+                Err(error) => return Err(wallet_action_error(error)),
+            }
+        } else {
+            participants.push(payment_owner(&mut tx, &request.command, request.target).await?);
+        }
         let operation_id = request.request_id;
         let authorization = rbac::authorize_mutation_with_resources(
             &mut tx,
-            &[context.account, owner],
+            &participants,
             move |connection| {
                 Box::pin(async move {
                     sqlx::query("SELECT id FROM commerce_operations WHERE id=$1 FOR UPDATE")
@@ -226,7 +265,8 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         let authorization = authorization.and_then(|()| {
             if context.mfa_verified
                 && valid_id(context.account)
-                && (owner != context.account || matches!(request.command, Command::Reconcile))
+                && (!participants[1..].contains(&context.account)
+                    || matches!(request.command, Command::Reconcile))
             {
                 Ok(())
             } else {
@@ -261,6 +301,9 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
                 tx.commit().await?;
             }
             return Err(error);
+        }
+        if missing_transfer {
+            return Err(Error::Invalid);
         }
         let submission = self
             .submit_locked(&mut tx, context, &request, &hash)
@@ -444,7 +487,6 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         Ok(Some((actor, request, hash, result)))
     }
 }
-
 enum Submission {
     Replay {
         pending: bool,
@@ -479,6 +521,20 @@ async fn approval_target(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Appr
         owner,
         command,
     })
+}
+
+fn wallet_action_error(error: oteryn_wallet::Error) -> Error {
+    use oteryn_wallet::{Error as WalletError, Refusal};
+    match error {
+        WalletError::Storage(error) => Error::Storage(error),
+        WalletError::Refused(
+            Refusal::InvalidIdentifier
+            | Refusal::InvalidReason
+            | Refusal::TransferMissing
+            | Refusal::UnknownAccount,
+        ) => Error::Invalid,
+        WalletError::Refused(_) => Error::Conflict,
+    }
 }
 
 async fn complete(
@@ -540,7 +596,10 @@ async fn payment_owner(
     command: &Command,
     target: Uuid,
 ) -> Result<Uuid, Error> {
-    if matches!(command, Command::Reconcile | Command::Refund) {
+    if matches!(
+        command,
+        Command::Reconcile | Command::Refund | Command::RefundCoins { .. }
+    ) {
         Ok(
             sqlx::query_scalar("SELECT account_id FROM payment_intents WHERE id=$1")
                 .bind(target)

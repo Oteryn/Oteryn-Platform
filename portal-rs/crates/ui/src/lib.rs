@@ -232,7 +232,20 @@ impl Registry {
         let mut entries: Vec<NavLink> = self
             .entries
             .iter()
-            .filter(|entry| entry.section != "account-passkeys" || !signed_in || passkeys_eligible)
+            .filter(|entry| {
+                !matches!(account, Account::Anonymous)
+                    || !matches!(entry.section, "pass" | "places")
+            })
+            .filter(|entry| {
+                entry.section != "account-passkeys"
+                    || !matches!(
+                        account,
+                        Account::SignedIn {
+                            passkeys_eligible: false,
+                            ..
+                        }
+                    )
+            })
             .map(|e| {
                 let route = if e.section == "account-passkeys" && !signed_in {
                     "account/passkeys"
@@ -283,9 +296,15 @@ impl Registry {
                 })
             })
             .collect();
+        let shop_fallback = matches!(
+            clean,
+            "/static/thais/shop-pl.html" | "/static/thais/shop-en.html"
+        );
         Chrome {
             lang: lang.to_owned(),
-            alternate_url: if let Some(rest) = clean
+            alternate_url: if shop_fallback {
+                format!("/static/thais/shop-{other}.html")
+            } else if let Some(rest) = clean
                 .strip_prefix("/admin/pl/")
                 .or_else(|| clean.strip_prefix("/admin/en/"))
             {
@@ -304,7 +323,11 @@ impl Registry {
             groups,
             home_current: matches!(clean, "/" | "/pl" | "/en" | "/pl/" | "/en/"),
             current_section,
+            service_status_current: suffix == "status" || suffix.starts_with("status/"),
             account,
+            login_current: suffix == "login",
+            help_current: matches!(suffix, "help" | "support"),
+            shop_fallback,
             login_mounted: self.login,
             registration_mounted: self.registration,
             account_mounted: self.account,
@@ -321,6 +344,7 @@ impl Registry {
             } else {
                 Vec::new()
             },
+            editorial_menu: EditorialMenu::default(),
         }
     }
 }
@@ -356,6 +380,20 @@ impl NavGroup {
         self.links.iter().any(|link| link.current)
     }
 }
+/// Localized links supplied by the editorial publication projection.
+#[derive(Clone, Debug)]
+pub struct EditorialLink {
+    pub label: String,
+    pub url: String,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EditorialMenu {
+    pub world: Vec<EditorialLink>,
+    pub community: Vec<EditorialLink>,
+}
+
 /// Request extension and template field. Default renders a usable anonymous shell.
 #[derive(Clone, Debug)]
 pub struct Chrome {
@@ -366,12 +404,17 @@ pub struct Chrome {
     pub groups: Vec<NavGroup>,
     pub current_section: String,
     pub home_current: bool,
+    pub service_status_current: bool,
     pub account: Account,
+    pub login_current: bool,
+    pub help_current: bool,
+    pub shop_fallback: bool,
     pub login_mounted: bool,
     pub registration_mounted: bool,
     pub account_mounted: bool,
     pub staff_dashboard: Option<String>,
     pub player_navigation: Vec<panels::Link>,
+    pub editorial_menu: EditorialMenu,
 }
 impl Default for Chrome {
     fn default() -> Self {
@@ -459,6 +502,18 @@ impl<'a> Home<'a> {
 pub fn home(chrome: &Chrome, data: &HomeData) -> Response {
     render(&Home::new(chrome, data), StatusCode::OK)
 }
+
+#[derive(Template)]
+#[template(path = "pages/shop-fallback.html")]
+struct ShopFallback<'a> {
+    chrome: &'a Chrome,
+}
+
+/// Render the localized landing page for an unavailable shop.
+pub fn shop_fallback(chrome: &Chrome) -> Response {
+    render(&ShopFallback { chrome }, StatusCode::OK)
+}
+
 #[derive(Template)]
 #[template(path = "components/shell-header.html")]
 struct ShellHeader<'a> {
@@ -749,7 +804,7 @@ mod tests {
                 assert!(html.contains(&format!("<html lang=\"{lang}\" data-theme=\"dark\">")));
                 assert!(html.contains(&format!(
                     "<h1 id=\"hero-title\">{}</h1>",
-                    chrome.text("shell-news")
+                    chrome.text("home-link")
                 )));
                 assert!(html.contains("/static/thais/home.css"));
                 assert!(html.contains("class=\"op-theme op-shell\""));
@@ -759,8 +814,9 @@ mod tests {
                 assert_eq!(html.contains("/register\""), enabled);
                 assert!(!html.contains("/logout\""));
                 assert!(!html.contains("style="));
-                assert_eq!(html.matches("<script").count(), 1);
+                assert_eq!(html.matches("<script").count(), 2);
                 assert!(html.contains("src=\"/static/thais/home.js\""));
+                assert!(html.contains("src=\"/static/status/status.js\""));
             }
             let mut registry = registry();
             registry.section(
@@ -768,6 +824,14 @@ mod tests {
                 "account-overview",
                 "shell-account-overview",
                 "/account",
+                Group::Account,
+                false,
+            );
+            registry.section(
+                true,
+                "sandbox-coin-checkout",
+                "shell-sandbox-coin-checkout",
+                "panel/payments/coin-checkout",
                 Group::Account,
                 false,
             );
@@ -783,6 +847,7 @@ mod tests {
             assert!(html.contains(&format!("action=\"/{lang}/logout\" method=\"post\"")));
             assert!(html.contains("name=\"_csrf\" value=\"escaped&#60;&#38;token\""));
             assert!(html.contains("href=\"/account\""));
+            assert!(html.contains(&format!("href=\"/{lang}/panel/payments/coin-checkout\"")));
             assert!(!html.contains("/login\""));
             assert!(!html.contains("/register\""));
         }
@@ -921,6 +986,43 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn account_navigation_displays_both_remembered_device_entries() -> Result<(), askama::Error> {
+        let mut registry = registry();
+        registry.account = true;
+        let links = [
+            (
+                "account-remembered-devices",
+                "shell-account-remembered-devices",
+                "mfa#remembered-devices",
+            ),
+            (
+                "account-native-devices",
+                "shell-account-native-devices",
+                "account/security/native-devices",
+            ),
+        ];
+        for (key, label, path) in links {
+            registry.section(true, key, label, path, Group::Account, false);
+        }
+        for lang in ["pl", "en"] {
+            let chrome = registry.chrome(
+                lang,
+                "/account",
+                Account::SignedIn {
+                    csrf: String::new(),
+                    passkeys_eligible: false,
+                },
+            );
+            let html = ShellHeader { chrome: &chrome }.render()?;
+            for (_, label, path) in links {
+                assert!(html.contains(&format!(r#"href="/{lang}/{path}""#)));
+                assert!(html.contains(&chrome.text(label)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn home_distinguishes_empty_and_unavailable_news_without_extra_hero_actions()
     -> Result<(), askama::Error> {
         for lang in ["pl", "en"] {
@@ -942,7 +1044,7 @@ mod tests {
                 let html = Home::new(&chrome, &data).render()?;
                 assert!(html.contains(&format!(
                     "<h1 id=\"hero-title\">{}</h1>",
-                    chrome.text("shell-news")
+                    chrome.text("home-link")
                 )));
                 assert!(html.contains(&chrome.text(status)));
                 assert!(!html.contains(&chrome.text(other_status)));

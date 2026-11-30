@@ -6,23 +6,25 @@ use askama::Template;
 use axum::{
     Extension, Form, Json, Router,
     body::{Body, to_bytes},
-    extract::{Path, RawQuery, Request, State},
+    extract::{Path, Query, RawQuery, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{any, get, post},
 };
-use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_ui::Chrome;
 use oteryn_web::session::{BrowserSession, SessionKey, SessionLayer};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::account::Locale;
 use crate::coin::{
     CHECKOUT_PATH, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id, checkout_path,
 };
 use crate::coin_store::{CoinError, CoinPurchases};
+
+pub(crate) mod browser;
 
 const API: &str = "/api/v1/native-account/coin-purchases";
 /// The session's post-login return target, shared with the OAuth authorize flow.
@@ -35,28 +37,49 @@ pub fn router(pool: PgPool, service: Service) -> Router {
         .route(&format!("{API}/balance"), get(balance))
         .route(&format!("{API}/orders"), post(create))
         .route(&format!("{API}/requests/{{request_id}}"), get(status))
+        .route(
+            &format!("{API}/requests/{{request_id}}/reconcile"),
+            post(reconcile),
+        )
         .with_state(service.clone());
     let path = format!("{CHECKOUT_PATH}{{order_id}}");
     let page = match service {
         Some(service) => Router::new()
-            .route(&path, oteryn_web::html::get(page).post(act))
+            .route(&path, get(page).post(act))
+            .route(
+                browser::PATH,
+                if service.sandbox_enabled() {
+                    get(browser::page).post(browser::submit)
+                } else {
+                    get(unavailable).post(unavailable)
+                },
+            )
             .route_layer(middleware::from_fn_with_state(
                 SessionLayer::new(pool),
                 oteryn_web::session::middleware,
             ))
             .with_state(service),
-        None => Router::new().route(&path, any(unavailable)),
+        None => Router::new()
+            .route(&path, any(unavailable))
+            .route(browser::PATH, get(unavailable).post(unavailable)),
     };
     api.merge(page).layer(middleware::from_fn(private))
 }
 
 async fn private(request: Request, next: Next) -> Response {
-    let checkout_page = request.method() == axum::http::Method::GET
-        && request.uri().path().starts_with(CHECKOUT_PATH);
+    let checkout_page = request.uri().path().starts_with(CHECKOUT_PATH)
+        || request
+            .uri()
+            .path()
+            .ends_with("/panel/payments/coin-checkout");
     let mut response = next.run(request).await;
     // Chromium sends Origin: null on form submissions from a no-referrer page.
     // Retain the origin of same-origin checkout POSTs for the shared CSRF guard.
-    let referrer = if checkout_page && response.status() == StatusCode::OK {
+    let html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/html"));
+    let referrer = if checkout_page && (html || response.status() == StatusCode::OK) {
         "same-origin"
     } else {
         "no-referrer"
@@ -198,182 +221,94 @@ async fn status(
     )
 }
 
+async fn reconcile(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    Path(request_id): Path<String>,
+) -> Response {
+    reply(
+        async {
+            let (service, payer) = payer(&service, &headers).await?;
+            let request = canonical_id(&request_id).ok_or(CoinError::Invalid)?;
+            service.reconcile(payer, request).await
+        }
+        .await,
+    )
+}
+
 #[derive(Template)]
 #[template(path = "coin/checkout.html")]
 struct CheckoutPage {
-    lang: String,
-    labels: FluentBundle<FluentResource>,
+    locale: Locale,
+    browser: bool,
+    review: bool,
     csrf: String,
     order_id: Uuid,
     coins: i64,
     price: String,
-    state: OrderState,
-}
-
-impl CheckoutPage {
-    fn labels(lang: &str) -> FluentBundle<FluentResource> {
-        let source = if lang == "en" {
-            include_str!("../templates/coin/en.ftl")
-        } else {
-            include_str!("../templates/coin/pl.ftl")
-        };
-        let mut bundle = FluentBundle::new(vec![lang.parse().unwrap_or_default()]);
-        if let Ok(resource) = FluentResource::try_new(source.to_owned()) {
-            let _ = bundle.add_resource(resource);
-        }
-        bundle
-    }
-
-    fn text(&self, key: &str) -> String {
-        self.labels
-            .get_message(&format!("coin-checkout-{key}"))
-            .and_then(|message| message.value())
-            .map(|value| {
-                self.labels
-                    .format_pattern(value, None, &mut Vec::new())
-                    .into_owned()
-            })
-            .unwrap_or_default()
-    }
-
-    fn awaiting(&self) -> bool {
-        self.state == OrderState::AwaitingPayment
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn checkout_uses_the_requested_locale_for_copy_and_order_state() -> Result<(), askama::Error> {
-    for (lang, title, status, pay, price) in [
-        (
-            "pl",
-            "Zakup monet w trybie testowym",
-            "Oczekuje na płatność",
-            "Zakończ płatność testową",
-            "10,00 PLN",
-        ),
-        (
-            "en",
-            "Sandbox coin checkout",
-            "Awaiting payment",
-            "Complete test payment",
-            "10.00 PLN",
-        ),
-    ] {
-        let page = CheckoutPage {
-            lang: lang.into(),
-            labels: CheckoutPage::labels(lang),
-            csrf: String::new(),
-            order_id: Uuid::nil(),
-            coins: 12,
-            price: crate::coin::Price {
-                minor_units: 1000,
-                currency: "PLN".into(),
-                exponent: 2,
-            }
-            .display_for_locale(lang),
-            state: OrderState::AwaitingPayment,
-        };
-        let html = page.render()?;
-        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
-        assert!(html.contains(&format!("<title>{title} · Oteryn</title>")));
-        assert!(html.contains(&format!("<h1>{title}</h1>")));
-        assert!(html.contains(&format!("<dd>{status}</dd>")));
-        assert!(html.contains(&format!("<dd>{price}</dd>")));
-        assert!(html.contains(pay));
-        for state in [
-            OrderState::AwaitingPayment,
-            OrderState::Processing,
-            OrderState::Paid,
-            OrderState::Failed,
-            OrderState::Refunded,
-            OrderState::Chargeback,
-        ] {
-            assert!(
-                !page.text(state.as_str()).is_empty(),
-                "{lang}: missing {state:?}"
-            );
-        }
-    }
-    Ok(())
+    state: String,
+    awaiting: bool,
+    sandbox: bool,
+    refundable: bool,
+    refund_request: Uuid,
 }
 
 impl CheckoutPage {
     fn response(&self) -> Response {
         let mut response = oteryn_web::render(self);
-        // Chromium sends Origin: null on form POSTs from a no-referrer page.
         response.headers_mut().insert(
             header::REFERRER_POLICY,
             HeaderValue::from_static("same-origin"),
+        );
+        response.headers_mut().insert(
+            header::CONTENT_LANGUAGE,
+            HeaderValue::from_static(self.locale.0),
         );
         response
     }
 }
 
-fn checkout_language<'a>(chrome: Option<&'a Extension<Chrome>>, headers: &HeaderMap) -> &'a str {
-    chrome.map_or_else(
-        || oteryn_web::Language::from_headers(headers).code(),
-        |Extension(chrome)| chrome.lang.as_str(),
-    )
+#[derive(Deserialize)]
+struct Decision {
+    action: String,
+    coins: Option<i64>,
+    refund_request: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct CheckoutQuery {
+    lang: Option<String>,
+    stripe_return: Option<String>,
+}
+impl CheckoutQuery {
+    fn locale(&self, fallback: &str) -> Result<Locale, StatusCode> {
+        Locale::parse(self.lang.as_deref().unwrap_or(fallback))
+    }
+    fn target(&self, order: Uuid, locale: Locale) -> String {
+        let path = checkout_path(order);
+        if self.lang.is_some() {
+            format!("{path}?lang={}", locale.0)
+        } else {
+            path
+        }
+    }
 }
 
 fn checkout_login(lang: &str) -> Redirect {
     Redirect::to(&format!("/{lang}/login"))
 }
 
-#[cfg(test)]
-#[test]
-fn checkout_localizes_login_and_failed_payment() -> Result<(), askama::Error> {
-    for (preference, lang, title, failed) in [
-        ("en-GB", "en", "Sandbox coin checkout", "Failed"),
-        (
-            "pl-PL",
-            "pl",
-            "Zakup monet w trybie testowym",
-            "Niepowodzenie",
-        ),
-    ] {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::ACCEPT_LANGUAGE,
-            HeaderValue::from_static(preference),
-        );
-        assert_eq!(checkout_language(None, &headers), lang);
-        assert_eq!(
-            checkout_login(lang).into_response().headers()[header::LOCATION],
-            format!("/{lang}/login"),
-        );
-        let html = CheckoutPage {
-            lang: lang.to_owned(),
-            labels: CheckoutPage::labels(lang),
-            csrf: String::new(),
-            order_id: Uuid::nil(),
-            coins: 10,
-            price: "1.00 PLN".to_owned(),
-            state: OrderState::Failed,
-        }
-        .render()?;
-        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
-        assert!(html.contains(&format!("<h1>{title}</h1>")));
-        assert!(html.contains(&format!("<dd>{failed}</dd>")));
-        assert!(!html.contains("<form"));
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct Decision {
-    action: String,
-}
-
 async fn page(
     State(service): State<Arc<CoinPurchases>>,
     Extension(session): Extension<BrowserSession>,
     Path(order): Path<String>,
-    chrome: Option<Extension<Chrome>>,
+    Query(query): Query<CheckoutQuery>,
     headers: HeaderMap,
+    chrome: Option<Extension<Chrome>>,
 ) -> Response {
-    let lang = checkout_language(chrome.as_ref(), &headers);
+    let Ok(locale) = query.locale(checkout_language(chrome.as_ref(), &headers)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -384,25 +319,49 @@ async fn page(
         if session.set(RETURN_KEY, &target).await.is_err() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        return checkout_login(lang).into_response();
+        return checkout_login(locale.0).into_response();
     };
-    let order = match service.checkout(account, order).await {
+    let stripe = !service.sandbox_enabled();
+    let returned = stripe && matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
+    let result = if returned {
+        // A browser return only displays the local state. Stripe's signed
+        // webhook is the authority for both payment and failure.
+        service.checkout_status(account, order).await
+    } else {
+        service.checkout(account, order).await
+    };
+    let order = match result {
         Ok(order) => order,
         Err(error) => return refusal(error),
     };
+    if stripe
+        && !returned
+        && let Some(url) = &order.checkout_url
+    {
+        // checkout() returns a validated Stripe URL only for an awaiting order.
+        return Redirect::to(url).into_response();
+    }
     let Ok(csrf) = session.csrf_token().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let price = order.price.display_for_locale(lang);
-    CheckoutPage {
-        labels: CheckoutPage::labels(lang),
-        lang: lang.to_owned(),
+    let sandbox = !stripe && order.sandbox;
+    (CheckoutPage {
+        locale,
+        browser: sandbox && order.character_id.is_none(),
+        review: order.review_required,
         csrf,
         order_id: order.order_id,
         coins: order.coins,
-        price,
-        state: order.state,
-    }
+        price: order.price.display_for_locale(locale.0),
+        state: locale.text(order.display_state()),
+        awaiting: sandbox && order.state == OrderState::AwaitingPayment,
+        refundable: service.refunds_enabled()
+            && order.state == OrderState::Paid
+            && order.code == OrderState::Paid.code()
+            && !order.review_required,
+        refund_request: oteryn_core::new_id(),
+        sandbox,
+    })
     .response()
 }
 
@@ -411,25 +370,48 @@ async fn act(
     State(service): State<Arc<CoinPurchases>>,
     Extension(session): Extension<BrowserSession>,
     Path(order): Path<String>,
-    chrome: Option<Extension<Chrome>>,
+    Query(query): Query<CheckoutQuery>,
     headers: HeaderMap,
+    chrome: Option<Extension<Chrome>>,
     Form(decision): Form<Decision>,
 ) -> Response {
+    let Ok(locale) = query.locale(checkout_language(chrome.as_ref(), &headers)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let Some(account) = session.account_id().await else {
-        return checkout_login(checkout_language(chrome.as_ref(), &headers)).into_response();
+        return checkout_login(locale.0).into_response();
     };
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if decision.action == "refund" {
+        let (Some(request_id), Some(coins)) = (decision.refund_request, decision.coins) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return match service
+            .refund_order(account, order, request_id, coins)
+            .await
+        {
+            Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(error) => refund_refusal(locale, error),
+        };
+    }
     let paid = match decision.action.as_str() {
         "pay" => true,
         "fail" => false,
         _ => return invalid_checkout_action(chrome, &headers),
     };
     match service.sandbox_complete(account, order, paid).await {
-        Ok(_) => Redirect::to(&format!("{CHECKOUT_PATH}{order}")).into_response(),
+        Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
         Err(error) => refusal(error),
     }
+}
+
+fn checkout_language<'a>(chrome: Option<&'a Extension<Chrome>>, headers: &HeaderMap) -> &'a str {
+    chrome.map_or_else(
+        || oteryn_web::Language::from_headers(headers).code(),
+        |Extension(chrome)| chrome.lang.as_str(),
+    )
 }
 
 fn invalid_checkout_action(chrome: Option<Extension<Chrome>>, headers: &HeaderMap) -> Response {
@@ -456,6 +438,22 @@ fn invalid_checkout_action(chrome: Option<Extension<Chrome>>, headers: &HeaderMa
         language.text("error-400-description"),
     )
         .into_response()
+}
+
+fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Response {
+    use crate::refund_policy::Refusal;
+    let (status, key) = match error {
+        Refusal::ExceedsUnspent { .. } => (StatusCode::CONFLICT, "coin-refund-spent"),
+        Refusal::AlreadyRequested => (StatusCode::CONFLICT, "coin-refund-already-requested"),
+        Refusal::UnavailablePurchase | Refusal::Disabled => {
+            (StatusCode::NOT_FOUND, "coin-refund-unavailable")
+        }
+        Refusal::InvalidAmount | Refusal::BelowMinorUnit => {
+            (StatusCode::BAD_REQUEST, "coin-refund-invalid")
+        }
+        Refusal::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "coin-refund-unavailable"),
+    };
+    (status, locale.text(key)).into_response()
 }
 
 #[cfg(test)]
@@ -490,13 +488,18 @@ mod tests {
     #[test]
     fn checkout_form_keeps_the_origin_for_csrf_verification() {
         let response = CheckoutPage {
-            lang: "en".into(),
-            labels: CheckoutPage::labels("en"),
+            locale: Locale("en"),
+            browser: true,
+            review: false,
+            sandbox: true,
+            awaiting: true,
+            refundable: false,
+            refund_request: Uuid::nil(),
             csrf: "local-test-value".into(),
             order_id: Uuid::now_v7(),
             coins: 1,
             price: "1.00 PLN".into(),
-            state: OrderState::AwaitingPayment,
+            state: "Awaiting payment".into(),
         }
         .response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -530,4 +533,203 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod qualification_tests {
+    use super::*;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn sandbox_checkout_requires_canonical_ids() {
+        let id = "01934f10-7c02-7001-805b-3b1122334402".to_owned();
+        let form = browser::Buy {
+            package: id.clone(),
+            quote: id.clone(),
+            request: id.to_uppercase(),
+            _csrf: None,
+        };
+        assert!(form.order_request().is_err());
+        let form = browser::Buy {
+            request: id,
+            ..form
+        };
+        assert!(matches!(form.order_request(), Ok(request) if request.character_id.is_none()));
+    }
+
+    #[tokio::test]
+    async fn qualification_checkout_forms_accept_only_the_selected_action()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = Router::new().route(
+            "/",
+            post(|Form(input): Form<browser::Input>| async move {
+                match input {
+                    browser::Input::Quote { .. } => StatusCode::OK,
+                    browser::Input::Order(buy) if buy.order_request().is_ok() => {
+                        StatusCode::SEE_OTHER
+                    }
+                    browser::Input::Order(_) => StatusCode::BAD_REQUEST,
+                }
+            }),
+        );
+        let id = Uuid::now_v7();
+        let quote = format!("action=quote&package={id}&_csrf=test");
+        let order = format!("action=order&package={id}&quote={id}&request={id}&_csrf=test");
+        for (body, status) in [
+            (quote.clone(), StatusCode::OK),
+            (order.clone(), StatusCode::SEE_OTHER),
+            (
+                format!("{quote}&coins=500"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                format!("{order}&character_id={id}"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                order.replace(&format!("quote={id}"), "quote=invalid"),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qualification_checkout_refuses_when_disabled() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
+        for method in ["GET", "POST"] {
+            let response = router(pool.clone(), None)
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/en/panel/payments/coin-checkout")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn checkout_localizes_login_and_failed_payment() -> Result<(), askama::Error> {
+    for (preference, lang, title, failed) in [
+        ("en-GB", "en", "Sandbox coin checkout", "Failed"),
+        (
+            "pl-PL",
+            "pl",
+            "Zakup monet w trybie testowym",
+            "Niepowodzenie",
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static(preference),
+        );
+        assert_eq!(checkout_language(None, &headers), lang);
+        assert_eq!(
+            checkout_login(lang).into_response().headers()[header::LOCATION],
+            format!("/{lang}/login"),
+        );
+        let locale = Locale(lang);
+        let html = CheckoutPage {
+            locale,
+            browser: true,
+            review: false,
+            csrf: String::new(),
+            order_id: Uuid::nil(),
+            coins: 10,
+            price: "1.00 PLN".to_owned(),
+            state: locale.text(OrderState::Failed.as_str()),
+            awaiting: false,
+            sandbox: true,
+            refundable: false,
+            refund_request: Uuid::nil(),
+        }
+        .render()?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!("<dd data-payment-state>{failed}</dd>")));
+        assert!(!html.contains("<form"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn checkout_uses_the_requested_locale_for_copy_and_order_state() -> Result<(), askama::Error> {
+    for (lang, title, status, pay, price) in [
+        (
+            "pl",
+            "Zakup monet w trybie testowym",
+            "Oczekuje na płatność",
+            "Zakończ płatność testową",
+            "10,00 PLN",
+        ),
+        (
+            "en",
+            "Sandbox coin checkout",
+            "Awaiting payment",
+            "Complete test payment",
+            "10.00 PLN",
+        ),
+    ] {
+        let locale = Locale(lang);
+        let page = CheckoutPage {
+            locale,
+            browser: true,
+            review: false,
+            csrf: String::new(),
+            order_id: Uuid::nil(),
+            coins: 12,
+            price: crate::coin::Price {
+                minor_units: 1000,
+                currency: "PLN".into(),
+                exponent: 2,
+            }
+            .display_for_locale(lang),
+            state: locale.text(OrderState::AwaitingPayment.as_str()),
+            awaiting: true,
+            sandbox: true,
+            refundable: false,
+            refund_request: Uuid::nil(),
+        };
+        let html = page.render()?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("<title>{title} · Oteryn</title>")));
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!("<dd data-payment-state>{status}</dd>")));
+        assert!(html.contains(&format!("<dd>{price}</dd>")));
+        assert!(html.contains(pay));
+        for state in [
+            OrderState::AwaitingPayment,
+            OrderState::Processing,
+            OrderState::Paid,
+            OrderState::Failed,
+            OrderState::Refunded,
+            OrderState::Chargeback,
+        ] {
+            assert!(
+                !page.locale.text(state.as_str()).is_empty(),
+                "{lang}: missing {state:?}"
+            );
+        }
+    }
+    Ok(())
 }

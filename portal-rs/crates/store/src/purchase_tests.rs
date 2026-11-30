@@ -459,6 +459,19 @@ impl Database {
             .await
             .unwrap()
     }
+    async fn assert_only_house_wallet(&self) {
+        let (player_wallets, house_wallets): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE account_id <> $1),
+                    COUNT(*) FILTER (WHERE account_id = $1)
+             FROM wallet_accounts",
+        )
+        .bind(Uuid::nil())
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(player_wallets, 0, "no player wallet should be created");
+        assert_eq!(house_wallets, 1, "the Bazaar house wallet must exist");
+    }
     async fn finish(self) {
         self.pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -682,7 +695,7 @@ async fn db_refusals_are_terminal_and_create_only_answers() {
         set(&mut golden, key, v.get(key).unwrap().clone());
     }
     assert_eq!(insufficient, canonical::encode(&golden).unwrap());
-    assert_eq!(db.count("wallet_accounts").await, 0);
+    db.assert_only_house_wallet().await;
     assert_eq!(db.count("wallet_operations").await, 0);
     assert_eq!(db.count("purchase_test_audit").await, 0);
     db.fund(ACCOUNT, 1000).await;
@@ -797,13 +810,13 @@ async fn db_history_cursor_is_stable_private_and_zero_reads_do_not_create_rows()
         string(&array(&value(&zero), "balances")[0], "available"),
         "0"
     );
-    assert_eq!(db.count("wallet_accounts").await, 0);
+    db.assert_only_house_wallet().await;
     let empty = service
         .read(&read_request(true, ACCOUNT, "0", 32), true)
         .await
         .unwrap();
     assert!(array(&value(&empty), "entries").is_empty());
-    assert_eq!(db.count("wallet_accounts").await, 0);
+    db.assert_only_house_wallet().await;
     let other = Uuid::now_v7().to_string();
     db.account(&other, "active").await;
     db.fund(&other, 999).await;
@@ -2256,5 +2269,240 @@ async fn rejected_delivery_allows_next_purchase() {
         .unwrap();
     let answer = service.purchase(&unique(&raw)).await.unwrap();
     assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn outgoing_guard_allows_store_self_purchases() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await.ok_or("PostgreSQL required")?;
+    let account = uuid(ACCOUNT)?;
+    let staff = Uuid::now_v7();
+    for id in [account, staff] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,locale,status,email_verified_at) VALUES ($1,$2,'fixture','en','active',now())",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.test"))
+        .execute(&db.pool)
+        .await?;
+    }
+    db.fund(ACCOUNT, 1000).await;
+    let service = super::accounts::database(db.pool.clone(), settings(), false);
+    let raw = request(&db.revision);
+
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+        VALUES ($1,'identity.password_reset_completed','password-reset','{}','{}',uuidv7())",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(matches!(
+        oteryn_wallet::check_payer_in(&mut tx, account).await,
+        Err(oteryn_wallet::Error::Refused(
+            oteryn_wallet::Refusal::SensitiveHold { .. }
+        ))
+    ));
+    tx.rollback().await?;
+    let answer = service.purchase(&raw).await?;
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+
+    let mut tx = db.pool.begin().await?;
+    oteryn_wallet::freeze_outgoing_in(
+        &mut tx,
+        Uuid::now_v7(),
+        account,
+        staff,
+        "review",
+        "Account review requested",
+    )
+    .await?;
+    tx.commit().await?;
+    let answer = service.purchase(&unique(&raw)).await?;
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(db.count("store_orders").await, 2);
+    db.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("test database required");
+    let account = uuid(ACCOUNT).unwrap();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'maturity@example.invalid','test','active','en')")
+        .bind(account).execute(&db.pool).await.unwrap();
+    let credit = Uuid::now_v7();
+    db.wallet()
+        .adjust(credit, account, 1_000, account, "test funding")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+                 SELECT $1,$2,$1,'test','capture','test:sandbox',true,t,t+interval '30 days',30,'test',1000,1000 FROM (SELECT clock_timestamp() t) clock")
+        .bind(credit).bind(account).execute(&db.pool).await.unwrap();
+    let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let item = serde_json::json!({"product_id":"oteryn.store.item_grant","product_version":"2","unit_kind":"ITEM","grant_key":"item:great_health_potion","grant_revision":"12","quantity":10});
+    let premium = serde_json::json!({"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":30});
+    let mut unknown = premium.clone();
+    unknown["grant_revision"] = "2".into();
+    let cosmetic = serde_json::json!({"product_id":"oteryn.store.outfit_unlock","product_version":"1","unit_kind":"COSMETIC","grant_key":"oteryn:outfit.test","grant_revision":"1","quantity":1});
+    let mut settings = settings();
+    settings.enabled_unit_kinds = vec!["ITEM".into(), "COSMETIC".into(), "PREMIUM_TIME".into()];
+    let cases = [
+        (vec![premium.clone()], "ACCEPTED"),
+        (vec![item.clone()], "INSUFFICIENT_BALANCE"),
+        (vec![cosmetic], "INSUFFICIENT_BALANCE"),
+        (vec![unknown], "INSUFFICIENT_BALANCE"),
+        (vec![premium, item], "INSUFFICIENT_BALANCE"),
+    ];
+    let service = Purchases::new_with_maturity(
+        db.pool.clone(),
+        settings.clone(),
+        db.wallet(),
+        TestAccounts,
+        db.premium(true),
+        true,
+    );
+    let mut own_use_revision = None;
+    for (units, expected) in cases {
+        let mut offer = Catalog::parse(PRICE_LIST.as_bytes()).unwrap().offers()[0].clone();
+        offer.units = units
+            .into_iter()
+            .map(|unit| serde_json::from_value(unit).unwrap())
+            .collect();
+        let bytes = format!(
+            r#"{{"contract_version":1,"offers":[{}]}}"#,
+            serde_json::to_string(&offer).unwrap()
+        );
+        let revision = catalog
+            .import(bytes.as_bytes(), account, &TestAccounts)
+            .await
+            .unwrap();
+        catalog
+            .activate(&revision, account, &TestAccounts)
+            .await
+            .unwrap();
+        if expected == "ACCEPTED" {
+            own_use_revision = Some(revision.clone());
+        }
+        let raw = unique(&request(&revision));
+        let answer = service.purchase(&raw).await.unwrap();
+        assert_eq!(string(&value(&answer), "result"), expected);
+        assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+    }
+    assert_eq!(
+        db.wallet()
+            .with_coin_maturity(true)
+            .maturity_balance(account)
+            .await
+            .unwrap()
+            .pending,
+        750
+    );
+    assert_eq!(db.count("store_orders").await, 1);
+    catalog
+        .activate(&db.revision, account, &TestAccounts)
+        .await
+        .unwrap();
+    let eligible_at: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT matures_at FROM wallet_purchase_lots WHERE purchase_id=$1")
+            .bind(credit)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let raw = unique(&request(&db.revision));
+    assert_eq!(
+        service.purchase_browser(&raw).await,
+        Err(Error::Funding(
+            oteryn_wallet::Refusal::CoinsPendingMaturity {
+                transferable: 0,
+                eligible_at,
+            }
+        )),
+    );
+    let larger = change(&raw, "quantity", number(4));
+    assert_eq!(
+        service.purchase_browser(&larger).await,
+        Err(Error::Funding(oteryn_wallet::Refusal::InsufficientFunds)),
+    );
+    // With earned coins available, retrying the item purchase leaves the pending lot intact.
+    db.fund(ACCOUNT, 250).await;
+    let answer = service.purchase_browser(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    let balance = db
+        .wallet()
+        .with_coin_maturity(true)
+        .maturity_balance(account)
+        .await
+        .unwrap();
+    assert_eq!((balance.transferable, balance.pending), (0, 750));
+
+    let flag_off = Purchases::new_with_maturity(
+        db.pool.clone(),
+        settings,
+        db.wallet(),
+        TestAccounts,
+        db.premium(true),
+        false,
+    );
+    let raw = unique(&request(&db.revision));
+    let entries = db.count("wallet_entries").await;
+    let operations = db.count("wallet_operations").await;
+    assert_eq!(
+        flag_off.purchase_browser(&raw).await,
+        Err(Error::Funding(
+            oteryn_wallet::Refusal::CoinsPendingMaturity {
+                transferable: 0,
+                eligible_at,
+            }
+        )),
+    );
+    let answer = flag_off.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "INSUFFICIENT_BALANCE");
+    assert_eq!(flag_off.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(db.count("wallet_entries").await, entries);
+    assert_eq!(db.count("wallet_operations").await, operations);
+    assert_eq!(db.count("store_orders").await, 2);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1")
+            .bind(credit)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 750);
+
+    let revision = own_use_revision.unwrap();
+    catalog
+        .activate(&revision, account, &TestAccounts)
+        .await
+        .unwrap();
+    let raw = unique(&request(&revision));
+    assert_eq!(
+        flag_off
+            .purchase(&change(&raw, "quantity", number(0)))
+            .await,
+        Err(Error::Invalid),
+    );
+    let answer = flag_off.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(flag_off.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(db.count("wallet_entries").await, entries + 1);
+    assert_eq!(db.count("store_orders").await, 3);
+    let balance = db
+        .wallet()
+        .with_coin_maturity(false)
+        .maturity_balance(account)
+        .await
+        .unwrap();
+    assert_eq!(
+        (balance.available, balance.transferable, balance.pending),
+        (500, 0, 500)
+    );
     db.finish().await;
 }

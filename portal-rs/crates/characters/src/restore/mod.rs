@@ -2,6 +2,7 @@
 //! router: it composes the public command API with the restore serialization lock.
 //! Use a pool with at least two connections. No account or Game outcome is inferred.
 mod http;
+pub mod operator;
 mod storage;
 mod wire;
 pub use http::router;
@@ -32,7 +33,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    fn available(&self) -> bool {
+    pub fn available(&self) -> bool {
         self.enabled
             && wire::authority(&self.source_authority)
             && (1..=600).contains(&self.requests_per_minute)
@@ -59,9 +60,12 @@ pub struct Restore {
     pool: PgPool,
     settings: Arc<Settings>,
     store: Option<Arc<dyn StoreReconciliation>>,
+    enforcement: Option<EnforcementExchange>,
 }
-pub type ReopenFuture<'a> =
+pub type ReconciliationCountFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, Error>> + Send + 'a>>;
+pub type CountFuture<'a> = ReconciliationCountFuture<'a>;
+pub type ReopenFuture<'a> = ReconciliationCountFuture<'a>;
 
 /// Store supplies this adapter only when its receipt exchange is available.
 pub trait StoreReconciliation: std::fmt::Debug + Send + Sync {
@@ -74,12 +78,44 @@ pub trait StoreReconciliation: std::fmt::Debug + Send + Sync {
     ) -> ReopenFuture<'a>;
 }
 
+/// Enforcement owns the result history, the generation fence and per-notice
+/// reopen state. It reconciles through the supplied notice transaction, which
+/// already holds the exclusive restore fence; A3 must take the shared restore
+/// lock before locking a command. The participant must also keep the notice
+/// unacknowledged in storage while enforcement work is open, including when a
+/// character receipt settles.
+pub trait EnforcementReconciliation: std::fmt::Debug + Send + Sync {
+    /// Reopen affected results and carry unresolved work from prior restores.
+    /// Called only for a new notice. Returns the number of operations linked to it.
+    fn reopen<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        event: Uuid,
+        restored: u64,
+        generation: u64,
+    ) -> ReconciliationCountFuture<'a>;
+
+    /// Count operations for this event that still need replacement evidence.
+    fn outstanding<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        event: Uuid,
+    ) -> ReconciliationCountFuture<'a>;
+}
+
+#[derive(Debug, Clone)]
+pub struct EnforcementExchange {
+    pub participant: Arc<dyn EnforcementReconciliation>,
+    pub available: bool,
+}
+
 impl Restore {
     pub fn new(pool: PgPool, settings: Settings) -> Self {
         Self {
             pool,
             settings: Arc::new(settings),
             store: None,
+            enforcement: None,
         }
     }
     pub fn with_store_reconciliation(
@@ -87,6 +123,20 @@ impl Restore {
         store: Option<Arc<dyn StoreReconciliation>>,
     ) -> Self {
         self.store = store;
+        self
+    }
+    /// Installs a participant whose exchange is available.
+    pub fn with_enforcement_reconciliation(
+        self,
+        enforcement: Option<Arc<dyn EnforcementReconciliation>>,
+    ) -> Self {
+        self.with_enforcement_exchange(enforcement.map(|participant| EnforcementExchange {
+            participant,
+            available: true,
+        }))
+    }
+    pub fn with_enforcement_exchange(mut self, enforcement: Option<EnforcementExchange>) -> Self {
+        self.enforcement = enforcement;
         self
     }
     /// Accept a trusted notice. Network callers must use the dedicated guarded router.
@@ -119,5 +169,9 @@ pub struct QueueItem {
     pub account_id: Option<Uuid>,
     pub reason: String,
 }
+#[cfg(test)]
+mod enforcement_tests;
+#[cfg(test)]
+mod operator_tests;
 #[cfg(test)]
 mod tests;

@@ -98,6 +98,7 @@ policies! {
     GameAuthTicketIssue, "game-auth-ticket-issue", 5, 60, CredentialSource;
     GameAuthNativeCharacters, "game-auth-native-characters", 10, 60, Credential;
     StoreCodeRedeem, "store-code-redeem", 5, 60, Pending;
+    OAuthChallengeSource, "oauth-challenge-source", 40, 60, Source;
     WikiSearch, "wiki-search", 30, 60, LocaleSource;
 }
 /// Sensitive material is deliberately omitted from Debug, logs and SQL.
@@ -165,22 +166,22 @@ impl Keys {
         Ok(digest.finalize().to_vec())
     }
 }
-/// Exact deployment-configured proxy addresses shared with the gateway resolver.
+/// Deployment-configured client address policy shared with the OAuth resolver.
 #[derive(Clone, Debug, Default)]
-pub struct TrustedProxies(pub Vec<IpAddr>);
+pub struct TrustedProxies(oteryn_internal_api::proxy::TrustedProxies);
 impl TrustedProxies {
     pub fn parse(value: &str) -> Result<Self, Denial> {
-        Ok(Self(
-            oteryn_internal_api::proxy::TrustedProxies::parse(value)?.0,
-        ))
+        Ok(Self(oteryn_internal_api::proxy::TrustedProxies::parse(
+            value,
+        )?))
     }
     pub fn configured() -> Result<Self, Denial> {
         Ok(Self(
-            oteryn_internal_api::proxy::TrustedProxies::configured()?.0,
+            oteryn_internal_api::proxy::TrustedProxies::configured()?,
         ))
     }
     pub fn client_ip(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<IpAddr, Denial> {
-        Ok(oteryn_internal_api::proxy::TrustedProxies(self.0.clone()).client_ip(peer, headers)?)
+        Ok(self.0.client_ip(peer, headers)?)
     }
 }
 impl From<oteryn_internal_api::proxy::ProxyError> for Denial {
@@ -611,8 +612,19 @@ mod proxy_configuration_tests {
     #[test]
     fn proxy_configuration_rejects_malformed_allowlists() -> Result<(), Box<dyn std::error::Error>>
     {
-        assert!(TrustedProxies::parse("")?.0.is_empty());
-        assert_eq!(TrustedProxies::parse(" 127.0.0.1, ::1 ")?.0.len(), 2);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7".parse()?);
+        for peer in ["127.0.0.1:80", "[::1]:80"] {
+            let peer: SocketAddr = peer.parse()?;
+            assert_eq!(
+                TrustedProxies::parse("")?.client_ip(peer, &headers)?,
+                peer.ip()
+            );
+            assert_eq!(
+                TrustedProxies::parse(" 127.0.0.1, ::1 ")?.client_ip(peer, &headers)?,
+                "203.0.113.7".parse::<IpAddr>()?
+            );
+        }
         for value in ["127.0.0.1,", "192.0.2.0/24", "proxy", "1.2.3.999"] {
             assert!(TrustedProxies::parse(value).is_err());
         }

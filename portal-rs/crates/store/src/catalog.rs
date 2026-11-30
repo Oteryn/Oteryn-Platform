@@ -75,6 +75,31 @@ pub struct Offer {
     pub units: Vec<Unit>,
 }
 impl Offer {
+    /// S-5 Premium Time v1 grants account-wide days through the Premium
+    /// snapshot fence. Account-wide Premium stays with the buyer on handoff.
+    /// Other revision tuples require affirmative delivery evidence.
+    pub(crate) fn allows_pending_coins(&self) -> bool {
+        !self.units.is_empty()
+            && self.units.iter().all(|unit| {
+                matches!(
+                    (
+                        unit.unit_kind.as_str(),
+                        unit.product_id.as_str(),
+                        unit.product_version.as_str(),
+                        unit.grant_key.as_str(),
+                        unit.grant_revision.as_str(),
+                    ),
+                    (
+                        "PREMIUM_TIME",
+                        "oteryn.premium_time",
+                        "1",
+                        "premium_time",
+                        "1"
+                    )
+                )
+            })
+    }
+
     /// Owner-approved rollout kinds; importing provenance never enables purchases.
     pub fn available(&self) -> bool {
         self.purchasable

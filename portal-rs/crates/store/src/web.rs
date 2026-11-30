@@ -11,6 +11,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
+use oteryn_wallet::op_auth::{self, Binding, Challenge, Effect};
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -19,6 +20,8 @@ use uuid::Uuid;
 #[path = "web_backend.rs"]
 mod backend;
 pub use backend::{Access, Backend, Buy, Domain, TopUps, configured as configured_backend};
+#[path = "web_history.rs"]
+mod history_view;
 
 pub type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
@@ -29,6 +32,13 @@ pub enum Error {
     Conflict,
     Unavailable,
     Limited(u32),
+    OutgoingFrozen,
+    SensitiveHold(time::OffsetDateTime),
+    InsufficientFunds,
+    CoinsPendingMaturity {
+        transferable: i64,
+        eligible_at: time::OffsetDateTime,
+    },
 }
 impl From<crate::purchase::Error> for Error {
     fn from(error: crate::purchase::Error) -> Self {
@@ -39,6 +49,7 @@ impl From<crate::purchase::Error> for Error {
             E::Limited(n) => Self::Limited(n),
             E::Unauthorized | E::UnknownAccount => Self::Denied,
             E::Unavailable => Self::Unavailable,
+            E::Funding(refusal) => Self::from(oteryn_wallet::Error::Refused(refusal)),
         }
     }
 }
@@ -50,6 +61,16 @@ impl From<oteryn_wallet::Error> for Error {
                 R::InvalidAmount | R::InvalidIdentifier | R::SameAccount | R::InvalidPage,
             ) => Self::Invalid,
             E::Refused(R::IdempotencyConflict) => Self::Conflict,
+            E::Refused(R::InsufficientFunds) => Self::InsufficientFunds,
+            E::Refused(R::CoinsPendingMaturity {
+                transferable,
+                eligible_at,
+            }) => Self::CoinsPendingMaturity {
+                transferable,
+                eligible_at,
+            },
+            E::Refused(R::OutgoingFrozen) => Self::OutgoingFrozen,
+            E::Refused(R::SensitiveHold { until }) => Self::SensitiveHold(until),
             E::Storage(_) | E::Refused(R::Disabled | R::TransferStateUnknown) => Self::Unavailable,
             E::Refused(_) => Self::Denied,
         }
@@ -85,6 +106,8 @@ pub struct PurchaseForm {
     pub offer: String,
     pub price: String,
     pub quantity: u8,
+    authorize: Option<String>,
+    proof: Option<String>,
 }
 impl std::fmt::Debug for PurchaseForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -101,6 +124,8 @@ struct TransferForm {
     operation: Uuid,
     recipient: Uuid,
     amount: String,
+    authorize: Option<String>,
+    proof: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,12 +140,45 @@ struct TopUpForm {
 struct Paging {
     before: Option<Uuid>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfferQuery {
+    #[serde(default)]
+    q: String,
+}
+impl OfferQuery {
+    fn parse(raw: &str) -> Result<Self, Error> {
+        if raw.len() > 512 {
+            return Err(Error::Invalid);
+        }
+        let mut query: Self = serde_urlencoded::from_str(raw).map_err(|_| Error::Invalid)?;
+        query.q = query.q.trim().to_ascii_lowercase();
+        if query.q.len() > 128
+            || !query
+                .q
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(query)
+    }
+
+    fn matches(&self, offer: &crate::catalog::Offer) -> bool {
+        offer.available() && offer.offer_key.contains(&self.q)
+    }
+}
+
 #[derive(Clone)]
 struct Shop {
     pool: PgPool,
     backend: Arc<dyn Backend>,
     flags: Flags,
+    coin_maturity: bool,
 }
+
+#[derive(Clone, Copy)]
+struct GiftCodeLink;
 
 /// Explicit backend injection is required for any authorized mutation. The default
 /// configured composition offers reads and refuses missing policy/provider adapters.
@@ -130,23 +188,43 @@ pub fn router(
     backend: Arc<dyn Backend>,
     origins: Vec<String>,
 ) -> Router {
-    if !flags.shop {
-        return Router::new();
-    }
+    router_with_maturity(
+        pool,
+        flags,
+        backend,
+        origins,
+        oteryn_wallet::coin_maturity_enabled(),
+    )
+}
+
+fn router_with_maturity(
+    pool: PgPool,
+    flags: Flags,
+    backend: Arc<dyn Backend>,
+    origins: Vec<String>,
+    coin_maturity: bool,
+) -> Router {
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = origins;
-    let mut routes = Router::new();
-    if flags.top_ups && backend.test_checkout() {
+    // Existing scoped payment windows still need proof when both flags are off.
+    let mut routes = Router::new().route(
+        "/{lang}/shop/authorize-auction/{listing}",
+        axum::routing::post(authorize_auction),
+    );
+    if (flags.shop || op_auth::enabled()) && flags.top_ups && backend.test_checkout() {
         routes = routes.route(
             "/{lang}/shop/test-checkout/{intent}",
             get(checkout_page).post(checkout_post),
         );
     }
+    if flags.shop {
+        routes = routes
+            .route("/{lang}/shop", get(offers).post(buy))
+            .route("/{lang}/shop/coins", get(coins).post(top_up))
+            .route("/{lang}/shop/history", get(history))
+            .route("/{lang}/shop/transfer", get(transfer_page).post(transfer));
+    }
     routes
-        .route("/{lang}/shop", get(offers).post(buy))
-        .route("/{lang}/shop/coins", get(coins).post(top_up))
-        .route("/{lang}/shop/history", get(history))
-        .route("/{lang}/shop/transfer", get(transfer_page).post(transfer))
         .route_layer(middleware::from_fn_with_state(
             sessions,
             oteryn_web::session::middleware,
@@ -156,6 +234,7 @@ pub fn router(
             pool,
             backend,
             flags,
+            coin_maturity,
         })
 }
 pub fn configured_router(pool: PgPool) -> Router {
@@ -164,28 +243,48 @@ pub fn configured_router(pool: PgPool) -> Router {
 
 /// The binary supplies T31 here, avoiding a store/payments dependency cycle.
 pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps>>) -> Router {
-    let enabled = |name| std::env::var(name).as_deref() == Ok("true");
+    configured_router_from_lookup(pool, topups, |name| std::env::var(name).ok())
+}
+
+fn configured_router_from_lookup(
+    pool: PgPool,
+    topups: Option<Arc<dyn TopUps>>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Router {
+    let enabled = |name| get(name).as_deref() == Some("true");
+    let settings = crate::purchase::Settings::from_lookup(&get);
+    let roster_authority = get("OTERYN_LCFA_SOURCE_AUTHORITY")
+        .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
         top_ups: topups.is_some() && enabled("OTERYN_SHOP_TOP_UPS_ENABLED"),
-        purchases: false, // Authoritative character ownership is not available in the portal DB.
-        transfers: std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
-            && enabled("OTERYN_SHOP_TEST_PAYMENTS_ENABLED")
-            && enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
+        purchases: settings.purchase_enabled,
+        transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
-    let origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .into_iter()
-        .collect();
-    router(
+    let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
+    let purchases = settings.valid().then(|| {
+        Arc::new(crate::purchase::database(
+            pool.clone(),
+            settings,
+            enabled("OTERYN_PREMIUM_ENABLED"),
+        )) as Arc<dyn Buy>
+    });
+    let routes = router(
         pool.clone(),
         flags,
-        backend::configured(pool, topups),
+        backend::configured_with_purchases(pool, topups, roster_authority, purchases),
         origins,
-    )
+    );
+    if enabled("OTERYN_STORE_CODES_ENABLED") {
+        routes.layer(Extension(GiftCodeLink))
+    } else {
+        routes
+    }
 }
 async fn private(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
+    private_response(next.run(request).await)
+}
+fn private_response(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -209,6 +308,13 @@ impl Locale {
     }
     fn text(self, key: &str) -> String {
         self.text_args(key, None)
+    }
+    fn gift_codes(self) -> &'static str {
+        if self.0 == "pl" {
+            "Zrealizuj kod"
+        } else {
+            "Redeem a gift code"
+        }
     }
     fn coin_count(self, count: i64) -> String {
         let mut args = FluentArgs::new();
@@ -243,6 +349,14 @@ impl Locale {
             format!("{currency} {amount}")
         }
     }
+    fn maturity_date(self, date: time::OffsetDateTime) -> String {
+        oteryn_wallet::view::utc_date(self.0, date)
+    }
+    fn credited_transferability(self, date: time::OffsetDateTime) -> String {
+        let mut args = FluentArgs::new();
+        args.set("date", self.maturity_date(date));
+        self.text_args("checkout-credited-transferable", Some(&args))
+    }
     fn text_args(self, key: &str, args: Option<&FluentArgs<'_>>) -> String {
         let source = if self.0 == "pl" {
             include_str!("web_pl.ftl")
@@ -266,6 +380,51 @@ impl Locale {
             .unwrap_or_default()
     }
 }
+
+#[derive(Template)]
+#[template(path = "store/codes.html", config = "src/web_askama.toml")]
+struct GiftCodePage<'a> {
+    lang: &'static str,
+    title: &'static str,
+    csrf: &'a str,
+    operation: Uuid,
+    message: String,
+    success: bool,
+}
+
+/// Render the private form or the outcome selected by the authenticated adapter.
+pub fn gift_code_page(
+    lang: &str,
+    csrf: &str,
+    operation: Uuid,
+    outcome: Option<StatusCode>,
+) -> Response {
+    let Ok(locale) = Locale::parse(lang) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let success = outcome == Some(StatusCode::OK);
+    let message = match (outcome, locale.0) {
+        (None, _) => String::new(),
+        (Some(StatusCode::OK), "pl") => "Kod został zrealizowany.".into(),
+        (Some(StatusCode::OK), _) => "Gift code redeemed.".into(),
+        (Some(StatusCode::SERVICE_UNAVAILABLE), _) => locale.text("unavailable"),
+        (Some(_), "pl") => "Nie udało się zrealizować kodu.".into(),
+        (Some(_), _) => "The gift code could not be redeemed.".into(),
+    };
+    let mut response = oteryn_web::render(&GiftCodePage {
+        lang: locale.0,
+        title: locale.gift_codes(),
+        csrf,
+        operation,
+        message,
+        success,
+    });
+    if response.status().is_success() {
+        *response.status_mut() = outcome.unwrap_or(StatusCode::OK);
+    }
+    private_response(response)
+}
+
 async fn account(
     shop: &Shop,
     session: &BrowserSession,
@@ -283,15 +442,45 @@ async fn account(
     }
 }
 fn failure(locale: Locale, error: Error) -> Response {
+    funding_failure(locale, error, false)
+}
+fn funding_failure(locale: Locale, error: Error, coin_maturity: bool) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
         Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         Error::Limited(_) => (StatusCode::TOO_MANY_REQUESTS, "limited"),
+        Error::OutgoingFrozen => (StatusCode::FORBIDDEN, "outgoing-frozen"),
+        Error::SensitiveHold(_) => (StatusCode::FORBIDDEN, "outgoing-held"),
+        Error::InsufficientFunds => (StatusCode::FORBIDDEN, "insufficient-funds"),
+        Error::CoinsPendingMaturity { .. } => (StatusCode::FORBIDDEN, "maturity-refusal"),
     };
     let mut page = Page::new(locale, "shop");
-    page.message = locale.text(key);
+    page.message = match error {
+        Error::SensitiveHold(until) => {
+            let mut args = FluentArgs::new();
+            args.set(
+                "until",
+                if coin_maturity {
+                    locale.maturity_date(until)
+                } else {
+                    until.to_string()
+                },
+            );
+            locale.text_args(key, Some(&args))
+        }
+        Error::CoinsPendingMaturity {
+            transferable,
+            eligible_at,
+        } => {
+            let mut args = FluentArgs::new();
+            args.set("transferable", transferable);
+            args.set("date", locale.maturity_date(eligible_at));
+            locale.text_args(key, Some(&args))
+        }
+        _ => locale.text(key),
+    };
     let mut response = (status, oteryn_web::render(&page)).into_response();
     if let Error::Limited(seconds) = error
         && let Ok(value) = seconds.max(1).to_string().parse()
@@ -320,6 +509,12 @@ struct OfferView {
     max_quantity: u8,
     operation: Uuid,
 }
+struct WalletView {
+    transferable: i64,
+    pending: i64,
+    reserved: i64,
+    pending_by_maturity: Vec<(String, i64)>,
+}
 struct PackageView {
     key: String,
     heading: String,
@@ -333,30 +528,41 @@ struct PackageView {
 <html lang="{{ lang }}" data-theme="dark">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
 <body class="op-theme op-stack">
-<header class="op-card op-stack"><a href="#main">{{ skip }}</a><nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a><a href="/{{ lang }}/shop/transfer">{{ transfer }}</a></nav></header>
+<div class="op-card op-stack"><a class="op-skip" href="#main">{{ skip }}</a><nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a><a href="/{{ lang }}/shop/transfer">{{ transfer }}</a></nav></div>
 <main id="main" tabindex="-1" class="op-card op-stack"><h1>{{ title }}</h1>
-{% if !message.is_empty() %}<p class="op-alert" role="status">{{ message }}</p>{% endif %}
-{% if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
+{% if !message.is_empty() %}<p class="op-alert{% if message_role == "alert" %} op-alert--danger{% endif %}" role="{{ message_role }}"{% if focus_message %} tabindex="-1" autofocus{% endif %}>{{ message }}</p>{% endif %}
+{% if let Some(b) = maturity_balance %}<section class="op-panel"><dl>{% if section == "shop" %}<dt>{{ store_spendable }}</dt><dd>{{ b.transferable + b.pending }}</dd>{% endif %}<dt>{{ transferable }}</dt><dd>{{ b.transferable }}</dd><dt>{{ wallet_pending }}</dt><dd>{{ b.pending }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd>{% if let Some((date, _)) = b.pending_by_maturity.first() %}<dt>{{ next_maturity }}</dt><dd>{{ date }}</dd>{% endif %}</dl>{% if !b.pending_by_maturity.is_empty() %}<dl>{% for (date, amount) in b.pending_by_maturity %}<dt>{{ date }}</dt><dd>{{ amount }}</dd>{% endfor %}</dl>{% endif %}</section>{% else if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
 {% if section == "checkout" %}
 <p class="op-alert">{{ test_banner }}</p>
-{% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>
+{% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/test-checkout/{{ operation }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_pay }}</button><button class="op-button" name="action" value="reject">{{ test_reject }}</button><button class="op-button" name="action" value="cancel">{{ test_cancel }}</button></form>{% endif %}{% endif %}
 <a href="/{{ lang }}/shop/coins">{{ coins }}</a>
 {% else if section == "shop" %}
+{% if let Some(label) = gift_codes %}<a href="/{{ lang }}/shop/codes">{{ label }}</a>{% endif %}
+{% if let Some(filter) = offer_filter %}
+<form class="op-stack" method="get" action="/{{ lang }}/shop" role="search" aria-label="{{ offer_filter_label }}">
+<div class="op-field">
+<label for="offer-filter">{{ offer_filter_label }}</label>
+<input id="offer-filter" class="op-input" type="search" name="q" maxlength="128" value="{{ filter }}" aria-describedby="offer-filter-hint">
+<p class="op-hint" id="offer-filter-hint">{{ offer_filter_hint }}</p>
+</div>
+<button class="op-button" type="submit">{{ apply_filter }}</button>
+</form>
+{% endif %}
 {% for offer in offers %}<article class="op-card op-stack"><h2>{{ offer.offer_key }}</h2><p>{{ price }}: {{ offer.unit_price }}</p>
-{% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button">{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% else %}<p>{{ empty }}</p>{% endfor %}
+{% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
 {% else if section == "transfer" %}
 <label class="op-field">{{ own_transfer_label }}<input class="op-input" value="{{ own_transfer_id }}" readonly aria-describedby="transfer-id-hint"></label><p id="transfer-id-hint">{{ transfer_hint }}</p>
-{% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button">{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
+{% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_transfer %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "coins" %}
-{% if enabled %}{% for package in packages %}<form method="post" class="op-card op-stack" action="/{{ lang }}/shop/coins"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ package.operation }}"><input type="hidden" name="package" value="{{ package.key }}"><h2>{{ package.heading }}</h2><p>{{ package.price }}</p><p>{{ top_up_hint }}</p><button class="op-button">{{ buy }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endfor %}{% else %}<p>{{ unavailable }}</p>{% endif %}
+{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}{% if enabled %}{% for package in packages %}<form method="post" class="op-card op-stack" action="/{{ lang }}/shop/coins"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ package.operation }}"><input type="hidden" name="package" value="{{ package.key }}"><h2>{{ package.heading }}</h2><p>{{ package.price }}</p><p>{{ top_up_hint }}</p><button class="op-button">{{ buy }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endfor %}{% else %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "history" %}
-{% for entry in entries %}<article class="op-card op-stack"><h2>{{ operation_label }}</h2><p>{{ entry.operation_id }}</p><p>{{ date }}: {{ entry.created_at }}</p><p>{{ delta }}: {{ entry.available_delta }} / {{ entry.reserved_delta }}</p></article>{% else %}<p>{{ empty }}</p>{% endfor %}
-{% if let Some(id) = before %}<a class="op-button" href="/{{ lang }}/shop/history?before={{ id }}">{{ next }}</a>{% endif %}
+{% include "store/history.html" %}
 {% endif %}
 </main></body></html>
 "##,
-    ext = "html"
+    ext = "html",
+    config = "src/web_askama.toml"
 )]
 struct Page {
     checkout: Option<Checkout>,
@@ -391,17 +597,34 @@ struct Page {
     coins_label: String,
     payment_amount: String,
     checkout_price: String,
+    checkout_quote: String,
     own_transfer_label: String,
     own_transfer_id: String,
+    authorize_transfer: bool,
+    authorize_purchase: bool,
     transfer_hint: String,
     top_up_hint: String,
     buy: String,
     message: String,
+    message_role: &'static str,
+    focus_message: bool,
+    gift_codes: Option<&'static str>,
+    offer_filter: Option<String>,
+    offer_filter_label: String,
+    offer_filter_hint: String,
+    apply_filter: String,
     section: &'static str,
     balance: Option<oteryn_wallet::Balance>,
+    maturity_balance: Option<WalletView>,
+    store_spendable: String,
+    transferable: String,
+    wallet_pending: String,
+    next_maturity: String,
     offers: Vec<OfferView>,
     revision: String,
-    entries: Vec<oteryn_wallet::HistoryEntry>,
+    entries: Vec<history_view::Entry>,
+    delivery_reference: String,
+    game_gold: String,
     packages: Vec<PackageView>,
     before: Option<Uuid>,
     csrf: String,
@@ -443,17 +666,34 @@ impl Page {
             coins_label: l.text("coins-label"),
             payment_amount: l.text("payment-amount"),
             checkout_price: String::new(),
+            checkout_quote: String::new(),
             own_transfer_label: l.text("own-transfer-label"),
             own_transfer_id: String::new(),
+            authorize_transfer: false,
+            authorize_purchase: op_auth::enabled(),
             transfer_hint: l.text("transfer-hint"),
             top_up_hint: l.text("top-up-hint"),
             buy: l.text("buy"),
             message: String::new(),
+            message_role: "status",
+            focus_message: false,
+            gift_codes: None,
+            offer_filter: None,
+            offer_filter_label: l.text("offer-filter"),
+            offer_filter_hint: l.text("offer-filter-hint"),
+            apply_filter: l.text("apply-filter"),
             section,
             balance: None,
+            maturity_balance: None,
+            store_spendable: l.text("wallet-store-spendable"),
+            transferable: l.text("wallet-transferable"),
+            wallet_pending: l.text("wallet-pending"),
+            next_maturity: l.text("wallet-next-maturity"),
             offers: Vec::new(),
             revision: String::new(),
             entries: Vec::new(),
+            delivery_reference: l.text("delivery-reference"),
+            game_gold: l.text("game-gold"),
             packages: Vec::new(),
             before: None,
             csrf: String::new(),
@@ -468,15 +708,31 @@ async fn page(
     lang: &str,
     section: &'static str,
 ) -> Result<(Uuid, Locale, Page), Box<Response>> {
-    let locale = Locale::parse(lang).map_err(|error| Box::new(error.into_response()))?;
+    let locale = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     let account = account(shop, session, locale).await?;
     let mut page = Page::new(locale, section);
-    page.balance = Some(
-        shop.backend
-            .balance(account)
-            .await
-            .map_err(|error| Box::new(failure(locale, error)))?,
-    );
+    let snapshot = shop
+        .backend
+        .maturity_balance(account)
+        .await
+        .map_err(|e| Box::new(failure(locale, e)))?;
+    if shop.coin_maturity || snapshot.pending > 0 {
+        page.maturity_balance = Some(WalletView {
+            transferable: snapshot.transferable,
+            pending: snapshot.pending,
+            reserved: snapshot.reserved,
+            pending_by_maturity: snapshot
+                .pending_by_maturity
+                .into_iter()
+                .map(|(date, amount)| (locale.maturity_date(date), amount))
+                .collect(),
+        });
+    } else {
+        page.balance = Some(oteryn_wallet::Balance {
+            available: snapshot.transferable,
+            reserved: snapshot.reserved,
+        });
+    }
     page.csrf = session
         .csrf_token()
         .await
@@ -486,11 +742,24 @@ async fn page(
 async fn offers(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
+    gift_codes: Option<Extension<GiftCodeLink>>,
     Path(lang): Path<String>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
     let (_, l, mut p) = match page(&s, &session, &lang, "shop").await {
         Ok(p) => p,
         Err(r) => return *r,
+    };
+    p.gift_codes = gift_codes.map(|_| l.gift_codes());
+    p.focus_message = raw.is_some();
+    let query = match OfferQuery::parse(raw.as_deref().unwrap_or_default()) {
+        Ok(query) => query,
+        Err(_) => {
+            p.offer_filter = Some(String::new());
+            p.message = l.text("invalid");
+            p.message_role = "alert";
+            return (StatusCode::UNPROCESSABLE_ENTITY, oteryn_web::render(&p)).into_response();
+        }
     };
     match s.backend.catalog().await {
         Ok(Some(c)) => {
@@ -498,7 +767,7 @@ async fn offers(
             p.offers = c
                 .offers()
                 .iter()
-                .filter(|o| o.available())
+                .filter(|offer| query.matches(offer))
                 .map(|o| OfferView {
                     offer_key: o.offer_key.clone(),
                     unit_price: o.unit_price.clone(),
@@ -506,10 +775,18 @@ async fn offers(
                     operation: Uuid::now_v7(),
                 })
                 .collect();
+            if p.focus_message {
+                let mut args = FluentArgs::new();
+                args.set("count", p.offers.len() as i64);
+                p.message = l.text_args("offer-results", Some(&args));
+            } else if p.offers.is_empty() {
+                p.message = l.text("empty");
+            }
         }
         Ok(None) => p.message = l.text("unavailable"),
         Err(e) => return failure(l, e),
     }
+    p.offer_filter = Some(query.q);
     p.enabled = s.flags.purchases;
     oteryn_web::render(&p)
 }
@@ -532,7 +809,28 @@ async fn coins(
         };
         if let Some(id) = status.checkout {
             match s.backend.checkout(account, id, None).await {
-                Ok(Some(checkout)) => p.message = locale.text(&checkout.status),
+                Ok(Some(checkout)) => {
+                    p.message = locale.text(&checkout.status);
+                    if s.coin_maturity && checkout.status == "checkout-credited" {
+                        // The legacy sandbox checkout credits eligible coins at posting.
+                        // Read the committed posting time only for this authenticated payer.
+                        let posted = sqlx::query_scalar(
+                            "SELECT created_at FROM wallet_operations
+                             WHERE id=$1 AND account_id=$2 AND kind='top_up'",
+                        )
+                        .bind(id)
+                        .bind(account)
+                        .fetch_optional(&s.pool)
+                        .await;
+                        match posted {
+                            Ok(Some(date)) => {
+                                p.checkout_quote = locale.credited_transferability(date);
+                            }
+                            Ok(None) => {}
+                            Err(_) => return failure(locale, Error::Unavailable),
+                        }
+                    }
+                }
                 Ok(None) => return StatusCode::NOT_FOUND.into_response(),
                 Err(e) => return failure(locale, e),
             }
@@ -570,6 +868,7 @@ async fn transfer_page(
     };
     p.own_transfer_id = account.to_string();
     p.enabled = s.flags.transfers;
+    p.authorize_transfer = op_auth::enabled();
     oteryn_web::render(&p)
 }
 async fn history(
@@ -593,13 +892,17 @@ async fn history(
     if query.before.is_some_and(|id| !uuid7(id)) {
         return invalid_cursor();
     }
-    p.entries = match s.backend.history(a, query.before).await {
+    let entries = match s.backend.history(a, query.before).await {
         Ok(e) => e,
         Err(e) => return failure(l, e),
     };
-    if p.entries.len() == 25 {
-        p.before = p.entries.last().map(|e| e.id);
+    if entries.len() == 25 {
+        p.before = entries.last().map(|e| e.id);
     }
+    p.entries = match history_view::entries(&s.pool, l, a, entries).await {
+        Ok(entries) => entries,
+        Err(_) => return failure(l, Error::Unavailable),
+    };
     oteryn_web::render(&p)
 }
 async fn mutation(
@@ -613,13 +916,19 @@ async fn mutation(
         return Err(Box::new(failure(l, Error::Unavailable)));
     }
     let a = account(s, session, l).await?;
+    limit_mutation(s, a)
+        .await
+        .map_err(|error| Box::new(failure(l, error)))?;
+    Ok((a, l))
+}
+async fn limit_mutation(s: &Shop, actor: Uuid) -> Result<(), Error> {
     // Shared PostgreSQL limiter, keyed by the authenticated account, independent of rollback.
     let attempts: i32 = sqlx::query_scalar("INSERT INTO store_wire_limits(scope,subject,attempts) VALUES('purchase',$1,1) ON CONFLICT(scope,subject) DO UPDATE SET window_start=CASE WHEN store_wire_limits.window_start<=clock_timestamp()-interval '60 seconds' THEN clock_timestamp() ELSE store_wire_limits.window_start END, attempts=CASE WHEN store_wire_limits.window_start<=clock_timestamp()-interval '60 seconds' THEN 1 ELSE LEAST(store_wire_limits.attempts+1,11) END, updated_at=clock_timestamp() RETURNING attempts")
-        .bind(format!("web:{a}")).fetch_one(&s.pool).await.map_err(|_| Box::new(failure(l, Error::Unavailable)))?;
+        .bind(format!("web:{actor}")).fetch_one(&s.pool).await.map_err(|_| Error::Unavailable)?;
     if attempts > 10 {
-        return Err(Box::new(failure(l, Error::Limited(60))));
+        return Err(Error::Limited(60));
     }
-    Ok((a, l))
+    Ok(())
 }
 async fn parse<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Error> {
     if request
@@ -656,15 +965,281 @@ async fn transfer(
     if !uuid7(form.operation) || !uuid7(form.recipient) || form.recipient == a {
         return failure(l, Error::Invalid);
     }
-    match s
-        .backend
-        .transfer(a, form.operation, form.recipient, amount)
-        .await
-    {
+    let result = if op_auth::enabled() {
+        let Some(hash) = session.identity_hash().await else {
+            return failure(l, Error::Denied);
+        };
+        let binding = Binding {
+            operation: form.operation,
+            effect: Effect::BrowserTransfer,
+            sender: a,
+            recipient: form.recipient,
+            amount,
+            context: "",
+        };
+        if form.authorize.as_deref() == Some("yes") || form.proof.is_some() {
+            let challenge =
+                match confirm_operation(&s.pool, &binding, &hash, form.proof.as_deref()).await {
+                    Ok(challenge) => challenge,
+                    Err(error) => return funding_failure(l, error, s.coin_maturity),
+                };
+            if challenge != Challenge::Ready {
+                return operation_confirmation(
+                    l,
+                    &form._csrf,
+                    &format!("/{}/shop/transfer", l.0),
+                    &[
+                        ("operation", form.operation.to_string()),
+                        ("recipient", form.recipient.to_string()),
+                        ("amount", form.amount),
+                    ],
+                    &binding,
+                    challenge,
+                    form.proof.is_some(),
+                );
+            }
+        }
+        s.backend.transfer_with_proof(&binding, &hash).await
+    } else {
+        s.backend
+            .transfer(a, form.operation, form.recipient, amount)
+            .await
+    };
+    match result {
         Ok(_) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
-        Err(e) => failure(l, e),
+        Err(Error::InsufficientFunds) if !s.coin_maturity => failure(l, Error::Denied),
+        Err(e) => funding_failure(l, e, s.coin_maturity),
     }
 }
+async fn confirm_operation(
+    pool: &PgPool,
+    binding: &Binding<'_>,
+    hash: &[u8],
+    code: Option<&str>,
+) -> Result<Challenge, Error> {
+    let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+    oteryn_db::mutation_budget(&mut tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let mut challenge = op_auth::prepare_in(&mut tx, binding, hash).await?;
+    if let Some(code) = code.filter(|_| challenge != Challenge::Ready) {
+        let email = (challenge == Challenge::Email)
+            .then(|| Uuid::parse_str(code).ok())
+            .flatten();
+        let totp = if challenge == Challenge::Totp {
+            oteryn_identity::mfa::Mfa::configured(pool.clone())
+                .map_err(|_| Error::Unavailable)?
+                .verify_totp_in_connection(&mut tx, binding.sender, code)
+                .await
+                .map_err(|_| Error::Unavailable)?
+        } else {
+            false
+        };
+        if op_auth::approve_in(&mut tx, binding, hash, email, totp).await? {
+            challenge = Challenge::Ready;
+        }
+    }
+    tx.commit().await.map_err(|_| Error::Unavailable)?;
+    Ok(challenge)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuctionAuthorizationForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    request_id: Uuid,
+    action: String,
+    maximum: Option<i64>,
+    buyer_character_id: Option<Uuid>,
+    proof: Option<String>,
+}
+
+async fn authorize_auction(
+    State(shop): State<Shop>,
+    Extension(session): Extension<BrowserSession>,
+    Path((lang, listing)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    let scoped_enabled = op_auth::enabled();
+    let locale = match Locale::parse(&lang) {
+        Ok(locale) => locale,
+        Err(status) => return status.into_response(),
+    };
+    let actor = match account(&shop, &session, locale).await {
+        Ok(actor) => actor,
+        Err(response) => return *response,
+    };
+    if scoped_enabled && let Err(error) = limit_mutation(&shop, actor).await {
+        return failure(locale, error);
+    }
+    let form = match parse::<AuctionAuthorizationForm>(request).await {
+        Ok(form) if uuid7(listing) && uuid7(form.request_id) => form,
+        _ if !scoped_enabled => return StatusCode::NOT_FOUND.into_response(),
+        _ => return failure(locale, Error::Invalid),
+    };
+    let Some(hash) = session.identity_hash().await else {
+        return failure(locale, Error::Denied);
+    };
+    let mut fields = vec![
+        ("request_id", form.request_id.to_string()),
+        ("action", form.action.clone()),
+    ];
+    let (effect, seller, amount, context, destination) =
+        match (form.action.as_str(), form.maximum, form.buyer_character_id) {
+            ("pay", None, None) => {
+                // Match Bazaar's durable scope: the window opening marker or
+                // the latest winning bid's stored authorization.
+                let payment: Result<Option<(Uuid, Uuid, i64, i64)>, _> = sqlx::query_as(
+                    "SELECT l.owner,p.reservation,p.price,p.price-least(p.price,p.original_reserve)
+                 FROM bazaar_auction_payment_windows p JOIN bazaar_listings l ON l.id=p.listing_id
+                 WHERE p.listing_id=$1 AND p.buyer=$2 AND l.state='active'
+                   AND p.deadline>clock_timestamp() AND l.leader=p.buyer AND l.tibia_funding
+                   AND p.price=l.price AND p.reservation=l.reservation
+                   AND p.original_reserve<p.price AND p.price<=$4
+                   AND ($3 OR EXISTS (
+                       SELECT FROM audit_log a WHERE a.request_id=p.forfeit_key
+                         AND a.action='bazaar.payment_window_scoped'
+                         AND a.target=p.listing_id::text AND a.actor=p.buyer
+                   ) OR (
+                       SELECT r.funding_authorization IS NOT NULL FROM bazaar_bids b
+                       LEFT JOIN bazaar_authority_bid_requests r ON r.listing_id=b.listing_id
+                         AND r.request_id::text=b.idempotency_key AND r.buyer=b.account
+                       WHERE b.listing_id=p.listing_id AND b.account=p.buyer
+                       ORDER BY b.id DESC LIMIT 1
+                   ))",
+                )
+                .bind(listing)
+                .bind(actor)
+                .bind(scoped_enabled)
+                .bind(oteryn_wallet::MAX_BALANCE)
+                .fetch_optional(&shop.pool)
+                .await;
+                let Ok(Some((seller, reservation, price, amount))) = payment else {
+                    return failure(locale, Error::Denied);
+                };
+                (
+                    Effect::BazaarPayment,
+                    seller,
+                    amount,
+                    format!("{listing}:{reservation}:{price}"),
+                    "control",
+                )
+            }
+            ("bid", Some(maximum), Some(character)) if maximum > 0 && uuid7(character) => {
+                if !scoped_enabled {
+                    return failure(locale, Error::Unavailable);
+                }
+                let seller: Result<Option<Uuid>, _> = sqlx::query_scalar(
+                    "SELECT owner FROM bazaar_listings WHERE id=$1 AND currency='coins'
+                 AND state='active' AND owner<>$2 AND ends_at>clock_timestamp()",
+                )
+                .bind(listing)
+                .bind(actor)
+                .fetch_optional(&shop.pool)
+                .await;
+                let Ok(Some(seller)) = seller else {
+                    return failure(locale, Error::Denied);
+                };
+                fields.extend([
+                    ("buyer_character_id", character.to_string()),
+                    ("maximum", maximum.to_string()),
+                ]);
+                (
+                    Effect::BazaarBid,
+                    seller,
+                    maximum,
+                    format!("{listing}:{character}"),
+                    "bids",
+                )
+            }
+            _ => return failure(locale, Error::Invalid),
+        };
+    // A rollback keeps only existing scoped payment windows available.
+    if !scoped_enabled && let Err(error) = limit_mutation(&shop, actor).await {
+        return failure(locale, error);
+    }
+    let binding = Binding {
+        operation: form.request_id,
+        effect,
+        sender: actor,
+        recipient: seller,
+        amount,
+        context: &context,
+    };
+    let challenge =
+        match confirm_operation(&shop.pool, &binding, &hash, form.proof.as_deref()).await {
+            Ok(challenge) => challenge,
+            Err(error) => return failure(locale, error),
+        };
+    let next = if challenge == Challenge::Ready {
+        if destination == "bids" {
+            fields.retain(|(name, _)| *name != "action");
+        }
+        format!("/{}/account/bazaar/{listing}/{destination}", locale.0)
+    } else {
+        format!("/{}/shop/authorize-auction/{listing}", locale.0)
+    };
+    operation_confirmation(
+        locale,
+        &form.csrf,
+        &next,
+        &fields,
+        &binding,
+        challenge,
+        form.proof.is_some(),
+    )
+}
+
+#[derive(Template)]
+#[template(path = "store/op_confirmation.html", config = "src/web_askama.toml")]
+struct OperationConfirmation<'a> {
+    lang: &'static str,
+    title: String,
+    detail: String,
+    instruction: String,
+    invalid: String,
+    submit: String,
+    csrf: &'a str,
+    action: &'a str,
+    fields: &'a [(&'a str, String)],
+    challenge: Challenge,
+}
+
+fn operation_confirmation(
+    locale: Locale,
+    csrf: &str,
+    action: &str,
+    fields: &[(&str, String)],
+    binding: &Binding<'_>,
+    challenge: Challenge,
+    invalid: bool,
+) -> Response {
+    let mut args = FluentArgs::new();
+    args.set("amount", binding.amount.to_string());
+    args.set("recipient", binding.recipient.to_string());
+    oteryn_web::render(&OperationConfirmation {
+        lang: locale.0,
+        title: locale.text("op-confirm-title"),
+        detail: locale.text_args("op-confirm-detail", Some(&args)),
+        instruction: locale.text(if challenge == Challenge::Email {
+            "op-email-code"
+        } else {
+            "op-totp-code"
+        }),
+        invalid: if invalid && challenge != Challenge::Ready {
+            locale.text("op-invalid-code")
+        } else {
+            String::new()
+        },
+        submit: locale.text("op-confirm-submit"),
+        csrf,
+        action,
+        fields,
+        challenge,
+    })
+}
+
 async fn top_up(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
@@ -694,6 +1269,11 @@ async fn top_up(
         Err(e) => failure(l, e),
     }
 }
+tokio::task_local! {
+    // Preserve the browser origin across the byte-oriented Store purchase adapter.
+    pub(crate) static CHECKOUT_SESSION: (Uuid, Uuid, Vec<u8>);
+}
+
 async fn buy(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
@@ -716,9 +1296,80 @@ async fn buy(
     {
         return failure(l, Error::Invalid);
     }
-    match s.backend.purchase(a, form).await {
+    let checkout_session = if op_auth::enabled() {
+        let Some(hash) = session.identity_hash().await else {
+            return failure(l, Error::Denied);
+        };
+        Some(hash)
+    } else {
+        None
+    };
+    if let Some(hash) = &checkout_session
+        && (form.authorize.as_deref() == Some("yes") || form.proof.is_some())
+    {
+        let committed: Result<bool, _> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM store_purchase_requests
+                            WHERE purchase_request_id=$1 AND account_id=$2)",
+        )
+        .bind(form.operation)
+        .bind(a)
+        .fetch_one(&s.pool)
+        .await;
+        let required = match committed {
+            // The repository compares the exact bytes before returning the stored answer.
+            Ok(true) => None,
+            Ok(false) => match s.backend.grant_authorization(a, &form).await {
+                Ok(required) => required,
+                Err(error) => return failure(l, error),
+            },
+            Err(_) => return failure(l, Error::Unavailable),
+        };
+        if let Some((amount, context)) = required {
+            let binding = Binding {
+                operation: form.operation,
+                effect: Effect::StoreGrant,
+                sender: a,
+                recipient: a,
+                amount,
+                context: &context,
+            };
+            let challenge =
+                match confirm_operation(&s.pool, &binding, hash, form.proof.as_deref()).await {
+                    Ok(challenge) => challenge,
+                    Err(error) => return failure(l, error),
+                };
+            if challenge != Challenge::Ready {
+                let fields = [
+                    ("operation", form.operation.to_string()),
+                    ("character", form.character.to_string()),
+                    ("world", form.world.to_string()),
+                    ("revision", form.revision),
+                    ("offer", form.offer),
+                    ("price", form.price),
+                    ("quantity", form.quantity.to_string()),
+                ];
+                return operation_confirmation(
+                    l,
+                    &form.csrf,
+                    &format!("/{}/shop", l.0),
+                    &fields,
+                    &binding,
+                    challenge,
+                    form.proof.is_some(),
+                );
+            }
+        }
+    }
+    let purchase = if let Some(hash) = checkout_session {
+        CHECKOUT_SESSION
+            .scope((a, form.operation, hash), s.backend.purchase(a, form))
+            .await
+    } else {
+        s.backend.purchase(a, form).await
+    };
+    match purchase {
         Ok(()) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
-        Err(e) => failure(l, e),
+        Err(e) => funding_failure(l, e, s.coin_maturity),
     }
 }
 
@@ -728,8 +1379,103 @@ mod tests;
 
 #[path = "web_checkout.rs"]
 mod checkout;
-pub use checkout::Checkout;
+pub use checkout::{Checkout, CheckoutTransferability};
 use checkout::{CheckoutStatus, checkout_page, checkout_post};
+
+#[cfg(test)]
+mod maturity_browser_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn flag_off_store_page_bytes() -> Result<(), askama::Error> {
+        for (lang, legacy_sha256) in [
+            (
+                "en",
+                "0b28db2d20b315fe6b11b7548f36e919ebc8825617db674dd6368d1014e864a7",
+            ),
+            (
+                "pl",
+                "432f91b7dfb89342b11f5ea67f4aed8bcea182c69ec433b58fa09c3dbae9b6ac",
+            ),
+        ] {
+            let mut page = Page::new(Locale(lang), "shop");
+            page.balance = Some(oteryn_wallet::Balance {
+                available: 175,
+                reserved: 20,
+            });
+            assert_eq!(
+                format!("{:x}", Sha256::digest(page.render()?.as_bytes())),
+                legacy_sha256
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn credited_sandbox_top_up_displays_utc_posting_time() -> Result<(), askama::Error> {
+        let posting = time::macros::datetime!(2090-01-01 11:15 +01:00);
+        for (lang, expected) in [
+            ("en", "Transferable since Jan 1, 2090, 10:15:00 UTC"),
+            ("pl", "Można przekazać od 01.01.2090, 10:15:00 UTC"),
+        ] {
+            let locale = Locale(lang);
+            let mut page = Page::new(locale, "coins");
+            page.checkout_quote = locale.credited_transferability(posting);
+            let html = page.render()?.replace(['\u{2068}', '\u{2069}'], "");
+            assert!(html.contains(expected), "missing {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maturity_store_balance_displays_spendable_and_split_in_both_locales()
+    -> Result<(), askama::Error> {
+        for (lang, spendable, transferable, pending, reserved, next, near, far) in [
+            (
+                "en",
+                "Spendable in the Store",
+                "Transferable",
+                "Pending",
+                "Reserved coins",
+                "Next maturity",
+                "Jan 1, 2090, 10:15:00 UTC",
+                "Jan 2, 2090, 12:30:00 UTC",
+            ),
+            (
+                "pl",
+                "Dostępne do wydania w sklepie",
+                "Do przekazania",
+                "Oczekujące",
+                "Zarezerwowane coiny",
+                "Najbliższe odblokowanie",
+                "01.01.2090, 10:15:00 UTC",
+                "02.01.2090, 12:30:00 UTC",
+            ),
+        ] {
+            let mut page = Page::new(Locale(lang), "shop");
+            page.maturity_balance = Some(WalletView {
+                transferable: 50,
+                pending: 125,
+                reserved: 20,
+                pending_by_maturity: vec![(near.into(), 65), (far.into(), 60)],
+            });
+            let html = page.render()?;
+            for fragment in [
+                format!("{spendable}</dt><dd>175"),
+                format!("{transferable}</dt><dd>50"),
+                format!("{pending}</dt><dd>125"),
+                format!("{reserved}</dt><dd>20"),
+                format!("{next}</dt><dd>{near}"),
+                format!("{near}</dt><dd>65"),
+                format!("{far}</dt><dd>60"),
+            ] {
+                assert!(html.contains(&fragment), "missing {fragment}");
+            }
+        }
+        Ok(())
+    }
+}
 
 #[path = "web_orders.rs"]
 mod orders;

@@ -8,6 +8,10 @@ const ENABLED: Features = Features {
     game_access: true,
 };
 
+pub(super) const AUDIT_ACTOR_SOURCE_COLUMN: &str =
+    "ALTER TABLE audit_log ADD COLUMN actor_source text
+     CHECK (actor_source IS NULL OR (actor_source='operator-cli' AND actor IS NULL))";
+
 struct Database {
     pool: PgPool,
     admin: PgPool,
@@ -49,14 +53,17 @@ impl Database {
             include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
             include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
             include_str!("../../../../migrations/20261105190100_t19_native_admissions.sql"),
+            include_str!(
+                "../../../../migrations/20261128120400_gap_id_5_admission_replay_generation.sql"
+            ),
             include_str!("../../../../migrations/20261105220235_t34_sanctions.sql"),
             include_str!("../../../../migrations/20261105231600_support_sanction_revisions.sql"),
             include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
             include_str!("../../../../migrations/20261105220236_t34b_appeals.sql"),
             include_str!("../../../../migrations/20261111140002_n009_sanction_export.sql"),
             include_str!("../../../../migrations/20261115100001_support_enforcement_commands.sql"),
-            include_str!("../../../../migrations/20261122170100_support_enforcement_decisions.sql"),
-            include_str!("../../../../migrations/20261122170600_enforcement_expiry_block.sql"),
+            include_str!("../../../../migrations/20261201082100_support_enforcement_decisions.sql"),
+            include_str!("../../../../migrations/20261201082800_enforcement_expiry_block.sql"),
             include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
             include_str!("../../../../migrations/20261105220221_t08_sessions.sql"),
             include_str!("../../../../migrations/20261105220202_t04_login_guard.sql"),
@@ -67,6 +74,9 @@ impl Database {
         ] {
             sqlx::raw_sql(migration).execute(&pool).await?;
         }
+        sqlx::query(AUDIT_ACTOR_SOURCE_COLUMN)
+            .execute(&pool)
+            .await?;
         let session_generation =
             include_str!("../../../../migrations/20261115110002_fix_02_identity.sql")
                 .lines()

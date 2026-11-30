@@ -31,11 +31,14 @@ async fn seconds(db: &mut PgConnection) -> Result<i64, Error> {
         .map_err(|_| Error::Unavailable)
 }
 
-async fn require_live_feed(db: &mut PgConnection, projection_authority: &str) -> Result<(), Error> {
+pub(super) async fn require_live_feed(
+    db: &mut PgConnection,
+    projection_authority: &str,
+) -> Result<(), Error> {
     if projection_authority.is_empty() {
         return Err(Error::RouteUnavailable);
     }
-    let live: Option<bool> = sqlx::query_scalar("SELECT highest_epoch IS NOT NULL AND highest_epoch=watermark_epoch AND source_authority=$1 AND complete_through<=extract(epoch FROM clock_timestamp())+$2 AND extract(epoch FROM clock_timestamp())-complete_through+$2<=$3 FROM account_character_feed WHERE id=1 FOR SHARE")
+    let live: Option<bool> = sqlx::query_scalar("SELECT (highest_epoch IS NOT NULL AND highest_epoch=watermark_epoch AND source_authority=$1 AND complete_through<=extract(epoch FROM clock_timestamp())+$2 AND extract(epoch FROM clock_timestamp())-complete_through+$2<=$3) IS TRUE FROM account_character_feed WHERE id=1 FOR SHARE")
             .bind(projection_authority).bind(CLOCK_UNCERTAINTY_SECONDS).bind(FRESHNESS_SECONDS)
             .fetch_optional(&mut *db).await.map_err(|_| Error::Unavailable)?;
     if live != Some(true) {
@@ -162,6 +165,7 @@ impl AdmissionAuthority for NativeTickets {
             let (world, channel, endpoint) = wire::scope(body)?;
             let revision = grant::claim(&wire::token(body)?, "route_revision")
                 .ok_or(Error::ReconciliationRequired)?;
+            grant::lock_world_routes(db, world).await?;
             grant::current(db, world, channel, &endpoint, &revision).await
         })
     }
@@ -176,6 +180,7 @@ impl AdmissionAuthority for NativeTickets {
                 .character_world(db, account.id, request.character_id)
                 .await?;
             let signer = self.issuance.signer()?;
+            grant::lock_world_routes(db, world).await?;
             let at = seconds(db).await?;
             let runtime = &self.issuance.runtime;
             let (route, report) = if request.protocol == 3 {

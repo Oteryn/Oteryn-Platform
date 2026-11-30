@@ -9,12 +9,29 @@ use axum::{
     routing::post,
 };
 use oteryn_internal_api::{
-    canonical::Value,
+    canonical::{Shape, Value},
     guard::{self, Binding, IdentityMap, JsonRule, RoutePolicy, VerifiedClient},
 };
 use sqlx::{PgConnection, PgPool, Row};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
+
+static REVOCATION_SHAPE: Shape = Shape::Object(&[
+    ("contract_version", Shape::Scalar),
+    ("operation", Shape::Scalar),
+    ("assignment_epoch", Shape::Scalar),
+    ("world_id", Shape::Scalar),
+    ("channel_id", Shape::Scalar),
+    ("ownership_generation", Shape::Scalar),
+    ("revoked_at", Shape::Scalar),
+]);
+
+/// On the assignment wire, an opaque certificate subject can also serve as
+/// a node reference. Preserve its existing bound and validate DNS references
+/// with the same rules as the verified peer identity.
+pub(crate) fn valid_node_reference(node: &str) -> bool {
+    guard::Identity::san(node).is_ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publication {
@@ -59,7 +76,7 @@ impl Publication {
             None
         } else {
             let node = text(value, "node_identity")?;
-            if !runtime::bounded_text(node, 128, |b| (0x20..=0x7e).contains(&b)) {
+            if !valid_node_reference(node) {
                 return Err(bad());
             }
             Some(node.to_owned())
@@ -135,7 +152,7 @@ impl Settings {
         let mut bindings = Vec::new();
         for (peers, group) in [(&self.authorities, "authority"), (&self.nodes, "runtime")] {
             for (i, peer) in peers.iter().enumerate() {
-                if !runtime::bounded_text(&peer.name, 128, |b| (0x20..=0x7e).contains(&b))
+                if !valid_node_reference(&peer.name)
                     || peers[..i].iter().any(|p| p.name == peer.name)
                     || peer.scopes.is_empty()
                     || peer.scopes.len() > 256
@@ -303,27 +320,34 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         probes,
         throttle: Arc::default(),
     };
-    guard::protect(
-        Router::new()
-            .route(
-                "/internal/v1/game-auth/native-scope-assignments",
-                post(assign),
-            )
-            .route(
-                "/internal/v1/game-auth/native-scope-revocations",
-                post(revoke),
-            )
-            .route_layer(middleware::from_fn_with_state(state, gate))
-            .route_layer(middleware::from_fn(runtime::http_bounds)),
-        identities,
-        RoutePolicy {
-            enabled,
-            group: "native-scope-assignments".into(),
-            max_body_bytes: 2048,
-            max_json_depth: 2,
-            json: JsonRule::Object,
-        },
+    let protect = |app: Router<S>, json| {
+        guard::protect(
+            app.route_layer(middleware::from_fn_with_state(state.clone(), gate))
+                .route_layer(middleware::from_fn(runtime::http_bounds)),
+            Arc::clone(&identities),
+            RoutePolicy {
+                enabled,
+                group: "native-scope-assignments".into(),
+                max_body_bytes: 2048,
+                max_json_depth: 2,
+                json,
+            },
+        )
+    };
+    protect(
+        Router::new().route(
+            "/internal/v1/game-auth/native-scope-assignments",
+            post(assign),
+        ),
+        JsonRule::Object,
     )
+    .merge(protect(
+        Router::new().route(
+            "/internal/v1/game-auth/native-scope-revocations",
+            post(revoke),
+        ),
+        JsonRule::Canonical(&REVOCATION_SHAPE),
+    ))
     .route_layer(middleware::from_fn(runtime::normalize))
     .route_layer(middleware::from_fn(runtime::no_cache))
 }
@@ -421,7 +445,7 @@ fn configuration(lookup: impl Fn(&str) -> Option<String>) -> Option<(Settings, I
         entries
             .into_iter()
             .map(|(name, value)| {
-                let identity = Identity::san(&name).ok()?;
+                let identity = Identity::dns_san(&name).ok()?;
                 let Value::Array(scopes) = value else {
                     return None;
                 };
@@ -470,7 +494,7 @@ fn configuration(lookup: impl Fn(&str) -> Option<String>) -> Option<(Settings, I
     }
     if let Some(identity) = lookup("GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY") {
         bindings.push(Binding {
-            identity: Identity::san(&identity).ok()?,
+            identity: Identity::dns_san(&identity).ok()?,
             group: "native-evidence".into(),
         });
     }

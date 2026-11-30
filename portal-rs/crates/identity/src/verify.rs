@@ -19,8 +19,19 @@ pub async fn issue(
     id: AccountId,
     locale: &str,
 ) -> Result<(), sqlx::Error> {
-    let token = new_token()?;
     sqlx::query("UPDATE account_email_tokens SET used_at=now(),updated_at=now() WHERE account_id=$1 AND purpose='verify_email' AND used_at IS NULL").bind(id).execute(&mut **tx).await?;
+    queue_new_token(tx, id, locale).await
+}
+
+async fn queue_new_token(
+    tx: &mut Transaction<'_, Postgres>,
+    id: AccountId,
+    locale: &str,
+) -> Result<(), sqlx::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| sqlx::Error::Protocol("secure randomness unavailable".into()))?;
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     sqlx::query("INSERT INTO account_email_tokens (account_id,token_hash,purpose,expires_at) VALUES ($1,$2,'verify_email',now()+interval '24 hours')").bind(id).bind(token_hash(&token)).execute(&mut **tx).await?;
     enqueue(tx, id, locale, &token).await
 }
@@ -91,7 +102,7 @@ pub async fn resend(
     if recent {
         return Ok(false);
     }
-    let active: Option<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM account_email_tokens WHERE account_id=$1 AND purpose='verify_email' AND used_at IS NULL AND expires_at>clock_timestamp() ORDER BY created_at DESC LIMIT 1")
+    let active: Option<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM account_email_tokens WHERE account_id=$1 AND purpose='verify_email' AND used_at IS NULL AND expires_at>clock_timestamp()+interval '1 hour' ORDER BY created_at DESC LIMIT 1")
         .bind(id).fetch_optional(&mut *tx).await?;
     if let Some(hash) = active {
         // The delivery job already holds the bearer value. Never invalidate a live
@@ -109,7 +120,9 @@ pub async fn resend(
         .execute(&mut *tx)
         .await?;
     } else {
-        issue(&mut tx, id, &locale).await?;
+        // Give queued mail time to arrive and let the previous link expire
+        // naturally. Either link can activate the account only once.
+        queue_new_token(&mut tx, id, &locale).await?;
     }
     tx.commit().await?;
     Ok(true)

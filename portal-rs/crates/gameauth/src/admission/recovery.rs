@@ -507,6 +507,12 @@ async fn authenticate(
             .bind(family).bind(account).bind(now)
             .fetch_optional(&mut *tx).await.map_err(get)?
             .ok_or(RecoveryError::HandleRejected)?;
+        if crate::devices::suspension_invalidated_family(tx, account, family)
+            .await
+            .map_err(get)?
+        {
+            return Err(RecoveryError::HandleRejected);
+        }
         family_expires = Some(
             current
                 .try_get::<i64, _>("absolute_expires_at")
@@ -615,6 +621,7 @@ async fn target(
         }
         channel = entry.try_get("channel_id").map_err(get)?;
     }
+    grant::lock_world_routes(tx, bound.world).await?;
     // Never a substitute channel (FND-04B §23).
     let candidate = grant::candidates(tx, runtime, bound.world, now)
         .await?
@@ -650,7 +657,11 @@ pub(super) async fn prepare_recovery(
     runtime: &runtime::Settings,
 ) -> Result<store::PreparedAttempt, Refusal> {
     let signer = issuer.signer()?;
-    let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+    // Read the committed route records after acquiring the World fence.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .map_err(|_| Error::Unavailable)?;
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *tx)
         .await
@@ -836,6 +847,8 @@ pub(super) async fn prepare_recovery(
         (expires_ms - at) / 1000,
     )?;
     let retires_ms = expires_ms + (5 + i64::from(issuer.clock_uncertainty_seconds)) * 1000;
+    // The feed row is share-locked, but its watermark can age while signing.
+    tickets::require_live_feed(&mut tx, &issuer.projection_authority).await?;
     sqlx::query("INSERT INTO native_recoveries (attempt_ref, handle_hash, request_digest, account_id, response_body, expires_at_ms, retires_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(request.attempt_ref).bind(&request.handle_hash[..]).bind(&request.digest[..])
         .bind(bound.account).bind(&record).bind(expires_ms).bind(retires_ms)

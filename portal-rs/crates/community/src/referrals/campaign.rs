@@ -1,11 +1,14 @@
 //! Default-off tell-a-friend campaigns. Store callbacks own paid evidence.
 use super::{Error, Flags, Kind, Policy, Stage, valid};
 use oteryn_db::retry::TransactionError;
+use oteryn_web::session::BrowserSession;
 use sqlx::{Acquire, PgConnection, PgPool, Row};
 use std::{sync::Arc, time::Duration};
+use time::OffsetDateTime;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
+mod operations;
 #[cfg(test)]
 mod tests;
 #[path = "web.rs"]
@@ -173,24 +176,46 @@ impl<P: Policy> Campaign<P> {
         .await
     }
     pub async fn link(&self, actor: Uuid) -> Result<Uuid, Error> {
-        oteryn_db::retry::transaction(|| self.link_attempt(actor)).await
+        self.link_with_session(actor, None).await
     }
-    async fn link_attempt(&self, actor: Uuid) -> Result<Uuid, TransactionError<Error>> {
+    pub(super) async fn link_with_session(
+        &self,
+        actor: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<Uuid, Error> {
+        oteryn_db::retry::transaction(|| self.link_attempt(actor, session)).await
+    }
+    async fn link_attempt(
+        &self,
+        actor: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<Uuid, TransactionError<Error>> {
         let mut tx = self.begin(&[actor]).await?;
         self.actor(&mut tx, actor).await?;
         let code=sqlx::query_scalar("INSERT INTO referral_links(account_id) VALUES($1) ON CONFLICT(account_id) DO UPDATE SET account_id=EXCLUDED.account_id RETURNING code").bind(actor).fetch_one(&mut *tx).await?;
+        live_session(&mut tx, session).await?;
         tx.commit().await?;
         Ok(code)
     }
-    /// Each actual send consumes a rolling budget, including permitted resends.
+    /// Charge valid submissions whether or not the recipient qualifies for delivery.
     pub async fn email(&self, actor: Uuid, recipient: &str, kind: Kind) -> Result<(), Error> {
-        oteryn_db::retry::transaction(|| self.email_attempt(actor, recipient, kind)).await
+        self.email_with_session(actor, recipient, kind, None).await
+    }
+    pub(super) async fn email_with_session(
+        &self,
+        actor: Uuid,
+        recipient: &str,
+        kind: Kind,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
+        oteryn_db::retry::transaction(|| self.email_attempt(actor, recipient, kind, session)).await
     }
     async fn email_attempt(
         &self,
         actor: Uuid,
         recipient: &str,
         kind: Kind,
+        session: Option<&BrowserSession>,
     ) -> Result<(), TransactionError<Error>> {
         let recipient = recipient.trim().to_ascii_lowercase();
         let email = regex::Regex::new(
@@ -205,58 +230,103 @@ impl<P: Policy> Campaign<P> {
         {
             return Err(Error::Invalid.into());
         }
-        // Resolve returning recipients before the global qualification lock.
-        let target: Option<Uuid> =
+        // Returning invitations may bind an existing account under the qualification lock.
+        let target = if kind == Kind::Returning {
             sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1")
                 .bind(&recipient)
                 .fetch_optional(&self.pool)
-                .await?;
+                .await?
+        } else {
+            None
+        };
         let mut tx = self.begin(&[actor, target.unwrap_or(actor)]).await?;
         self.actor(&mut tx, actor).await?;
+        let (daily, returning, submitted_at): (i64, i64, OffsetDateTime) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE created_at>statement_timestamp()-interval '24 hours'),
+                    count(*) FILTER (WHERE kind='returning'), statement_timestamp()
+             FROM (
+                 SELECT a.created_at,i.kind
+                 FROM referral_email_attempts a
+                 JOIN referral_email_invitations i ON i.id=a.invitation_id
+                 WHERE a.inviter_id=$1 AND a.created_at>statement_timestamp()-interval '30 days'
+                 UNION ALL
+                 SELECT created_at,kind FROM referral_email_refusals
+                 WHERE inviter_id=$1 AND created_at>statement_timestamp()-interval '30 days'
+             ) submissions",
+        )
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?;
+        if daily >= 25 || (kind == Kind::Returning && returning >= 20) {
+            return Err(Error::Denied.into());
+        }
+        let result = self
+            .queue_email(&mut tx, actor, &recipient, kind, target, submitted_at)
+            .await;
+        let outcome = match result {
+            Ok(()) => Ok(()),
+            Err(TransactionError::Application(Error::Denied)) => {
+                // Deliverable submissions already have an attempt. Retain only the
+                // actor, kind and time for the others; no recipient data is needed.
+                sqlx::query("INSERT INTO referral_email_refusals(inviter_id,kind,created_at) VALUES ($1,$2,$3)")
+                    .bind(actor)
+                    .bind(kind.name())
+                    .bind(submitted_at)
+                    .execute(&mut *tx)
+                    .await?;
+                Err(Error::Denied.into())
+            }
+            Err(error) => return Err(error),
+        };
+        live_session(&mut tx, session).await?;
+        tx.commit().await?;
+        outcome
+    }
+    async fn queue_email(
+        &self,
+        conn: &mut PgConnection,
+        actor: Uuid,
+        recipient: &str,
+        kind: Kind,
+        target: Option<Uuid>,
+        submitted_at: OffsetDateTime,
+    ) -> Result<(), TransactionError<Error>> {
         let own: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND lower(email)=$2)",
         )
         .bind(actor)
-        .bind(&recipient)
-        .fetch_one(&mut *tx)
+        .bind(recipient)
+        .fetch_one(&mut *conn)
         .await?;
         if own {
             return Err(Error::Denied.into());
         }
         let old: Option<(Uuid,bool)>=sqlx::query_as("SELECT id,created_at<=clock_timestamp()-interval '14 days' FROM referral_email_invitations WHERE inviter_id=$1 AND recipient=$2 AND kind=$3")
-            .bind(actor).bind(&recipient).bind(kind.name()).fetch_optional(&mut *tx).await?;
+            .bind(actor).bind(recipient).bind(kind.name()).fetch_optional(&mut *conn).await?;
         if old.is_some_and(|(_, allowed)| !allowed) {
             return Err(Error::Denied.into());
         }
-        let used: i64=sqlx::query_scalar("SELECT count(*) FROM referral_email_attempts WHERE inviter_id=$1 AND created_at>clock_timestamp()-interval '24 hours'").bind(actor).fetch_one(&mut *tx).await?;
-        if used >= 25 {
-            return Err(Error::Denied.into());
-        }
         if kind == Kind::Returning {
-            let used: i64=sqlx::query_scalar("SELECT count(*) FROM referral_email_attempts a JOIN referral_email_invitations i ON i.id=a.invitation_id WHERE a.inviter_id=$1 AND i.kind='returning' AND a.created_at>clock_timestamp()-interval '30 days'").bind(actor).fetch_one(&mut *tx).await?;
-            if used >= 20 {
-                return Err(Error::Denied.into());
-            }
             let target = target.ok_or(Error::Denied)?;
             let matches: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND lower(email)=$2)",
             )
             .bind(target)
-            .bind(&recipient)
-            .fetch_one(&mut *tx)
+            .bind(recipient)
+            .fetch_one(&mut *conn)
             .await?;
             if !matches {
                 return Err(Error::Denied.into());
             }
             // Replays keep the original eligibility snapshot and reward deadline.
             if old.is_none() {
-                self.bind(&mut tx, actor, target, kind).await?;
+                self.bind(conn, actor, target, kind).await?;
             }
         } else {
             let registered: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE lower(email)=$1)")
-                    .bind(&recipient)
-                    .fetch_one(&mut *tx)
+                    .bind(recipient)
+                    .fetch_one(&mut *conn)
                     .await?;
             if registered {
                 return Err(Error::Denied.into());
@@ -266,14 +336,17 @@ impl<P: Policy> Campaign<P> {
             id
         } else {
             sqlx::query_scalar("INSERT INTO referral_email_invitations(inviter_id,recipient,kind) VALUES($1,$2,$3) RETURNING id")
-                .bind(actor).bind(&recipient).bind(kind.name()).fetch_one(&mut *tx).await?
+                .bind(actor).bind(recipient).bind(kind.name()).fetch_one(&mut *conn).await?
         };
-        sqlx::query("INSERT INTO referral_email_attempts(invitation_id,inviter_id) VALUES($1,$2)")
-            .bind(id)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        sqlx::query(
+            "INSERT INTO referral_email_attempts(invitation_id,inviter_id,created_at,updated_at)
+             VALUES($1,$2,$3,$3)",
+        )
+        .bind(id)
+        .bind(actor)
+        .bind(submitted_at)
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
     async fn invitation_kind(&self, code: Uuid) -> Result<Kind, Error> {
@@ -281,9 +354,27 @@ impl<P: Policy> Campaign<P> {
     }
     async fn invitation_kind_attempt(&self, code: Uuid) -> Result<Kind, TransactionError<Error>> {
         valid(code)?;
-        let mut tx = self.begin(&[]).await?;
-        let name: Option<String>=sqlx::query_scalar("SELECT 'new' FROM referral_links WHERE code=$1 UNION ALL SELECT kind FROM referral_email_invitations WHERE id=$1")
-            .bind(code).fetch_optional(&mut *tx).await?;
+        if !self.flags.enabled {
+            return Err(Error::Disabled.into());
+        }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let (enabled, name): (bool, Option<String>) = sqlx::query_as(
+            "SELECT enabled, CASE WHEN enabled THEN (
+                 SELECT 'new' FROM referral_links WHERE code=$1
+                 UNION ALL
+                 SELECT kind FROM referral_email_invitations
+                 WHERE id=$1 AND referral_email_code_open(id,created_at)
+             ) END
+             FROM referral_campaign_settings WHERE singleton",
+        )
+        .bind(code)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if !enabled {
+            return Err(Error::Disabled.into());
+        }
         match name.as_deref() {
             Some("new") => Ok(Kind::New),
             Some("returning") => Ok(Kind::Returning),
@@ -291,9 +382,22 @@ impl<P: Policy> Campaign<P> {
         }
     }
     pub async fn accept(&self, actor: Uuid, code: Uuid) -> Result<(), Error> {
-        oteryn_db::retry::transaction(|| self.accept_attempt(actor, code)).await
+        self.accept_with_session(actor, code, None).await
     }
-    async fn accept_attempt(&self, actor: Uuid, code: Uuid) -> Result<(), TransactionError<Error>> {
+    pub(super) async fn accept_with_session(
+        &self,
+        actor: Uuid,
+        code: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
+        oteryn_db::retry::transaction(|| self.accept_attempt(actor, code, session)).await
+    }
+    async fn accept_attempt(
+        &self,
+        actor: Uuid,
+        code: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), TransactionError<Error>> {
         valid(code)?;
         if !self.flags.enabled {
             return Err(Error::Disabled.into());
@@ -304,7 +408,7 @@ impl<P: Policy> Campaign<P> {
             .bind(code).fetch_optional(&self.pool).await?;
         let mut tx = self.begin(&[actor, inviter.unwrap_or(actor)]).await?;
         self.actor(&mut tx, actor).await?;
-        let owner: Option<(Uuid,time::OffsetDateTime,Option<String>,String)>=sqlx::query_as("SELECT account_id,created_at,NULL::text,'new' FROM referral_links WHERE code=$1 UNION ALL SELECT inviter_id,created_at,recipient,kind FROM referral_email_invitations WHERE id=$1")
+        let owner: Option<(Uuid,time::OffsetDateTime,Option<String>,String)>=sqlx::query_as("SELECT account_id,created_at,NULL::text,'new' FROM referral_links WHERE code=$1 UNION ALL SELECT inviter_id,created_at,recipient,kind FROM referral_email_invitations WHERE id=$1 AND referral_email_code_open(id,created_at)")
             .bind(code).fetch_optional(&mut *tx).await?;
         let (owner, created, recipient, kind) = owner.ok_or(Error::Denied)?;
         if Some(owner) != inviter {
@@ -327,6 +431,7 @@ impl<P: Policy> Campaign<P> {
         self.bind(&mut tx, owner, actor, Kind::New).await?;
         sqlx::query("SELECT referral_campaign_reward('starter:'||i.id,invitee_id,'starter',3,NULL,a.created_at+interval '7 days') FROM referral_campaign_invitations i JOIN accounts a ON a.id=i.invitee_id WHERE i.invitee_id=$1")
             .bind(actor).execute(&mut *tx).await?;
+        live_session(&mut tx, session).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -371,6 +476,18 @@ impl<P: Policy> Campaign<P> {
         sqlx::query("INSERT INTO referral_campaign_invitations(inviter_id,invitee_id,kind) VALUES($1,$2,$3)").bind(inviter).bind(invitee).bind(kind.name()).execute(conn).await?;
         Ok(())
     }
+}
+
+async fn live_session(
+    conn: &mut PgConnection,
+    session: Option<&BrowserSession>,
+) -> Result<(), TransactionError<Error>> {
+    if let Some(session) = session
+        && !session.live_in(conn).await?
+    {
+        return Err(Error::Conflict.into());
+    }
+    Ok(())
 }
 
 /// Periodic reconciliation uses the same premium ledger as other store grants.
@@ -426,6 +543,19 @@ impl Worker {
         if !enabled {
             return Ok(());
         }
+        timeout_at(
+            deadline,
+            sqlx::query(
+                "DELETE FROM referral_email_refusals WHERE id IN (
+                     SELECT id FROM referral_email_refusals
+                     WHERE created_at<=statement_timestamp()-interval '30 days'
+                     ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+                 )",
+            )
+            .execute(&self.campaign.pool),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)??;
         let premium_failed = timeout_at(deadline, self.process_rewards())
             .await
             .map_err(|_| Error::Unavailable)??;

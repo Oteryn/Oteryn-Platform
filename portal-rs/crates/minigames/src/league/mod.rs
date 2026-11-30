@@ -1,6 +1,7 @@
-//! T94: non-authoritative, display-only consumer. No stakes, rewards or predictions.
+//! Verified Game publications and stake-free Platform predictions.
 mod admission;
 pub mod config;
+mod predictions;
 pub mod runtime;
 pub mod schema;
 mod store;
@@ -26,9 +27,11 @@ pub enum Error {
     MissingPredecessor,
     #[error("league retention period expired")]
     Expired,
+    #[error("prediction requires an active account")]
+    Denied,
     #[error("invalid league evidence")]
     Invalid,
-    #[error("league publication superseded by the recovery fence")]
+    #[error("league publication superseded by newer evidence")]
     Superseded,
     #[error("league decision conflict")]
     Conflict,
@@ -126,6 +129,15 @@ pub trait Authority: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
+    fn prediction_events(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        _fence: Fence,
+        _now: u64,
+        _subject: Option<(Uuid, Uuid)>,
+    ) -> impl Future<Output = Result<Vec<schema::EventSnapshot>>> + Send {
+        async { Ok(vec![]) }
+    }
     fn reconciled_recovery(&self) -> bool {
         false
     }
@@ -134,6 +146,17 @@ pub trait Authority: Send + Sync {
         tx: &mut Transaction<'_, Postgres>,
         now: u64,
     ) -> impl Future<Output = Result<Fence>> + Send;
+    /// Serving fence and completeness watermarks, in event then season order.
+    fn serving_fence(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: u64,
+    ) -> impl Future<Output = Result<(Fence, [u64; 2])>> + Send {
+        async move {
+            let fence = self.fence(tx, now).await?;
+            Ok((fence, [fence.complete_through; 2]))
+        }
+    }
     fn admission_fence(
         &self,
         tx: &mut Transaction<'_, Postgres>,

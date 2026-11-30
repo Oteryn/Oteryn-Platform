@@ -1,15 +1,26 @@
 //! RBAC, audit log, four-eyes approvals and the staff panel shell (design T10).
 
 pub mod audit;
+mod audit_evidence;
+pub mod downloads;
+mod errors;
 pub mod rbac;
 
+mod hireling_status;
 pub mod staff_actions;
 pub mod web;
 
 pub mod bazaar;
+mod character_cases;
+mod client_build;
 pub mod commerce;
+mod mail_ops;
+mod native_login;
+mod operational_mail;
+mod world_operations;
 pub use control::controls;
 pub mod players;
+pub mod status;
 pub mod support;
 
 pub mod console;
@@ -18,6 +29,10 @@ pub mod control;
 pub use control::control_http;
 
 pub mod analytics;
+pub mod system;
+
+mod charts;
+mod newsletter;
 
 #[cfg(test)]
 mod begin_guard_tests;
@@ -61,5 +76,7 @@ async fn test_staff_authenticate(
         .await
 }
 
+#[cfg(test)]
+mod operational_mail_tests;
 pub mod operations;
 pub mod staff_invites;

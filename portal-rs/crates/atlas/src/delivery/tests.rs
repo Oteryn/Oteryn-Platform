@@ -6,6 +6,18 @@ pub(super) fn snapshot() -> Snapshot {
     let version = Uuid::now_v7();
     let records = vec![
         ("Item", "item:ore", json!({})),
+        ("Item", "item:currency", json!({})),
+        ("NPC", "npc:broker", json!({})),
+        (
+            shops::KIND,
+            "shop:public",
+            json!({"direction":"npc_sell_offer","npc":"npc:broker","item":"item:ore","currency":"item:currency","unit_price":27,"item_subtype":-1}),
+        ),
+        (
+            shops::KIND,
+            "shop:hidden",
+            json!({"direction":"npc_sell_offer","npc":"npc:hidden","item":"item:ore","currency":"item:currency","unit_price":919191,"item_subtype":-1}),
+        ),
         (
             "Creature",
             "creature:rat",
@@ -119,8 +131,8 @@ fn refusal_and_bad_input() {
     );
     assert!(wiki_map_link("xx", "items", "ore").is_err());
     assert_eq!(
-        wiki_map_link("en", "items", "a&b").unwrap(),
-        "/en/atlas/delivery?item=a%26b"
+        wiki_map_link("en", "items", "oteryn:item.ore").unwrap(),
+        "/en/atlas/delivery?item=oteryn%3Aitem.ore"
     );
     assert!(
         Snapshot::from_visible(
@@ -348,6 +360,56 @@ async fn cleanup(pool: sqlx::PgPool, schema: String) {
         .unwrap();
     pool.close().await;
 }
+
+#[tokio::test]
+async fn postgres_http_delivery_renders_rare_drop_percentiles() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    sqlx::query("UPDATE world_entities SET data = $1 WHERE kind = 'Loot' AND key = 'loot:rat'")
+        .bind(
+            json!({"definition":{"algorithm":"IndependentBernoulliPpm","entries":[
+                {"item":{"key":"item:ore"},"probability_ppm":1,"min_count":1,"max_count":1}
+            ]}}),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = router(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+    )
+    .oneshot(
+        Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    cleanup(pool, schema).await;
+
+    assert_eq!(response.status(), 200);
+    let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    let label = "Estimated kills (expected, P50, P80, P95)";
+    let estimate = body
+        .split_once(label)
+        .unwrap()
+        .1
+        .split("</p>")
+        .next()
+        .unwrap();
+    // Independently computed by inverting the regularized incomplete beta at 60 digits.
+    assert_eq!(
+        estimate,
+        ": 770000000.00; P50: 769666692; P80: 793251520; P95: 816204217"
+    );
+}
+
 #[tokio::test]
 async fn postgres_http_delivery_map_link_reaches_viewer() {
     let started = std::time::Instant::now();
@@ -433,6 +495,20 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             .unwrap();
         }
         assert!(body.contains("40.00"));
+        assert!(body.contains("npc:broker"));
+        assert!(body.contains("27 item:currency"));
+        assert!(!body.contains("npc:hidden"));
+        assert!(!body.contains("919191"));
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/delivery?version={}", Uuid::now_v7()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 404);
         let link = body
             .split("href=\"")
             .skip(1)
@@ -449,7 +525,15 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        assert_eq!(link, format!("/{lang}/atlas?x=10&y=20&z=7"));
+        let version = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true })
+            .active_version_id()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            link,
+            format!("/{lang}/atlas?x=10&y=20&z=7&version={version}")
+        );
         let viewer = String::from_utf8(
             to_bytes(response.into_body(), 1_000_000)
                 .await
@@ -470,22 +554,233 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     );
 }
 #[tokio::test]
-async fn postgres_hidden_source_refused() {
+async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
     let Some((pool, schema)) = database().await else {
         return;
     };
-    sqlx::query("UPDATE world_visibility SET allowed=false WHERE kind='Loot'")
+    let directory = tempfile::tempdir().unwrap();
+    let commit = "a".repeat(40);
+    let world = oteryn_world::WorldOptions { enabled: true };
+    let store = WorldStore::new(pool.clone(), world);
+    let version = store.active_version_id().await.unwrap().unwrap();
+    let add = |kind, key, data| {
+        sqlx::query("INSERT INTO world_entities VALUES ($1,$2,$3,$4,true)")
+            .bind(version)
+            .bind(kind)
+            .bind(key)
+            .bind(data)
+    };
+    for (kind, key, data) in [
+        (
+            "Creature",
+            "creature:weaker",
+            json!({"loot":"loot:rat","level":10}),
+        ),
+        ("Creature", "creature:unrelated", json!({"level":1})),
+        (
+            "Spawn.Source",
+            "spawn:lower",
+            json!({"city":"Town","points":[
+                {"cell":{"x":30,"y":40,"floor":8},"creature":"creature:weaker","respawn_ms":60000},
+                {"cell":{"x":50,"y":60,"floor":8},"creature":"creature:unrelated","respawn_ms":60000}
+            ]}),
+        ),
+    ] {
+        add(kind, key, data).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES ($1,$2,true)")
+            .bind(kind)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let write_manifest = |floor: u8, world_version: &str| {
+        let path = directory.path().join(&commit).join(floor.to_string());
+        let tile = path.join("0/0/0.webp");
+        std::fs::create_dir_all(path.join("0/0")).unwrap();
+        image::RgbaImage::from_pixel(256, 256, image::Rgba([12, 30, 20, 255]))
+            .save(&tile)
+            .unwrap();
+        let manifest = crate::tiles::Manifest {
+            format_version: 1,
+            world_version: world_version.into(),
+            floor,
+            tile_size: 256,
+            bounds: crate::tiles::Bounds {
+                min_x: 0,
+                min_y: 0,
+                max_x: 256,
+                max_y: 256,
+            },
+            levels: vec![crate::tiles::Level {
+                z: 0,
+                width: 256,
+                height: 256,
+                columns: 1,
+                rows: 1,
+            }],
+            tiles: vec![crate::tiles::Tile {
+                path: "0/0/0.webp".into(),
+                sha256: format!("{:x}", Sha256::digest(std::fs::read(tile).unwrap())),
+            }],
+        };
+        std::fs::write(
+            path.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+    for floor in [7u8, 8] {
+        write_manifest(floor, &commit);
+    }
+
+    let app = http::with_static(
+        pool.clone(),
+        Options { enabled: true },
+        world,
+        "static".into(),
+        Some(directory.path().into()),
+    )
+    .merge(crate::web::router(crate::web::Viewer {
+        enabled: true,
+        directory: directory.path().into(),
+        world: store.clone(),
+    }));
+    let get_delivery = |query: &str| {
+        let query = query.to_owned();
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(format!("/en/atlas/delivery?{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            String::from_utf8(
+                to_bytes(response.into_body(), 1_000_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        }
+    };
+    let body = get_delivery("item=item%3Aore").await;
+    let filtered = get_delivery("item=item%3Aore&floor=8").await;
+
+    let tab_page = get_delivery(
+        "tab=all&item=item%3Aore&count=10&creature=Rat%20%26%20Co&q=a%2Bb&floor=8&city=%C5%81%C3%B3d%C5%BA&level=9&rarity=3",
+    ).await;
+    let hrefs: Vec<_> = tab_page
+        .split("href=\"?tab=")
+        .skip(1)
+        .take(3)
+        .filter_map(|link| link.split('"').next())
+        .collect();
+    assert_eq!(hrefs.len(), 3);
+    for (href, tab) in hrefs.into_iter().zip(["all", "creatures", "quests"]) {
+        assert!(href.starts_with(&format!("{tab}&amp;version=")));
+        for field in [
+            "item=item%3Aore",
+            "count=10",
+            "creature=Rat%20%26%20Co",
+            "q=a%2Bb",
+            "floor=8",
+            "city=%C5%81%C3%B3d%C5%BA",
+            "level=9",
+            "rarity=3",
+        ] {
+            assert!(
+                href.split("&amp;").any(|part| part == field),
+                "{field} missing from {href}"
+            );
+        }
+        let target = get_delivery(&format!("tab={}", href.replace("&amp;", "&"))).await;
+        assert!(target.contains("name=\"count\" type=\"number\" value=\"10\""));
+    }
+    let unselected = get_delivery("").await;
+    let mut tiles = Vec::new();
+    for floor in [7, 8] {
+        let url = format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp");
+        let tile = app
+            .clone()
+            .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        tiles.push((url, tile.status()));
+    }
+
+    write_manifest(8, &"b".repeat(40));
+    let mismatched = get_delivery("item=item%3Aore").await;
+    write_manifest(8, &commit);
+
+    let selected = load(&store)
+        .await
+        .unwrap()
+        .discover(Options { enabled: true }, &filters())
+        .unwrap();
+    let next = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(next)
+        .bind(&commit)
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(next)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale = overlay::render(&store, directory.path(), &selected, "Map", "Floor").await;
+    cleanup(pool, schema).await;
+
+    assert_eq!(body.matches("class=\"delivery-map\"").count(), 2);
+    assert!(body.contains("<circle cx=\"10\" cy=\"20\""));
+    assert!(body.contains("<circle cx=\"30\" cy=\"40\""));
+    assert!(!body.contains("<circle cx=\"50\" cy=\"60\""));
+    assert!(body.find(">creature:rat</a>").unwrap() < body.find(">creature:weaker</a>").unwrap());
+    for (url, status) in tiles {
+        assert!(body.contains(&url));
+        assert_eq!(status, 200);
+    }
+    assert_eq!(filtered.matches("class=\"delivery-map\"").count(), 1);
+    assert!(filtered.contains("<circle cx=\"30\" cy=\"40\""));
+    assert!(!filtered.contains("<circle cx=\"10\" cy=\"20\""));
+    assert!(!unselected.contains("class=\"delivery-map\""));
+    assert!(!mismatched.contains("class=\"delivery-map\""));
+    assert!(mismatched.contains("The item source map is unavailable."));
+    assert!(stale.is_none());
+    assert!(mismatched.contains(">creature:rat</a>"));
+    assert!(mismatched.contains(">creature:weaker</a>"));
+}
+
+#[tokio::test]
+async fn postgres_denied_loot_and_currency_are_excluded() {
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    sqlx::query(
+        "UPDATE world_visibility SET allowed=false WHERE kind='Loot' OR key='item:currency'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let store = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true });
     let s = load(&store).await.unwrap();
-    assert!(
-        s.discover(Options { enabled: true }, &filters())
-            .unwrap()
-            .sources
-            .is_empty()
-    );
+    let delivery = s.discover(Options { enabled: true }, &filters()).unwrap();
+    assert!(delivery.sources.is_empty());
+    assert!(delivery.shops.is_empty());
     cleanup(pool, schema).await;
 }
 #[tokio::test]
@@ -610,4 +905,104 @@ fn maximum_count_many_sources_has_bounded_estimate_work() {
         )
         .unwrap();
     assert!(d.sources.iter().all(|source| source.estimate.is_some()));
+}
+
+#[test]
+fn catalog_item_keys_have_bounded_typed_syntax() {
+    for value in ["rope", "item:ore", "oteryn:item.quest_ore", "123"] {
+        assert!(
+            Filters {
+                item: Some(value.into()),
+                ..Filters::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+    for value in [
+        "item:",
+        "oteryn:item.ore/other",
+        "oteryn::item",
+        "ore name",
+        "item:?ore",
+        "oteryn:creature.rat",
+        "oteryn:item..",
+        "oteryn:item.Upper",
+    ] {
+        assert_eq!(
+            Filters {
+                item: Some(value.into()),
+                ..Filters::default()
+            }
+            .validate(),
+            Err(Error::InvalidInput)
+        );
+    }
+}
+
+#[test]
+fn each_quest_target_uses_its_own_count() {
+    let mut s = snapshot();
+    s.entities.insert(
+        ("Quest".into(), "quest:ore".into()),
+        json!({
+            "stages":[{"kind":"collect","key":"ore","count":20,
+                "target_items":[{"item":"item:ore","count":5}],
+                "reward_items":[{"item":"item:currency","count":2},{"name":"ore"}]}]
+        }),
+    );
+    let entries = s.requirements();
+    assert_eq!(entries[0].count, Some(5));
+    assert!(!entries[0].reward);
+    assert!(entries[1].reward);
+    assert_eq!(entries[1].item.as_deref(), Some("item:currency"));
+    assert_eq!(entries[1].count, Some(2));
+    assert!(entries[2].item.is_none());
+}
+
+#[test]
+fn approved_shop_offers_preserve_unit_terms_and_require_visible_endpoints() {
+    let mut s = snapshot();
+    let result = s.discover(Options { enabled: true }, &filters()).unwrap();
+    assert_eq!(result.shops.len(), 1);
+    let shop = &result.shops[0];
+    assert!(matches!(shop.direction, shops::Direction::NpcSellOffer));
+    assert_eq!(
+        (
+            &*shop.npc,
+            &*shop.currency,
+            shop.unit_price,
+            shop.item_subtype
+        ),
+        ("npc:broker", "item:currency", 27, -1)
+    );
+    let offer = s
+        .entities
+        .get_mut(&(shops::KIND.into(), "shop:public".into()))
+        .unwrap();
+    offer["unit_price"] = json!(0);
+    assert!(
+        s.discover(Options { enabled: true }, &filters())
+            .unwrap()
+            .shops
+            .is_empty()
+    );
+}
+
+#[test]
+fn bernoulli_percentile_distinguishes_equality_from_a_near_miss() {
+    // For three kills and two required drops the tail is 3p² − 2p³.
+    assert_eq!(estimate::fixed(2, 1, 500_000).unwrap().p50_kills, 3);
+    assert_eq!(
+        estimate::fixed_rational(2, 1, 4_000_000_000_000_000, 8_000_000_000_000_001)
+            .unwrap()
+            .p50_kills,
+        4
+    );
+    assert_eq!(
+        estimate::fixed_rational(1, 1, 7_599_999_999_999_999, 7_999_999_999_999_999)
+            .unwrap()
+            .p95_kills,
+        2
+    );
 }

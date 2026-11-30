@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+
 use oteryn_internal_api::canonical::{self, Value as Wire};
+
 use sha2::{Digest, Sha256};
+
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -12,6 +15,7 @@ struct Database {
     schema: String,
     witness: tempfile::TempDir,
 }
+
 impl Database {
     async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
@@ -55,6 +59,7 @@ impl Database {
             witness_directory: Some(self.witness.path().to_path_buf()),
             key_purpose: None,
             mfa: Some(Mfa::new(self.pool.clone(), [7; 32])),
+            testing_seed: Some(oteryn_store::premium::repository::TestingSeed::assume_testing()),
         }
     }
     async fn seed(&self, entity: &str, input: Value) -> Result<Value, SeedError> {
@@ -83,68 +88,16 @@ impl Database {
     }
 }
 
-#[tokio::test]
-async fn query_catalog_seed_serializes_and_publishes_visibility_atomically() -> TestResult {
-    let Some(db) = Database::new().await? else {
-        return Ok(());
-    };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(QUERY_CATALOG_FIXTURE);
-    let seed = || seed_query_catalog_fixture(&db.pool, &root);
-    let refuse_beta =
-        "ALTER TABLE world_visibility ADD CONSTRAINT refuse_beta CHECK (key <> 'fixture.beta')";
-    let remove_refusal = "ALTER TABLE world_visibility DROP CONSTRAINT refuse_beta";
-    sqlx::query(refuse_beta).execute(&db.pool).await?;
-    assert!(seed().await.is_err());
-    for sql in [
-        "SELECT count(*) FROM world_active_version WHERE version_id IS NOT NULL OR previous_version_id IS NOT NULL",
-        "SELECT count(*) FROM world_versions",
-        "SELECT count(*) FROM world_entities",
-        "SELECT count(*) FROM world_visibility",
-    ] {
-        assert_eq!(db.count(sql).await?, 0, "{sql}");
-    }
-    sqlx::query(remove_refusal).execute(&db.pool).await?;
-
-    let (first, second) = tokio::join!(seed(), seed());
-    let version = first?;
-    assert_eq!(version, second?);
-    assert_eq!(db.count("SELECT count(*) FROM world_versions").await?, 1);
-    let visible = "SELECT count(*) FROM world_visibility WHERE kind = 'Item'
-                   AND key IN ('fixture.alpha', 'fixture.beta') AND allowed";
-    assert_eq!(db.count(visible).await?, 2);
-    let grant_timestamps = "SELECT updated_at::text FROM world_visibility ORDER BY kind, key";
-    let before: Vec<String> = sqlx::query_scalar(grant_timestamps)
-        .fetch_all(&db.pool)
-        .await?;
-    assert_eq!(seed().await?, version);
-    let after: Vec<String> = sqlx::query_scalar(grant_timestamps)
-        .fetch_all(&db.pool)
-        .await?;
-    assert_eq!(after, before);
-
-    sqlx::query("DELETE FROM world_visibility")
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(refuse_beta).execute(&db.pool).await?;
-    assert!(seed().await.is_err());
-    assert_eq!(db.count(visible).await?, 0);
-
-    sqlx::query(remove_refusal).execute(&db.pool).await?;
-    assert_eq!(seed().await?, version);
-    assert_eq!(db.count(visible).await?, 2);
-    db.close().await
-}
-
 fn is_bad(result: Result<Value, SeedError>) -> bool {
     matches!(result, Err(SeedError::BadInput(_)))
 }
+
 fn is_conflict(result: Result<Value, SeedError>) -> bool {
     matches!(result, Err(SeedError::Conflict(_)))
 }
 
 const PASSWORD: &str = "correct horse battery";
+
 const WORLD: &str = "019a0000-0000-7000-8000-00000000e001";
 
 async fn account(db: &Database, email: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -287,6 +240,7 @@ async fn world_and_native_client_are_idempotent_and_refuse_bad_input() -> TestRe
 }
 
 const FRESH_KEY: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
 const RECOVERY_KEY: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
 
 #[tokio::test]
@@ -535,59 +489,96 @@ async fn account_mfa_enrols_once_and_the_secret_logs_in() -> TestResult {
 }
 
 #[tokio::test]
-async fn account_mfa_confirms_when_the_first_code_aged_out() -> TestResult {
+async fn staging_seed_provisions_staff_with_supplied_totp_and_an_unverified_player() -> TestResult {
     use totp_rs::{Algorithm, Secret, TOTP};
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    let id = Uuid::parse_str(&account(&db, "mfa-rollover@example.invalid").await?)?;
-    let mfa = db.settings().mfa.unwrap();
-    let enrollment = mfa.enroll(id, PASSWORD).await?.unwrap();
-    let secret = Secret::Encoded(enrollment.secret).to_bytes()?;
-    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret)?;
-    let current = unix_seconds()? / totp.step;
-    let live_codes = [current - 1, current, current + 1, current + 2]
-        .map(|step| totp.generate(step * totp.step));
-    let stale_step = (current - 8..current)
-        .rev()
-        .find(|step| !live_codes.contains(&totp.generate((step - 1) * totp.step)))
-        .expect("an older step has a distinct confirmation code");
+    let staff = db
+        .twice(
+            "account",
+            json!({
+                "email": "staff-support@staging.invalid", "password": PASSWORD, "role": "support"
+            }),
+        )
+        .await?;
+    let id: Uuid = staff["accountId"].as_str().unwrap().parse()?;
+    let roles: Vec<String> = sqlx::query_scalar(
+        "SELECT r.key FROM account_roles a JOIN roles r ON r.id=a.role_id WHERE a.account_id=$1",
+    )
+    .bind(id)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(roles, ["support"]);
+    assert!(is_conflict(db.seed("account", json!({
+        "email": "staff-support@staging.invalid", "password": PASSWORD, "role": "platform_admin"
+    })).await));
+    assert!(is_conflict(
+        db.seed(
+            "account",
+            json!({
+                "email": "staff-support@staging.invalid", "password": PASSWORD, "verified": false
+            })
+        )
+        .await
+    ));
 
-    let codes = confirm_seed_mfa(&mfa, id, PASSWORD, &totp, stale_step * totp.step).await?;
-    assert_eq!(codes.len(), 8);
-    assert!(mfa.enrolled(id).await?);
-    assert_eq!(
-        db.count("SELECT count(*) FROM audit_log WHERE action='mfa.refused'")
-            .await?,
-        1
-    );
+    let raw = vec![0xaf; 20];
+    let encoded = Secret::Raw(raw.clone()).to_encoded().to_string();
+    let result = db
+        .seed(
+            "account-mfa",
+            json!({
+                "accountId": id, "password": PASSWORD, "totpSecret": encoded
+            }),
+        )
+        .await?;
+    assert_eq!(result, json!({"entity": "account-mfa", "accountId": id}));
+    let code = TOTP::new(Algorithm::SHA1, 6, 1, 30, raw)?.generate_current()?;
+    assert!(db.settings().mfa.unwrap().verify_totp(id, &code).await?);
+
+    db.twice(
+        "account",
+        json!({
+            "email": "player-new@staging.invalid", "password": PASSWORD, "verified": false
+        }),
+    )
+    .await?;
+    assert_eq!(db.count(
+        "SELECT count(*) FROM accounts WHERE email='player-new@staging.invalid' AND email_verified_at IS NULL"
+    ).await?, 1);
     db.close().await
 }
 
 #[tokio::test]
 async fn every_seed_action_refuses_outside_testing() -> TestResult {
-    let cases = [
+    for args in [
         [
             "account-mfa".to_owned(),
             r#"{"accountId":"019a0000-0000-7000-8000-00000000a001","password":"x"}"#.to_owned(),
         ],
         [
-            "character-service-order".to_owned(),
-            json!({"accountId": Uuid::now_v7(), "characterId": Uuid::now_v7(),
-                "requestId": Uuid::now_v7(), "action": "schedule"})
-            .to_string(),
+            "store-catalog".to_owned(),
+            r#"{"file":"/nonexistent/catalogue.json"}"#.to_owned(),
         ],
-    ];
-    for environment in [
-        None,
-        Some("production"),
-        Some("preproduction"),
-        Some("preprod"),
-        Some("Testing"),
+        [
+            "coin-credit".to_owned(),
+            r#"{"accountId":"019a0000-0000-7000-8000-00000000a001","amount":25,"operationId":"019a0000-0000-7000-8000-0000000c0001"}"#.to_owned(),
+        ],
+        [
+            "loyalty".to_owned(),
+            r#"{"accountId":"019a0000-0000-7000-8000-00000000a001","premiumDays":7}"#.to_owned(),
+        ],
     ] {
-        for args in &cases {
+        for environment in [
+            None,
+            Some("production"),
+            Some("preproduction"),
+            Some("preprod"),
+            Some("Testing"),
+        ] {
             assert_eq!(
-                run_in(environment, args).await,
+                run_in(environment, &args).await,
                 Err(SeedError::Unavailable(
                     "seed runs only with OTERYN_ENV=testing"
                 ))
@@ -706,6 +697,7 @@ const CUSTODY_PURPOSE: &str = "fresh_admission";
 fn custody_input(directory: &std::path::Path) -> Value {
     json!({"directory": directory.to_string_lossy(), "purpose": CUSTODY_PURPOSE})
 }
+
 fn mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path)
@@ -846,6 +838,7 @@ async fn signing_custody_refuses_bad_directories_and_input() -> TestResult {
         witness_directory: Some(scratch.path().join("witness")),
         key_purpose: Some(CUSTODY_PURPOSE.into()),
         mfa: None,
+        testing_seed: None,
     };
     let open = scratch.path().join("open");
     std::fs::create_dir(&open)?;
@@ -1045,4 +1038,329 @@ async fn custody_activation_stages_share_one_deadline() {
         activation_stage(deadline, "expired stage timeout", async { Ok(()) }).await,
         Err(SeedError::Unavailable("expired stage timeout"))
     );
+}
+
+#[path = "seed_commerce_tests.rs"]
+mod commerce;
+
+#[tokio::test]
+async fn admission_key_lifecycle_refuses_production() {
+    for action in ["stage", "activate", "retire", "revoke"] {
+        let args = [
+            "signing-key".to_owned(),
+            json!({"action": action}).to_string(),
+        ];
+        assert_eq!(
+            run_in(Some("production"), &args).await,
+            Err(SeedError::Unavailable(
+                "signing-key runs only with OTERYN_ENV=testing or preprod"
+            ))
+        );
+    }
+}
+
+#[test]
+fn admission_key_lifecycle_requires_explicit_enablement() {
+    for environment in ["testing", "preprod"] {
+        for flag in [None, Some("false"), Some("1")] {
+            assert_eq!(
+                check_seed_environment(Some(environment), Some("signing-key"), flag),
+                Err(SeedError::Unavailable(
+                    "signing-key requires PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true"
+                ))
+            );
+        }
+        assert!(
+            check_seed_environment(Some(environment), Some("signing-key"), Some("true")).is_ok()
+        );
+    }
+    assert!(check_seed_environment(Some("production"), Some("signing-key"), Some("true")).is_err());
+}
+
+#[tokio::test]
+async fn admission_key_lifecycle_resumes_rotation_and_terminal_revocation() -> TestResult {
+    use keys::{EncryptedFileStorage, Keyring, SigningTrust};
+    use std::time::Duration;
+
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let scratch = tempfile::tempdir()?;
+    let directory = scratch.path().join("custody");
+    let mut provision = custody_input(&directory);
+    provision["keyId"] = json!("current");
+    let initial = db.seed("signing-custody", provision).await?;
+    let vars = initial["env"].as_object().unwrap();
+    let lookup = |key: &str| match key {
+        admission::GRANTS_ENABLED => Some("true".to_owned()),
+        "OTERYN_ENV" => Some("preprod".to_owned()),
+        _ => vars.get(key)?.as_str().map(str::to_owned),
+    };
+    let issuance = admission::Issuance::configured(lookup);
+    let open_signer = || admission::configured_signer(db.pool.clone(), &issuance, lookup);
+    let input = |action: &str, kid: &str| {
+        let mut input = custody_input(&directory);
+        input["action"] = json!(action);
+        input["keyId"] = json!(kid);
+        input
+    };
+
+    let key_settings = keys::Settings {
+        enabled: true,
+        key_purpose: CUSTODY_PURPOSE.into(),
+        clock_uncertainty_seconds: 5,
+    };
+    let registry = PublicTrustRegistry::new(
+        db.pool.clone(),
+        key_settings.clone(),
+        db.witness.path().into(),
+    )?;
+    // Simulate interruption after persisting Next and before trust publication.
+    let open_ring = || {
+        let storage = EncryptedFileStorage::from_key_file(
+            directory.join(CUSTODY_FILE),
+            &directory.join(WRAPPING_KEY_FILE),
+        )?;
+        Keyring::open(key_settings.clone(), storage)
+    };
+    let mut ring = open_ring()?;
+    let next = ring.generate_next("next")?;
+    drop(ring);
+    assert!(is_bad(
+        db.seed("signing-key", input("unknown", "next")).await
+    ));
+    let staged = db.twice("signing-key", input("stage", "next")).await?;
+    assert_eq!(staged["state"], "next");
+    assert_eq!(staged["publicKey"], next.public_key);
+    assert!(is_conflict(
+        db.seed("signing-key", input("activate", "next")).await
+    ));
+    let retirement = input("retire", "current");
+    let signer = open_signer()?.expect("issuer opens current custody");
+    assert!(matches!(
+        db.seed("signing-key", input("activate", "next")).await,
+        Err(SeedError::Unavailable(_))
+    ));
+    let next_ready: i64 = sqlx::query_scalar(
+        "SELECT ceil(extract(epoch FROM trusted_at))::bigint + 10
+         FROM native_game_signing_trust_key_versions WHERE key_id = 'next'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let wait_for_db_time = async |boundary| {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            while database_now(&db.pool).await? < boundary {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<(), SeedError>(())
+        })
+        .await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    wait_for_db_time(u64::try_from(next_ready)?).await?;
+    signer.prepare().await?;
+    let now = database_now(&db.pool).await?;
+    let expiry = now + 12;
+    let token = signer
+        .sign_async(br#"{"purpose":"fresh_entry"}"#, expiry, now)
+        .await?;
+    let (old_input, _) = token.rsplit_once('.').unwrap();
+    let header = |input: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let bytes = URL_SAFE_NO_PAD.decode(input.split('.').next().unwrap())?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    assert_eq!(header(old_input)?["kid"], "current");
+    drop(signer);
+
+    let active = db.twice("signing-key", input("activate", "next")).await?;
+    assert_eq!(active["state"], "active");
+    assert!(is_conflict(
+        db.seed("signing-key", retirement.clone()).await
+    ));
+    let signer = open_signer()?.expect("issuer reopens rotated custody");
+    signer.prepare().await?;
+    let now = database_now(&db.pool).await?;
+    assert!(
+        signer.resign_async(old_input, expiry, now).await? == token,
+        "re-signing changed the original grant"
+    );
+    let fresh = signer
+        .sign_async(br#"{"purpose":"fresh_entry"}"#, now + 12, now)
+        .await?;
+    let (fresh_input, _) = fresh.rsplit_once('.').unwrap();
+    assert_eq!(header(fresh_input)?["kid"], "next");
+    drop(signer);
+
+    wait_for_db_time(expiry + 10).await?;
+    // Simulate interruption after public revocation and before seed destruction.
+    registry.revoke("current").await?;
+    let retired = db.twice("signing-key", retirement).await?;
+    assert_eq!(retired["state"], "retired");
+    assert_eq!(open_ring()?.state("current"), Some(keys::KeyState::Retired));
+
+    // A revoked id that is already reserved in the registry cannot strand
+    // a generated Next key in custody.
+    let foreign = {
+        let mut foreign_ring = keys::Keyring::create(
+            key_settings.clone(),
+            EncryptedFileStorage::from_key_file(
+                directory.join("foreign-custody.bin"),
+                &directory.join(WRAPPING_KEY_FILE),
+            )?,
+        )?;
+        foreign_ring.generate_next("reserved")?
+    };
+    registry.publish(&foreign).await?;
+    registry.revoke("reserved").await?;
+    assert!(is_conflict(
+        db.seed("signing-key", input("stage", "reserved")).await
+    ));
+    assert_eq!(open_ring()?.state("reserved"), None);
+
+    // Emergency revocation can finish an interrupted stage without
+    // publishing its public key as trusted even briefly.
+    let unpublished = open_ring()?.generate_next("unpublished")?;
+    db.twice("signing-key", input("revoke", "unpublished"))
+        .await?;
+    assert!(registry.publish(&unpublished).await.is_err());
+    assert_eq!(
+        open_ring()?.state("unpublished"),
+        Some(keys::KeyState::Retired)
+    );
+
+    let signer = open_signer()?.expect("issuer opens active custody");
+    signer.prepare().await?;
+    let now = database_now(&db.pool).await?;
+    let live_expiry = now + 30;
+    let live = signer
+        .sign_async(br#"{"purpose":"fresh_entry"}"#, live_expiry, now)
+        .await?;
+    let (live_input, _) = live.rsplit_once('.').unwrap();
+    drop(signer);
+
+    let revoked = db.twice("signing-key", input("revoke", "next")).await?;
+    assert_eq!(revoked["state"], "retired");
+    let snapshot = registry.snapshot().await?;
+    assert!(
+        snapshot
+            .trusted_key(
+                keys::ISSUER,
+                keys::PROFILE,
+                CUSTODY_PURPOSE,
+                "next",
+                database_now(&db.pool).await?
+            )?
+            .is_none()
+    );
+    assert!(registry.publish(&next).await.is_err());
+    assert!(is_conflict(
+        db.seed("signing-key", input("stage", "next")).await
+    ));
+    let signer = open_signer()?.expect("issuer opens terminal custody");
+    signer.prepare().await?;
+    let now = database_now(&db.pool).await?;
+    assert!(now < live_expiry);
+    assert!(
+        signer
+            .resign_async(live_input, live_expiry, now)
+            .await
+            .is_err()
+    );
+    assert!(
+        signer
+            .sign_async(br#"{"purpose":"fresh_entry"}"#, now + 12, now)
+            .await
+            .is_err()
+    );
+    drop(signer);
+    assert_eq!(
+        db.twice("signing-key", input("stage", "replacement"))
+            .await?["state"],
+        "next"
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn query_catalog_seed_serializes_and_publishes_visibility_atomically() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(QUERY_CATALOG_FIXTURE);
+    let seed = || seed_query_catalog_fixture(&db.pool, &root);
+    let refuse_beta =
+        "ALTER TABLE world_visibility ADD CONSTRAINT refuse_beta CHECK (key <> 'fixture.beta')";
+    let remove_refusal = "ALTER TABLE world_visibility DROP CONSTRAINT refuse_beta";
+    sqlx::query(refuse_beta).execute(&db.pool).await?;
+    assert!(seed().await.is_err());
+    for sql in [
+        "SELECT count(*) FROM world_active_version WHERE version_id IS NOT NULL OR previous_version_id IS NOT NULL",
+        "SELECT count(*) FROM world_versions",
+        "SELECT count(*) FROM world_entities",
+        "SELECT count(*) FROM world_visibility",
+    ] {
+        assert_eq!(db.count(sql).await?, 0, "{sql}");
+    }
+    sqlx::query(remove_refusal).execute(&db.pool).await?;
+
+    let (first, second) = tokio::join!(seed(), seed());
+    let version = first?;
+    assert_eq!(version, second?);
+    assert_eq!(db.count("SELECT count(*) FROM world_versions").await?, 1);
+    let visible = "SELECT count(*) FROM world_visibility WHERE kind = 'Item'
+                   AND key IN ('fixture.alpha', 'fixture.beta') AND allowed";
+    assert_eq!(db.count(visible).await?, 2);
+    let grant_timestamps = "SELECT updated_at::text FROM world_visibility ORDER BY kind, key";
+    let before: Vec<String> = sqlx::query_scalar(grant_timestamps)
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(seed().await?, version);
+    let after: Vec<String> = sqlx::query_scalar(grant_timestamps)
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(after, before);
+
+    sqlx::query("DELETE FROM world_visibility")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(refuse_beta).execute(&db.pool).await?;
+    assert!(seed().await.is_err());
+    assert_eq!(db.count(visible).await?, 0);
+
+    sqlx::query(remove_refusal).execute(&db.pool).await?;
+    assert_eq!(seed().await?, version);
+    assert_eq!(db.count(visible).await?, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn account_mfa_confirms_when_the_first_code_aged_out() -> TestResult {
+    use totp_rs::{Algorithm, Secret, TOTP};
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = Uuid::parse_str(&account(&db, "mfa-rollover@example.invalid").await?)?;
+    let mfa = db.settings().mfa.unwrap();
+    let enrollment = mfa.enroll(id, PASSWORD).await?.unwrap();
+    let secret = Secret::Encoded(enrollment.secret).to_bytes()?;
+    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret)?;
+    let current = unix_seconds()? / totp.step;
+    let live_codes = [current - 1, current, current + 1, current + 2]
+        .map(|step| totp.generate(step * totp.step));
+    let stale_step = (current - 8..current)
+        .rev()
+        .find(|step| !live_codes.contains(&totp.generate((step - 1) * totp.step)))
+        .expect("an older step has a distinct confirmation code");
+
+    let codes = confirm_seed_mfa(&mfa, id, PASSWORD, &totp, stale_step * totp.step).await?;
+    assert_eq!(codes.len(), 8);
+    assert!(mfa.enrolled(id).await?);
+    assert_eq!(
+        db.count("SELECT count(*) FROM audit_log WHERE action='mfa.refused'")
+            .await?,
+        1
+    );
+    db.close().await
 }

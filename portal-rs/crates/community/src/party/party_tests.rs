@@ -1,11 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+
 use axum::{
     body::{Body, to_bytes},
     http::{Request, header},
 };
+
 use sha2::{Digest, Sha256};
+
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+
 use tower::ServiceExt;
 
 #[derive(Debug)]
@@ -15,6 +19,7 @@ struct Trusted {
     staff: Uuid,
     character: Character,
 }
+
 impl Authority for Trusted {
     fn active_in<'a>(
         &'a self,
@@ -41,14 +46,6 @@ impl Authority for Trusted {
         self.character(account, character)
     }
 
-    fn moderator_in<'a>(
-        &'a self,
-        _: &'a mut sqlx::PgConnection,
-        account: Uuid,
-    ) -> CheckFuture<'a, ()> {
-        self.moderator(account)
-    }
-
     fn reporting_allowed(&self, account: Uuid) -> CheckFuture<'_, ()> {
         self.active(account)
     }
@@ -69,6 +66,7 @@ impl Authority for Trusted {
         Box::pin(async move { (account == self.staff).then_some(()) })
     }
 }
+
 struct Database {
     root: PgPool,
     pool: PgPool,
@@ -76,6 +74,7 @@ struct Database {
     trusted: Arc<Trusted>,
     board: Board,
 }
+
 impl Database {
     async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
@@ -209,11 +208,12 @@ impl Database {
     async fn session(&self, account: Uuid) -> (String, String) {
         let token = "a".repeat(64);
         let csrf = "b".repeat(64);
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3)")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,(SELECT native_security_generation FROM accounts WHERE id=$2))")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf).execute(&self.pool).await.unwrap();
         (token, csrf)
     }
 }
+
 #[test]
 fn validates_bounded_filters_and_drafts() {
     let mut draft = Draft {
@@ -224,9 +224,11 @@ fn validates_bounded_filters_and_drafts() {
         profession: "any".into(),
         starts_at: 100,
         expires_at: 200,
-        note: String::new(),
+        note: "  ".into(),
         csrf: None,
     };
+    assert!(!draft.valid(100));
+    draft.note = "Hunt together".into();
     assert!(draft.valid(100));
     draft.max_level = 0;
     assert!(!draft.valid(100));
@@ -249,6 +251,7 @@ fn validates_bounded_filters_and_drafts() {
     );
     assert!(!text("\n", 0, 500));
 }
+
 #[tokio::test]
 async fn unavailable_authority_and_disabled_router_deny() {
     let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused").unwrap();
@@ -264,6 +267,7 @@ async fn unavailable_authority_and_disabled_router_deny() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
 #[tokio::test]
 async fn db_listing_filters_ownership_and_expiry() {
     let Some(db) = Database::open().await else {
@@ -286,7 +290,10 @@ async fn db_listing_filters_ownership_and_expiry() {
         .create(db.trusted.owner, db.draft().await)
         .await
         .unwrap();
-    assert_eq!(db.board.list(&Filter::default()).await.unwrap().len(), 1);
+    assert_eq!(
+        db.board.list(&Filter::default()).await.unwrap().rows.len(),
+        1
+    );
     for filter in [
         Filter {
             world: Some(Uuid::now_v7()),
@@ -305,7 +312,7 @@ async fn db_listing_filters_ownership_and_expiry() {
             ..Default::default()
         },
     ] {
-        assert!(db.board.list(&filter).await.unwrap().is_empty());
+        assert!(db.board.list(&filter).await.unwrap().rows.is_empty());
     }
     assert_eq!(
         db.board
@@ -316,6 +323,7 @@ async fn db_listing_filters_ownership_and_expiry() {
             })
             .await
             .unwrap()
+            .rows
             .len(),
         1
     );
@@ -324,14 +332,26 @@ async fn db_listing_filters_ownership_and_expiry() {
         Err(Error::Missing)
     ));
     sqlx::query("UPDATE pd_party_posts SET starts_at=now()-interval '2 hours',expires_at=now()-interval '1 second' WHERE id=$1").bind(id).execute(&db.pool).await.unwrap();
-    assert!(db.board.list(&Filter::default()).await.unwrap().is_empty());
+    assert!(
+        db.board
+            .list(&Filter::default())
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     assert!(matches!(
         db.board.report(db.trusted.reporter, id, "spam").await,
         Err(Error::Missing)
     ));
+    let owned = db.board.owned(db.trusted.owner).await.unwrap();
+    assert_eq!(owned[0].id, id);
+    assert_eq!(owned[0].status, "expired");
+    assert!(!owned[0].active);
     assert_eq!(db.board.expire().await.unwrap(), 1);
     db.close().await;
 }
+
 #[tokio::test]
 async fn db_reports_moderation_audit_and_caps() {
     let Some(db) = Database::open().await else {
@@ -404,12 +424,15 @@ async fn db_reports_moderation_audit_and_caps() {
     ));
     db.close().await;
 }
+
 #[tokio::test]
 async fn db_http_csrf_locales_and_escaped_content() {
     let Some(db) = Database::open().await else {
         return;
     };
     eprintln!("T83 PostgreSQL: http_csrf_locales_and_escaped_content");
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'party-browser@example.invalid','test','active','en',now())")
+        .bind(db.trusted.owner).execute(&db.pool).await.unwrap();
     let (token, csrf) = db.session(db.trusted.owner).await;
     let app = router(db.board.clone(), true);
     let draft = db.draft().await;
@@ -494,6 +517,7 @@ async fn db_http_csrf_locales_and_escaped_content() {
 struct StaffAdapter {
     mfa: bool,
 }
+
 impl oteryn_admin::web::StaffSession for StaffAdapter {
     async fn resolve(
         &self,
@@ -508,6 +532,7 @@ impl oteryn_admin::web::StaffSession for StaffAdapter {
             })
     }
 }
+
 impl oteryn_admin::rbac::AccountStateReader for StaffAdapter {
     // Synthetic session authority for this fixture; production denies missing proofs.
     async fn authenticated_in(
@@ -529,6 +554,7 @@ impl oteryn_admin::rbac::AccountStateReader for StaffAdapter {
         Ok(oteryn_admin::rbac::AccountState::Active)
     }
 }
+
 #[tokio::test]
 async fn db_staff_guard_and_audit_failure_roll_back() {
     let Some(db) = Database::open().await else {
@@ -624,7 +650,10 @@ async fn db_staff_guard_and_audit_failure_roll_back() {
             .await
             .is_err()
     );
-    assert_eq!(db.board.list(&Filter::default()).await.unwrap().len(), 1);
+    assert_eq!(
+        db.board.list(&Filter::default()).await.unwrap().rows.len(),
+        1
+    );
     assert_eq!(db.board.reports().await.unwrap().len(), 1);
     sqlx::raw_sql("DROP TRIGGER fail_party_audit ON audit_log; DROP FUNCTION fail_party_audit();")
         .execute(&db.pool)
@@ -649,15 +678,27 @@ async fn db_staff_guard_and_audit_failure_roll_back() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(db.board.list(&Filter::default()).await.unwrap().is_empty());
+    assert!(
+        db.board
+            .list(&Filter::default())
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     db.close().await;
 }
 
 #[tokio::test]
 async fn public_board_does_not_link_to_the_staff_queue() -> Result<(), Box<dyn std::error::Error>> {
     for lang in ["pl", "en"] {
-        let response = super::party_view::page(lang, "csrf", Vec::new(), false, false)
-            .map_err(|_| "public party template failed to render")?;
+        let response = party_view::page(
+            lang,
+            "csrf",
+            Vec::new(),
+            party_view::View::Public(Default::default()),
+        )
+        .map_err(|_| "public party template failed to render")?;
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
         let html = String::from_utf8(bytes.to_vec())?;
         assert!(!html.contains(&format!("href=\"/admin/{lang}/party\"")));
@@ -696,7 +737,31 @@ async fn audit_w2_c05_production_authority_owner_report_and_staff_flow() {
             .is_none()
     );
     let app = router(board.clone(), true);
+    assert_eq!(board.feed_status().await.unwrap(), (true, true));
+    assert!(board.characters(reporter).await.unwrap().is_empty());
     let (token, csrf) = db.session(owner).await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/en/party?world=&purpose=&level=&profession=any")
+                .header(
+                    header::COOKIE,
+                    format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(&format!("<option value=\"{character}\">Aldric</option>")));
     let draft = db.draft().await;
     let invalid_levels = format!(
         "character={character}&purpose=hunt&min_level=181&max_level=180&profession=knight&starts_at={}&expires_at={}&note=Team",
@@ -769,6 +834,15 @@ async fn audit_w2_c05_production_authority_owner_report_and_staff_flow() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
+    let filter = Filter {
+        world: Some(world),
+        purpose: Some("hunt".into()),
+        level: Some(120),
+        profession: Some("any".into()),
+        ..Default::default()
+    };
+    assert_eq!(board.list(&filter).await.unwrap().rows[0].id, id);
+    assert!(board.owned(reporter).await.unwrap().is_empty());
     sqlx::query("DELETE FROM web_sessions")
         .execute(&db.pool)
         .await
@@ -832,7 +906,14 @@ async fn audit_w2_c05_production_authority_owner_report_and_staff_flow() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(board.list(&Filter::default()).await.unwrap().is_empty());
+    assert!(
+        board
+            .list(&Filter::default())
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
         .bind(owner)
         .execute(&db.pool)
@@ -847,6 +928,11 @@ async fn audit_w2_c05_production_authority_owner_report_and_staff_flow() {
 }
 
 async fn delta_party_revocation(revoke: &str) {
+    let _guard = if revoke == "permission" {
+        oteryn_db::test_support::global_lock_guard().await.unwrap()
+    } else {
+        None
+    };
     let started = std::time::Instant::now();
     {
         let db = Database::open().await.unwrap();
@@ -876,16 +962,57 @@ async fn delta_party_revocation(revoke: &str) {
             adapter,
         );
         let report_ids = &db.board.reports().await.unwrap()[0].report_ids;
+        let revoke_role = if revoke == "permission" {
+            use oteryn_admin::rbac::CheckContext;
+            let manager = Uuid::now_v7();
+            sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'test','active','en',now())")
+                .bind(manager).bind(format!("{manager}@example.invalid")).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+                .bind(manager).execute(&db.pool).await.unwrap();
+            let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            let mut context = CheckContext::new(manager);
+            context.mfa_verified = true;
+            Some((context, role))
+        } else {
+            None
+        };
         let mut blocker = db.pool.begin().await.unwrap();
         let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
-        sqlx::query("SELECT id FROM pd_party_posts WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
+        let (wait_for, revocation) = if let Some((context, role)) = revoke_role {
+            use oteryn_admin::rbac::{Authorizer, Change};
+            // Hold the RBAC fence so the role writer takes the moderator's
+            // account lock before the moderation request can take it.
+            sqlx::query("SELECT pg_advisory_xact_lock(71010)")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            let auth = Authorizer::new(db.pool.clone(), StaffAdapter { mfa: true });
+            let revocation = tokio::spawn(async move {
+                auth.change(
+                    context,
+                    Uuid::now_v7(),
+                    Change::SetPermissions {
+                        role,
+                        permissions: &[],
+                    },
+                )
+                .await
+            });
+            (wait_party_blocked(&db.root, pid).await, Some(revocation))
+        } else {
+            sqlx::query("SELECT id FROM pd_party_posts WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            (pid, None)
+        };
         let request = Request::post(format!("/admin/en/party/{id}/moderate"))
             .header(header::HOST, "staff.example.test")
             .header(header::ORIGIN, "https://staff.example.test")
@@ -902,9 +1029,9 @@ async fn delta_party_revocation(revoke: &str) {
         let mutation = tokio::spawn(async move { app.oneshot(request).await });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                assert!(!mutation.is_finished(), "request finished before post wait: {revoke}");
+                assert!(!mutation.is_finished(), "request finished before lock wait: {revoke}");
                 let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
-                    .bind(pid).fetch_one(&db.root).await.unwrap();
+                    .bind(wait_for).fetch_one(&db.root).await.unwrap();
                 if waiting { break; }
                 tokio::task::yield_now().await;
             }
@@ -924,34 +1051,12 @@ async fn delta_party_revocation(revoke: &str) {
                     .await
                     .unwrap();
             }
-            "permission" => {
-                use oteryn_admin::rbac::{Authorizer, Change, CheckContext};
-                let manager = Uuid::now_v7();
-                sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'test','active','en',now())")
-                    .bind(manager).bind(format!("{manager}@example.invalid")).execute(&db.pool).await.unwrap();
-                sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
-                    .bind(manager).execute(&db.pool).await.unwrap();
-                let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
-                    .fetch_one(&db.pool)
-                    .await
-                    .unwrap();
-                let mut context = CheckContext::new(manager);
-                context.mfa_verified = true;
-                Authorizer::new(db.pool.clone(), StaffAdapter { mfa: true })
-                    .change(
-                        context,
-                        Uuid::now_v7(),
-                        Change::SetPermissions {
-                            role,
-                            permissions: &[],
-                        },
-                    )
-                    .await
-                    .unwrap();
-            }
             _ => {}
         }
         blocker.rollback().await.unwrap();
+        if let Some(revocation) = revocation {
+            revocation.await.unwrap().unwrap();
+        }
         let status = mutation.await.unwrap().unwrap().status();
         let post: String = sqlx::query_scalar("SELECT status FROM pd_party_posts WHERE id=$1")
             .bind(id)
@@ -990,13 +1095,10 @@ async fn delta_party_revocation(revoke: &str) {
 async fn delta_party_revalidates_session_after_post_wait() {
     delta_party_revocation("session").await;
 }
+
 #[tokio::test]
 async fn delta_party_revalidates_mfa_after_post_wait() {
     delta_party_revocation("mfa").await;
-}
-#[tokio::test]
-async fn delta_party_revalidates_permission_after_post_wait() {
-    delta_party_revocation("permission").await;
 }
 
 #[tokio::test]
@@ -1069,24 +1171,24 @@ async fn w3_c06_003_party_rechecks_authority_after_mutation_wait() {
     );
 }
 
-async fn wait_party_blocked(pool: &PgPool, pid: i32) {
+async fn wait_party_blocked(pool: &PgPool, pid: i32) -> i32 {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            let blocked: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",
             )
             .bind(pid)
-            .fetch_one(pool)
+            .fetch_optional(pool)
             .await
             .unwrap();
-            if blocked {
-                break;
+            if let Some(blocked) = blocked {
+                break blocked;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("party mutation must reach lock wait");
+    .expect("party mutation must reach lock wait")
 }
 
 #[tokio::test]
@@ -1318,14 +1420,17 @@ async fn r7_transferred_character_hidden() {
         .create(db.trusted.owner, db.draft().await)
         .await
         .unwrap();
-    assert_eq!(db.board.list(&Filter::default()).await.unwrap()[0].id, id);
+    assert_eq!(
+        db.board.list(&Filter::default()).await.unwrap().rows[0].id,
+        id
+    );
     sqlx::query("UPDATE account_characters SET account_id=$1 WHERE character_id=$2")
         .bind(db.trusted.reporter)
         .bind(db.trusted.character.id)
         .execute(&db.pool)
         .await
         .unwrap();
-    let visible = db.board.list(&Filter::default()).await.unwrap();
+    let visible = db.board.list(&Filter::default()).await.unwrap().rows;
     db.close().await;
     assert!(visible.is_empty(), "transferred character still advertised");
 }
@@ -1344,7 +1449,8 @@ async fn r7_queue_shows_all_open_reasons() {
     assert_eq!(rows[0].reports.split(" | ").count(), 50);
     assert_eq!(rows[0].report_ids.split(',').count(), 50);
     assert_eq!(rows[0].more_reports, 1);
-    let response = party_view::page("en", "csrf", rows, true, false).unwrap();
+    let response =
+        party_view::page("en", "csrf", rows, party_view::View::Staff((false, false))).unwrap();
     let html = String::from_utf8(
         to_bytes(response.into_body(), 65536)
             .await
@@ -1533,4 +1639,206 @@ async fn r7_moderation_preserves_reports_filed_after_page_load() {
     assert_eq!(statuses[0].1, "open", "late report was closed unseen");
     assert_eq!(statuses[1].1, "resolved");
     assert_eq!(rendered_ids, Some(shown.to_string().as_str()));
+}
+
+#[test]
+fn browser_filters_and_utc_schedule_parse() {
+    let default: Filter =
+        serde_urlencoded::from_str("world=&purpose=&level=&profession=any").unwrap();
+    assert!(default.valid());
+    assert!(default.world.is_none() && default.purpose.is_none() && default.level.is_none());
+    assert!(serde_urlencoded::from_str::<Filter>("level=unknown").is_err());
+    assert!(serde_urlencoded::from_str::<Filter>("world=unknown").is_err());
+    assert!(serde_urlencoded::from_str::<Filter>("purpose=hunt&purpose=boss").is_err());
+
+    let fields = format!(
+        "character={}&purpose=hunt&min_level=1&max_level=8&profession=any&note=Party",
+        Uuid::now_v7()
+    );
+    let draft: Draft = serde_urlencoded::from_str(&format!(
+        "{fields}&starts_at=2026-11-23T12%3A30&expires_at=2026-11-23T13%3A30"
+    ))
+    .unwrap();
+    assert_eq!(draft.expires_at - draft.starts_at, 3600);
+    assert_eq!(
+        draft.starts_at,
+        time::macros::datetime!(2026-11-23 12:30 UTC).unix_timestamp()
+    );
+    assert!(
+        serde_urlencoded::from_str::<Draft>(&format!(
+            "{fields}&starts_at=2026-11-31T12%3A30&expires_at=2026-11-23T13%3A30"
+        ))
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn discovery_can_advance_past_unavailable_results() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let id = db
+        .board
+        .create(db.trusted.owner, db.draft().await)
+        .await
+        .unwrap();
+    let world = db.trusted.character.world;
+    sqlx::query(
+        "WITH unavailable AS (
+             INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+             VALUES (uuidv7(),uuidv7(),$1,'Unavailable profile','AVAILABLE')
+             RETURNING account_id,character_id,world_id,name
+         )
+         INSERT INTO pd_party_posts
+             (account_id,character_id,world_id,character_name,purpose,min_level,max_level,
+              profession,note,starts_at,expires_at)
+         SELECT account_id,character_id,world_id,name,'hunt',1,100,'any','Fixture',
+                now(),now()+interval '1 hour'
+         FROM unavailable CROSS JOIN generate_series(1,100)",
+    )
+    .bind(world)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let app = router(db.board.clone(), true);
+    let response = app
+        .oneshot(
+            Request::get(format!("/en/party?world={world}&purpose=hunt"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(r#"form="party-filter" name="page" value="2">Next page"#));
+    assert!(!html.contains("Unavailable profile"));
+
+    let second = db
+        .board
+        .list(&Filter {
+            world: Some(world),
+            purpose: Some("hunt".into()),
+            page: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.rows.len(), 1);
+    assert_eq!(second.rows[0].id, id);
+    assert!(!second.has_next);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn delta_party_revalidates_permission_after_account_wait() {
+    delta_party_revocation("permission").await;
+}
+
+#[tokio::test]
+async fn db_party_create_revalidates_session_after_lock_wait() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let owner = db.trusted.owner;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'party-session@example.invalid','test','active','en',now())")
+        .bind(owner).execute(&db.pool).await.unwrap();
+    let app = router(db.board.clone(), true);
+    for (invalidate, status, count) in [
+        (
+            "UPDATE web_sessions SET idle_expires_at=clock_timestamp()",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        (
+            "UPDATE web_sessions SET absolute_expires_at=clock_timestamp()",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        ("DELETE FROM web_sessions", StatusCode::FORBIDDEN, 0),
+        (
+            "UPDATE accounts SET native_security_generation=native_security_generation+1",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        (
+            "UPDATE web_sessions SET account_id=NULL",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        (
+            "UPDATE web_sessions SET authorization_generation=NULL",
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        ("SELECT 1", StatusCode::SEE_OTHER, 1),
+    ] {
+        sqlx::query("DELETE FROM web_sessions")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let (token, csrf) = db.session(owner).await;
+        let draft = db.draft().await;
+        let request = Request::post("/en/party")
+            .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+            .header("x-csrf-token", csrf)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "character={}&purpose=hunt&min_level=80&max_level=180&profession=knight&starts_at={}&expires_at={}&note=Team",
+                draft.character, draft.starts_at, draft.expires_at
+            )))
+            .unwrap();
+        let mut blocker = db.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        sqlx::query("LOCK TABLE pd_party_posts IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let pending = tokio::spawn(app.clone().oneshot(request));
+        wait_party_blocked(&db.pool, pid).await;
+        sqlx::query(invalidate).execute(&db.pool).await.unwrap();
+        blocker.commit().await.unwrap();
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(response.status(), status, "{invalidate}");
+        let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_party_posts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(committed, count, "{invalidate}");
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn db_session_cleanup_drains_multiple_batches() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    sqlx::query("INSERT INTO web_sessions(id_hash, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at)
+                 SELECT sha256(i::text::bytea),repeat('a',64),'test',now()-interval '1 day',now()+interval '1 day'
+                 FROM generate_series(1,1001) AS i")
+        .execute(&db.pool).await.unwrap();
+    db.session(db.trusted.owner).await;
+    oteryn_web::session::SessionCleanup {
+        pool: db.pool.clone(),
+    }
+    .clean()
+    .await
+    .unwrap();
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT encode(id_hash,'hex') FROM web_sessions")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, [format!("{:x}", Sha256::digest("a".repeat(64)))]);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn delta_party_revalidates_permission_after_post_wait() {
+    delta_party_revocation("permission").await;
 }

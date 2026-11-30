@@ -270,12 +270,27 @@ async fn guard_denies_wrong_identity_disabled_surface_and_bad_input() {
             (StatusCode::BAD_REQUEST, String::new())
         );
     }
-    assert_eq!(
-        response(app.clone(), "pending", &"x".repeat(513), Some(1))
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    for (path, max, raw) in [
+        ("pending", 512, LIST),
+        ("read", 512, READ),
+        ("receipt", 1024, RECEIPT),
+    ] {
+        for request in [request(path, &"x".repeat(max + 1), Some(1)), {
+            let mut req = request(path, raw, Some(1));
+            req.headers_mut().insert("content-length", (max + 1).into());
+            req
+        }] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(response.headers()["cache-control"], "no-store, private");
+            assert!(
+                to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
     assert_eq!(
         response(
             app,

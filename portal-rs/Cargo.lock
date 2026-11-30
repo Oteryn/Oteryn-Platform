@@ -333,6 +333,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -854,7 +855,7 @@ dependencies = [
  "ecdsa",
  "elliptic-curve",
  "hex",
- "hkdf",
+ "hkdf 0.13.0",
  "hmac 0.13.0",
  "hybrid-array",
  "kbkdf",
@@ -1166,6 +1167,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ece"
+version = "2.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2467bac73e5a36d75e16cab0fa8d40676f075db6afde7d78b35f033e1f66e37"
+dependencies = [
+ "base64 0.22.1",
+ "byteorder",
+ "hex",
+ "hkdf 0.12.4",
+ "lazy_static",
+ "once_cell",
+ "openssl",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1211,7 +1230,7 @@ dependencies = [
  "digest 0.11.3",
  "ff",
  "group",
- "hkdf",
+ "hkdf 0.13.0",
  "hybrid-array",
  "pem-rfc7468",
  "pkcs8 0.11.0",
@@ -1423,6 +1442,21 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "foreign-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+dependencies = [
+ "foreign-types-shared",
+]
+
+[[package]]
+name = "foreign-types-shared"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
@@ -1706,6 +1740,15 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac 0.12.1",
+]
+
+[[package]]
+name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
@@ -1826,18 +1869,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyper-rustls"
+version = "0.27.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+dependencies = [
+ "http",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "webpki-roots",
+]
+
+[[package]]
 name = "hyper-util"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
  "bytes",
+ "futures-channel",
+ "futures-util",
  "http",
  "http-body",
+ "httparse",
  "hyper",
+ "libc",
  "pin-project-lite",
+ "socket2",
  "tokio",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -2636,10 +2701,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "openssl"
+version = "0.10.82"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "foreign-types",
+ "libc",
+ "openssl-macros",
+ "openssl-sys",
+]
+
+[[package]]
+name = "openssl-macros"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.118"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "oteryn-admin"
@@ -2659,6 +2761,7 @@ dependencies = [
  "oteryn-gameauth",
  "oteryn-identity",
  "oteryn-internal-api",
+ "oteryn-notify",
  "oteryn-payments",
  "oteryn-store",
  "oteryn-ui",
@@ -2786,6 +2889,7 @@ dependencies = [
  "oteryn-content",
  "oteryn-core",
  "oteryn-db",
+ "oteryn-gameauth",
  "oteryn-internal-api",
  "oteryn-notify",
  "oteryn-playerdata",
@@ -2848,7 +2952,9 @@ dependencies = [
 name = "oteryn-core"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -2867,6 +2973,7 @@ dependencies = [
 name = "oteryn-downloads"
 version = "0.1.0"
 dependencies = [
+ "askama",
  "async-trait",
  "axum",
  "bytes",
@@ -2877,6 +2984,7 @@ dependencies = [
  "hex",
  "oteryn-admin",
  "oteryn-db",
+ "oteryn-ui",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2886,6 +2994,30 @@ dependencies = [
  "tokio",
  "tough",
  "tower",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "oteryn-forum"
+version = "0.1.0"
+dependencies = [
+ "askama",
+ "axum",
+ "fluent-bundle",
+ "oteryn-admin",
+ "oteryn-db",
+ "oteryn-notify",
+ "oteryn-support",
+ "oteryn-ui",
+ "oteryn-web",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
  "url",
  "uuid",
 ]
@@ -2920,6 +3052,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+ "tracing",
+ "tracing-subscriber",
  "unic-langid",
  "url",
  "uuid",
@@ -2934,6 +3068,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "oteryn-core",
  "oteryn-internal-api",
  "rcgen",
  "rustls",
@@ -3013,6 +3148,7 @@ dependencies = [
  "totp-rs",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "unic-langid",
  "unicode-general-category",
  "unicode-normalization",
@@ -3051,6 +3187,7 @@ dependencies = [
  "hyper-util",
  "image",
  "oteryn-atlas",
+ "oteryn-core",
  "oteryn-db",
  "oteryn-identity",
  "oteryn-playerdata",
@@ -3092,6 +3229,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "unic-langid",
+ "url",
 ]
 
 [[package]]
@@ -3101,13 +3239,18 @@ dependencies = [
  "askama",
  "axum",
  "fluent-bundle",
+ "form_urlencoded",
  "hmac 0.12.1",
+ "http-body-util",
+ "hyper-rustls",
+ "hyper-util",
  "oteryn-core",
  "oteryn-db",
  "oteryn-store",
  "oteryn-ui",
  "oteryn-wallet",
  "oteryn-web",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3144,12 +3287,19 @@ dependencies = [
 name = "oteryn-playerdata"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "askama",
  "async-trait",
  "axum",
+ "base64 0.22.1",
+ "ece",
  "fluent-bundle",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
  "http-body-util",
  "oteryn-characters",
+ "hyper-rustls",
+ "hyper-util",
  "oteryn-db",
  "oteryn-identity",
  "oteryn-internal-api",
@@ -3157,6 +3307,8 @@ dependencies = [
  "oteryn-ui",
  "oteryn-web",
  "oteryn-world",
+ "p256",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3167,6 +3319,7 @@ dependencies = [
  "tokio",
  "tower",
  "unic-langid",
+ "url",
  "uuid",
 ]
 
@@ -3192,6 +3345,7 @@ dependencies = [
  "oteryn-core",
  "oteryn-db",
  "oteryn-downloads",
+ "oteryn-forum",
  "oteryn-gameauth",
  "oteryn-gateway",
  "oteryn-hirelings",
@@ -3212,6 +3366,7 @@ dependencies = [
  "oteryn-world",
  "prost",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -3239,6 +3394,7 @@ dependencies = [
  "askama",
  "axum",
  "fluent-bundle",
+ "getrandom 0.4.3",
  "oteryn-characters",
  "oteryn-community",
  "oteryn-core",
@@ -3246,6 +3402,7 @@ dependencies = [
  "oteryn-internal-api",
  "oteryn-notify",
  "oteryn-ui",
+ "oteryn-web",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -3294,8 +3451,10 @@ version = "0.1.0"
 dependencies = [
  "askama",
  "axum",
+ "axum-extra",
  "fluent-bundle",
  "oteryn-admin",
+ "oteryn-content",
  "oteryn-core",
  "oteryn-db",
  "oteryn-gameauth",
@@ -3360,6 +3519,7 @@ dependencies = [
  "oteryn-identity",
  "oteryn-internal-api",
  "oteryn-ui",
+ "percent-encoding",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -4760,7 +4920,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "hex",
- "hkdf",
+ "hkdf 0.13.0",
  "hmac 0.13.0",
  "itoa",
  "log",

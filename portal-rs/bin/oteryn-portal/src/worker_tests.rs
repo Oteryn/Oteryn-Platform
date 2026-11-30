@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-struct Database {
-    pool: PgPool,
+pub(super) struct Database {
+    pub(super) pool: PgPool,
     admin: PgPool,
     schema: String,
 }
 impl Database {
-    async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+    pub(super) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -46,7 +46,7 @@ impl Database {
             schema,
         }))
     }
-    async fn close(self) -> TestResult {
+    pub(super) async fn close(self) -> TestResult {
         self.pool.close().await;
         query(outbox::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -218,14 +218,13 @@ async fn schedules_run_all_cleanup_implementations() -> TestResult {
     };
     let mut registry = Registry::default();
     let counter = Arc::new(AtomicUsize::new(0));
-    for kind in ["cleanup.sessions", "cleanup.tokens", "cleanup.support"] {
+    for kind in ["cleanup.sessions", "cleanup.tokens", "cleanup.support-tickets"] {
         registry.cleanup(kind, 3600, Arc::new(Counter(counter.clone())))?;
     }
     registry.schedule(&db.pool).await?;
     registry.schedule(&db.pool).await?;
     assert_eq!(registry.batch(&db.pool).await?, 3);
     assert_eq!(counter.load(Ordering::SeqCst), 3);
-    NoopCleanup.clean().await?;
     db.close().await
 }
 
@@ -264,10 +263,11 @@ async fn invalid_input_is_refused() -> TestResult {
 #[test]
 fn registry_refuses_duplicate_and_invalid_registration() {
     let mut registry = Registry::default();
-    assert!(registry.cleanup("test", 1, Arc::new(NoopCleanup)).is_ok());
-    assert!(registry.cleanup("test", 1, Arc::new(NoopCleanup)).is_err());
-    assert!(registry.cleanup("", 1, Arc::new(NoopCleanup)).is_err());
-    assert!(registry.cleanup("other", 0, Arc::new(NoopCleanup)).is_err());
+    let cleanup = Arc::new(Counter(Arc::default()));
+    assert!(registry.cleanup("test", 1, cleanup.clone()).is_ok());
+    assert!(registry.cleanup("test", 1, cleanup.clone()).is_err());
+    assert!(registry.cleanup("", 1, cleanup.clone()).is_err());
+    assert!(registry.cleanup("other", 0, cleanup).is_err());
 }
 
 #[derive(Debug)]
@@ -302,7 +302,6 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    db.enqueue("gated", "key", 5).await?;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let shutdown = tokio::sync::Notify::new();
@@ -316,21 +315,43 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
         }),
     )?;
     let subscriber = tracing_subscriber::registry().with(ObserveDrain(draining.clone()));
-    let worker = run_until(db.pool.clone(), registry, shutdown.notified()).with_subscriber(subscriber);
+    let worker = run_until(db.pool.clone(), registry, shutdown.notified(), Duration::from_millis(50)).with_subscriber(subscriber);
     let control = async {
-        started.notified().await;
+        // Observe two distinct completed cycles before starting the gated job.
+        let mut previous = None;
+        let completed = loop {
+            let seen: Option<OffsetDateTime> =
+                query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
+                    .fetch_optional(&db.pool)
+                    .await?;
+            if let Some(seen) = seen
+                && previous.is_some_and(|previous| seen > previous)
+            {
+                break seen;
+            }
+            previous = seen;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        db.enqueue("gated", "key", 5).await?;
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await.map_err(|_| "gated handler did not start")?;
+        let blocked: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
+            .fetch_one(&db.pool).await?;
+        assert!(blocked >= completed);
         shutdown.notify_one();
-        draining.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), draining.notified())
+            .await.map_err(|_| "worker did not emit drain event")?;
         assert_eq!(outbox::counts(&db.pool).await?.running, 1);
+        let draining: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
+            .fetch_one(&db.pool).await?;
+        assert_eq!(draining, blocked);
         release.notify_one();
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let (result, control_result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(worker, control)
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(worker, control)
     })
-    .await?;
-    result?;
-    control_result?;
+    .await??;
     assert_eq!(outbox::counts(&db.pool).await?.done, 1);
     db.close().await
 }
@@ -955,7 +976,7 @@ async fn shutdown_budget_cancels_locked_topup_and_leaves_retryable_lease() -> Te
     };
     let (result, signalled) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            run_until(db.pool.clone(), registry, shutdown.notified()),
+            run_until(db.pool.clone(), registry, shutdown.notified(), Duration::from_millis(50)),
             control
         )
     })
@@ -1379,7 +1400,7 @@ async fn scheduling_conflict_has_a_deadline_and_closes_blocked_session() -> Test
         execution_budget: Duration::from_millis(150),
         ..Registry::default()
     };
-    registry.cleanup("blocked", 2_000_000_000, Arc::new(NoopCleanup))?;
+    registry.cleanup("blocked", 2_000_000_000, Arc::new(Counter(Arc::default())))?;
     let start = std::time::Instant::now();
     let error = tokio::time::timeout(Duration::from_secs(2), registry.schedule(&db.pool))
         .await?
@@ -1850,7 +1871,7 @@ async fn expired_token_keeps_latest_resend_cooldown() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let account: Uuid = query_scalar("INSERT INTO accounts(email,password_hash,locale,status) VALUES ('recent@example.test','unused','en','pending_verification') RETURNING id").fetch_one(&db.pool).await?;
     query("INSERT INTO account_email_tokens(token_hash,account_id,purpose,expires_at,created_at,updated_at) VALUES (sha256('recent'),$1,'verify_email',now()-interval '1 second',now()-interval '24 hours 1 second',now()-interval '2 seconds')").bind(account).execute(&db.pool).await?;
-    VerificationTokenCleanup(db.pool.clone()).clean().await?;
+    TokenCleanup(db.pool.clone()).clean().await?;
     let resent = oteryn_identity::verify::resend(&db.pool, account).await?;
     db.close().await?;
     assert!(!resent, "second resend within cooldown was accepted");
@@ -2067,5 +2088,744 @@ async fn unpaid_browser_credit_blocks_termination() -> TestResult {
         crate::account_lifecycle_http::request_test_termination(&db.pool, account).await?,
         Err(oteryn_identity::termination::Error::UnknownState)
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn configured_enforcement_alarm_reads_publication_and_current_results() -> TestResult {
+    use oteryn_internal_api::canonical;
+    use oteryn_support::sanctions::enforcement::{
+        Command, Intent, Profile, Receipt, digest, ingest,
+    };
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    const KIND: &str = "support.enforcement-result-overdue";
+    const ALARM: &str = "support.enforcement_result_overdue";
+    const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
+    const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
+    const TEST: &str =
+        "worker::tests::configured_enforcement_alarm_reads_publication_and_current_results";
+    let mode = std::env::var(CHILD).ok();
+    if mode.is_none() {
+        if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        }
+        for mode in ["true", "off"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, mode)
+                .env_remove(FLAG)
+                .envs((mode == "true").then_some((FLAG, mode)))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "flag {mode}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    }
+
+    #[derive(Clone, Default)]
+    struct Alarms(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Alarms {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().name() == ALARM
+                && let Ok(mut alarms) = self.0.lock()
+            {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "operation_ref" {
+                            alarms.push(format!("{value:?}"));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let mut registry = configured(db.pool.clone()).await?;
+    if mode.as_deref() == Some("off") {
+        assert!(!registry.schedules.contains_key(KIND));
+        assert!(!registry.handlers.contains_key(KIND));
+        assert!(registry.disabled.iter().any(|kind| kind == KIND));
+        return db.close().await;
+    }
+    assert!(
+        registry.schedules.contains_key(KIND),
+        "enforcement alarm must be scheduled"
+    );
+    registry.schedules.retain(|kind, _| kind == KIND);
+    let alarms = Alarms::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
+
+    let overdue = Uuid::now_v7();
+    for (position, operation_id, age, result) in [
+        (1i64, overdue, 300, None),
+        (2, Uuid::now_v7(), 240, None),
+        (3, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+        (
+            4,
+            Uuid::now_v7(),
+            300,
+            Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
+        ),
+    ] {
+        let command = Command {
+            operation_id,
+            sanction_stream_id: Uuid::now_v7(),
+            intent: Intent::Apply,
+            profile: Profile::Mute,
+            decision_revision: 1,
+            prior_decision_revision: None,
+            policy_revision: 1,
+            account_id: Uuid::now_v7(),
+            character_id: Uuid::now_v7(),
+            effective_at_ms: Some(1_700_000_000_000),
+            expires_at_ms: Some(1_700_003_600_000),
+            reason_code: Some(1),
+            decided_at_ms: 1_700_000_000_000,
+            audit_ref: Uuid::now_v7(),
+            correlation_id: Uuid::now_v7(),
+        };
+        let bytes = command.encode()?;
+        let command_digest = digest(&bytes);
+        query("INSERT INTO support_enforcement_commands
+            (position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,
+             character_id,command,command_digest,created_at)
+            VALUES ($1,$2,$3,1,'APPLY','MUTE',$4,$5,$6,$7,statement_timestamp()-make_interval(secs=>$8))")
+            .bind(position).bind(operation_id).bind(command.sanction_stream_id)
+            .bind(command.account_id).bind(command.character_id).bind(bytes).bind(&command_digest)
+            .bind(f64::from(age)).execute(&db.pool).await?;
+        if let Some((state, code)) = result {
+            let receipt = include_str!(
+                "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+            )
+            .trim_end()
+            .replace(
+                "019a0000-0000-7000-8000-000000000101",
+                &operation_id.to_string(),
+            )
+            .replace(
+                "019a0000-0000-7000-8000-000000000201",
+                &command.sanction_stream_id.to_string(),
+            )
+            .replace(
+                "54184dd57a532cf775eb9096898f9ca22c2f258e33f5693afc3af40a3511035f",
+                &command_digest,
+            )
+            .replace("\"APPLIED\"", &format!("\"{state}\""))
+            .replace("\"OK\"", &format!("\"{code}\""));
+            let value = canonical::decode(receipt.as_bytes(), 1024, 4)?;
+            ingest(&db.pool, &Receipt::decode(&value)?, receipt.as_bytes()).await?;
+        }
+    }
+    let journal = async || -> Result<_, sqlx::Error> {
+        let commands: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(c) FROM support_enforcement_commands c ORDER BY position",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        let results: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(r) FROM support_enforcement_results r ORDER BY operation_id,receipt_revision",
+        ).fetch_all(&db.pool).await?;
+        Ok((commands, results))
+    };
+    let before = journal().await?;
+    registry.schedule(&db.pool).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let state: String =
+        query_scalar("SELECT state FROM outbox WHERE kind=$1 AND schedule_slot IS NOT NULL")
+            .bind(KIND)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(state, "done");
+    assert_eq!(
+        *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
+        [overdue.to_string()]
+    );
+    assert_eq!(journal().await?, before);
+    db.close().await
+}
+
+#[derive(Debug)]
+struct WeeklyTestSource {
+    unavailable: Vec<Uuid>,
+}
+
+impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
+    fn snapshot(
+        &self,
+        account: Uuid,
+        week: oteryn_playerdata::reports::Week,
+    ) -> oteryn_playerdata::reports::SourceFuture<'_, oteryn_playerdata::reports::Snapshot> {
+        use oteryn_playerdata::reports::{Error, Session, Snapshot};
+        Box::pin(async move {
+            if self.unavailable.contains(&account) {
+                return Err(Error::Unavailable);
+            }
+            Ok(Snapshot {
+                account_id: account,
+                covered_start: week.start,
+                covered_end: week.end,
+                complete: true,
+                sessions: vec![Session {
+                    id: oteryn_core::new_id(),
+                    character_id: oteryn_core::new_id(),
+                    character_revision: 1,
+                    started_at: week.start,
+                    ended_at: week.start + 600,
+                    duration_seconds: 600,
+                    experience_gained: "123456789".into(),
+                    experience_lost: "0".into(),
+                }],
+                drops: Vec::new(),
+            })
+        })
+    }
+
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        _: Uuid,
+        _: oteryn_playerdata::reports::Target,
+    ) -> oteryn_playerdata::reports::SourceFuture<'a, OffsetDateTime> {
+        Box::pin(async { Err(oteryn_playerdata::reports::Error::Denied) })
+    }
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> TestResult {
+    use oteryn_playerdata::reports::{Flags, Reports};
+
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let mut accounts = BTreeMap::new();
+    for name in [
+        "report-off",
+        "news-off",
+        "closed",
+        "unavailable",
+        "report-revoked",
+        "news-revoked",
+        "closed-after-queue",
+        "send",
+    ] {
+        let email = format!("{name}@example.test");
+        let account: Uuid = query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,'x',$2,'en',now()) RETURNING id",
+        )
+        .bind(email)
+        .bind(if name == "closed" { "closed" } else { "active" })
+        .fetch_one(&db.pool)
+        .await?;
+        query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2)")
+            .bind(account)
+            .bind(name != "report-off")
+            .execute(&db.pool)
+            .await?;
+        query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',$2)")
+            .bind(account)
+            .bind(name != "news-off")
+            .execute(&db.pool)
+            .await?;
+        accounts.insert(name, account);
+    }
+
+    let origin = "https://portal.example.test";
+    let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let reports = Reports {
+        pool: db.pool.clone(),
+        source: Arc::new(WeeklyTestSource {
+            unavailable: vec![accounts["unavailable"]],
+        }),
+        flags: Flags {
+            enabled: true,
+            weekly_email: false,
+        },
+    };
+    let unsubscribe =
+        oteryn_notify::Unsubscribe::new(vec![42; 32], format!("{origin}/unsubscribe"))
+            .map_err(|e| e.to_string())?;
+    let mut disabled = Registry::default();
+    register_weekly_reports(
+        &mut disabled,
+        reports.clone(),
+        capture.clone(),
+        unsubscribe.clone(),
+        origin.into(),
+    )?;
+    assert!(
+        !disabled
+            .schedules
+            .contains_key("journal.weekly-email.schedule")
+    );
+    assert!(
+        !disabled
+            .handlers
+            .contains_key("journal.weekly-email.deliver")
+    );
+
+    let now = OffsetDateTime::now_utc();
+    let monday = now.date()
+        - Duration::from_secs(u64::from(now.weekday().number_days_from_monday()) * 86_400);
+    let week = monday.midnight().assume_utc().unix_timestamp() - 7 * 86_400;
+    let mut registry = Registry::default();
+    let mut reports = reports;
+    reports.flags.weekly_email = true;
+    register_weekly_reports(
+        &mut registry,
+        reports,
+        capture.clone(),
+        unsubscribe,
+        origin.into(),
+    )?;
+    assert!(
+        registry
+            .schedules
+            .contains_key("journal.weekly-email.schedule")
+    );
+    // Hold delivery while running the schedule twice through the real worker.
+    registry
+        .disabled
+        .push("journal.weekly-email.deliver".into());
+    for pass in ["weekly-first-pass", "weekly-second-pass"] {
+        db.enqueue("journal.weekly-email.schedule", pass, 2).await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+    }
+
+    let mut owners: Vec<Uuid> = query_scalar(
+        "SELECT account_id FROM pd_report_deliveries WHERE week_start=$1 ORDER BY account_id",
+    )
+    .bind(week)
+    .fetch_all(&db.pool)
+    .await?;
+    let mut expected = [
+        "closed-after-queue",
+        "news-revoked",
+        "report-revoked",
+        "send",
+    ]
+    .map(|name| accounts[name]);
+    owners.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(owners, expected);
+
+    let queued: Vec<serde_json::Value> = query_scalar(
+        "SELECT payload FROM outbox WHERE kind='journal.weekly-email.deliver' ORDER BY payload->>'account_id'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let expected_queue = expected.map(|owner| {
+        serde_json::json!({
+            "account_id": owner,
+            "week_start": week
+        })
+    });
+    assert_eq!(queued, expected_queue);
+
+    query("UPDATE pd_report_preferences SET email_enabled=false WHERE account_id=$1")
+        .bind(accounts["report-revoked"])
+        .execute(&db.pool)
+        .await?;
+    query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1 AND category='news'")
+        .bind(accounts["news-revoked"])
+        .execute(&db.pool)
+        .await?;
+    query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(accounts["closed-after-queue"])
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(disabled.batch(&db.pool).await?, 0);
+    registry.disabled.clear();
+    assert_eq!(registry.batch(&db.pool).await?, 4);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 6);
+    {
+        let emails = capture.emails.lock().map_err(|e| e.to_string())?;
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].recipient, "send@example.test");
+        assert_eq!(
+            emails[0].text.trim(),
+            format!(
+                "Weekly report\n\nYour private weekly report is available after signing in: {origin}/en/account/journal/reports?week={week}"
+            )
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn retired_support_cleanup_stops_scheduling_and_retires_claimable_work() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let registry = configured(db.pool.clone()).await?;
+    let queued = db.enqueue("cleanup.support", "schedule:1", 5).await?;
+    let leased = db.enqueue("cleanup.support", "leased", 5).await?;
+    query("UPDATE outbox SET schedule_slot=1 WHERE id=$1")
+        .bind(queued)
+        .execute(&db.pool)
+        .await?;
+    query("UPDATE outbox SET state='running',attempts=1,leased_until=now()+interval '1 hour' WHERE id=$1")
+        .bind(leased).execute(&db.pool).await?;
+    registry.schedule(&db.pool).await?;
+    let added: i64 = query_scalar(
+        "SELECT count(*) FROM outbox WHERE kind='cleanup.support' AND schedule_slot<>1",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(added, 0, "retired cleanup must not schedule a fresh slot");
+    registry.batch(&db.pool).await?;
+    let state = |id| query_scalar::<_, String>("SELECT state FROM outbox WHERE id=$1").bind(id);
+    assert_eq!(state(queued).fetch_one(&db.pool).await?, "dead");
+    assert_eq!(state(leased).fetch_one(&db.pool).await?, "running");
+    query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(leased)
+        .execute(&db.pool)
+        .await?;
+    registry.batch(&db.pool).await?;
+    let retired: i64 = query_scalar("SELECT count(*) FROM outbox WHERE kind='cleanup.support' AND state='dead' AND leased_until IS NULL AND last_error='retired job kind: cleanup.support'")
+        .fetch_one(&db.pool).await?;
+    assert_eq!(retired, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn token_retention_prunes_only_eligible_rows() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let accounts: Vec<Uuid> = query_scalar(
+        "WITH inserted AS (
+           INSERT INTO accounts(email,password_hash,locale)
+           SELECT 'retention-'||i||'@example.test','test-only','en' FROM generate_series(1,4) i
+           RETURNING id,email
+         ) SELECT id FROM inserted ORDER BY email",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    query("INSERT INTO account_password_resets(account_id,token_hash,expires_at,created_at,last_reset_at)
+           SELECT id,sha256(id::text::bytea),now()+make_interval(secs=>expiry),
+             now()-make_interval(secs=>age),CASE WHEN completed THEN now()-interval '2 hours' END
+           FROM unnest($1::uuid[],ARRAY[-60,600,-1,-60],ARRAY[7200,0,1,7200],ARRAY[false,false,false,true])
+             AS fixture(id,expiry,age,completed)")
+        .bind(&accounts).execute(&db.pool).await?;
+    query("INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,created_at,idle_expires_at,absolute_expires_at)
+           VALUES(sha256('legacy retention fixture'::bytea),repeat('a',64),'legacy session',
+                  now()-interval '3 hours',now()+interval '1 hour',now()+interval '2 hours')")
+        .execute(&db.pool).await?;
+    query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash,expires_at)
+           SELECT sha256(name::bytea),$1,name,'http://127.0.0.1/callback','pkce',sha256('credential'::bytea),
+             now()+make_interval(secs=>expiry)
+           FROM unnest(ARRAY['expired','live','referenced','released'],ARRAY[-60,600,-60,-180000]) AS fixture(name,expiry)")
+        .bind(accounts[0]).execute(&db.pool).await?;
+    query("INSERT INTO native_login_challenges(id,code_hash,account_id,client_id,code_challenge,redirect_uri,credential_hash,policy_version,reason,expires_at)
+           SELECT uuidv7(),code_hash,account_id,client_id,challenge,redirect_uri,credential_hash,1,'identity',expires_at
+           FROM oauth_authorization_codes WHERE client_id IN ('referenced','released')")
+        .execute(&db.pool).await?;
+    query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,expires_at,revoked_at)
+           SELECT uuidv7(),$1,name,sha256('credential'::bytea),now()+make_interval(secs=>expiry),
+             CASE WHEN name='revoked-live' THEN now() END
+           FROM unnest(ARRAY['expired','live','revoked-live'],ARRAY[-60,600,600]) AS fixture(name,expiry)")
+        .bind(accounts[0]).execute(&db.pool).await?;
+    query("INSERT INTO oauth_tokens(id,family_id,access_hash,refresh_hash,access_expires_at,used_at)
+           SELECT uuidv7(),id,sha256((client_id||':access:'||i)::bytea),sha256((client_id||':refresh:'||i)::bytea),
+             now()+make_interval(secs=>expiry),CASE WHEN i=1 THEN now() END
+           FROM oauth_token_families CROSS JOIN unnest(ARRAY[1,2],ARRAY[-60,60]) AS fixture(i,expiry)")
+        .execute(&db.pool).await?;
+    query("INSERT INTO oauth_security_events(account_id,event) VALUES($1,'refresh_reuse_or_credentials_changed')")
+        .bind(accounts[0]).execute(&db.pool).await?;
+
+    let registry = configured(db.pool.clone()).await?;
+    let resets = || {
+        query_scalar::<_, Uuid>(
+            "SELECT account_id FROM account_password_resets ORDER BY account_id",
+        )
+    };
+    for (index, kind) in [
+        "cleanup.native-login-challenge",
+        "cleanup.tokens",
+        "cleanup.tokens",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let job = db.enqueue(kind, &index.to_string(), 1).await?;
+        registry.batch(&db.pool).await?;
+        assert_eq!(
+            query_scalar::<_, String>("SELECT state FROM outbox WHERE id=$1")
+                .bind(job)
+                .fetch_one(&db.pool)
+                .await?,
+            "done"
+        );
+        if index == 1 {
+            let mut retained = accounts[1..].to_vec();
+            retained.sort();
+            assert_eq!(resets().fetch_all(&db.pool).await?, retained);
+            query("UPDATE web_sessions SET idle_expires_at=now()-interval '1 second'")
+                .execute(&db.pool)
+                .await?;
+        }
+    }
+    let mut retained = accounts[1..3].to_vec();
+    retained.sort();
+    assert_eq!(resets().fetch_all(&db.pool).await?, retained);
+    let codes: Vec<String> =
+        query_scalar("SELECT client_id FROM oauth_authorization_codes ORDER BY client_id")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(codes, ["live", "referenced"]);
+    let families: Vec<String> =
+        query_scalar("SELECT client_id FROM oauth_token_families ORDER BY client_id")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(families, ["live", "revoked-live"]);
+    let tokens: Vec<(String, bool)> = outbox::query_as("SELECT f.client_id,t.used_at IS NOT NULL FROM oauth_tokens t JOIN oauth_token_families f ON f.id=t.family_id ORDER BY 1,2")
+        .fetch_all(&db.pool).await?;
+    assert_eq!(
+        tokens,
+        [
+            ("live".into(), false),
+            ("live".into(), true),
+            ("revoked-live".into(), false),
+            ("revoked-live".into(), true)
+        ]
+    );
+    assert_eq!(
+        query_scalar::<_, i64>("SELECT count(*) FROM oauth_security_events")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
+    use oteryn_support::sanctions::enforcement::{
+        Command, Intent, Profile, Profiles, Receipt, digest, ingest, record,
+    };
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    const TEST: &str = "worker::tests::configured_enforcement_maintenance_runs_due_work";
+    if std::env::var_os("PORTAL_TEST_ENFORCEMENT_MAINTENANCE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env("PORTAL_TEST_ENFORCEMENT_MAINTENANCE_CHILD", "1")
+            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let fixture_profiles = Profiles::parse(Some(r#"["MUTE","JAIL"]"#))?;
+    let due_at: i64 =
+        query_scalar("SELECT floor(extract(epoch FROM now()-interval '5 minutes')*1000)::bigint")
+            .fetch_one(&db.pool)
+            .await?;
+    let mut tx = db.pool.begin().await?;
+    query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()-interval '5 minutes'")
+        .execute(&mut *tx).await?;
+    let mut commands = Vec::new();
+    for (index, (profile, expires_at_ms)) in [
+        (Profile::Mute, due_at),
+        (Profile::Mute, due_at + 900_000),
+        (Profile::Mute, due_at),
+        (Profile::Jail, due_at),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 2 {
+            query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
+                .execute(&mut *tx).await?;
+        }
+        let command = Command {
+            operation_id: Uuid::now_v7(),
+            sanction_stream_id: Uuid::now_v7(),
+            intent: Intent::Apply,
+            profile,
+            decision_revision: 2,
+            prior_decision_revision: None,
+            policy_revision: 1,
+            account_id: Uuid::now_v7(),
+            character_id: Uuid::now_v7(),
+            effective_at_ms: Some(due_at - 120_000),
+            expires_at_ms: Some(expires_at_ms),
+            reason_code: Some(1),
+            decided_at_ms: due_at - 120_000,
+            audit_ref: Uuid::now_v7(),
+            correlation_id: Uuid::now_v7(),
+        };
+        assert!(
+            record(&mut tx, &fixture_profiles, &command)
+                .await?
+                .is_some()
+        );
+        commands.push(command);
+    }
+    let replacement = Command {
+        operation_id: Uuid::now_v7(),
+        intent: Intent::Replace,
+        decision_revision: 4,
+        prior_decision_revision: Some(2),
+        expires_at_ms: Some(due_at + 900_000),
+        ..commands[2].clone()
+    };
+    assert!(
+        record(&mut tx, &fixture_profiles, &replacement)
+            .await?
+            .is_some()
+    );
+    tx.commit().await?;
+
+    let accepted = &commands[1];
+    let receipt_bytes = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","#,
+            r#""sanction_stream_id":"{}","command_digest":"{}","receipt_revision":1,"#,
+            r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME","accepted_decision_revision":2,"#,
+            r#""stream_state":"PENDING","effective_until_ms":{},"runtime_effect":"NONE","#,
+            r#""capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":{}}}"#,
+        ),
+        accepted.operation_id,
+        accepted.sanction_stream_id,
+        digest(&accepted.encode()?),
+        due_at + 900_000,
+        due_at,
+    );
+    let receipt = Receipt::decode(&oteryn_internal_api::canonical::decode(
+        receipt_bytes.as_bytes(),
+        1024,
+        4,
+    )?)?;
+    ingest(&db.pool, &receipt, receipt_bytes.as_bytes()).await?;
+
+    let registry = configured(db.pool.clone()).await?;
+    registry.schedule(&db.pool).await?;
+    let scheduled: Vec<String> = query_scalar(
+        "SELECT kind FROM outbox WHERE kind LIKE 'support.enforcement.%' ORDER BY kind",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        scheduled,
+        [
+            "support.enforcement.expire",
+            "support.enforcement.result-overdue"
+        ]
+    );
+    db.enqueue("support.enforcement.expire", "parallel-expiry", 1)
+        .await?;
+    query("DELETE FROM outbox WHERE kind NOT LIKE 'support.enforcement.%'")
+        .execute(&db.pool)
+        .await?;
+
+    struct Overdue(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for Overdue {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().name() == "support.enforcement_result_overdue" {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let overdue = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Overdue(overdue.clone()));
+    let alarm = registry
+        .handlers
+        .get("support.enforcement.result-overdue")
+        .ok_or("missing alarm handler")?;
+    let alarm_job = Job {
+        id: Uuid::now_v7(),
+        kind: "support.enforcement.result-overdue".into(),
+        payload: "{}".into(),
+        attempts: 1,
+    };
+    alarm.run(&alarm_job).with_subscriber(subscriber).await?;
+    assert_eq!(overdue.load(Ordering::SeqCst), 1);
+
+    assert_eq!(registry.batch(&db.pool).await?, 3);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 3);
+    let expired: Vec<(Uuid, i64, Vec<u8>)> = outbox::query_as("SELECT sanction_stream_id,decision_revision,command FROM support_enforcement_commands WHERE intent='EXPIRE'")
+        .fetch_all(&db.pool).await?;
+    assert_eq!(expired.len(), 1);
+    assert_eq!(
+        (expired[0].0, expired[0].1),
+        (commands[0].sanction_stream_id, 2)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&expired[0].2)?;
+    assert_eq!(body["audit_ref"], commands[0].audit_ref.to_string());
+    assert!(body["expires_at_ms"].is_null());
+    assert!(body["prior_decision_revision"].is_null());
+    assert!(body["reason_code"].is_null());
+    assert_eq!(
+        query_scalar::<_, i64>("SELECT count(*) FROM support_enforcement_results")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_COIN_EXPIRY_WORKER";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "worker::tests::configured_worker_schedules_and_cancels_unpaid_coin_orders", "--nocapture"])
+            .env(CHILD, "true")
+            .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
+            .env("OTERYN_REFUNDS_ENABLED", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://checkout.example")
+            .env("OTERYN_ENV", "testing")
+            .output()?;
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let older = query_scalar::<_, Uuid>("WITH quote AS (
+        INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+        VALUES (uuidv7(),uuidv7(),uuidv7(),100,499,'PLN',2,'testing',now()-interval '1 hour')
+        RETURNING id,payer_account_id,package_id
+    ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,
+             currency,exponent,environment,payment_intent_id,state,code,checkout_url,created_at)
+      SELECT uuidv7(),payer_account_id,uuidv7(),id,package_id,100,499,'PLN',2,'testing',uuidv7(),
+             'awaiting_payment','COIN_ORDER_AWAITING_PAYMENT','https://checkout.example',now()-interval '24 hours'
+      FROM quote RETURNING id").fetch_one(&db.pool).await?;
+    let registry = configured(db.pool.clone()).await?;
+    assert_eq!(registry.schedules.get(oteryn_payments::order_expiry::JOB_KIND), Some(&60));
+    assert!(registry.handlers.contains_key(oteryn_payments::refund_policy::JOB_KIND));
+    registry.schedule(&db.pool).await?;
+    for _ in 0..3 {
+        registry.batch(&db.pool).await?;
+    }
+    let (code, checkout_url, audits): (String, Option<String>, i64) = outbox::query_as(
+        "SELECT code,checkout_url,(SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled')
+         FROM coin_purchase_orders WHERE id=$1",
+    ).bind(older).fetch_one(&db.pool).await?;
+    assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
     db.close().await
 }

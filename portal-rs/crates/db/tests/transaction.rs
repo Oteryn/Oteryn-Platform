@@ -192,7 +192,7 @@ async fn deferred_commit_check_is_the_authorization_point() {
         .await
         .unwrap();
     sqlx::raw_sql(include_str!(
-        "../../../migrations/20261122173041_mutation_commit_deadline.sql"
+        "../../../migrations/20261201082900_mutation_commit_deadline.sql"
     ))
     .execute(&mut *setup)
     .await

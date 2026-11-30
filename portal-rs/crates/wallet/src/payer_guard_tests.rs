@@ -13,7 +13,13 @@ fn player_spend_paths_check_the_locked_payer() {
         if debit.is_none() && !purchase_adjustment {
             continue;
         }
-        let check = part.find("check_payer_in(").unwrap_or(part.len());
+        let check = part
+            .find(if purchase_adjustment {
+                "check_spendable_balance_in("
+            } else {
+                "check_payer_in("
+            })
+            .unwrap_or(part.len());
         let effect = debit.or_else(|| part.find("credit(tx, key, account, amount)"));
         assert!(effect.is_some_and(|effect| check < effect), "{function}");
         assert!(

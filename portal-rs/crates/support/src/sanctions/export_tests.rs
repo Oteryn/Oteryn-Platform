@@ -189,8 +189,8 @@ impl Database {
             include_str!("../../../../migrations/20261111140002_n009_sanction_export.sql"),
             include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
             include_str!("../../../../migrations/20261115100001_support_enforcement_commands.sql"),
-            include_str!("../../../../migrations/20261122170100_support_enforcement_decisions.sql"),
-            include_str!("../../../../migrations/20261122170600_enforcement_expiry_block.sql"),
+            include_str!("../../../../migrations/20261201082100_support_enforcement_decisions.sql"),
+            include_str!("../../../../migrations/20261201082800_enforcement_expiry_block.sql"),
             include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
             include_str!("../../../../migrations/20261105220221_t08_sessions.sql"),
             include_str!("../../../../migrations/20261105220202_t04_login_guard.sql"),
@@ -201,6 +201,9 @@ impl Database {
         ] {
             sqlx::raw_sql(migration).execute(&pool).await?;
         }
+        sqlx::query(crate::sanctions::tests::AUDIT_ACTOR_SOURCE_COLUMN)
+            .execute(&pool)
+            .await?;
         let session_generation =
             include_str!("../../../../migrations/20261115110002_fix_02_identity.sql")
                 .lines()
@@ -970,4 +973,374 @@ fn recovery_locator_metadata_does_not_disable_export() -> TestResult {
     ];
     assert!(identities(vars).is_ok());
     Ok(())
+}
+
+#[tokio::test]
+async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult {
+    use super::super::{
+        EnforcementAction, EnforcementTarget, EnforcementTerms, Error as DecisionError, Features,
+        Service,
+        enforcement::{Profile, Profiles},
+    };
+    use oteryn_admin::rbac::CheckContext;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    // These are real projection and command tables, using the same schemas as production.
+    for migration in [
+        include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
+        include_str!("../../../../migrations/20261115100001_support_enforcement_commands.sql"),
+        include_str!("../../../../migrations/20261105130000_t36_notifications.sql"),
+        include_str!("../../../../migrations/20261128130400_gap_ctl_15_staff_enforcement.sql"),
+        include_str!("../../../../migrations/20261128134000_gap_contract_5_typed_enforcement.sql"),
+        include_str!("../../../../migrations/20261128134800_integration_staff_sanction_queue.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&db.pool).await?;
+    }
+    sqlx::raw_sql("UPDATE account_character_feed SET highest_epoch='1', watermark_epoch='1',source_authority='game',complete_through=extract(epoch FROM clock_timestamp())::bigint,observed_at=extract(epoch FROM clock_timestamp())::bigint WHERE id=1").execute(&db.pool).await?;
+    let character = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES ($1,'game','1','1',0,decode(repeat('00',32),'hex'))")
+        .bind(db.owner).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Test Character','AVAILABLE')")
+        .bind(db.owner).bind(character).bind(Uuid::now_v7()).execute(&db.pool).await?;
+    let context = CheckContext {
+        account: db.actor,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: Some(crate::test_staff::proof(&db.pool, db.actor).await?),
+    };
+    let features = Features {
+        sanctions: true,
+        game_access: true,
+    };
+    let local = Service::new(db.pool.clone(), features);
+    let enabled = Service::new(db.pool.clone(), features)
+        .with_enforcement_profiles(Profiles::parse(Some(r#"["MUTE","JAIL"]"#))?);
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+            .fetch_one(&db.pool)
+            .await?;
+    let terms = EnforcementTerms {
+        effective_at_ms: now,
+        expires_at_ms: now + 600_000,
+        reason_code: 7,
+        public_reason: "Rules violation",
+        policy_revision: 2,
+    };
+    let apply = EnforcementAction::Apply {
+        target: EnforcementTarget {
+            account: db.owner,
+            character,
+            profile: Profile::Mute,
+        },
+        terms,
+    };
+    let request = Uuid::now_v7();
+    let denied = CheckContext {
+        mfa_verified: false,
+        ..context
+    };
+    assert!(matches!(
+        enabled.decide_enforcement(denied, request, apply).await,
+        Err(DecisionError::Denied)
+    ));
+    let nonstaff = CheckContext {
+        account: db.owner,
+        session_proof: Some(crate::test_staff::proof(&db.pool, db.owner).await?),
+        ..context
+    };
+    assert!(
+        enabled
+            .decide_enforcement(nonstaff, request, apply)
+            .await
+            .is_err()
+    );
+
+    // Fail the last journal insert and prove that the earlier writes rollback.
+    sqlx::raw_sql("ALTER TABLE support_enforcement_commands ADD CONSTRAINT reject_mute CHECK (profile <> 'MUTE')")
+        .execute(&db.pool).await?;
+    assert!(
+        enabled
+            .decide_enforcement(context, request, apply)
+            .await
+            .is_err()
+    );
+    assert_eq!(page(&db, None, 20).await?["items"], serde_json::json!([]));
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE request_id=$1")
+        .bind(request)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(audits, 0);
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM support_sanction_enforcement_decisions")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(decisions, 0);
+    sqlx::raw_sql("ALTER TABLE support_enforcement_commands DROP CONSTRAINT reject_mute")
+        .execute(&db.pool)
+        .await?;
+
+    let first = enabled.decide_enforcement(context, request, apply).await?;
+    assert!(
+        enabled
+            .decide_enforcement(context, request, apply)
+            .await
+            .is_err()
+    );
+    let rescheduled = EnforcementTerms {
+        expires_at_ms: terms.expires_at_ms + 1000,
+        ..terms
+    };
+    let replace = EnforcementAction::Replace {
+        current: first,
+        terms: rescheduled,
+    };
+    let second = enabled
+        .decide_enforcement(context, Uuid::now_v7(), replace)
+        .await?;
+    assert!(
+        enabled
+            .decide_enforcement(context, Uuid::now_v7(), replace)
+            .await
+            .is_err()
+    );
+
+    let jail = local
+        .decide_enforcement(
+            context,
+            Uuid::now_v7(),
+            EnforcementAction::Apply {
+                target: EnforcementTarget {
+                    account: db.owner,
+                    character,
+                    profile: Profile::Jail,
+                },
+                terms,
+            },
+        )
+        .await?;
+    assert!(
+        enabled
+            .decide_enforcement(
+                context,
+                Uuid::now_v7(),
+                EnforcementAction::Replace {
+                    current: jail,
+                    terms: rescheduled,
+                }
+            )
+            .await
+            .is_ok()
+    );
+    let published = page(&db, None, 20).await?;
+    let items = published["items"]
+        .as_array()
+        .ok_or("items must be an array")?;
+    let commands: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT command FROM support_enforcement_commands ORDER BY position")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(items.len(), 2);
+    assert_eq!(commands.len(), items.len());
+    for (bytes, item) in commands.iter().zip(items) {
+        let cmd: serde_json::Value = serde_json::from_slice(bytes)?;
+        assert_eq!(cmd["sanction_stream_id"], item["sanction_stream_id"]);
+        assert_eq!(cmd["decision_revision"], item["decision_revision"]);
+        assert_eq!(cmd["character_id"], item["character_id"]);
+        assert_eq!(cmd["reason_code"], item["reason_code"]);
+        assert_eq!(cmd["expires_at_ms"], item["ends_at_ms"]);
+        assert_eq!(item["kind"], 1);
+        let audit: serde_json::Value =
+            sqlx::query_scalar("SELECT after FROM audit_log WHERE id=$1")
+                .bind(serde_json::from_value::<Uuid>(cmd["audit_ref"].clone())?)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(audit["sanction_stream_id"], item["sanction_stream_id"]);
+        assert_eq!(audit["decision_revision"], item["decision_revision"]);
+    }
+    let last: serde_json::Value = serde_json::from_slice(&commands[1])?;
+    assert_eq!(last["intent"], "REPLACE");
+    assert_eq!(last["prior_decision_revision"], first.revision);
+    assert_eq!(last["decision_revision"], second.revision);
+    assert!(matches!(
+        enabled
+            .decide_enforcement(
+                context,
+                Uuid::now_v7(),
+                EnforcementAction::Apply {
+                    target: EnforcementTarget {
+                        account: db.owner,
+                        character: Uuid::now_v7(),
+                        profile: Profile::Jail
+                    },
+                    terms,
+                }
+            )
+            .await,
+        Err(DecisionError::Denied)
+    ));
+
+    use oteryn_admin::{
+        rbac::Authorizer,
+        support::{self, Area, Backend, Command},
+        web::PortalIdentity,
+    };
+    let staff =
+        crate::tickets::staff::StaffSupport::configured_from(db.pool.clone(), &|key| match key {
+            "OTERYN_ADMIN_PANEL" | "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
+            "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("x".repeat(32)),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".into()),
+            _ => None,
+        })
+        .map_err(|error| error.to_string())?;
+    let auth = Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()));
+    let local_record = staff
+        .load(Area::Enforcement, jail.sanction_stream_id, None)
+        .await?;
+    assert!(local_record.title.contains("Not enforced in game"));
+    let id = second.sanction_stream_id;
+    let legacy_create = Command::Sanction {
+        create: true,
+        status: "active".into(),
+        target: db.owner,
+        category: "restriction".into(),
+        public_reason: "Unrelated legacy decision".into(),
+        moderator_notes: String::new(),
+        effective_at: now / 1000,
+        expires_at: None,
+    };
+    assert_eq!(
+        support::execute(&db.pool, &auth, &staff, context, id, 1, &legacy_create).await,
+        Err(support::Error::Conflict),
+    );
+    let loaded = staff.load(Area::Enforcement, id, None).await?;
+    assert_eq!(loaded.status, "active");
+    enabled
+        .submit_enforcement_appeal(db.owner, id, loaded.version, "Please review")
+        .await?;
+    let pending = staff.load(Area::Enforcement, id, None).await?;
+    let reviewing = Command::Appeal {
+        appeal_status: "reviewing".into(),
+        appeal_outcome: "Under review".into(),
+    };
+    support::execute(
+        &db.pool,
+        &auth,
+        &staff,
+        context,
+        id,
+        pending.version,
+        &reviewing,
+    )
+    .await?;
+    let reviewed = staff.load(Area::Enforcement, id, None).await?;
+    let accept = Command::Appeal {
+        appeal_status: "accepted".into(),
+        appeal_outcome: "Appeal sustained".into(),
+    };
+    assert_eq!(
+        support::execute(
+            &db.pool,
+            &auth,
+            &staff,
+            context,
+            id,
+            pending.version,
+            &accept
+        )
+        .await,
+        Err(support::Error::Conflict)
+    );
+    support::execute(
+        &db.pool,
+        &auth,
+        &staff,
+        context,
+        id,
+        reviewed.version,
+        &accept,
+    )
+    .await?;
+    assert!(
+        support::execute(
+            &db.pool,
+            &auth,
+            &staff,
+            context,
+            id,
+            reviewed.version,
+            &accept
+        )
+        .await
+        .is_err()
+    );
+    let commands: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT command FROM support_enforcement_commands ORDER BY position")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(commands.len(), 3);
+    let revoke: serde_json::Value = serde_json::from_slice(&commands[2])?;
+    let published = page(&db, None, 20).await?;
+    let revisions = published["items"]
+        .as_array()
+        .ok_or("items must be an array")?;
+    assert_eq!(revisions.len(), 4);
+    assert_eq!(revoke["intent"], "REVOKE");
+    assert_eq!(revoke["prior_decision_revision"], second.revision);
+    assert_eq!(
+        revoke["decision_revision"],
+        revisions[3]["decision_revision"]
+    );
+    assert_eq!(revisions[3]["revoked"], true);
+    assert_eq!(
+        revisions[3]["sanction_stream_id"],
+        revoke["sanction_stream_id"]
+    );
+    let after = staff.load(Area::Enforcement, id, None).await?;
+    assert_eq!(after.status, "revoked");
+    assert_eq!(after.appeal_status.as_deref(), Some("accepted"));
+
+    let jail_apply = enabled
+        .decide_enforcement(
+            context,
+            Uuid::now_v7(),
+            EnforcementAction::Apply {
+                target: EnforcementTarget {
+                    account: db.owner,
+                    character,
+                    profile: Profile::Jail,
+                },
+                terms,
+            },
+        )
+        .await?;
+    let revoked = enabled
+        .decide_enforcement(
+            context,
+            Uuid::now_v7(),
+            EnforcementAction::Revoke {
+                current: jail_apply,
+            },
+        )
+        .await?;
+    let journal = page(&db, None, 20).await?;
+    let items = journal["items"]
+        .as_array()
+        .ok_or("items must be an array")?;
+    let last = items.last().ok_or("missing JAIL revocation")?;
+    assert_eq!(last["kind"], 2);
+    assert_eq!(
+        last["sanction_stream_id"],
+        revoked.sanction_stream_id.to_string()
+    );
+    assert_eq!(last["decision_revision"], revoked.revision);
+    assert_eq!(last["revoked"], true);
+
+    let mut conn = db.pool.acquire().await?;
+    super::super::require_game_access(&mut conn, db.owner, features).await?;
+    drop(conn);
+    db.cleanup().await
 }

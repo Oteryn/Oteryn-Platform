@@ -238,24 +238,31 @@ impl online::PublicVisibility for Authority {
             }
             let mut result = Vec::with_capacity(characters.len());
             for c in characters {
-                let ids: Vec<String> = sqlx::query_scalar(from_current_profile_family!(
-                    "SELECT ARRAY(SELECT s.subject FROM public_snapshots s
-                                  WHERE s.family=w.family AND s.epoch=w.epoch AND NOT s.is_watermark
-                                    AND jsonb_array_length(s.payload->'profile')=1
-                                    AND s.payload->'profile'->0->>'name'=$1
-                                    AND s.payload->'profile'->0->>'world_id'=$2
-                                    AND s.epoch::text=$3 AND s.watermark<=$4 LIMIT 2)"
-                ))
-                .bind(&c.name)
-                .bind(&c.world)
-                .bind(&c.epoch)
-                .bind(c.observed_at)
-                .fetch_one(&self.db)
-                .await
-                .map_err(|_| online::Unavailable::Failure)?;
-                result.push(if ids.len() == 1 {
+                let holder: Option<(String, bool)> =
+                    sqlx::query_scalar(from_current_profile_family!(
+                        "SELECT (SELECT ROW(min(subject),bool_and(arrived))
+                                 FROM (
+                                     SELECT s.subject,
+                                         COALESCE(s.profile_name_observed_at,s.watermark)<=$4 AS arrived
+                                     FROM public_snapshots s
+                                     WHERE s.family=w.family AND s.epoch=w.epoch AND NOT s.is_watermark
+                                       AND jsonb_array_length(s.payload->'profile')=1
+                                       AND s.payload->'profile'->0->>'name'=$1
+                                       AND s.payload->'profile'->0->>'world_id'=$2
+                                       AND s.epoch::text=$3
+                                     LIMIT 2
+                                 ) holders HAVING count(*)=1)"
+                    ))
+                    .bind(&c.name)
+                    .bind(&c.world)
+                    .bind(&c.epoch)
+                    .bind(c.observed_at)
+                    .fetch_one(&self.db)
+                    .await
+                    .map_err(|_| online::Unavailable::Failure)?;
+                result.push(if let Some((id, true)) = holder {
                     !self
-                        .reference(&ids[0], &c.world, &c.name)
+                        .reference(&id, &c.world, &c.name)
                         .await
                         .map_err(|_| online::Unavailable::Failure)?
                         .is_some_and(|p| !p.hidden && p.show_status)

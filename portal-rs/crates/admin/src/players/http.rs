@@ -10,6 +10,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
+use oteryn_identity::{
+    security_revocations::{RecentRevocation, Settings},
+    staff_account::Field,
+};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -26,6 +30,7 @@ pub(crate) fn configured_router_from(
     let flags = Flags {
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
         characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
+        game_revocation_export: Settings::from_lookup(lookup).enabled,
         coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled,
     };
     if !flags.players {
@@ -83,8 +88,12 @@ fn routes<A: AccountStateReader + 'static, I: Accounts>(players: Players<A, I>) 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self {
+            Self::RateLimited => {
+                return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")])
+                    .into_response();
+            }
             Self::Conflict => StatusCode::CONFLICT,
-            Self::BadInput => StatusCode::BAD_REQUEST,
+            Self::BadInput | Self::TooManyResults => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Denied | Self::Authorization(crate::rbac::Error::Denied) => StatusCode::FORBIDDEN,
             _ => StatusCode::SERVICE_UNAVAILABLE,
@@ -94,8 +103,11 @@ impl IntoResponse for Error {
 }
 #[derive(Deserialize)]
 struct Search {
+    q: Option<String>,
     #[serde(default)]
-    q: String,
+    field: SearchField,
+    #[serde(default)]
+    r#match: MatchMode,
 }
 #[derive(Deserialize)]
 struct Action {
@@ -109,6 +121,7 @@ struct Action {
     request: Option<Uuid>,
     hold: Option<Uuid>,
     ticket: Option<Uuid>,
+    value: Option<String>,
 }
 #[derive(Template)]
 #[template(path = "page.html", config = "src/players/askama.toml")]
@@ -118,6 +131,12 @@ struct Page {
     search: String,
     query_label: String,
     query: String,
+    search_field: &'static str,
+    prefix: bool,
+    characters_search: bool,
+    feedback: String,
+    edit_fields: Vec<EditField>,
+    edit_target: Option<Uuid>,
     accounts: Vec<Account>,
     account: Option<Account>,
     sessions: Vec<Session>,
@@ -134,7 +153,6 @@ struct Page {
     note_submission: Uuid,
     support_reason: String,
     logout: String,
-    kick: String,
     reason: String,
     reset: String,
     approve: String,
@@ -171,6 +189,15 @@ struct Page {
     save_status: String,
     active: String,
     suspended: String,
+
+    can_kick: bool,
+    revocation_export: Option<bool>,
+    game_revocations: Option<Vec<RecentRevocation>>,
+}
+struct EditField {
+    key: &'static str,
+    label: String,
+    value: String,
 }
 struct CoinHold {
     id: String,
@@ -213,6 +240,10 @@ fn text(lang: &str, key: &str) -> String {
         .unwrap_or_default()
 }
 impl Page {
+    fn t(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+
     fn new(lang: &'static str) -> Self {
         Self {
             lang,
@@ -220,6 +251,12 @@ impl Page {
             search: text(lang, "search"),
             query_label: text(lang, "query"),
             query: String::new(),
+            search_field: "auto",
+            prefix: false,
+            characters_search: false,
+            feedback: String::new(),
+            edit_fields: Vec::new(),
+            edit_target: None,
             accounts: vec![],
             account: None,
             sessions: vec![],
@@ -236,7 +273,6 @@ impl Page {
             note_submission: Uuid::now_v7(),
             support_reason: text(lang, "support-reason"),
             logout: text(lang, "logout"),
-            kick: text(lang, "kick"),
             reason: text(lang, "reason"),
             reset: text(lang, "reset"),
             approve: text(lang, "approve"),
@@ -271,6 +307,10 @@ impl Page {
             save_status: text(lang, "save-status"),
             active: text(lang, "status-active"),
             suspended: text(lang, "status-suspended"),
+
+            can_kick: false,
+            revocation_export: None,
+            game_revocations: None,
         }
     }
 }
@@ -278,20 +318,58 @@ async fn search<A: AccountStateReader, I: Accounts>(
     State(s): State<Arc<Players<A, I>>>,
     Extension(context): Extension<CheckContext>,
     headers: HeaderMap,
-    Query(query): Query<Search>,
+    query: Result<Query<Search>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, Error> {
     s.check(context, Permission::ManageSupportTickets).await?;
     let mut page = Page::new(language(&headers));
-    if !query.q.is_empty() {
-        page.accounts = s.search(context, &query.q).await?;
+    page.characters_search = s.flags.characters;
+    page.revocation_export = Some(s.flags.game_revocation_export);
+    let Ok(Query(query)) = query else {
+        page.feedback = page.t("search-invalid");
+        return Ok(render_status(&page, StatusCode::BAD_REQUEST));
+    };
+    page.search_field = query.field.key();
+    page.prefix = matches!(query.r#match, MatchMode::Prefix);
+    let mut status = StatusCode::OK;
+    if let Some(term) = query.q {
+        match s.search(context, &term, query.field, query.r#match).await {
+            Ok(rows) => {
+                if rows.is_empty() {
+                    page.feedback = page.t("search-empty");
+                }
+                page.accounts = rows;
+            }
+            Err(Error::BadInput) => {
+                status = StatusCode::BAD_REQUEST;
+                page.feedback = page.t("search-invalid");
+            }
+            Err(Error::TooManyResults) => {
+                status = StatusCode::BAD_REQUEST;
+                page.feedback = page.t("search-limit");
+            }
+            Err(Error::Unavailable) => {
+                status = StatusCode::SERVICE_UNAVAILABLE;
+                page.feedback = page.t("unavailable");
+            }
+            Err(error) => return Err(error),
+        }
+        page.query = term.chars().take(254).collect();
     }
-    page.query = query.q;
-    Ok(oteryn_web::render(&page))
+    Ok(render_status(&page, status))
+}
+
+fn render_status(page: &Page, status: StatusCode) -> Response {
+    let mut response = oteryn_web::render(page);
+    if response.status().is_success() {
+        *response.status_mut() = status;
+    }
+    response
 }
 #[derive(Deserialize)]
 struct ResultQuery {
     request: Option<Uuid>,
     coin_hold: Option<String>,
+    edited: Option<bool>,
     evidence: Option<Uuid>,
 }
 async fn detail<A: AccountStateReader, I: Accounts>(
@@ -308,11 +386,30 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         Err(Error::Authorization(crate::rbac::Error::Denied)) => {
             s.kick_view(context, id).await?;
             page.kick_target = Some(id.to_string());
+            page.can_kick = s.can_kick(context, id).await?;
             page.csrf = session.csrf_token().await?;
             return Ok(oteryn_web::render(&page));
         }
         Err(e) => return Err(e),
     };
+    page.characters_search = s.flags.characters;
+    page.edit_fields = s
+        .editable_fields(context, id)
+        .await?
+        .into_iter()
+        .map(|(field, value)| EditField {
+            key: field.key(),
+            label: page.t(field.key()),
+            value,
+        })
+        .collect();
+    if let Some(changed) = query.edited {
+        page.feedback = page.t(if changed {
+            "edit-saved"
+        } else {
+            "edit-unchanged"
+        });
+    }
     if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
         && s.check(context, Permission::ViewAudit).await.is_ok()
     {
@@ -351,18 +448,29 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     }
     account.status = text(page.lang, &format!("status-{}", account.status));
     page.account = Some(account);
+    page.can_kick = s.can_kick(context, id).await?;
+    page.game_revocations = match s.game_revocations(context, id).await {
+        Ok(records) => Some(records),
+        Err(Error::Storage(_)) => None,
+        Err(error) => return Err(error),
+    };
     page.notes = s.notes(context, id).await?;
     match s.sessions(context, id).await {
         Ok(rows) => page.sessions = rows,
         Err(Error::Unavailable) => page.sessions_unavailable = true,
         Err(e) => return Err(e),
     }
-    match s.characters(context, id).await {
-        Ok(rows) => page.characters = rows,
-        Err(Error::Unavailable | Error::NotFound | Error::Denied) => {
-            page.characters_unavailable = true;
+    // The account-to-character projection is an owner-only read.
+    if context.account == id {
+        match s.characters(context, id).await {
+            Ok(rows) => page.characters = rows,
+            Err(Error::Unavailable | Error::NotFound | Error::Denied) => {
+                page.characters_unavailable = true;
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
+    } else {
+        page.characters_unavailable = true;
     }
     match s.coin_hold(context, id).await {
         Ok(hold) => {
@@ -518,10 +626,39 @@ async fn apply_change<A: AccountStateReader, I: Accounts>(
         };
         return Ok(response);
     }
+
+    if let Some(key) = form.action.strip_prefix("edit-") {
+        let field = Field::ALL
+            .into_iter()
+            .find(|field| field.key() == key)
+            .ok_or(Error::BadInput)?;
+        let value = form.value.as_deref().ok_or(Error::BadInput)?;
+        match s.edit(context, id, field, value, &form.reason).await {
+            Ok(changed) => location.push_str(if changed {
+                "?edited=true"
+            } else {
+                "?edited=false"
+            }),
+            Err(error @ (Error::BadInput | Error::Conflict)) => {
+                let (status, message) = if matches!(error, Error::BadInput) {
+                    (StatusCode::BAD_REQUEST, "edit-invalid")
+                } else {
+                    (StatusCode::CONFLICT, "edit-conflict")
+                };
+                let mut page = Page::new(language(headers));
+                page.feedback = page.t(message);
+                page.edit_target = Some(id);
+                return Ok(render_status(&page, status));
+            }
+            Err(error) => return Err(error),
+        }
+        return Ok(Redirect::to(&location).into_response());
+    }
     match form.action.as_str() {
         "logout" => s.logout_all(context, id, &form.reason).await?,
         "kick" => {
             s.kick(context, id, &form.reason).await?;
+            location.push_str("#game-revocations");
         }
         "release-coin-hold" => {
             let released = s
@@ -596,6 +733,23 @@ mod tests {
             }
             assert!(html.contains("name=\"_csrf\""));
             assert!(html.contains("for=\"note\""));
+            assert!(html.contains("id=\"game-revocations\""));
+            assert!(!html.contains("value=\"kick\""));
+            assert!(html.contains(&text(lang, "revocation-game-status")));
+            assert!(html.contains(&text(lang, "unavailable")));
+
+            page.can_kick = true;
+            page.game_revocations = Some(Vec::new());
+            let enabled = page.render()?;
+            assert!(enabled.contains("value=\"kick\""));
+            assert!(enabled.contains("for=\"kick-reason\""));
+            assert!(enabled.contains(&text(lang, "revocation-empty")));
+
+            page.account = None;
+            page.revocation_export = Some(false);
+            let disabled = page.render()?;
+            assert!(disabled.contains(&text(lang, "revocation-disabled")));
+            assert!(disabled.contains(&text(lang, "revocation-consumer-status")));
         }
         Ok(())
     }

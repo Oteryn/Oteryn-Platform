@@ -94,9 +94,12 @@ async fn get(app: Router, uri: &str) -> Response {
     .unwrap()
 }
 async fn post(app: Router, cookie: &str, csrf: &str, body: String) -> Response {
+    post_to(app, "/admin/world", cookie, csrf, body).await
+}
+async fn post_to(app: Router, path: &str, cookie: &str, csrf: &str, body: String) -> Response {
     use tower::ServiceExt;
     app.oneshot(
-        Request::post("/admin/world")
+        Request::post(path)
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", cookie)
@@ -177,6 +180,14 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO world_versions(id,source_commit,status,created_at)
+         SELECT uuidv7(), repeat('f',40), 'failed', now() + interval '1 second'
+         FROM generate_series(1,100)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let response = get(
         app(pool.clone(), identity.clone()),
         &format!("/admin/world?version={two}&compare={one}"),
@@ -205,6 +216,10 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
         .next()
         .unwrap();
     assert!(body.contains("Validation results"));
+    assert!(body.contains(&format!("value=\"{two}\" selected")));
+    assert!(body.contains("name=\"action\" value=\"publish\""));
+    assert!(!body.contains("name=\"action\" value=\"visibility\""));
+    assert!(!body.contains("name=\"action\" value=\"names\""));
     assert!(body.contains("script"));
     assert!(!body.contains("<script>"));
     assert!(body.contains("value"));
@@ -357,20 +372,65 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     }
     // The real audited admin action works on the dedicated native catalogue pointer.
     let fixture = catalog_fixture::supported();
-    let candidate = crate::catalog::verify(
-        &fixture.bytes,
-        &fixture.sidecar,
-        &crate::catalog::Fence {
-            source_revision: fixture.text("source_revision"),
-            authority_epoch: fixture.text("authority_epoch"),
-            ruleset_id: fixture.text("ruleset_id"),
-            content_profile_id: fixture.text("content_profile_id"),
-            snapshot_id: fixture.text("snapshot_id"),
-        },
+    let mut source = fixture_source(&fixture);
+    let candidate =
+        crate::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence).unwrap();
+    assert!(native_status(&pool, &source, true).await.unwrap().is_none());
+    candidate.persist_inactive(&pool).await.unwrap();
+    assert!(
+        native_status(&pool, &source, true)
+            .await
+            .unwrap()
+            .unwrap()
+            .capabilities
+            .is_none()
+    );
+    let inactive = get(app(pool.clone(), identity.clone()), "/admin/world").await;
+    assert_eq!(inactive.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(inactive.into_body(), 200000)
+            .await
+            .unwrap()
+            .to_vec(),
     )
     .unwrap();
-    candidate.persist_inactive(&pool).await.unwrap();
+    assert!(html.contains(candidate.snapshot_id()));
+    assert!(html.contains("Verified import"));
+    assert!(html.contains(">Inactive</dd>"));
+    let review = get(
+        app(pool.clone(), identity.clone()),
+        &format!("/admin/world?candidate={}", candidate.snapshot_id()),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::OK);
+    let html = to_bytes(review.into_body(), 200000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("Compare with active snapshot"));
+    assert!(html.contains("oteryn:item.training_sword"));
+
     candidate.publish(&pool).await.unwrap();
+    let status = native_status(&pool, &source, true).await.unwrap().unwrap();
+    assert_eq!(status.capabilities.unwrap(), ["item"]);
+    assert_eq!(status.snapshot_id, candidate.snapshot_id());
+    assert!(
+        native_status(&pool, &source, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .capabilities
+            .is_none()
+    );
+    source.fence.authority_epoch = "different-epoch".into();
+    assert!(native_status(&pool, &source, true).await.unwrap().is_none());
+    let selected = get(app(pool.clone(), identity.clone()), "/admin/world").await;
+    let html = String::from_utf8(
+        to_bytes(selected.into_body(), 200000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("Selected for publication"));
     let native: Uuid =
         sqlx::query_scalar("SELECT version_id FROM world_catalog_versions WHERE snapshot_id=$1")
             .bind(candidate.snapshot_id())
@@ -430,10 +490,23 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
         .execute(&pool)
         .await
         .unwrap();
+    exact_snapshot_rollback(&pool, &identity, &cookie, csrf)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM role_permissions WHERE permission='game_catalog.snapshots.activate'")
         .execute(&pool)
         .await
         .unwrap();
+    let inspect = get(
+        app(pool.clone(), identity.clone()),
+        &format!("/admin/world?version={one}"),
+    )
+    .await;
+    assert_eq!(inspect.status(), StatusCode::OK);
+    let html = to_bytes(inspect.into_body(), 200000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("Validation results"));
+    assert!(!html.contains("name=\"action\" value=\"publish\""));
     assert_eq!(
         post(
             app(pool.clone(), identity.clone()),
@@ -464,4 +537,537 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     root.close().await;
 }
 
+// Native review runs in its own schema: the exact-rollback flow above leaves an
+// operator selection that pauses automatic publication by design.
+#[tokio::test]
+async fn postgres_native_review_authorizes_only_current_pin() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    use oteryn_admin::rbac::AccountState;
+    use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED PostgreSQL native review test: PORTAL_TEST_DATABASE_URL is unset");
+        return;
+    };
+    let root = PgPool::connect(&url).await.unwrap();
+    let schema = format!("world_review_{}", Uuid::now_v7().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await
+        .unwrap();
+    let path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .after_connect(move |c, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(path)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+    let identity = Identity {
+        account: Uuid::now_v7(),
+        mfa: true,
+        state: AccountState::Active,
+    };
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(identity.account).execute(&pool).await.unwrap();
+    sqlx::query("CREATE FUNCTION fail_world_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test audit failure'; END; $$").execute(&pool).await.unwrap();
+    let fixture = catalog_fixture::supported();
+    publish_fixture(&pool, &fixture).await.unwrap();
+    native_review_authorizes_only_current_pin(&pool, &identity, &fixture).await;
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await
+        .unwrap();
+    root.close().await;
+}
+
+fn fixture_source(fixture: &catalog_fixture::Fixture) -> Source {
+    Source::local(
+        "unavailable-producer".into(),
+        crate::catalog::Fence {
+            source_revision: fixture.text("source_revision"),
+            authority_epoch: fixture.text("authority_epoch"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+            snapshot_id: fixture.text("snapshot_id"),
+        },
+        fixture.sha256(),
+    )
+}
+
+fn native_app(pool: &PgPool, identity: &Identity, source: Source, enabled: bool) -> Router {
+    guarded_router(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity.clone(),
+        Some(source),
+        enabled,
+    )
+}
+
+fn authorization_body(source: &Source, active: &str, configured: &str) -> String {
+    let fence = &source.fence;
+    format!(
+        "snapshot_id={}&artifact_sha256={}&source_revision={}&authority_epoch={}&ruleset_id={}&content_profile_id={}&active={active}&configured={configured}",
+        fence.snapshot_id,
+        source.expected_sha256,
+        fence.source_revision,
+        fence.authority_epoch,
+        fence.ruleset_id,
+        fence.content_profile_id,
+    )
+}
+
+async fn native_review_authorizes_only_current_pin(
+    pool: &PgPool,
+    identity: &Identity,
+    active: &catalog_fixture::Fixture,
+) {
+    use crate::catalog::{CatalogStore, RetryPolicy, refresh_source_in_background, verify};
+    use std::sync::atomic::AtomicBool;
+    let previous = active.text("snapshot_id");
+    let mut input = catalog_fixture::supported_source();
+    input["authority_epoch"] = "native-epoch-2".into();
+    input["entities"][0]["data"]["attack"] = 8.into();
+    for index in 0..51 {
+        input["entities"].as_array_mut().unwrap().push(json!({
+            "type": "item",
+            "content_key": format!("oteryn:item.zz_{index:03}"),
+            "capability_id": "item",
+            "data": { "name": format!("Training item {index}") }
+        }));
+    }
+    let next = catalog_fixture::emit(input);
+    let source = fixture_source(&next);
+    let candidate = verify(&next.bytes, &next.sidecar, &source.fence).unwrap();
+    candidate.persist_inactive(pool).await.unwrap();
+    let id = candidate.snapshot_id();
+    let review = get(
+        native_app(pool, identity, source.clone(), true),
+        &format!("/admin/world?candidate={id}"),
+    )
+    .await;
+    assert_eq!(review.status(), StatusCode::OK);
+    let cookie = review.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = axum::body::to_bytes(review.into_body(), 200000)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains(&previous));
+    assert!(html.contains("supported / complete"));
+    assert!(html.contains("oteryn:item.training_sword"));
+    assert!(html.contains("Showing the first 50 record changes."));
+    assert!(!html.contains("oteryn:item.zz_050"));
+    assert!(html.contains("Authorize publication"));
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let route = "/admin/world/catalog/authorize";
+    let correct = authorization_body(&source, &previous, "");
+    let mut changed = source.clone();
+    changed.expected_sha256 = "0".repeat(64);
+    let inactive = CatalogStore::new(pool.clone(), Some(source.clone()));
+    for (enabled, mfa, token, form, expected) in [
+        (false, true, csrf, correct.clone(), StatusCode::NOT_FOUND),
+        (true, false, csrf, correct.clone(), StatusCode::FORBIDDEN),
+        (true, true, "wrong", correct.clone(), StatusCode::FORBIDDEN),
+        (
+            true,
+            true,
+            csrf,
+            authorization_body(&changed, &previous, ""),
+            StatusCode::CONFLICT,
+        ),
+        (
+            true,
+            true,
+            csrf,
+            authorization_body(&source, "", ""),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let actor = Identity {
+            mfa,
+            ..identity.clone()
+        };
+        assert_eq!(
+            post_to(
+                native_app(pool, &actor, source.clone(), enabled),
+                route,
+                &cookie,
+                token,
+                form
+            )
+            .await
+            .status(),
+            expected
+        );
+    }
+    let receipt_count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE action=$1 AND target=$2")
+            .bind(review::AUTHORIZE)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(receipt_count().await, 0);
+    sqlx::query("CREATE TRIGGER fail_world_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_world_audit()")
+        .execute(pool).await.unwrap();
+    assert_eq!(
+        post_to(
+            native_app(pool, identity, source.clone(), true),
+            route,
+            &cookie,
+            csrf,
+            correct.clone()
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("DROP TRIGGER fail_world_audit ON audit_log")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(receipt_count().await, 0);
+    for _ in 0..2 {
+        assert_eq!(
+            post_to(
+                native_app(pool, identity, source.clone(), true),
+                route,
+                &cookie,
+                csrf,
+                correct.clone()
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(receipt_count().await, 1);
+    assert!(inactive.active_version_id().await.unwrap().is_none());
+    refresh_source_in_background(
+        pool.clone(),
+        source,
+        true,
+        RetryPolicy::new(1, 1, 1).unwrap(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(inactive.active_version_id().await.unwrap().is_some());
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log a JOIN audit_log r ON a.after->>'authorization_id'=r.id::text
+         WHERE a.action='world.catalog.activated' AND r.action=$1 AND a.target=$2 AND a.actor=$3 AND r.actor=$3)",
+    )
+    .bind(review::AUTHORIZE).bind(id).bind(identity.account).fetch_one(pool).await.unwrap();
+    assert!(audited);
+
+    let mut input = catalog_fixture::supported_source();
+    input["source_revision"] = "c".repeat(40).into();
+    let retired = catalog_fixture::emit(input);
+    let retired_source = fixture_source(&retired);
+    verify(&retired.bytes, &retired.sidecar, &retired_source.fence)
+        .unwrap()
+        .persist_inactive(pool)
+        .await
+        .unwrap();
+    let form = authorization_body(&retired_source, id, id);
+    assert_eq!(
+        post_to(
+            native_app(pool, identity, retired_source, true),
+            route,
+            &cookie,
+            csrf,
+            form
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(inactive.active_version_id().await.unwrap().is_some());
+}
+
 use crate::catalog_fixture;
+
+async fn publish_fixture(
+    pool: &PgPool,
+    fixture: &catalog_fixture::Fixture,
+) -> Result<(Source, Uuid), Box<dyn std::error::Error>> {
+    let source = fixture_source(fixture);
+    let candidate = catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence)?;
+    candidate.persist_inactive(pool).await?;
+    candidate.publish(pool).await?;
+    let version =
+        sqlx::query_scalar("SELECT version_id FROM world_catalog_versions WHERE snapshot_id=$1")
+            .bind(candidate.snapshot_id())
+            .fetch_one(pool)
+            .await?;
+    Ok((source, version))
+}
+
+async fn authorize_current_cut(
+    pool: &PgPool,
+    identity: &Identity,
+    source: &Source,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cut = catalog::review::cut(pool, false).await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES ($1,$2,$3,$4,$5,uuidv7())",
+    )
+    .bind(identity.account)
+    .bind(catalog::review::AUTHORIZE)
+    .bind(&source.fence.snapshot_id)
+    .bind(json!(cut))
+    .bind(json!(catalog::review::Pin::from(source)))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn exact_snapshot_rollback(
+    pool: &PgPool,
+    identity: &Identity,
+    cookie: &str,
+    csrf: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::catalog::{Error, RetryPolicy, refresh_source_in_background};
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let retired = sqlx::query_scalar::<_, Uuid>("SELECT version_id FROM world_catalog_versions")
+        .fetch_one(pool)
+        .await?;
+    let mut input = catalog_fixture::supported_source();
+    input["authority_epoch"] = "native-epoch-2".into();
+    let mut other = input.clone();
+    other["content_profile_id"] = "oteryn:profile.other".into();
+    let (_, incompatible) = publish_fixture(pool, &catalog_fixture::emit(other)).await?;
+    let (a, av) = publish_fixture(pool, &catalog_fixture::emit(input.clone())).await?;
+    input["source_revision"] = "b".repeat(40).into();
+    input["entities"][0]["data"]["name"] = "Revised Training Sword".into();
+    let fixture = catalog_fixture::emit(input.clone());
+    let mut b = fixture_source(&fixture);
+    let artifact = tempfile::NamedTempFile::new()?;
+    std::fs::write(artifact.path(), &fixture.bytes)?;
+    b.file = artifact.path().into();
+    let policy = RetryPolicy::new(1, 1, 1)?;
+    // Configured refresh publishes only a staff-authorized, reviewed pin.
+    catalog::verify(&fixture.bytes, &fixture.sidecar, &b.fence)?
+        .persist_inactive(pool)
+        .await?;
+    authorize_current_cut(pool, identity, &b).await?;
+    refresh_source_in_background(
+        pool.clone(),
+        b.clone(),
+        true,
+        policy,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await??;
+    artifact.close()?;
+    let bv: Uuid =
+        sqlx::query_scalar("SELECT version_id FROM world_catalog_versions WHERE snapshot_id=$1")
+            .bind(&b.fence.snapshot_id)
+            .fetch_one(pool)
+            .await?;
+
+    let reader = CatalogStore::new(pool.clone(), Some(b.clone()));
+    let active = || reader.active_version_id();
+    let key = "oteryn:item.training_sword";
+    assert_eq!(active().await?, Some(bv));
+    assert_eq!(
+        reader.get_entity("Item", key).await?.unwrap().data["name"],
+        "Revised Training Sword"
+    );
+
+    let rollback_app = |staff: Identity, enabled| {
+        let app = app(pool.clone(), staff);
+        if enabled {
+            app.layer(Extension(b.clone()))
+        } else {
+            app
+        }
+    };
+    let inspect = get(
+        rollback_app(identity.clone(), true),
+        &format!("/admin/world?version={av}"),
+    )
+    .await;
+    assert_eq!(inspect.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(inspect.into_body(), 200000).await?;
+    assert!(std::str::from_utf8(&html)?.contains("name=\"action\" value=\"rollback\""));
+    let request = |staff, version, proof, enabled| {
+        post(
+            rollback_app(staff, enabled),
+            cookie,
+            proof,
+            format!("action=rollback&version={version}"),
+        )
+    };
+    let no_mfa = Identity {
+        mfa: false,
+        ..identity.clone()
+    };
+    for (actor, proof, enabled, status) in [
+        (identity.clone(), csrf, false, StatusCode::NOT_FOUND),
+        (no_mfa, csrf, true, StatusCode::FORBIDDEN),
+        (identity.clone(), "wrong", true, StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(request(actor, av, proof, enabled).await.status(), status);
+        assert_eq!(active().await?, Some(bv));
+    }
+    sqlx::query("DELETE FROM role_permissions WHERE permission='game_catalog.snapshots.activate' AND role_id=(SELECT id FROM roles WHERE key='platform_admin')")
+        .execute(pool).await?;
+    assert_eq!(
+        request(identity.clone(), av, csrf, true).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(active().await?, Some(bv));
+    sqlx::query("INSERT INTO role_permissions(role_id, permission) SELECT id, 'game_catalog.snapshots.activate' FROM roles WHERE key='platform_admin'")
+        .execute(pool).await?;
+    for version in [incompatible, retired] {
+        assert_eq!(
+            request(identity.clone(), version, csrf, true)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(active().await?, Some(bv));
+    }
+
+    sqlx::query("CREATE TRIGGER fail_world_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_world_audit()")
+        .execute(pool).await?;
+    assert_eq!(
+        request(identity.clone(), av, csrf, true).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(active().await?, Some(bv));
+    sqlx::query("DROP TRIGGER fail_world_audit ON audit_log")
+        .execute(pool)
+        .await?;
+
+    input["source_revision"] = "c".repeat(40).into();
+    let c = catalog_fixture::emit(input);
+    let mut source = fixture_source(&c);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    source.file = std::path::PathBuf::new();
+    source.url = Some(url::Url::parse(&format!(
+        "http://{}/catalog",
+        listener.local_addr()?
+    ))?);
+    let delayed = refresh_source_in_background(
+        pool.clone(),
+        source,
+        true,
+        policy,
+        Arc::new(AtomicBool::new(false)),
+    );
+    // Receipt of the fetch proves the worker already observed B.
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+    let mut buffer = [0; 4096];
+    assert!(socket.read(&mut buffer).await? > 0);
+    // Even a staff authorization for the cut the worker observed cannot override
+    // the operator's rollback selection.
+    let c_source = fixture_source(&c);
+    catalog::verify(&c.bytes, &c.sidecar, &c_source.fence)?
+        .persist_inactive(pool)
+        .await?;
+    authorize_current_cut(pool, identity, &c_source).await?;
+
+    assert_eq!(
+        request(identity.clone(), av, csrf, true).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(active().await?, Some(av));
+    assert_eq!(
+        reader.get_entity("Item", key).await?.unwrap().data["name"],
+        "Training Sword"
+    );
+    assert_eq!(
+        reader.list_by_kind("Item", None, 10).await?[0].version_id,
+        av
+    );
+
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                c.bytes.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    socket.write_all(&c.bytes).await?;
+    assert_eq!(delayed.await?, Err(Error::ProvenanceConflict));
+    assert_eq!(active().await?, Some(av));
+    assert_eq!(
+        CatalogStore::new(pool.clone(), Some(a.clone()))
+            .active_version_id()
+            .await?,
+        None
+    );
+    let ready = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        refresh_source_in_background(pool.clone(), b.clone(), true, policy, ready.clone())
+            .await??,
+        Some(b.fence.snapshot_id.clone()),
+    );
+    assert_eq!(
+        reader.with_readiness(ready).active_version_id().await?,
+        Some(av)
+    );
+
+    let source_state: (String, String) = sqlx::query_as(
+        "SELECT configured_snapshot_id, authority_epoch FROM world_catalog_publication WHERE singleton",
+    ).fetch_one(pool).await?;
+    assert_eq!(
+        source_state,
+        (b.fence.snapshot_id.clone(), b.fence.authority_epoch.clone())
+    );
+
+    let audits: Vec<(Option<Uuid>, String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT actor, target, before, after FROM audit_log WHERE action='world.rollback'",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        audits,
+        vec![(
+            Some(identity.account),
+            a.fence.snapshot_id.clone(),
+            json!({"snapshot_id":b.fence.snapshot_id}),
+            json!({"snapshot_id":a.fence.snapshot_id})
+        )]
+    );
+    Ok(())
+}

@@ -2,7 +2,10 @@
 //! Delivery is at least once: a crash after SMTP acceptance and before outbox acknowledgement can resend the message.
 use crate::worker::{DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
-use oteryn_admin::staff_invites;
+use oteryn_admin::{
+    rbac::staff::{self, InvitationKey},
+    staff_invites,
+};
 use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -179,6 +182,9 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         )?;
     }
     registry.register("email.verify", mailer.clone())?;
+    if InvitationKey::configured().is_some() {
+        registry.register(staff::MAIL_JOB, mailer.clone())?;
+    }
     registry.register("email.account_exists", mailer)?;
     Ok(())
 }
@@ -194,7 +200,33 @@ struct ExistingPayload {
     locale: String,
     email: Option<String>,
 }
+#[derive(serde::Deserialize)]
+struct InvitationPayload {
+    invitation: uuid::Uuid,
+}
+
 impl Mailer {
+    async fn prepare_invitation(
+        &self,
+        payload: InvitationPayload,
+    ) -> Result<Option<Message>, String> {
+        let key = InvitationKey::configured().ok_or("invitation mail configuration unavailable")?;
+        let mail = staff::mail(&self.pool, &key, payload.invitation, &self.origin)
+            .await
+            .map_err(|_| "invitation delivery unavailable")?;
+        mail.map(|mail| {
+            Message::builder()
+                .from(self.from.clone())
+                .to(mail
+                    .recipient
+                    .parse()
+                    .map_err(|_| "invalid invitation recipient")?)
+                .subject(mail.subject)
+                .body(mail.body)
+                .map_err(|_| "invitation message unavailable".into())
+        })
+        .transpose()
+    }
     async fn prepare_existing(&self, payload: &ExistingPayload) -> Result<Option<Message>, String> {
         // Primary email changes permanently advance the hold from its initial -infinity.
         // A legacy payload has no address to match once that has happened.
@@ -280,6 +312,10 @@ impl Handler for Mailer {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid account-exists payload")?;
                 self.prepare_existing(&payload).await?
+            } else if job.kind == staff::MAIL_JOB {
+                let payload =
+                    serde_json::from_str(&job.payload).map_err(|_| "invalid invitation payload")?;
+                self.prepare_invitation(payload).await?
             } else {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid verification payload")?;
@@ -292,7 +328,7 @@ impl Handler for Mailer {
                 .send(message)
                 .await
                 .map(|_| ())
-                .map_err(|_| "verification delivery failed".into())
+                .map_err(|_| "outbox mail delivery failed".into())
         })
     }
 }
@@ -387,6 +423,80 @@ mod tests {
 #[cfg(test)]
 mod account_exists_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn account_exists_claim_drops_disposed_recipient()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = crate::reset_http::tests::db::Database::open()
+            .await?
+            .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+        let disposed = uuid::Uuid::now_v7();
+        let closed = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,locale,status)
+             VALUES ($1,'terminated+' || $1::uuid::text,'!closed','en','closed'),
+                    ($2,'terminated+' || $2::uuid::text,'!closed','en','closed')",
+        )
+        .bind(disposed)
+        .bind(closed)
+        .execute(&db.pool)
+        .await?;
+        let closure: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+             VALUES ($1,now()-interval '32 days',now()-interval '31 days',now()-interval '31 days')
+             RETURNING id",
+        )
+        .bind(disposed)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)")
+                .bind(closure)
+                .fetch_one(&db.pool)
+                .await?
+        );
+        // Simulate a leftover job from before the disposal sweep covered it.
+        for (owner, address) in [
+            (disposed, "disposed@example.test"),
+            (closed, "closed@example.test"),
+        ] {
+            sqlx::query(
+                "INSERT INTO outbox(kind,payload,idempotency_key)
+                 VALUES ('email.account_exists',
+                         jsonb_build_object('account_id',$1::uuid,'locale','en','email',$2::text),
+                         $1::uuid::text)",
+            )
+            .bind(owner)
+            .bind(address)
+            .execute(&db.pool)
+            .await?;
+        }
+        let mailer = Mailer {
+            pool: db.pool.clone(),
+            smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
+            from: "portal@example.test".parse()?,
+            origin: "https://portal.example.test".into(),
+        };
+        let mut registry = Registry::default();
+        registry.register("email.account_exists", Arc::new(mailer))?;
+        assert_eq!(registry.batch(&db.pool).await?, 2);
+        let retained: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT payload->>'account_id',payload->>'email',state FROM outbox
+             WHERE kind='email.account_exists' ORDER BY payload->>'email'",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(
+            retained,
+            [(
+                closed.to_string(),
+                "closed@example.test".into(),
+                "done".into()
+            )]
+        );
+        db.close().await
+    }
+
     #[tokio::test]
     async fn account_exists_delivery_revalidates_current_address_and_account_state()
     -> Result<(), Box<dyn std::error::Error>> {

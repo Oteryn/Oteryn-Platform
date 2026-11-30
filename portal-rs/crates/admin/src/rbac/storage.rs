@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-/// Changes require `admin.roles.manage`. Business workflows must additionally enforce
-/// four-eyes approval for administrator grants before invoking this storage API.
+/// Changes require `admin.roles.manage`. Protected panel grants use the
+/// independent approval workflow.
 #[derive(Debug)]
 pub enum Change<'a> {
     CreateRole {
@@ -256,18 +256,33 @@ impl<A: AccountStateReader> Authorizer<A> {
         self.validate_account(context).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
-        let target = match &change {
-            Change::Grant { account, .. } | Change::Revoke { account, .. } => *account,
-            _ => context.account,
+        let members = match &change {
+            Change::SetPermissions { role, .. } => role_holders(&mut tx, *role).await?,
+            Change::Grant { account, .. } | Change::Revoke { account, .. } => vec![*account],
+            Change::CreateRole { .. } => Vec::new(),
         };
-        super::authorize_mutation(
+        super::authorize_mutation_with_resources(
             &mut tx,
-            &[context.account, target],
+            &members,
+            |connection| {
+                let affected = members.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT id_hash FROM web_sessions WHERE account_id=ANY($1) ORDER BY account_id,id_hash FOR UPDATE")
+                        .bind(affected).execute(connection).await?;
+                    Ok(())
+                })
+            },
             self,
             context,
             &[Permission::ManageRoles],
         )
         .await?;
+        if let Change::SetPermissions { role, .. } = &change
+            && role_holders(&mut tx, *role).await? != members
+        {
+            // A concurrent grant or revoke changed the required account lock set.
+            return Err(Error::Conflict);
+        }
         self.check_in(&mut tx, context, Permission::ManageRoles)
             .await?;
         if panel {
@@ -454,6 +469,56 @@ pub(crate) async fn requires_grant_approval(
     .await
 }
 
+pub(super) async fn is_protected_role(
+    connection: &mut sqlx::PgConnection,
+    role: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM roles r WHERE r.id=$1 AND
+         (r.key IN ('owner','platform_admin') OR EXISTS(
+            SELECT 1 FROM role_permissions rp WHERE rp.role_id=r.id AND rp.permission='admin.roles.manage'
+         )))",
+    )
+    .bind(role)
+    .fetch_one(connection)
+    .await
+}
+
+impl<A: AccountStateReader> Authorizer<A> {
+    /// Navigation uses the destination operation's permission after the console flag check.
+    pub(crate) async fn check_console_section(
+        &self,
+        context: CheckContext,
+        operation: crate::console::Operation,
+    ) -> Result<(), Error> {
+        self.check_with_game_flags(
+            context,
+            operation.permission().parse().map_err(|_| Error::Denied)?,
+            super::GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            },
+        )
+        .await
+    }
+}
+
+pub(super) async fn grant(
+    connection: &mut sqlx::PgConnection,
+    account: Uuid,
+    role: Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO account_roles (account_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(account)
+    .bind(role)
+    .execute(connection)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 async fn create_role<A: AccountStateReader>(
     connection: &mut PgConnection,
     actor: Uuid,
@@ -553,7 +618,7 @@ async fn write_permission_edit(
     Ok(())
 }
 
-fn validate_key(key: &str) -> Result<(), Error> {
+pub(super) fn validate_key(key: &str) -> Result<(), Error> {
     if key.is_empty()
         || key.len() > 64
         || !key.as_bytes()[0].is_ascii_lowercase()
@@ -684,4 +749,13 @@ async fn grant_membership<A: AccountStateReader>(
         }
     })?;
     Ok(result.rows_affected() == 1)
+}
+async fn role_holders(
+    connection: &mut sqlx::PgConnection,
+    role: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT account_id FROM account_roles WHERE role_id=$1 ORDER BY account_id")
+        .bind(role)
+        .fetch_all(connection)
+        .await
 }

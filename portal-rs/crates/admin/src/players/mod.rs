@@ -9,16 +9,24 @@ use sqlx::{PgConnection, PgPool};
 use std::future::Future;
 use uuid::Uuid;
 
+mod edit;
 mod edits;
 pub mod http;
 mod projection;
+mod search;
+
+pub use search::{MatchMode, SearchField, SearchQuery};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("access denied")]
     Denied,
-    #[error("stale hold")]
+    #[error("conflict with current state")]
     Conflict,
+    #[error("too many search results")]
+    TooManyResults,
+    #[error("request budget exhausted")]
+    RateLimited,
     #[error("invalid input")]
     BadInput,
     #[error("not found")]
@@ -34,6 +42,8 @@ pub enum Error {
 pub struct Flags {
     pub players: bool,
     pub characters: bool,
+    /// The existing default-off Game revocation export flag.
+    pub game_revocation_export: bool,
     /// The coin-native purchase flag; coin purchase holds exist only with it.
     pub coin_holds: bool,
 }
@@ -64,7 +74,10 @@ pub struct Character {
 /// accept a browser checkbox or free-text reason as proof. It must remain valid until
 /// reset commits, and reset must consume it in that same transaction.
 pub trait Accounts: Clone + Send + Sync + 'static {
-    fn search(&self, query: &str) -> impl Future<Output = Result<Vec<Account>, Error>> + Send;
+    fn search(
+        &self,
+        query: SearchQuery<'_>,
+    ) -> impl Future<Output = Result<Vec<Account>, Error>> + Send;
     fn account(&self, id: Uuid) -> impl Future<Output = Result<Option<Account>, Error>> + Send;
     fn sessions(&self, id: Uuid) -> impl Future<Output = Result<Vec<Session>, Error>> + Send;
     fn characters(&self, id: Uuid) -> impl Future<Output = Result<Vec<Character>, Error>> + Send;
@@ -110,19 +123,8 @@ impl IdentityAccounts {
     }
 }
 impl Accounts for IdentityAccounts {
-    async fn search(&self, query: &str) -> Result<Vec<Account>, Error> {
-        let account = if let Ok(id) = query.parse::<Uuid>() {
-            self.accounts.find_by_id(id).await?
-        } else {
-            if !query.contains('@') {
-                return Err(Error::BadInput);
-            }
-            self.accounts.find_by_email(query).await?
-        };
-        account
-            .map(Self::safe)
-            .transpose()
-            .map(|a| a.into_iter().collect())
+    async fn search(&self, query: SearchQuery<'_>) -> Result<Vec<Account>, Error> {
+        self.search_target(query).await
     }
     async fn account(&self, id: Uuid) -> Result<Option<Account>, Error> {
         self.accounts
@@ -225,13 +227,30 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         tx.commit().await?;
         Ok(())
     }
-    pub async fn search(&self, context: CheckContext, query: &str) -> Result<Vec<Account>, Error> {
+    async fn admit(&self, actor: Uuid, route: &str, limit: u16) -> Result<(), Error> {
+        if !oteryn_db::ingest_budget::admit(&self.pool, actor.as_bytes(), route, limit).await? {
+            return Err(Error::RateLimited);
+        }
+        Ok(())
+    }
+    pub async fn search(
+        &self,
+        context: CheckContext,
+        query: &str,
+        field: SearchField,
+        mode: MatchMode,
+    ) -> Result<Vec<Account>, Error> {
         self.check(context, Permission::ManageSupportTickets)
             .await?;
-        valid_text(query, 254)?;
-        let results = self.accounts.search(query.trim()).await?;
-        if results.len() > 50 {
-            return Err(Error::Unavailable);
+        let query = SearchQuery::parse(query, field, mode)?;
+        if matches!(query, SearchQuery::Character(..)) && !self.flags.characters {
+            return Err(Error::NotFound);
+        }
+        self.admit(context.account, "staff.players.search", 30)
+            .await?;
+        let results = self.accounts.search(query).await?;
+        if results.len() > search::LIMIT {
+            return Err(Error::TooManyResults);
         }
         // Search terms can be email addresses, so they never enter the audit log.
         self.record(context, "players.search", context.account)
@@ -244,6 +263,43 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         let account = self.target(id).await?;
         self.record(context, "players.account.view", id).await?;
         Ok(account)
+    }
+    pub async fn game_revocations(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+    ) -> Result<Vec<oteryn_identity::security_revocations::RecentRevocation>, Error> {
+        self.check(context, Permission::ManageSupportTickets)
+            .await?;
+        let mut tx = self.pool.begin().await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
+        let records =
+            oteryn_identity::security_revocations::recent_for_account(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(records)
+    }
+
+    async fn check_kick(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
+        self.check(context, Permission::KickAccountSessions).await?;
+        if !self.flags.game_revocation_export {
+            return Err(Error::Unavailable);
+        }
+        if id.get_variant() != uuid::Variant::RFC4122 || id.get_version_num() != 7 {
+            return Err(Error::BadInput);
+        }
+        Ok(())
+    }
+
+    async fn can_kick(&self, context: CheckContext, id: Uuid) -> Result<bool, Error> {
+        match self.check_kick(context, id).await {
+            Ok(()) => Ok(true),
+            Err(
+                Error::Unavailable
+                | Error::BadInput
+                | Error::Authorization(crate::rbac::Error::Denied),
+            ) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     /// The kick view for staff who may only kick: it proves the target exists
     /// and discloses nothing else about the account or its tickets.
@@ -384,7 +440,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// the existing trigger). No status, sanction or credential changes. The
     /// audit row (actor, target, time, reason) commits in the same transaction.
     pub async fn kick(&self, context: CheckContext, id: Uuid, reason: &str) -> Result<i64, Error> {
-        self.check(context, Permission::KickAccountSessions).await?;
+        self.check_kick(context, id).await?;
         valid_text(reason, 500)?;
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
@@ -567,16 +623,20 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-        crate::rbac::authorize_mutation_with_resources(
+        crate::rbac::authorize_mutation_with_resources_domain(
             &mut tx,
             &[context.account, target],
             move |connection| {
                 Box::pin(async move {
-                    sqlx::query("SELECT id FROM tickets WHERE id=$1 FOR UPDATE")
-                        .bind(ticket)
-                        .execute(connection)
-                        .await?;
-                    Ok(())
+                    sqlx::query_scalar::<_, Uuid>(
+                        "SELECT id FROM tickets WHERE id=$1 AND account_id=$2 AND category='account' FOR UPDATE",
+                    )
+                    .bind(ticket)
+                    .bind(target)
+                    .fetch_optional(connection)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                    Ok::<(), Error>(())
                 })
             },
             &self.auth,
@@ -736,8 +796,13 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         self.check_in(&mut tx, context, Permission::ManageRoles)
             .await?;
+        // The reset adapter locked and consumed the authoritative evidence.
+        // Consumption does not extend its deadline.
         let unexpired: bool = sqlx::query_scalar(
-            "SELECT expires_at>clock_timestamp() FROM player_mfa_reset_requests WHERE id=$1",
+            "SELECT r.expires_at > clock_timestamp() AND NOT EXISTS (
+                SELECT 1 FROM support_mfa_reset_evidence e
+                WHERE e.id=r.evidence AND e.expires_at<=clock_timestamp()
+             ) FROM player_mfa_reset_requests r WHERE r.id=$1",
         )
         .bind(request)
         .fetch_one(&mut *tx)

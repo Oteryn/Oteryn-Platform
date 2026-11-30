@@ -10,8 +10,8 @@ use crate::{
 use askama::Template;
 use axum::{
     Router,
-    extract::{Request, State},
-    http::StatusCode,
+    extract::{MatchedPath, Request, State},
+    http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -30,9 +30,6 @@ struct Attempt {
     context: Arc<tokio::sync::Mutex<AuditContext>>,
     recorded: Arc<AtomicBool>,
 }
-#[derive(Clone, Copy)]
-struct PlatformAnalytics(bool);
-
 struct Context<I, A> {
     pool: PgPool,
     config: Config,
@@ -71,7 +68,12 @@ struct Cell {
 struct Page {
     lang: &'static str,
     title: &'static str,
-    unavailable: &'static str,
+    state: &'static str,
+    empty_message: &'static str,
+    cut: &'static str,
+    range: &'static str,
+    freshness: &'static str,
+    epoch: &'static str,
     cells: Vec<Cell>,
     world: String,
     from: String,
@@ -79,48 +81,6 @@ struct Page {
     policy: String,
     family: String,
 }
-
-impl Page {
-    fn text(&self, key: &str) -> String {
-        oteryn_ui::text(self.lang, key)
-    }
-}
-
-pub(crate) const OVERVIEW_ROUTE: &str = "/admin/analytics";
-
-pub(crate) fn view_authorizer<A: AccountStateReader>(
-    pool: PgPool,
-    accounts: A,
-    enabled: bool,
-) -> Authorizer<A> {
-    Authorizer::new(pool, accounts).with_game_flags(crate::rbac::GamePermissionFlags {
-        enabled,
-        deploy: false,
-    })
-}
-
-// Both callers first enforce staff MFA and admin.access.
-pub(crate) async fn view_permission<A: AccountStateReader>(
-    auth: &Authorizer<A>,
-    context: CheckContext,
-) -> Option<Permission> {
-    if auth
-        .check(context, Permission::AdminAnalyticsView)
-        .await
-        .is_ok()
-    {
-        Some(Permission::AdminAnalyticsView)
-    } else if auth
-        .check(context, Permission::GameAnalyticsRead)
-        .await
-        .is_ok()
-    {
-        Some(Permission::GameAnalyticsRead)
-    } else {
-        None
-    }
-}
-
 pub fn configured_router(
     pool: PgPool,
     config: Config,
@@ -145,7 +105,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![panel.csrf_origin()];
     let admin_csrf = session.csrf.clone();
-    let auth = view_authorizer(pool.clone(), accounts, config.present);
+    let auth = Authorizer::new(pool.clone(), accounts);
     let state = Arc::new(Context {
         pool: pool.clone(),
         config,
@@ -154,7 +114,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     });
     let mut routes = Router::new();
     for path in [
-        OVERVIEW_ROUTE,
+        "/admin/analytics",
         "/admin/analytics/creatures",
         "/admin/analytics/activity",
         "/admin/analytics/levels",
@@ -173,36 +133,41 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
             oteryn_web::session::middleware,
         ))
         .route_layer(axum::Extension(admin_csrf))
-        .layer(middleware::from_fn_with_state(pool, audit_boundary))
+        .route_layer(middleware::from_fn_with_state(pool, audit_boundary))
         .layer(middleware::from_fn_with_state(
             (host_config, true),
             crate::web::host_guard,
         ))
 }
-async fn audit_boundary(State(pool): State<PgPool>, mut request: Request, next: Next) -> Response {
+async fn audit_boundary(
+    State(pool): State<PgPool>,
+    target: MatchedPath,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let context = AuditContext {
         actor: None,
-        request_id: Uuid::now_v7(),
+        request_id: request
+            .extensions()
+            .get::<oteryn_web::observability::RequestId>()
+            .map_or_else(Uuid::now_v7, |id| id.0),
     };
     let attempt = Attempt {
         context: Arc::new(tokio::sync::Mutex::new(context)),
         recorded: Arc::new(AtomicBool::new(false)),
     };
-    let target = request.uri().path().to_owned();
     request.extensions_mut().insert(attempt.clone());
     let mut response = next.run(request).await;
     if !attempt.recorded.load(Ordering::SeqCst) {
         let context = *attempt.context.lock().await;
-        if let Some(actor) = context.actor
-            && !matches!(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(1),
-                    denial(&pool, actor, context.request_id, &target)
-                )
-                .await,
-                Ok(Ok(()))
+        if !matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                denial(&pool, context, target.as_str())
             )
-        {
+            .await,
+            Ok(Ok(()))
+        ) {
             response = StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     }
@@ -213,18 +178,14 @@ async fn audit_boundary(State(pool): State<PgPool>, mut request: Request, next: 
 }
 async fn denial(
     pool: &PgPool,
-    actor: Uuid,
-    id: Uuid,
+    context: AuditContext,
     target: &str,
 ) -> Result<(), crate::rbac::Error> {
     let mut tx = pool.begin().await?;
     audit::append(
         &mut tx,
         Entry {
-            context: AuditContext {
-                actor: Some(actor),
-                request_id: id,
-            },
+            context,
             action: "admin.analytics.denied",
             target,
             before: Value::Null,
@@ -243,35 +204,33 @@ async fn authorize<I: StaffSession, A: AccountStateReader>(
     let Some(attempt) = request.extensions().get::<Attempt>().cloned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let mut actor = None;
-    let mut allowed = false;
-    let mut platform = false;
-    if let Some(session) = request.extensions().get::<BrowserSession>()
-        && let Some(identity) = s.identity.resolve(session).await
-    {
-        actor = Some(identity.account);
-        let context = CheckContext {
-            account: identity.account,
-            require_staff_mfa: true,
-            mfa_verified: identity.mfa_satisfied,
-            session_proof: None,
-        };
-        if identity.mfa_satisfied && s.auth.check(context, Permission::Access).await.is_ok() {
-            let permission = view_permission(&s.auth, context).await;
-            platform = permission == Some(Permission::AdminAnalyticsView);
-            allowed = permission.is_some();
-        }
-    }
+    let Some(session) = request.extensions().get::<BrowserSession>() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(identity) = s.identity.resolve(session).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     let context = {
         let mut context = attempt.context.lock().await;
-        context.actor = actor;
+        context.actor = Some(identity.account);
         *context
     };
-    if !allowed {
+    let check = CheckContext {
+        account: identity.account,
+        require_staff_mfa: true,
+        mfa_verified: identity.mfa_satisfied,
+        session_proof: None,
+    };
+    if !identity.mfa_satisfied
+        || s.auth.check(check, Permission::Access).await.is_err()
+        || s.auth
+            .check(check, Permission::AdminAnalyticsView)
+            .await
+            .is_err()
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     request.extensions_mut().insert(context);
-    request.extensions_mut().insert(PlatformAnalytics(platform));
     next.run(request).await
 }
 async fn read<I: StaffSession, A: AccountStateReader>(
@@ -358,8 +317,8 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
         if records.len() <= 8192 && covered {
             for record in records {
                 let cell = (|| -> Result<Cell, sqlx::Error> {
-                    let start: String = record.try_get("start")?;
                     let end: String = record.try_get("end")?;
+                    let start: String = record.try_get("start")?;
                     let expired = wire::uint(&end)
                         .ok()
                         .and_then(|end| end.checked_add(family.retention()))
@@ -379,6 +338,13 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
                         key: record.try_get("key")?,
                         state,
                         values,
+                        drill_down: bucket_link(
+                            request.uri().path(),
+                            world,
+                            family_name,
+                            &start,
+                            &end,
+                        ),
                         start: start.clone(),
                         end: end.clone(),
                         epoch: record.try_get("epoch")?,
@@ -391,13 +357,6 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
                                 .map_err(|_| sqlx::Error::Protocol("invalid watermark".into()))?,
                         ),
                         observed: record.try_get("observed")?,
-                        drill_down: bucket_link(
-                            request.uri().path(),
-                            world,
-                            family_name,
-                            &start,
-                            &end,
-                        ),
                     })
                 })();
                 match cell {
@@ -448,26 +407,47 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
     if request.uri().path().ends_with("/data") {
         return axum::Json(json!({"state":state,"cells":cells})).into_response();
     }
-    let lang = crate::web::page_language(
-        request.headers(),
-        request.extensions().get::<oteryn_ui::Chrome>(),
-    );
-    let title = match request.uri().path() {
-        "/admin/analytics/creatures" => "ops-analytics-creatures-title",
-        "/admin/analytics/activity" => "ops-analytics-activity-title",
-        "/admin/analytics/levels" => "ops-analytics-levels-title",
-        "/admin/analytics/health" => "ops-analytics-feed-health",
-        _ => "ops-analytics-overview-title",
+    let english = request
+        .headers()
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("en"));
+    let title = match (request.uri().path().trim_end_matches("/data"), english) {
+        ("/admin/analytics/creatures", true) => "Creature and boss deaths by world",
+        ("/admin/analytics/creatures", false) => "Zgony stworzeń i bossów według świata",
+        ("/admin/analytics/activity", true) => "Hourly activity — exact ONLINE concurrency",
+        ("/admin/analytics/activity", false) => "Aktywność godzinowa — dokładna liczba ONLINE",
+        ("/admin/analytics/levels", true) => "Daily level distribution",
+        ("/admin/analytics/levels", false) => "Dzienny rozkład poziomów",
+        ("/admin/analytics/health", true) => "Analytics feed health",
+        ("/admin/analytics/health", false) => "Stan źródła analitycznego",
+        (_, true) => "Admin analytics overview",
+        (_, false) => "Przegląd analityki administratora",
     };
     let page = Page {
-        lang,
+        lang: if english { "en" } else { "pl" },
         title,
-        unavailable: if expired {
-            "ops-analytics-expired"
+        state,
+        empty_message: if expired {
+            if english { "Expired" } else { "Wygasłe" }
         } else if available {
-            "ops-analytics-empty"
+            if english {
+                "No eligible cells — no zero inferred"
+            } else {
+                "Brak kwalifikujących się komórek — nie oznacza zera"
+            }
+        } else if english {
+            "Unavailable — accepted resync baseline and fresh evidence required"
         } else {
-            "ops-analytics-unavailable"
+            "Niedostępne — wymagana zaakceptowana baza synchronizacji i aktualne dane"
+        },
+        cut: if english { "Data cut" } else { "Stan danych" },
+        range: if english { "UTC range" } else { "Zakres UTC" },
+        freshness: if english { "Freshness" } else { "Aktualność" },
+        epoch: if english {
+            "Epoch / revision"
+        } else {
+            "Epoka / rewizja"
         },
         cells,
         world: selection.world.map(|v| v.to_string()).unwrap_or_default(),

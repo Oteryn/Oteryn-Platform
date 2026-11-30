@@ -20,6 +20,7 @@ struct Panel<A, B> {
 }
 const MAX_PAGE: u32 = 10000;
 pub(crate) const REPORTS_FLAG: &str = "OTERYN_REPORTS_ENABLED";
+const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 pub(crate) const REPORTS_PATH: &str = "/admin/moderation/reports";
 
 #[derive(Deserialize, Default)]
@@ -151,7 +152,9 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
 ) -> Router {
     let routes = Router::new();
     let routes = if area == Area::Enforcement {
-        routes.route("/admin/moderation/enforcement/create", get(create_page))
+        routes
+            .route("/admin/moderation/enforcement/create", get(create_page))
+            .route(APPEALS_PATH, get(appeal_queue::<A, B>))
     } else {
         routes
     };
@@ -217,7 +220,7 @@ fn invalid_mutation(headers: &HeaderMap) -> Response {
 fn language(headers: &HeaderMap) -> &'static str {
     oteryn_web::negotiate(headers).code()
 }
-fn text(lang: &str, key: &str) -> String {
+pub(crate) fn text(lang: &str, key: &str) -> String {
     let Ok(locale) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
     };
@@ -238,6 +241,9 @@ fn text(lang: &str, key: &str) -> String {
         .and_then(|m| m.value())
         .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
         .unwrap_or_default()
+}
+fn shell(lang: &str, body: String) -> Response {
+    axum::response::Html(format!("<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><title>{}</title><body class=\"op-theme\"><main class=\"op-stack\"><h1>{}</h1>{body}</main></body></html>",text(lang,"title"),text(lang,"title"))).into_response()
 }
 async fn list<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
@@ -414,6 +420,90 @@ async fn queue<B: Backend>(
     }
     .response(StatusCode::OK)
 }
+#[derive(sqlx::FromRow)]
+struct QueueAppeal {
+    id: Uuid,
+    title: String,
+    status: String,
+}
+
+#[derive(Template)]
+#[template(
+    ext = "html",
+    source = r#"
+<nav><a href="{{ enforcement_path }}">{{ self.t("enforcement") }}</a></nav>
+<h2>{{ self.t("appeal_queue") }}</h2>
+{% if rows.is_empty() %}
+<p>{{ self.t("appeal_queue_empty") }}</p>
+{% else %}
+<ul>
+{% for row in rows %}
+    <li><a href="{{ enforcement_path }}/{{ row.id }}">{{ row.title }}</a> · {{ self.status(row.status.as_str()) }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if let Some(next) = next %}
+<a href="{{ path }}?page={{ next }}">{{ self.t("next") }}</a>
+{% endif %}
+"#
+)]
+struct AppealsPage<'a> {
+    lang: &'a str,
+    path: &'static str,
+    enforcement_path: &'static str,
+    rows: &'a [QueueAppeal],
+    next: Option<u32>,
+}
+
+impl AppealsPage<'_> {
+    fn t(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+
+    fn status(&self, appeal: &str) -> String {
+        self.t(&format!("appeal-{appeal}"))
+    }
+}
+
+async fn appeal_queue<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
+    Query(paging): Query<Paging>,
+    headers: HeaderMap,
+) -> Response {
+    let lang = language(&headers);
+    const PAGE_SIZE: usize = 30;
+    let page = paging.page.unwrap_or(1);
+    if !(1..=MAX_PAGE).contains(&page) {
+        return status(Error::Invalid, lang);
+    }
+    let rows = sqlx::query_as::<_, QueueAppeal>(
+        "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
+         FROM support_appeal_workflows a
+         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
+         WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
+         ORDER BY a.created_at DESC, a.sanction_id DESC
+         LIMIT $1 OFFSET $2",
+    )
+    .bind((PAGE_SIZE + 1) as i64)
+    .bind(i64::from(page - 1) * PAGE_SIZE as i64)
+    .fetch_all(&s.pool)
+    .await;
+    let Ok(rows) = rows else {
+        return status(Error::Unavailable, lang);
+    };
+    let page = AppealsPage {
+        lang,
+        path: APPEALS_PATH,
+        enforcement_path: base(Area::Enforcement),
+        rows: &rows[..rows.len().min(PAGE_SIZE)],
+        next: (rows.len() > PAGE_SIZE && page < MAX_PAGE).then_some(page + 1),
+    };
+    match page.render() {
+        Ok(body) => shell(lang, body),
+        Err(_) => status(Error::Unavailable, lang),
+    }
+}
+
 async fn show<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(area): Extension<Area>,
@@ -484,6 +574,8 @@ async fn create_page(
         messages: vec![],
         appeal_status: None,
         next_message: None,
+        forum_post: None,
+        enforcement: None,
         character_enforcement: None,
     };
     render_record(
@@ -631,12 +723,12 @@ async fn render_record(
                 record.appeal_status.as_deref(),
                 Some("requested" | "reviewing")
             ))
-            || (action == "sanction" && record.character_enforcement.is_some())
+            || (action == "sanction" && record.enforcement.is_some())
             || (matches!(action, "assign_ticket" | "reply") && !open_ticket)
             || (action == "link_sanction"
                 && !matches!(form, RecordForm::Detail { can_link: true, .. }))
             || (action == "revoke_sanction"
-                && (record.status != "active" || record.character_enforcement.is_some()))
+                && (record.status != "active" || record.enforcement.is_some()))
             || (action == "moderate" && record.status == "closed")
             || (action == "verify_report_target"
                 && !matches!(
@@ -1008,6 +1100,41 @@ mod tests {
                 .unwrap();
             assert_eq!(body.as_ref(), message.as_bytes());
         }
+    }
+
+    #[test]
+    fn game_sanction_form_requires_a_timed_character_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fields = format!(
+            "lock_version=1&action=issue_game_sanction&target={}&character={}&reason_code=42&public_reason=Reason&moderator_notes=&effective_at=100",
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        for profile in ["MUTE", "JAIL"] {
+            let form = format!("{fields}&profile={profile}&expires_at=200");
+            let input = serde_urlencoded::from_str::<Input>(&form)?;
+            assert_eq!(input.command.area(), Area::Enforcement);
+            assert_eq!(input.command.validate(), Ok(()));
+            assert!(
+                serde_urlencoded::from_str::<Input>(&format!("{form}&decision_revision=1"))
+                    .is_err()
+            );
+        }
+        for invalid in [
+            format!("{fields}&profile=BAN&expires_at=200"),
+            format!("{fields}&profile=MUTE&expires_at="),
+            format!("{fields}&profile=JAIL&expires_at=100"),
+            format!("{fields}&profile=JAIL&expires_at=9223372036854775807"),
+            format!(
+                "{}&profile=MUTE&expires_at=200",
+                fields.replace("reason_code=42", "reason_code=0")
+            ),
+        ] {
+            if let Ok(input) = serde_urlencoded::from_str::<Input>(&invalid) {
+                assert_eq!(input.command.validate(), Err(Error::Invalid));
+            }
+        }
+        Ok(())
     }
 }
 

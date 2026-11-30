@@ -12,7 +12,8 @@ pub use grant::{
     CLOCK_UNCERTAINTY_SECONDS, DEFAULT_TTL_SECONDS, GRANT_TTL_SECONDS, GRANTS_ENABLED, GrantSigner,
     Issuance, KEY_CUSTODY_FILE, KEY_PURPOSE, KEY_WRAPPING_FILE, KeyringSigner,
     RECOVERY_KEY_CUSTODY_FILE, RECOVERY_KEY_WRAPPING_FILE, WITNESS_DIRECTORY, clock_uncertainty,
-    configured_recovery_signer, configured_signer, header, route_names_valid, route_revision,
+    configured_recovery_signer, configured_signer, header, lock_route_publication,
+    route_names_valid, route_revision,
 };
 pub use http::{AdmissionConfig, ServiceTokens, configured_router, router, start_private_listener};
 pub use protocol3::{

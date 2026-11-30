@@ -1,11 +1,12 @@
 # Registration abuse protection
 
-Registration is disabled by default. Enabling it requires an explicit operator
-update of `registration_abuse_policy.enabled` to true. A missing policy row or
-database error denies registration. The flag also applies to the trusted Rust
+Registration is closed by default. Authorized staff can open or close it from
+`/admin/registration-policy` after confirming their password. A closure publishes
+the Polish and English reasons from the policy. A missing policy row or database
+error denies registration. The setting also applies to the trusted Rust
 registration function's password check.
 
-There is no external captcha. The breach corpus is the Have I Been Pwned range
+The breach corpus is the Have I Been Pwned range
 API with a 30-day PostgreSQL cache (owner decision 2026-11-21); it is the shared
 breached-password check (`crate::breach`) used by registration, password change,
 password reset and recovery-key recovery. The registration policy flag gates only
@@ -54,11 +55,47 @@ ignored by the check, and the live range API decides. Production requires the
 complete corpus (owner decision 2026-11-21): the live check with its cache
 provides it; a `--min-count 1` import is optional and only pre-fills the cache.
 
-Challenges require the existing browser session's CSRF verification. Work is 16
-leading SHA-256 zero bits over the ASCII string `TOKEN:NONCE`; TOKEN is 64 uppercase
-hex characters and NONCE contains at most 16 decimal digits. Each token contains
-256 cryptographically random bits, binds to the form CSRF token and expires after
-five minutes of database time. Atomic consumption prevents replay across workers.
+## Cloudflare Turnstile
+
+On owner decision 2026-11-29, the portal supports optional Cloudflare Turnstile
+on the browser login, registration and forgot-password forms in both locales.
+Set `OTERYN_TURNSTILE_ENABLED=true` to enable it (default `false`).
+Provide the public `OTERYN_TURNSTILE_SITE_KEY` and private
+`OTERYN_TURNSTILE_SECRET_KEY`. Serve refuses startup when either key is missing
+or blank. Configure the widget for the host from `OTERYN_PUBLIC_ORIGIN` and,
+if a dedicated staff origin is enabled, the host from `OTERYN_ADMIN_HOST`.
+Siteverify receives the token and the IP from the existing trusted-proxy policy.
+
+With real secrets, Siteverify must return the exact hostname used for the form
+submission. For the three [documented Cloudflare testing secrets][test-keys]
+(always pass, always fail, and token already spent), a successful Siteverify
+response must return `example.com`. Submissions still have to use a configured
+portal hostname, and Siteverify failures are still enforced. Serve refuses to
+start with any of those secrets when `OTERYN_ENV=production`, even if Turnstile
+is disabled.
+
+[test-keys]: https://developers.cloudflare.com/turnstile/troubleshooting/testing/
+
+`OTERYN_TURNSTILE_VERIFY_URL` overrides the full Siteverify endpoint and
+defaults to `https://challenges.cloudflare.com/turnstile/v0/siteverify`.
+Use HTTPS or loopback HTTP for a local test service. The verifier uses a
+three-second total deadline, a 4 KiB response limit and no redirects.
+Invalid or missing responses return a localized form error. A verification
+outage returns 503 for registration and forgot-password. Login logs a warning
+and proceeds with its existing rate limits. With MFA enabled, the password
+entry alias under `/mfa/login` redirects to the corresponding `/login` form.
+Registration's proof-of-work and breached-password checks still apply after
+Turnstile succeeds.
+
+## Registration proof-of-work
+
+Challenges require the existing browser session's CSRF verification. Work
+defaults to 16 leading SHA-256 zero bits over the ASCII string `TOKEN:NONCE`.
+TOKEN is 64 uppercase hex characters and NONCE contains at most 16 decimal
+digits. Each token contains 256 cryptographically random bits, binds to the form
+CSRF token and expires after five minutes of database time by default. Staff can
+adjust the difficulty, lifetime and per-IP challenge and attempt budgets in the
+policy panel. Atomic consumption prevents replay across workers.
 Issuing again replaces the prior challenge for that form. Work is consumed before
 password lookup and account creation, even when subsequent registration is refused.
 Invalid/expired proofs return 422, disabled registration returns 503, and CSRF

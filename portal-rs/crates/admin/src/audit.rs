@@ -71,10 +71,47 @@ pub(crate) async fn append_with_reason(
     Ok(id)
 }
 
+pub(crate) async fn append_operator_cli(
+    transaction: &mut Transaction<'_, Postgres>,
+    entry: Entry<'_>,
+) -> Result<Uuid, crate::rbac::Error> {
+    append_as(transaction, entry, "operator-cli").await
+}
+
+async fn append_as(
+    transaction: &mut Transaction<'_, Postgres>,
+    entry: Entry<'_>,
+    actor_source: &str,
+) -> Result<Uuid, crate::rbac::Error> {
+    if entry.context.request_id.is_nil()
+        || entry.context.actor.is_some_and(|id| id.is_nil())
+        || entry.action.trim().is_empty()
+        || entry.action.chars().count() > 128
+        || entry.target.trim().is_empty()
+        || entry.target.chars().count() > 256
+    {
+        return Err(crate::rbac::Error::InvalidInput);
+    }
+    let id = sqlx::query_scalar(
+        "INSERT INTO audit_log (actor, action, target, before, after, request_id, actor_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+    )
+    .bind(entry.context.actor)
+    .bind(entry.action)
+    .bind(entry.target)
+    .bind(entry.before)
+    .bind(entry.after)
+    .bind(entry.context.request_id)
+    .bind(actor_source)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(id)
+}
+
 #[path = "audit_control.rs"]
 mod control;
 pub use control::*;
 
 #[cfg(test)]
 #[path = "audit_tests.rs"]
-mod control_tests;
+pub(crate) mod control_tests;

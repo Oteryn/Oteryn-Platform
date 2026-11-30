@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+
 #[path = "../../../../test-support/clock.rs"]
 mod test_clock;
+
 use axum::{
     Extension, Router,
     body::{Body, to_bytes},
@@ -9,18 +11,26 @@ use axum::{
     http::{Request, StatusCode, header},
     routing::get,
 };
+
 use image::{ExtendedColorType, ImageEncoder, codecs::webp::WebPEncoder};
+
 use oteryn_web::{
     csrf::CsrfConfig,
     session::{self, BrowserSession, PrivilegeChange, SessionLayer},
 };
+
 use oteryn_world::{WorldOptions, WorldStore};
+
 use sha2::{Digest, Sha256};
+
 use sqlx::{PgPool, postgres::PgPoolOptions};
+
 use tower::ServiceExt;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
 const POOL_CONNECTIONS: u32 = 6;
 
 // All records and images in this module are synthetic; no game fixtures are copied.
@@ -30,6 +40,7 @@ fn text(value: &str) -> Text {
         en: value.into(),
     }
 }
+
 fn definition(version: Uuid, kind: Kind) -> Definition {
     Definition {
         kind,
@@ -49,6 +60,7 @@ fn definition(version: Uuid, kind: Kind) -> Definition {
         correct_choice: 1,
     }
 }
+
 fn webp() -> Vec<u8> {
     let mut bytes = Vec::new();
     WebPEncoder::new_lossless(&mut bytes)
@@ -61,16 +73,45 @@ fn webp() -> Vec<u8> {
         .unwrap();
     bytes
 }
+
+const ATLAS_TILE: &str = "0/0/0.webp";
+
+fn build_atlas(output: &std::path::Path, commit: &str) -> TestResult {
+    // A synthetic 1×1 24-bit BMP encoded with LZMA-Alone.
+    let chunk = [
+        93, 0, 0, 128, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 33, 19, 67, 62, 61, 84, 79,
+        26, 70, 166, 180, 146, 107, 248, 195, 94, 43, 113, 6, 163, 100, 130, 21, 217, 149, 151,
+        255, 254, 11, 160, 0,
+    ];
+    let input = tempfile::tempdir()?;
+    std::fs::write(
+        input.path().join(format!(
+            "minimap-32-100-200-7-{:x}.bmp.lzma",
+            Sha256::digest(chunk)
+        )),
+        chunk,
+    )?;
+    oteryn_atlas::tiles::build(
+        oteryn_atlas::tiles::TilePipeline { enabled: true },
+        input.path(),
+        output,
+        commit,
+    )
+    .map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 fn media(kind: Kind) -> Option<Media> {
     match kind {
         Kind::Quiz => None,
         Kind::Monster | Kind::Atlas => Some(Media {
             kind,
-            version: COMMIT.into(),
+            source_commit: COMMIT.into(),
             bytes: webp(),
         }),
     }
 }
+
 struct Database {
     admin: PgPool,
     pool: PgPool,
@@ -81,6 +122,7 @@ struct Database {
     account: Uuid,
     today: Date,
 }
+
 impl Database {
     async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let url = match std::env::var("PORTAL_TEST_DATABASE_URL") {
@@ -271,66 +313,6 @@ fn definitions_refuse_ambiguous_or_bad_input_and_badges_are_durable() {
 }
 
 #[test]
-fn choice_aliases_cannot_reference_the_same_entity() {
-    let mut quiz = definition(Uuid::now_v7(), Kind::Quiz);
-    quiz.choices[0].source.kind = "Creature".into();
-    quiz.choices[1].source.kind = "creatures".into();
-    assert!(quiz.validate_publication().is_ok());
-    quiz.choices[1].source.key = quiz.choices[0].source.key.clone();
-    assert!(quiz.validate().is_ok());
-    assert!(matches!(quiz.validate_publication(), Err(Error::Invalid)));
-}
-
-#[test]
-fn monster_publication_rejects_unknown_sprite_request_fields() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("publication.json");
-    let mut document = serde_json::json!({
-        "publication_id": Uuid::now_v7(),
-        "day": "2026-11-22",
-        "puzzles": [{
-            "definition": definition(Uuid::now_v7(), Kind::Monster),
-            "media": {
-                "kind": "monster",
-                "manifest": "sprites.json",
-                "request": { "kind": "creature", "appearance_id": 1 }
-            }
-        }]
-    });
-    for (input, pattern) in [
-        (
-            serde_json::json!({ "kind": "creature", "appearance_id": 1 }),
-            None,
-        ),
-        (
-            serde_json::json!({ "kind": "creature", "appearance_id": 1, "pattern": null }),
-            None,
-        ),
-        (
-            serde_json::json!({ "kind": "creature", "appearance_id": 1, "pattern": [1, 2, 3] }),
-            Some([1, 2, 3]),
-        ),
-    ] {
-        document["puzzles"][0]["media"]["request"] = input;
-        std::fs::write(&path, serde_json::to_vec(&document)?)?;
-        let parsed = serde_json::to_value(Publication::read(&path)?)?;
-        assert_eq!(
-            parsed["puzzles"][0]["media"]["request"],
-            serde_json::to_value(oteryn_world::sprites::Request {
-                kind: oteryn_world::sprites::Kind::Creature,
-                appearance_id: 1,
-                pattern,
-            })?
-        );
-    }
-    document["puzzles"][0]["media"]["request"] =
-        serde_json::json!({ "kind": "creature", "appearance_id": 1, "pattren": [1, 2, 3] });
-    std::fs::write(&path, serde_json::to_vec(&document)?)?;
-    assert!(matches!(Publication::read(&path), Err(Error::Invalid)));
-    Ok(())
-}
-
-#[test]
 fn media_are_verified_and_monster_pixels_are_silhouettes() -> TestResult {
     let dir = tempfile::tempdir()?;
     let bytes = webp();
@@ -356,6 +338,21 @@ fn media_are_verified_and_monster_pixels_are_silhouettes() -> TestResult {
     let media = Media::monster(dir.path(), &manifest, request)?;
     let decoded = image::load_from_memory(&media.bytes)?.to_rgba8();
     assert_eq!(decoded.get_pixel(0, 0).0, [240, 240, 240, 255]);
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_hash = format!("{:x}", Sha256::digest(&manifest_bytes));
+    let sprite_output = dir.path().join(COMMIT).join(&manifest_hash);
+    std::fs::create_dir_all(&sprite_output)?;
+    std::fs::write(sprite_output.join("sprite.webp"), &bytes)?;
+    std::fs::write(sprite_output.join("manifest.json"), manifest_bytes)?;
+    assert_eq!(
+        Media::monster_thumbnail(dir.path(), COMMIT, &manifest_hash, request)?.bytes,
+        media.bytes
+    );
+    std::fs::write(sprite_output.join("manifest.json"), b"{}")?;
+    assert!(matches!(
+        Media::monster_thumbnail(dir.path(), COMMIT, &manifest_hash, request),
+        Err(Error::Unavailable)
+    ));
     manifest.thumbnails[0].sha256 = "bad".into();
     assert!(Media::monster(dir.path(), &manifest, request).is_err());
     manifest.thumbnails[0].file = "../sprite.webp".into();
@@ -378,7 +375,13 @@ fn media_are_verified_and_monster_pixels_are_silhouettes() -> TestResult {
             max_x: 256,
             max_y: 256,
         },
-        levels: vec![],
+        levels: vec![oteryn_atlas::tiles::Level {
+            z: 0,
+            width: 256,
+            height: 256,
+            columns: 1,
+            rows: 1,
+        }],
         tiles: vec![tile],
     };
     assert!(Media::atlas(dir.path(), &atlas, "sprite.webp").is_ok());
@@ -401,7 +404,7 @@ async fn postgres_publication_is_immutable_and_validates_media_and_sources() -> 
         Err(Error::Invalid)
     ));
     let mut stale = media(Kind::Monster).unwrap();
-    stale.version = "b".repeat(40);
+    stale.source_commit = "b".repeat(40);
     assert!(matches!(
         db.service
             .publish(db.today, definition(db.version, Kind::Monster), Some(stale))
@@ -430,6 +433,243 @@ async fn postgres_publication_is_immutable_and_validates_media_and_sources() -> 
             .is_err()
     );
     assert_eq!(db.service.today(db.account).await?.len(), 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_atlas_publication_uses_builder_commit_and_fences_active_uuid() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let tiles = tempfile::tempdir()?;
+    let other_commit = "b".repeat(40);
+    let load = |commit: &str| -> Result<Media, Box<dyn std::error::Error>> {
+        build_atlas(tiles.path(), commit)?;
+        let directory = tiles.path().join(commit).join("7");
+        let manifest = serde_json::from_slice(&std::fs::read(directory.join("manifest.json"))?)?;
+        Ok(Media::atlas(&directory, &manifest, ATLAS_TILE)?)
+    };
+    let definition = definition(db.version, Kind::Atlas);
+    assert!(matches!(
+        db.service
+            .publish(db.today, definition.clone(), Some(load(&other_commit)?))
+            .await,
+        Err(Error::Unavailable)
+    ));
+    let id = db
+        .service
+        .publish(db.today, definition.clone(), Some(load(COMMIT)?))
+        .await?;
+    let pixels = image::load_from_memory(&db.service.image(db.account, id).await?)?.to_rgba8();
+    assert_eq!(pixels.get_pixel(0, 0).0, [20, 50, 100, 255]);
+    assert!(matches!(
+        db.service
+            .publish(db.today, definition.clone(), Some(load(COMMIT)?))
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // An import of the same source has reusable tiles and different entity evidence.
+    let replacement = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions (id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(replacement)
+        .bind(COMMIT)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) SELECT $1,kind,key,data,publishable FROM world_entities WHERE version_id=$2")
+        .bind(replacement).bind(db.version).execute(&db.pool).await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(replacement)
+        .execute(&db.pool)
+        .await?;
+    let tomorrow = db.today.next_day().unwrap();
+    assert!(matches!(
+        db.service
+            .publish(tomorrow, definition, Some(load(COMMIT)?))
+            .await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        db.service.image(db.account, id).await,
+        Err(Error::Unavailable)
+    ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_staff_atlas_publication_requires_editorial_authority() -> TestResult {
+    #[derive(Clone, Copy)]
+    struct Editor {
+        account: Uuid,
+        permitted: bool,
+    }
+    impl PublicationAuthority for Editor {
+        fn account(&self) -> Uuid {
+            self.account
+        }
+
+        async fn authorize_and_audit(
+            &self,
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            publication: &Publication,
+        ) -> Result<(), Error> {
+            if !self.permitted {
+                return Err(Error::Forbidden);
+            }
+            sqlx::query("INSERT INTO audit_log (actor,action,target,before,after,request_id) VALUES ($1,'puzzles.daily.published',$2,'{}',$3,$4)")
+                .bind(self.account)
+                .bind(publication.id.to_string())
+                .bind(serde_json::json!({
+                    "day": publication.day.to_string(),
+                    "kind": publication.kind,
+                    "world_version": publication.world_version
+                }))
+                .bind(Uuid::now_v7())
+                .execute(&mut **tx)
+                .await?;
+            Ok(())
+        }
+    }
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let tiles = tempfile::tempdir()?;
+    build_atlas(tiles.path(), COMMIT)?;
+    let routes = |flags| {
+        publication_router(
+            db.pool.clone(),
+            db.world.clone(),
+            flags,
+            PublicationDirectories {
+                atlas: Some(tiles.path().to_owned()),
+                ..PublicationDirectories::default()
+            },
+            |extensions| extensions.get::<Editor>().copied(),
+        )
+    };
+    let disabled = routes(Flags::default());
+    assert_eq!(
+        disabled
+            .oneshot(Request::post("/admin/puzzles/publish").body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut sessions = SessionLayer::new(db.pool.clone());
+    sessions.csrf.trusted_origins = vec!["https://staff.example.invalid".into()];
+    let app = routes(Flags {
+        daily_puzzles: true,
+    })
+    .route_layer(axum::middleware::from_fn_with_state(
+        sessions,
+        session::middleware,
+    ));
+    let (cookie, csrf) = db.login().await?;
+    let editor = Editor {
+        account: db.account,
+        permitted: true,
+    };
+    let payload = serde_json::json!({
+        "day": db.today.to_string(),
+        "definition": definition(db.version, Kind::Atlas),
+        "media": {"kind": "atlas", "floor": 7, "zoom": 0, "x": 0, "y": 0}
+    });
+    let request = |editor: Option<Editor>, payload: serde_json::Value| {
+        let mut request = Request::post("/admin/puzzles/publish")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "https://staff.example.invalid")
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", &csrf)
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        if let Some(editor) = editor {
+            request.extensions_mut().insert(editor);
+        }
+        request
+    };
+    let submit = |editor, payload| app.clone().oneshot(request(editor, payload));
+    let mut no_csrf = request(Some(editor), payload.clone());
+    no_csrf.headers_mut().remove("x-csrf-token");
+    assert_eq!(
+        app.clone().oneshot(no_csrf).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = submit(Some(editor), payload.clone()).await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    let id: Uuid = serde_json::from_value(response["id"].clone())?;
+    assert_eq!(response, serde_json::json!({ "id": id }));
+    assert_eq!(db.service.today(db.account).await?[0].id, id);
+    assert_eq!(
+        submit(Some(editor), payload.clone()).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let mut future = payload;
+    future["day"] = db.today.next_day().unwrap().to_string().into();
+    assert_eq!(
+        submit(None, future.clone()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        submit(
+            Some(Editor {
+                permitted: false,
+                ..editor
+            }),
+            future.clone()
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut bad_day = future.clone();
+    bad_day["day"] = "2026-02-30".into();
+    assert_eq!(
+        submit(Some(editor), bad_day).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let wrong_commit = "b".repeat(40);
+    build_atlas(tiles.path(), &wrong_commit)?;
+    let active_manifest = tiles.path().join(COMMIT).join("7").join("manifest.json");
+    let manifest_bytes = std::fs::read(&active_manifest)?;
+    std::fs::copy(
+        tiles
+            .path()
+            .join(wrong_commit)
+            .join("7")
+            .join("manifest.json"),
+        &active_manifest,
+    )?;
+    assert_eq!(
+        submit(Some(editor), future.clone()).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::write(active_manifest, manifest_bytes)?;
+    db.world.deny("synthetic-creature", "wolf").await?;
+    assert_eq!(
+        submit(Some(editor), future).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM puzzles_daily")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(count, 1);
+    let audit: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT actor,target,after FROM audit_log WHERE action='puzzles.daily.published'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        audit,
+        vec![(
+            db.account,
+            id.to_string(),
+            serde_json::json!({
+                "day": db.today.to_string(), "kind": "atlas", "world_version": db.version,
+            })
+        )]
+    );
     db.close().await
 }
 
@@ -647,63 +887,6 @@ async fn postgres_hidden_inactive_or_disabled_sources_fail_closed() -> TestResul
             .await,
         Err(Error::Disabled)
     ));
-    db.close().await
-}
-
-#[tokio::test]
-async fn postgres_legacy_aliases_leave_daily_page_and_answers_available() -> TestResult {
-    let Some(db) = Database::new().await? else {
-        return Ok(());
-    };
-    sqlx::query(
-        "INSERT INTO world_entities (version_id,kind,key,data,publishable)
-         VALUES ($1,'Creature','fox','{}',true)",
-    )
-    .bind(db.version)
-    .execute(&db.pool)
-    .await?;
-    db.world.allow("Creature", "fox").await?;
-
-    let other_id = db.publish(Kind::Atlas).await?;
-    let mut legacy = definition(db.version, Kind::Quiz);
-    legacy.choices[0].source.kind = "Creature".into();
-    legacy.choices[1].source.kind = "creatures".into();
-    legacy.choices[1].source.key = legacy.choices[0].source.key.clone();
-    assert!(matches!(
-        db.service.publish(db.today, legacy.clone(), None).await,
-        Err(Error::Invalid)
-    ));
-
-    // Reproduce a row written before publication started checking aliases.
-    let legacy_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO puzzles_daily (day,kind,world_version,definition)
-         VALUES ($1,'quiz',$2,$3) RETURNING id",
-    )
-    .bind(db.today)
-    .bind(db.version)
-    .bind(sqlx::types::Json(&legacy))
-    .fetch_one(&db.pool)
-    .await?;
-    let (cookie, _) = db.login().await?;
-    let response = db
-        .router()
-        .oneshot(
-            Request::get("/en/puzzles")
-                .header(header::COOKIE, &cookie)
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-    for id in [legacy_id, other_id] {
-        assert!(html.contains(&format!("/en/puzzles/{id}/answer")));
-    }
-    assert!(
-        db.service
-            .answer(db.account, legacy_id, legacy.correct_choice)
-            .await?
-            .correct
-    );
     db.close().await
 }
 
@@ -1128,6 +1311,123 @@ async fn postgres_answer_retains_visibility_fence_through_commit() -> TestResult
         started.elapsed()
     );
     Ok(())
+}
+
+#[test]
+fn choice_aliases_cannot_reference_the_same_entity() {
+    let mut quiz = definition(Uuid::now_v7(), Kind::Quiz);
+    quiz.choices[0].source.kind = "Creature".into();
+    quiz.choices[1].source.kind = "creatures".into();
+    assert!(quiz.validate_publication().is_ok());
+    quiz.choices[1].source.key = quiz.choices[0].source.key.clone();
+    assert!(quiz.validate().is_ok());
+    assert!(matches!(quiz.validate_publication(), Err(Error::Invalid)));
+}
+
+#[test]
+fn monster_publication_rejects_unknown_sprite_request_fields() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("publication.json");
+    let mut document = serde_json::json!({
+        "publication_id": Uuid::now_v7(),
+        "day": "2026-11-22",
+        "puzzles": [{
+            "definition": definition(Uuid::now_v7(), Kind::Monster),
+            "media": {
+                "kind": "monster",
+                "manifest": "sprites.json",
+                "request": { "kind": "creature", "appearance_id": 1 }
+            }
+        }]
+    });
+    for (input, pattern) in [
+        (
+            serde_json::json!({ "kind": "creature", "appearance_id": 1 }),
+            None,
+        ),
+        (
+            serde_json::json!({ "kind": "creature", "appearance_id": 1, "pattern": null }),
+            None,
+        ),
+        (
+            serde_json::json!({ "kind": "creature", "appearance_id": 1, "pattern": [1, 2, 3] }),
+            Some([1, 2, 3]),
+        ),
+    ] {
+        document["puzzles"][0]["media"]["request"] = input;
+        std::fs::write(&path, serde_json::to_vec(&document)?)?;
+        let parsed = serde_json::to_value(Publication::read(&path)?)?;
+        assert_eq!(
+            parsed["puzzles"][0]["media"]["request"],
+            serde_json::to_value(oteryn_world::sprites::Request {
+                kind: oteryn_world::sprites::Kind::Creature,
+                appearance_id: 1,
+                pattern,
+            })?
+        );
+    }
+    document["puzzles"][0]["media"]["request"] =
+        serde_json::json!({ "kind": "creature", "appearance_id": 1, "pattren": [1, 2, 3] });
+    std::fs::write(&path, serde_json::to_vec(&document)?)?;
+    assert!(matches!(Publication::read(&path), Err(Error::Invalid)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_legacy_aliases_leave_daily_page_and_answers_available() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO world_entities (version_id,kind,key,data,publishable)
+         VALUES ($1,'Creature','fox','{}',true)",
+    )
+    .bind(db.version)
+    .execute(&db.pool)
+    .await?;
+    db.world.allow("Creature", "fox").await?;
+
+    let other_id = db.publish(Kind::Atlas).await?;
+    let mut legacy = definition(db.version, Kind::Quiz);
+    legacy.choices[0].source.kind = "Creature".into();
+    legacy.choices[1].source.kind = "creatures".into();
+    legacy.choices[1].source.key = legacy.choices[0].source.key.clone();
+    assert!(matches!(
+        db.service.publish(db.today, legacy.clone(), None).await,
+        Err(Error::Invalid)
+    ));
+
+    // Reproduce a row written before publication started checking aliases.
+    let legacy_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO puzzles_daily (day,kind,world_version,definition)
+         VALUES ($1,'quiz',$2,$3) RETURNING id",
+    )
+    .bind(db.today)
+    .bind(db.version)
+    .bind(sqlx::types::Json(&legacy))
+    .fetch_one(&db.pool)
+    .await?;
+    let (cookie, _) = db.login().await?;
+    let response = db
+        .router()
+        .oneshot(
+            Request::get("/en/puzzles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    for id in [legacy_id, other_id] {
+        assert!(html.contains(&format!("/en/puzzles/{id}/answer")));
+    }
+    assert!(
+        db.service
+            .answer(db.account, legacy_id, legacy.correct_choice)
+            .await?
+            .correct
+    );
+    db.close().await
 }
 
 #[tokio::test]

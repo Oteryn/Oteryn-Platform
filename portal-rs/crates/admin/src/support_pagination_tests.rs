@@ -1,6 +1,8 @@
 use super::*;
+
 #[derive(Clone)]
 struct Active;
+
 impl AccountStateReader for Active {
     // Synthetic session authority for this fixture; production denies missing proofs.
     async fn authenticated_in(
@@ -22,8 +24,10 @@ impl AccountStateReader for Active {
         Ok(crate::rbac::AccountState::Active)
     }
 }
+
 #[derive(Clone)]
-struct Queue;
+struct Queue(Option<Record>);
+
 impl Backend for Queue {
     async fn list(&self, area: Area, page: u32) -> Result<Vec<Record>, Error> {
         Ok(if page == 10000 {
@@ -38,18 +42,23 @@ impl Backend for Queue {
                         Area::Enforcement => "active",
                     }
                     .into(),
-                    messages: vec![],
                     appeal_status: None,
+                    messages: vec![],
                     next_message: None,
-                    character_enforcement: None,
+                    forum_post: None,
+                    enforcement: None,
                 })
                 .collect()
         } else {
             vec![]
         })
     }
-    async fn load(&self, _: Area, _: Uuid, _: Option<Uuid>) -> Result<Record, Error> {
-        Err(Error::NotFound)
+    async fn load(&self, area: Area, id: Uuid, _: Option<Uuid>) -> Result<Record, Error> {
+        self.0
+            .as_ref()
+            .filter(|record| area == Area::Enforcement && record.id == id)
+            .cloned()
+            .ok_or(Error::NotFound)
     }
     async fn apply(
         &self,
@@ -62,6 +71,7 @@ impl Backend for Queue {
         Err(Error::Unavailable)
     }
 }
+
 #[tokio::test]
 async fn pagination_admin_queue_caps_and_empty() -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -69,8 +79,8 @@ async fn pagination_admin_queue_caps_and_empty() -> Result<(), Box<dyn std::erro
     let state = Arc::new(Panel {
         pool: pool.clone(),
         auth: Authorizer::new(pool, Active),
-        backend: Queue,
-        tickets_mounted: true,
+        backend: Queue(None),
+        game_enforcement: false,
     });
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         for page in [1, 10000] {
@@ -96,4 +106,184 @@ async fn pagination_admin_queue_caps_and_empty() -> Result<(), Box<dyn std::erro
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
     Ok(())
+}
+
+#[derive(Clone)]
+struct Staff(Uuid, PgPool);
+
+impl StaffSession for Staff {
+    async fn resolve(&self, session: &BrowserSession) -> Option<web::StaffIdentity> {
+        crate::test_staff_authenticate(&self.1, session, self.0)
+            .await
+            .ok()?;
+        Some(web::StaffIdentity {
+            account: self.0,
+            mfa_satisfied: true,
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let Some(_database_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+        eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("support_queue_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect({
+            let schema = schema.clone();
+            move |connection, _| {
+                let statement = format!("SET search_path TO {schema}");
+                Box::pin(async move {
+                    sqlx::query(sqlx::AssertSqlSafe(statement))
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            }
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+
+    let staff = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let visitor = Uuid::now_v7();
+    for id in [staff, owner, visitor] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'unused','active','en',now())")
+            .bind(id).bind(format!("{id}@local.test")).execute(&pool).await?;
+    }
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(staff).execute(&pool).await?;
+    let rows = sqlx::query_as::<_, (Uuid, String)>(
+        "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
+         SELECT $1,'restriction','active','Appeal ' || n,now(),now() + interval '1 hour',$2
+         FROM generate_series(1,33) n RETURNING id,public_reason",
+    )
+    .bind(owner)
+    .bind(staff)
+    .fetch_all(&pool)
+    .await?;
+    for (id, title) in &rows {
+        let (state, workflow_owner) = match title.as_str() {
+            "Appeal 31" => ("reviewing", owner),
+            "Appeal 32" => ("rejected", owner),
+            "Appeal 33" => ("requested", visitor),
+            _ => ("requested", owner),
+        };
+        sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message,outcome,created_at)
+                     VALUES($1,$2,$3,'Player reason',CASE WHEN $3='rejected' THEN 'Closed' END,now() - interval '1 second' * $4::integer)")
+            .bind(id).bind(workflow_owner).bind(state).bind(title.trim_start_matches("Appeal ").parse::<i32>()?)
+            .execute(&pool).await?;
+    }
+    let (appeal_id, title) = rows
+        .iter()
+        .find(|(_, title)| title == "Appeal 31")
+        .ok_or("missing reviewing appeal")?;
+    let make_app = |actor| {
+        router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Staff(actor, pool.clone()),
+            Active,
+            Queue(Some(Record {
+                id: *appeal_id,
+                version: 4,
+                title: title.clone(),
+                status: "active".into(),
+                appeal_status: Some("reviewing".into()),
+                messages: vec![],
+                next_message: None,
+                forum_post: None,
+                enforcement: None,
+            })),
+        )
+    };
+    let get = |path: &str| {
+        Request::get(path)
+            .header("host", "staff.test")
+            .header("accept-language", "en")
+            .body(Body::empty())
+    };
+    let path = "/admin/moderation/enforcement/appeals";
+    let results = async {
+        let app = make_app(staff);
+        let list = app
+            .clone()
+            .oneshot(get("/admin/moderation/enforcement")?)
+            .await?;
+        let html = String::from_utf8(
+            axum::body::to_bytes(list.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        let first = app.clone().oneshot(get(path)?).await?;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert!(html.contains(path));
+
+        let first = String::from_utf8(
+            axum::body::to_bytes(first.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        let next_path = "/admin/moderation/enforcement/appeals?page=2";
+        assert!(first.contains(next_path));
+        let second = app.clone().oneshot(get(next_path)?).await?;
+        assert_eq!(second.status(), StatusCode::OK);
+        let second = String::from_utf8(
+            axum::body::to_bytes(second.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        for (id, title) in &rows {
+            let link = format!("/admin/moderation/enforcement/{id}");
+            assert_eq!(
+                first.contains(&link),
+                !matches!(title.as_str(), "Appeal 31" | "Appeal 32" | "Appeal 33")
+            );
+            assert_eq!(second.contains(&link), title == "Appeal 31");
+        }
+        assert!(second.contains("Appeal under review"));
+        assert!(!second.contains("?page=3"));
+
+        let detail = app
+            .clone()
+            .oneshot(get(&format!("/admin/moderation/enforcement/{appeal_id}"))?)
+            .await?;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail = String::from_utf8(
+            axum::body::to_bytes(detail.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(detail.contains("name=\"lock_version\" value=\"4\""));
+        assert!(detail.contains("name=\"action\" value=\"appeal\""));
+
+        let beyond = app
+            .oneshot(get("/admin/moderation/enforcement/appeals?page=10001")?)
+            .await?;
+        assert_eq!(beyond.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refused = make_app(visitor).oneshot(get(path)?).await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    results
 }

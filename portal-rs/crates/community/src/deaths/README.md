@@ -11,7 +11,8 @@ adapters. No private family is exposed.
 
 `configured_router` registers the internal V2 character-deaths and watermark POST
 routes and `/[pl|en/]deaths`, `/[pl|en/]characters/{name}/deaths` GET routes.
-The optional `world` query is an exact public world name, never a canonical ID.
+The optional `world` query is an exact public world name. Optional paired
+`start` and `end` dates select inclusive UTC dates inside the retention window.
 The list shows the latest 50 visible records; character lists show at most 20
 within 30 days, ordered by descending receipt time and occurrence ID.
 Killers are closed tagged objects (contract revision 4, the Game-owner amendment
@@ -22,35 +23,36 @@ CharacterId, otherwise the whole object is dropped. CharacterIds and creature ke
 are never rendered, linked or resolved from a name. Revision 3 name-only labels
 still retained are never shown. No cause is inferred from an empty killer list.
 
-All activation requires `APP_ENV=testing|preproduction` and
-`PORTAL_PUBLIC_PROJECTIONS_ENABLED=true`, a valid
-`PORTAL_PUBLIC_PROJECTIONS_AUTHORITY`, and the existing purpose-specific
-`PORTAL_PUBLIC_PROJECTIONS_SAN` certificate mapping. Independently:
+Both ingestion and presentation require `OTERYN_ENV=testing|preprod`,
+`APP_ENV=testing|preproduction`, `PORTAL_PUBLIC_PROJECTIONS_ENABLED=true`,
+and a valid `PORTAL_PUBLIC_PROJECTIONS_AUTHORITY`. The switches default to off.
 
-- `PORTAL_DEATHS_V2_INGEST_ENABLED=true` enables ingestion.
-- `PORTAL_DEATHS_ENABLED=true` enables presentation.
+- `PORTAL_DEATHS_V2_INGEST_ENABLED=true` enables ingestion with the existing
+  purpose-specific `PORTAL_PUBLIC_PROJECTIONS_SAN` certificate mapping.
+- `PORTAL_DEATHS_ENABLED=true` requests presentation.
+- `PORTAL_G4_PUBLIC_SERVING_QUALIFIED=true` permits presentation for qualified
+  G-4 feeds. The disposable testing sample feed retains its separate opt-in.
 - `PORTAL_DEATHS_INGEST_REQUESTS_PER_MINUTE` is 1..6000 (default 6000).
   Invalid settings disable ingestion. The shared database budget is per route
   for the entire certificate group, stricter than per-certificate limits.
 
-The binary supplies the real T45/T09c privacy authority, requiring current unique
-LCFA ownership, a saved visible character and deaths permission. It does not yet
-implement `allows_killer`, so the default denies and player killer labels stay
-withheld there; creature names are shown. Unknown/reused names cannot authorize
-disclosure.
+The binary supplies the T45/T09c privacy authority. Victim disclosure requires
+current unique LCFA ownership and a visible character with deaths permission.
+Player killer disclosure uses current visibility of the recorded CharacterId.
 
-The configured public router independently retains a contract-acceptance gate:
-Game main d34807f5bd234ee8318e57ba454ba39be0df113d, public projections rev 2,
-marks deaths CANDIDATE rev 1 with no producer (coordinator update 2026-11-07).
-Enabled pages therefore return localized 503 until Game acceptance and producer
-qualification; environment flags do not bypass the gate. The injectable router
-remains available for isolated consumer qualification tests.
+G-4 revision 4 accepts the wire and serving semantics. Set the qualification
+switch only after the enabled families have passed Q7 qualification for the
+target environment, including producer interoperability, retained-set rebuild
+and privacy revocation. Enabled pages return localized 503 while qualification
+is missing.
+See [GAP-16](../../../../../docs/product/GAP-16-PUBLIC-DEATHS-AND-KILLS.md).
 
 Presentation also requires eligible same-epoch T24 profile facts and fresh profile
 and deaths watermarks (`now - complete_through + 1 <= 30`). Missing/stale evidence
 returns 503 with no records; hidden/unknown/ambiguous character lookups return 404.
 This follows the stricter G-4 refusal rule rather than the legacy world's 200
-unavailable page. Disabled public routes return 404; disabled ingest returns 503.
+unavailable page. Unknown/ambiguous world filters and invalid date ranges return 400.
+Disabled public routes return 404; disabled ingest returns 503.
 Every non-200 ingest response has an empty body; oversize requests return 400.
 
 ## Storage and retention
@@ -70,8 +72,8 @@ remain coordinator dependencies. This task does not enable them.
 
 ## Verification
 
-The four PostgreSQL tests use isolated schemas and
-`PORTAL_TEST_DATABASE_URL`; when unset they print a skip notice. They cover
+The PostgreSQL tests use isolated schemas and `PORTAL_TEST_DATABASE_URL`.
+The configured-reader regression requires PostgreSQL. These tests cover
 replacement, replay, occurrence conflicts, suppression, rate refusal, shared epoch
 fencing, privacy refusal, unknown/ambiguous names, stale evidence, public identity
 redaction, retention and concurrent suppression fencing. Transport/schema tests also cover success and bad input.

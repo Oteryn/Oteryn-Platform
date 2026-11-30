@@ -63,6 +63,7 @@ impl Database {
 /// Dependency adapter fixture that proves actor binding and transactional rollback.
 #[derive(Debug, Default)]
 struct BoundaryFixture {
+    authorized: AtomicBool,
     blocked: AtomicBool,
     fail_revoke: AtomicBool,
 }
@@ -74,6 +75,7 @@ impl Boundary for BoundaryFixture {
         proof: &'a ActorProof,
     ) -> BoundaryFuture<'a> {
         Box::pin(async move {
+            self.authorized.store(true, Ordering::SeqCst);
             if proof.0 == account.to_string() {
                 Ok(())
             } else {
@@ -165,6 +167,33 @@ fn configuration_defaults_and_bounds() {
     }
     assert!(!format!("{:?}", ActorProof("sensitive".into())).contains("sensitive"));
 }
+#[tokio::test]
+async fn postgres_bad_password_never_reaches_sudo_authorization() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account().await?;
+    let boundary = Arc::new(BoundaryFixture::default());
+    let service = service(&db, boundary.clone())?;
+    let proof = ActorProof(account.to_string());
+    let request = service.request(account, &proof, "wrong", "TERMINATE").await;
+    let authorized_request = boundary.authorized.swap(false, Ordering::SeqCst);
+    let cancellation = service.cancel(account, &proof, "wrong").await;
+    db.close().await?;
+
+    assert!(matches!(request, Err(Error::Unauthorized)));
+    assert!(matches!(cancellation, Err(Error::Unauthorized)));
+    assert!(
+        !authorized_request,
+        "request authorized sudo before password"
+    );
+    assert!(
+        !boundary.authorized.load(Ordering::SeqCst),
+        "cancellation authorized sudo before password"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_request_cancel_reschedule_and_finalize() -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -367,6 +396,17 @@ async fn postgres_blocker_rechecked_at_finalization() -> TestResult {
     let boundary = Arc::new(BoundaryFixture::default());
     let service = service(&db, boundary.clone())?;
     boundary.blocked.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        service
+            .request(
+                account,
+                &ActorProof(Uuid::now_v7().to_string()),
+                "termination test password",
+                "TERMINATE",
+            )
+            .await,
+        Err(Error::Unauthorized)
+    ));
     assert!(matches!(
         request(&service, account).await,
         Err(Error::UnknownState)
@@ -687,5 +727,421 @@ async fn last_admin_cannot_terminate() -> TestResult {
         s.finalize(account).await,
         Err(Error::UnknownState)
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_closure_status_follows_account_lifecycle() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    use super::status::{GameState, PlatformState, operator_status};
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let owner = db.account().await?;
+    let other = db.account().await?;
+    let first = request(&service, owner).await?;
+    let pending = service
+        .latest_status(owner)
+        .await?
+        .ok_or("missing closure")?;
+    assert_eq!(pending.id, first.id);
+    assert_eq!(pending.platform, PlatformState::Scheduled);
+    assert_eq!(service.latest_status(other).await?, None);
+
+    db.due(first.id).await?;
+    let due = service
+        .latest_status(owner)
+        .await?
+        .ok_or("missing closure")?;
+    assert_eq!(due.platform, PlatformState::Pending);
+    assert_eq!(due.game, GameState::Unavailable);
+    service
+        .cancel(
+            owner,
+            &ActorProof(owner.to_string()),
+            "termination test password",
+        )
+        .await?;
+    let cancelled = service
+        .latest_status(owner)
+        .await?
+        .ok_or("missing closure")?;
+    assert_eq!(cancelled.platform, PlatformState::Cancelled);
+    assert_eq!(cancelled.game, GameState::NotRequired);
+
+    let second = request(&service, owner).await?;
+    db.due(second.id).await?;
+    assert!(service.finalize(owner).await?);
+    let finalized = service
+        .latest_status(owner)
+        .await?
+        .ok_or("missing closure")?;
+    assert_eq!(finalized.id, second.id);
+    assert_eq!(finalized.platform, PlatformState::Finalized);
+    assert_eq!(finalized.game, GameState::Unavailable);
+    assert_eq!(
+        operator_status(&db.pool, &second.id.to_string()).await?,
+        Some(finalized)
+    );
+    assert_eq!(
+        operator_status(&db.pool, &first.id.to_string()).await?,
+        Some(cancelled)
+    );
+    assert_eq!(
+        operator_status(&db.pool, &Uuid::now_v7().to_string()).await?,
+        None
+    );
+    for invalid in ["", "not-a-reference", &second.id.simple().to_string()] {
+        assert!(matches!(
+            operator_status(&db.pool, invalid).await,
+            Err(Error::InvalidInput)
+        ));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required for the retention test")?;
+    let account = db.account().await?;
+    let other = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let retention = retention::Retention(db.pool.clone());
+    let closure = request(&service, account).await?;
+    let finalized = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposed_at IS NOT NULL FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+    };
+    let security_events = |owner| {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM security_events WHERE account_id=$1")
+            .bind(owner)
+            .fetch_one(&db.pool)
+    };
+    for owner in [account, other] {
+        sqlx::query("INSERT INTO security_events(account_id,kind,device,ip) VALUES($1,'login_succeeded','fixture device','192.0.2.100')")
+            .bind(owner).execute(&db.pool).await?;
+    }
+    sqlx::query("INSERT INTO account_consents(account_id,document_kind,document_version,ip) VALUES($1,'play_session','v1','192.0.2.100')")
+        .bind(account).execute(&db.pool).await?;
+    let invitation: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
+         SELECT $2,email,'new',now()-interval '31 days' FROM accounts WHERE id=$1 RETURNING id",
+    )
+    .bind(account)
+    .bind(other)
+    .fetch_one(&db.pool)
+    .await?;
+    let ticket: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,uuidv7(),'account','Fixture ticket') RETURNING id")
+        .bind(account).fetch_one(&db.pool).await?;
+    sqlx::query("INSERT INTO ticket_messages(ticket_id,author_account_id,author_kind,body) VALUES($1,$2,'user','Fixture message')")
+        .bind(ticket).bind(account).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key,state) VALUES ('email.verify',jsonb_build_object('account_id',$1::uuid,'token','fixture bearer'),$1::uuid::text,'done')")
+        .bind(account).execute(&db.pool).await?;
+    // Both the account-only and character signup producers use exactly this
+    // payload. Preserve one unaffected account's job as a deletion boundary.
+    for (owner, copies) in [(account, 2), (other, 1)] {
+        sqlx::query(
+            "INSERT INTO outbox(kind,payload,idempotency_key,state)
+             SELECT 'email.account_exists',jsonb_build_object('account_id',a.id,'locale',a.locale,'email',a.email),
+                    uuidv7()::text,states.state
+             FROM accounts a CROSS JOIN (VALUES ('pending'),('done'),('dead')) states(state)
+             CROSS JOIN generate_series(1,$2) WHERE a.id=$1",
+        )
+        .bind(owner).bind(copies).execute(&db.pool).await?;
+    }
+    let signup_jobs = |owner| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM outbox WHERE kind='email.account_exists' AND payload->>'account_id'=$1::uuid::text",
+        ).bind(owner).fetch_one(&db.pool)
+    };
+    let recent = Uuid::now_v7();
+    let expired = Uuid::now_v7();
+    let unrelated = Uuid::now_v7();
+    for (payment, owner, years) in [
+        (recent, account, 4),
+        (expired, account, 6),
+        (unrelated, other, 6),
+    ] {
+        sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state,created_at,updated_at)
+                     VALUES($1,$2,'fixture',$1::uuid::text,150,'EUR','succeeded',
+                            now()-make_interval(years=>$3),now()-make_interval(years=>$3))")
+            .bind(payment).bind(owner).bind(years).execute(&db.pool).await?;
+        sqlx::query("INSERT INTO invoices(id,intent_id,account_id,amount,currency,created_at,updated_at)
+                     VALUES(uuidv7(),$1,$2,150,'EUR',now()-make_interval(years=>$3),now()-make_interval(years=>$3))")
+            .bind(payment).bind(owner).bind(years).execute(&db.pool).await?;
+        sqlx::query("INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state,created_at,updated_at)
+                     VALUES(uuidv7(),'fixture',$1::uuid::text,$1,'succeeded',
+                            now()-make_interval(years=>$2),now()-make_interval(years=>$2))")
+            .bind(payment).bind(years).execute(&db.pool).await?;
+    }
+    assert!(matches!(retention.run(0).await, Err(Error::InvalidInput)));
+    assert!(matches!(
+        retention.run(1001).await,
+        Err(Error::InvalidInput)
+    ));
+    let Err(bad_input) = sqlx::query("SELECT platform_expire_tax_billing(NULL)")
+        .execute(&db.pool)
+        .await
+    else {
+        return Err("SQL disposal must reject a NULL batch size".into());
+    };
+    assert_eq!(
+        bad_input
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("22023")
+    );
+
+    retention.run(10).await?;
+    assert!(!finalized().await?);
+    assert_eq!(security_events(account).await?, 1);
+    db.due(closure.id).await?;
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    retention.run(10).await?;
+    assert!(!finalized().await?);
+    assert_eq!(security_events(account).await?, 1);
+    sqlx::query("UPDATE account_terminations SET finalized_at=now()-interval '720 hours'+interval '5 minutes' WHERE id=$1")
+        .bind(closure.id).execute(&db.pool).await?;
+    retention.run(10).await?;
+    assert!(!finalized().await?);
+    assert_eq!(security_events(account).await?, 1);
+
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=now()-interval '720 hours' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&db.pool)
+    .await?;
+    // A failed audit write rolls back disposal and leaves the closure retryable.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_fixture_disposal_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture audit unavailable'; END $$;
+         CREATE TRIGGER refuse_fixture_disposal_audit BEFORE INSERT ON audit_log
+         FOR EACH ROW WHEN (NEW.action = 'identity.account_disposed')
+         EXECUTE FUNCTION refuse_fixture_disposal_audit();",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(retention.run(10).await, Err(Error::Database(_))));
+    assert!(!finalized().await?);
+    assert_eq!(signup_jobs(account).await?, 6);
+    assert_eq!(security_events(account).await?, 1);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposal_attempted_at IS NOT NULL FROM account_terminations WHERE id=$1"
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    sqlx::query("DROP TRIGGER refuse_fixture_disposal_audit ON audit_log")
+        .execute(&db.pool)
+        .await?;
+    let (first, second) = tokio::join!(retention.run(10), retention.run(10));
+    first?;
+    second?;
+    retention.run(10).await?;
+    assert!(finalized().await?);
+    assert_eq!(signup_jobs(account).await?, 0);
+    assert_eq!(signup_jobs(other).await?, 3);
+    // An account already marked disposed before the fix also gets repaired.
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,state)
+         VALUES('email.account_exists', jsonb_build_object('account_id',$1::uuid,'locale','en',
+                'email','legacy@example.invalid'), uuidv7()::text, 'done')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    retention.run(10).await?;
+    assert_eq!(signup_jobs(account).await?, 0);
+    assert_eq!(signup_jobs(other).await?, 3);
+
+    assert_eq!(security_events(account).await?, 0);
+    assert_eq!(security_events(other).await?, 1);
+    assert!(sqlx::query_scalar::<_, bool>("SELECT
+        NOT EXISTS (SELECT 1 FROM tickets WHERE id=$1)
+        AND NOT EXISTS (SELECT 1 FROM ticket_messages WHERE ticket_id=$1)
+        AND NOT EXISTS (SELECT 1 FROM referral_email_invitations WHERE id=$2)
+        AND NOT EXISTS (SELECT 1 FROM account_consents WHERE account_id=$3)
+        AND NOT EXISTS (SELECT 1 FROM outbox WHERE kind='email.verify' AND idempotency_key=$3::uuid::text)
+        AND EXISTS (SELECT 1 FROM account_termination_events WHERE termination_id=$4 AND kind='finalized')
+        AND (SELECT disposal_addresses IS NULL FROM account_terminations WHERE id=$4)")
+        .bind(ticket).bind(invitation).bind(account).bind(closure.id).fetch_one(&db.pool).await?);
+    let kept: (Uuid, Uuid, String, String, i64, String) = sqlx::query_as(
+        "SELECT p.account_id,i.account_id,p.provider_reference,e.provider_event_id,i.amount,i.currency
+         FROM payment_intents p JOIN invoices i ON i.intent_id=p.id
+         JOIN payment_events e ON e.intent_id=p.id WHERE p.id=$1",
+    )
+    .bind(recent)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_ne!(kept.0, account);
+    assert_eq!(kept.0, kept.1);
+    assert!(kept.2.starts_with("sha256:"));
+    assert!(kept.3.starts_with("sha256:"));
+    assert_eq!((kept.4, kept.5.as_str()), (150, "EUR"));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT
+        NOT EXISTS (SELECT 1 FROM payment_intents WHERE id=$1)
+        AND NOT EXISTS (SELECT 1 FROM payment_events WHERE intent_id=$1)
+        AND NOT EXISTS (SELECT 1 FROM invoices WHERE intent_id=$1)
+        AND EXISTS (SELECT 1 FROM payment_intents WHERE id=$2 AND account_id=$3)"
+        )
+        .bind(expired)
+        .bind(unrelated)
+        .bind(other)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM account_terminations t JOIN audit_log a
+         ON a.id=t.disposal_audit_id WHERE t.id=$1 AND a.action='identity.account_disposed')",
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    let audits: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT action,count(*) FROM audit_log WHERE target='platform-retention' AND actor IS NULL
+         GROUP BY action ORDER BY action",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        audits,
+        [
+            ("identity.account_disposed".to_owned(), 1),
+            ("identity.tax_billing_expired".to_owned(), 1),
+        ]
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn disposal_retains_surviving_inviter_rewards_and_qualification() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let inviter = db.account().await?;
+    let closed = db.account().await?;
+    let second = db.account().await?;
+    let third = db.account().await?;
+    sqlx::query("UPDATE referral_campaign_settings SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SET LOCAL oteryn.referrals_enabled = 'true'")
+        .execute(&mut *tx)
+        .await?;
+    for invitee in [closed, second, third] {
+        sqlx::query("INSERT INTO referral_campaign_invitations(inviter_id,invitee_id,kind) VALUES($1,$2,'new')")
+            .bind(inviter).bind(invitee).execute(&mut *tx).await?;
+    }
+    sqlx::query("SELECT referral_campaign_prepare($1)")
+        .bind(vec![inviter, closed, second])
+        .execute(&mut *tx)
+        .await?;
+    for invitee in [closed, second] {
+        sqlx::query("SELECT referral_campaign_purchase($1,30,clock_timestamp())")
+            .bind(invitee)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("INSERT INTO referral_invitations(id,inviter_id,invitee_id,kind,expires_at,reward_amount,reward_actor,reward_key,claimed_at)
+                 VALUES(uuidv7(),$1,$2,'returning',now()+interval '1 day',25,$1,uuidv7(),now()),
+                       (uuidv7(),$2,$3,'new',now()+interval '1 day',50,$2,uuidv7(),now())")
+        .bind(inviter).bind(closed).bind(third).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, closed).await?;
+    db.due(closure.id).await?;
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=now()-interval '31 days' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&db.pool)
+    .await?;
+    let retention = retention::Retention(db.pool.clone());
+    retention.run(10).await?;
+    retention.run(10).await?;
+
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SET LOCAL oteryn.referrals_enabled = 'true'")
+        .execute(&mut *tx)
+        .await?;
+    for _ in 0..2 {
+        sqlx::query("SELECT referral_campaign_purchase($1,30,clock_timestamp())")
+            .bind(third)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let milestones: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM referral_campaign_rewards WHERE account_id=$1 ORDER BY kind",
+    )
+    .bind(inviter)
+    .fetch_all(&db.pool)
+    .await?;
+    let legacy: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER(WHERE kind='returning'),
+                count(*) FILTER(WHERE claimed_at IS NOT NULL),
+                coalesce(sum(reward_amount) FILTER(WHERE claimed_at IS NOT NULL),0)::bigint
+         FROM referral_invitations WHERE inviter_id=$1",
+    )
+    .bind(inviter)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        (milestones, legacy),
+        (vec!["addon1".into(), "outfit".into()], (1, 1, 1, 25))
+    );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS (SELECT FROM referral_campaign_invitations WHERE $1 IN (inviter_id,invitee_id))
+            AND NOT EXISTS (SELECT FROM referral_invitations WHERE $1 IN (inviter_id,invitee_id))",
+    ).bind(closed).fetch_one(&db.pool).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, account).await?;
+    db.due(closure.id).await?;
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    sqlx::query("UPDATE account_terminations SET finalized_at=now()-interval '31 days', disposal_addresses=NULL WHERE id=$1")
+        .bind(closure.id).execute(&db.pool).await?;
+    let retention = retention::Retention(db.pool.clone());
+    retention.run(10).await?;
+
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox(kind,payload,idempotency_key) VALUES(
+          'email.account_exists',jsonb_build_object('account_id',$1::uuid,'locale','en',
+          'email','legacy@example.invalid'),uuidv7()::text) RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    let claimed = oteryn_db::outbox::claim(&db.pool, 1, 600).await?;
+    assert_eq!(claimed.first().map(|row| row.id), Some(job));
+    retention.run(10).await?;
+    assert!(oteryn_db::outbox::finish(&db.pool, &claimed[0], None, false).await?);
+    retention.run(10).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM outbox WHERE id=$1)")
+            .bind(job)
+            .fetch_one(&db.pool)
+            .await?
+    );
     db.close().await
 }

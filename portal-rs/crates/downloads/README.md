@@ -3,17 +3,26 @@
 `Downloads::publish` accepts an actor UUID, a `PublishAccess` adapter and an
 `Upload` containing exact public metadata/policy bytes. The caller supplies
 channel-specific pinned public Root metadata through `Downloads::new`.
-No private keys, package upload, network fetch, signing or staff HTTP mutation
-exists in this crate. The operator adapter reads account status and RBAC.
+The publication service accepts public release documents and verifies them locally.
+The operator adapter reads account status and RBAC.
 An account must be positively active and its channel publication permission must be `Some(true)`.
 
-All operations require `FeatureFlags { downloads: true }`. The binary mounts
-GET routes with the flag off unless `OTERYN_DOWNLOADS_ENABLED=true` is set.
+Publication and updater data require `FeatureFlags { downloads: true }`. The
+binary enables it only when `OTERYN_DOWNLOADS_ENABLED=true`.
 The `downloads-publish` operator command supplies channel public Roots from
 `OTERYN_DOWNLOADS_ROOT_STABLE` / `OTERYN_DOWNLOADS_ROOT_BETA` file paths, requires
 an active actor with `downloads.manage`, and calls the same Rust API. Setting
 the HTTP flag does not configure publication trust anchors. See the accepted
 [origin contract](../../../../docs/contracts/OTERYN_V2_CLIENT_UPDATE_ORIGIN_CONTRACT.md).
+
+## Staff publication
+
+Open **Client downloads** from the staff panel with MFA and `downloads.manage`.
+Pick a configured channel, select the policy and the complete signed metadata
+set, and publish. The page reports bundle validation and verification failures
+and shows up to 20 immutable publications per channel with the operator,
+previous publication, active status and metadata expiry. The browser uses the
+same channel trust roots and publication service as the CLI.
 
 ## Bounded TUF upload profile
 
@@ -46,11 +55,25 @@ Release ordering uses numeric sequences, never the display version. Rollback
 must select an already-known immutable release in a newer signed policy with
 `rollback_authorization: "explicit"`. Support floors and revocations cannot
 be silently reversed. Database triggers prohibit update/delete of publication
-history. Metadata verification and all checks finish before the active pointer
-changes in the same transaction.
+history. The pointer update checks expiry against the advancing PostgreSQL
+clock after history and authorization checks. If the bundle has expired, the
+transaction rolls back the candidate and keeps the previous head.
 
 ## GET surface
 
+- `/{pl|en}/download` lists packages from the current verified stable release
+  by default. `?channel=beta` selects beta independently. The page stays
+  available when there is no current release.
+- `/{pl|en}/download/<platform>` lists the verified packages for `windows`,
+  `macos` or `linux` in the selected channel, with their explicit architectures.
+  The legacy `/download/<platform>` alias redirects to the Polish page.
+  Platform pages require `OTERYN_DOWNLOADS_ENABLED=true` and return 404 when
+  the platform is unknown or has no verified packages in that channel.
+- `/{pl|en}/download/<channel>/<build>/<platform>/<architecture>` checks the
+  active publication and redirects to the contracted, hash-addressed package
+  URL. A stale or absent build returns 404.
+- `/{pl|en}/start` covers package selection, installation, first sign-in,
+  updates and account recovery.
 - `/updates/<channel>/metadata/<filename>` serves exact uploaded metadata.
   Current unversioned aliases (`root.json`, `targets.json`, `snapshot.json`,
   `<channel>.json`, `timestamp.json`) resolve through the active publication.
@@ -77,15 +100,15 @@ The policy fixture therefore checks Platform's documented schema v1 (ADR 0035),
 not an asserted launcher contract. See `tests/fixtures/SOURCE.md`.
 The origin contract fixes the distribution profile and paths. Actual launcher
 policy parser compatibility still requires client evidence before activation.
-No production activation or client compatibility is claimed. No player/staff pages are included.
+The staff page manages signed publications. Production activation and launcher compatibility remain separate release gates.
 
 ## Tests
 
 Set `PORTAL_TEST_DATABASE_URL` to an isolated PostgreSQL 18.6 test database.
 Tests create and drop UUID-named schemas, apply embedded workspace migrations,
 and cover publication/GET byte identity, invalid signatures, expiry/tampering,
-replay/rollback, immutable history, account/RBAC denial, invalid input and
-concurrent publication. Eight database tests run, including operator publication
-and signed contract bundles; without the variable each prints an explicit skip
-notice. Test signing keys are generated in memory at runtime.
+replay/rollback, immutable history, account/RBAC denial, invalid input,
+concurrent publication, localized package selection and expiry at the head
+switch. Tests also cover operator publication and signed contract bundles.
+Test signing keys are generated in memory at runtime.
 No SQL query macros are added, so no new SQLx offline query data is required.

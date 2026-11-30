@@ -7,6 +7,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod evidence;
+pub use evidence::LocalEvidence;
 pub mod http;
 #[cfg(test)]
 mod tests;
@@ -64,26 +66,6 @@ pub trait Evidence: Send + Sync {
         account: Uuid,
         connection: &'a mut PgConnection,
     ) -> Pin<Box<dyn Future<Output = Result<Facts, Error>> + Send + 'a>>;
-}
-/// Safe fallback while the T45 profile dependency and G-4 are unavailable.
-#[derive(Debug)]
-pub struct LocalEvidence;
-impl Evidence for LocalEvidence {
-    fn load<'a>(
-        &'a self,
-        account: Uuid,
-        connection: &'a mut PgConnection,
-    ) -> Pin<Box<dyn Future<Output = Result<Facts, Error>> + Send + 'a>> {
-        Box::pin(async move {
-            let years: i64 = sqlx::query_scalar("SELECT EXTRACT(YEAR FROM age(CURRENT_TIMESTAMP,created_at))::bigint FROM accounts WHERE id=$1 AND created_at<=CURRENT_TIMESTAMP")
-                .bind(account).fetch_optional(connection).await?.ok_or(Error::Unavailable)?;
-            Ok(Facts {
-                badges: vec![("account-age".into(), years)],
-                characters: vec![],
-                achievement_names: BTreeMap::new(),
-            })
-        })
-    }
 }
 fn valid_id(id: Uuid) -> bool {
     id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122
@@ -179,11 +161,10 @@ pub struct OwnerView {
     pub selection: Selection,
     pub facts: Facts,
 }
-/// Only approved values, never earned times, totals of achievements or account IDs.
+/// Explicitly selected Platform badge values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublicView {
     pub badges: Vec<(String, i64)>,
-    pub achievements: Vec<String>,
 }
 
 type Stored = (
@@ -203,6 +184,7 @@ impl<E: Evidence> Service<E> {
             return Err(Error::Denied);
         }
         let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM accounts WHERE id=$1 FOR UPDATE")
                 .bind(account)
@@ -272,7 +254,6 @@ impl<E: Evidence> Service<E> {
                 .into_iter()
                 .filter(|(k, _)| view.selection.badges.contains(k))
                 .collect(),
-            achievements: view.selection.achievements,
         })
     }
     /// Ranking consumers revalidate this before each materialization/serve.

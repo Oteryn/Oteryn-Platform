@@ -9,7 +9,10 @@ use axum::{
     routing::post,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_identity::sessions::{Actor, Outcome, Revocation, Sessions};
+use oteryn_identity::{
+    security_revocations::RecentRevocation,
+    sessions::{Actor, Outcome, Revocation, Sessions},
+};
 use oteryn_web::{
     Language,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
@@ -19,7 +22,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 
-const FLASH: SessionKey<bool> = SessionKey::new("sessions_inactive");
+const FLASH_KEY: &str = "sessions_inactive";
+const FLASH: SessionKey<bool> = SessionKey::new(FLASH_KEY);
 pub fn configured(app: Router, pool: PgPool) -> Router {
     if !std::env::var("OTERYN_ACCOUNT_SESSIONS").is_ok_and(|v| v == "true") {
         return app;
@@ -100,7 +104,18 @@ async fn actor(session: &BrowserSession, headers: &HeaderMap) -> Result<Actor, S
     source = r##"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ self.text("sessions-title") }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><a class="op-skip" href="#main">{{ self.text("skip") }}</a><header class="op-card"><a href="/{{ lang }}/">Oteryn</a></header><main class="op-card op-stack" id="main" tabindex="-1"><h1>{{ self.text("sessions-title") }}</h1><p>{{ self.text("sessions-note") }}</p>{% if let Some(message) = message %}<p role="status">{{ self.text(message) }}</p>{% endif %}
 <ul class="op-stack">{% for entry in entries %}<li class="op-card op-stack"><h2>{{ entry.device }}</h2>{% if entry.current %}<p>{{ self.text("sessions-current") }}</p>{% endif %}<dl><dt>{{ self.text("sessions-ip") }}</dt><dd>{{ entry.ip }}</dd><dt>{{ self.text("sessions-seen") }}</dt><dd>{{ entry.time }}</dd></dl><form method="post" action="/{{ lang }}/account/sessions/{{ entry.id }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" type="submit">{{ self.text("sessions-revoke") }}</button></form></li>{% else %}<li>{{ self.text("sessions-empty") }}</li>{% endfor %}</ul>
 <form method="post" action="/{{ lang }}/account/sessions/others"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" type="submit">{{ self.text("sessions-others") }}</button></form><form method="post" action="/{{ lang }}/account/sessions/all"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" type="submit">{{ self.text("sessions-all") }}</button></form>
-<h2>{{ self.text("sessions-history") }}</h2><ul class="op-stack">{% for event in history %}<li class="op-card"><h3>{{ self.text(event.kind) }}</h3><p>{{ event.device }}</p><dl><dt>{{ self.text("sessions-ip") }}</dt><dd>{{ event.ip }}</dd><dt>{{ self.text("sessions-seen") }}</dt><dd>{{ event.time }}</dd></dl></li>{% else %}<li>{{ self.text("sessions-empty") }}</li>{% endfor %}</ul></main></body></html>"##,
+<h2>{{ self.text("sessions-history") }}</h2><ul class="op-stack">{% for event in history %}<li class="op-card"><h3>{{ self.text(event.kind) }}</h3><p>{{ event.device }}</p><dl><dt>{{ self.text("sessions-ip") }}</dt><dd>{{ event.ip }}</dd><dt>{{ self.text("sessions-seen") }}</dt><dd>{{ event.time }}</dd></dl></li>{% else %}<li>{{ self.text("sessions-empty") }}</li>{% endfor %}</ul>
+<section id="game-revocations" class="op-stack" aria-labelledby="game-revocations-title">
+<h2 id="game-revocations-title">{{ self.text("revocation-title") }}</h2>
+<h3>{{ self.text("revocation-game-status") }}</h3><p>{{ self.text("revocation-unavailable") }}</p>
+<h3>{{ self.text("revocation-history") }}</h3>
+{% if let Some(records) = game_revocations %}
+<ul class="op-stack">{% for record in records %}<li>{{ self.text(record.cause_label()) }} · {{ record.published_at }} UTC</li>{% else %}<li>{{ self.text("revocation-empty") }}</li>{% endfor %}</ul>
+{% else %}<p>{{ self.text("revocation-unavailable") }}</p>{% endif %}
+</section>
+{% if self.mfa_enabled() %}<p><a href="/{{ lang }}/mfa#remembered-devices">{{ self.text("shell-account-remembered-devices") }}</a></p>{% endif %}
+{% if self.overview_enabled() %}<p><a href="/account">{{ self.text("shell-account-overview-back") }}</a></p>{% endif %}
+</main></body></html>"##,
     ext = "html"
 )]
 struct Page {
@@ -110,6 +125,7 @@ struct Page {
     message: Option<&'static str>,
     entries: Vec<Entry>,
     history: Vec<Event>,
+    game_revocations: Option<Vec<RecentRevocation>>,
 }
 struct Entry {
     id: uuid::Uuid,
@@ -125,8 +141,16 @@ struct Event {
     time: String,
 }
 impl Page {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
+    fn mfa_enabled(&self) -> bool {
+        oteryn_identity::navigation::mfa_enabled()
+    }
+
     fn text(&self, key: &str) -> String {
-        if !key.starts_with("sessions-") {
+        if !key.starts_with("sessions-") && !key.starts_with("revocation-") {
             return self.language.text(key);
         }
         let source = if self.language == Language::En {
@@ -162,21 +186,35 @@ async fn show(
         return Ok(redirect(&format!("/{}/login", language.code())));
     }
     let actor = actor(&session, &headers).await?;
-    let (entries, history) = Sessions { pool }
+    let sessions = Sessions { pool };
+    let (entries, history) = sessions
         .list(&actor)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let message = session
-        .get(FLASH)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map(|inactive| {
-            if inactive {
-                "sessions-inactive"
-            } else {
-                "sessions-done"
-            }
-        });
+    let message = sqlx::query_scalar::<_, sqlx::types::Json<bool>>(
+        "WITH notice AS (
+            SELECT data->$3 AS value FROM web_sessions
+            WHERE id_hash=$1 AND account_id=$2 AND jsonb_exists(data,$3)
+              AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+            FOR UPDATE
+         )
+         UPDATE web_sessions SET data=data-$3,updated_at=clock_timestamp()
+         FROM notice WHERE id_hash=$1 RETURNING notice.value",
+    )
+    .bind(&actor.hash)
+    .bind(actor.account)
+    .bind(FLASH_KEY)
+    .fetch_optional(&sessions.pool)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map(|sqlx::types::Json(inactive)| inactive)
+    .map(|inactive| {
+        if inactive {
+            "sessions-inactive"
+        } else {
+            "sessions-done"
+        }
+    });
     let mut page = Page {
         lang: language.code(),
         language,
@@ -187,6 +225,7 @@ async fn show(
         message,
         entries: Vec::new(),
         history: Vec::new(),
+        game_revocations: sessions.game_revocations(&actor).await.ok(),
     };
     let unknown = page.text("sessions-unknown");
     let device = |value: String| {
@@ -222,22 +261,24 @@ async fn show(
         .collect();
     Ok(oteryn_web::render(&page))
 }
-fn revocation_redirect(method: Method, mut response: Response) -> Response {
-    // A browser must read the destination after DELETE, never repeat DELETE there.
-    if method == Method::DELETE && response.status() == StatusCode::FOUND {
-        *response.status_mut() = StatusCode::SEE_OTHER;
-    }
-    response
-}
 async fn mutate(
     pool: PgPool,
     language: Language,
     session: BrowserSession,
     limiter: RateLimiter,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    request: Request,
     selection: Revocation,
 ) -> Result<Response, StatusCode> {
+    let (parts, _) = request.into_parts();
+    let headers = parts.headers;
+    let redirect = |path: &str| {
+        if parts.method == Method::DELETE {
+            Redirect::to(path).into_response()
+        } else {
+            redirect(path)
+        }
+    };
     let actor = actor(&session, &headers).await?;
     let Some(Extension(ConnectInfo(peer))) = peer else {
         return Ok(Denial::Unavailable.response(language, false));
@@ -278,12 +319,9 @@ macro_rules! bulk_handler {
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            headers: HeaderMap,
-            method: Method,
+            request: Request,
         ) -> Result<Response, StatusCode> {
-            let response =
-                mutate(pool, language, session, limiter, peer, headers, $selection).await?;
-            Ok(revocation_redirect(method, response))
+            mutate(pool, language, session, limiter, peer, request, $selection).await
         }
     };
 }
@@ -294,22 +332,21 @@ async fn revoke_one(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
-    (peer, headers): (Option<Extension<ConnectInfo<SocketAddr>>>, HeaderMap),
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
-    method: Method,
+    request: Request,
 ) -> Result<Response, StatusCode> {
     let id = uuid::Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let response = mutate(
+    mutate(
         pool,
         language,
         session,
         limiter,
         peer,
-        headers,
+        request,
         Revocation::One(id),
     )
-    .await?;
-    Ok(revocation_redirect(method, response))
+    .await
 }
 /// T04 remains unchanged: this composition middleware observes only login redirects
 /// carrying a newly rotated authenticated cookie. Refusals never create login events.
@@ -380,13 +417,8 @@ pub fn delivery(
     }
     let notifications = oteryn_identity::sessions::security_notifications(pool)
         .map_err(|_| "security notifications unavailable")?;
-    let sender = oteryn_notify::SmtpSender::new(
-        &std::env::var("OTERYN_SMTP_HOST")?,
-        std::env::var("OTERYN_SMTP_USERNAME")?,
-        std::env::var("OTERYN_SMTP_PASSWORD")?,
-        std::env::var("OTERYN_SMTP_FROM")?,
-    )
-    .map_err(|_| "SMTP configuration invalid")?;
+    let sender =
+        oteryn_notify::SmtpSender::configured().map_err(|_| "SMTP configuration invalid")?;
     Ok(Some(oteryn_notify::Delivery {
         notifications,
         sender: std::sync::Arc::new(sender),

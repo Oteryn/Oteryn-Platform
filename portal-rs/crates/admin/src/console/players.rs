@@ -1,6 +1,7 @@
 //! R1 player views. Only allowlisted fields reach templates; personal fields are
 //! masked even when present in a verified response. Reads fail if auditing fails.
 use super::access::{Backend, Console, Error, Page, language, tr};
+use super::remediation::{Selection, View};
 use crate::{
     audit::{
         AdminControlAudit, AdminControlAuditWriter, AuditContext, AuditOutcome, ReadView, RiskClass,
@@ -23,11 +24,15 @@ pub struct Input {
     pub lang: Option<String>,
     pub q: Option<String>,
     pub character: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<Selection>,
 }
 impl Input {
     pub fn validate(&self) -> Result<(), Error> {
         language(self.lang.as_deref())?;
-        if self.q.is_some() && self.character.is_some() {
+        if (self.q.is_some() && self.character.is_some())
+            || (self.remediation.is_some() && (self.q.is_some() || self.character.is_some()))
+        {
             return Err(Error::BadInput);
         }
         if let Some(q) = &self.q
@@ -79,6 +84,11 @@ pub struct Item {
     pub count: String,
 }
 #[derive(Debug, Clone)]
+pub struct StashBalance {
+    pub type_id: String,
+    pub count: String,
+}
+#[derive(Debug, Clone)]
 pub struct Sanction {
     pub sanction_id: String,
     pub kind: String,
@@ -91,6 +101,7 @@ pub struct Snapshot {
     pub observed_at: String,
     pub characters: Option<Vec<Character>>,
     pub inventory: Option<Vec<Item>>,
+    pub stash_balances: Vec<StashBalance>,
     pub sanctions: Option<Vec<Sanction>>,
 }
 /// The shared audit writer stores one R1 event before releasing the view.
@@ -194,6 +205,11 @@ pub(crate) async fn view<B: Backend>(
             state.check(actor, "support.tickets.manage").await?;
         }
         let lang = language(input.lang.as_deref())?;
+        if let Some(selection) = input.remediation {
+            let mut page = Page::new(lang, "remediation");
+            page.remediation = Some(View::new(lang, selection));
+            return Ok(page);
+        }
         let mut page = Page::new(lang, "players");
         page.search = can_search;
         for title in ["characters", "inventory", "sanctions"] {
@@ -275,7 +291,9 @@ pub(crate) async fn view<B: Backend>(
                     "player.inventory.get",
                 )
                 .await?;
-                snapshot.inventory
+                snapshot
+                    .inventory
+                    .map(|items| (items, snapshot.stash_balances))
             } else {
                 None
             }
@@ -284,7 +302,7 @@ pub(crate) async fn view<B: Backend>(
         };
         page.section(
             "inventory",
-            inventory.map(|rows| {
+            inventory.map(|(rows, stash)| {
                 rows.into_iter()
                     .map(|i| {
                         format!(
@@ -292,6 +310,14 @@ pub(crate) async fn view<B: Backend>(
                             i.instance_id, i.type_id, i.location, i.count
                         )
                     })
+                    .chain(stash.into_iter().map(|balance| {
+                        format!(
+                            "{} · {} · {}",
+                            tr(lang, "stash"),
+                            balance.type_id,
+                            balance.count
+                        )
+                    }))
                     .collect()
             }),
         );
@@ -368,11 +394,14 @@ pub(crate) async fn page<B: Backend>(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     headers: axum::http::HeaderMap,
-    Query(mut input): Query<Input>,
+    Query(input): Query<Input>,
 ) -> Result<Response, Error> {
     if (input.q.is_some() || input.character.is_some()) && !super::trusted_navigation(&headers) {
         return Err(Error::Denied);
     }
+    let mut input = input;
+    let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
+    input.lang = Some(lang.to_owned());
     let backend = if input.character.is_some() {
         state.backend.for_navigation(session.clone(), &headers)
     } else {
@@ -387,6 +416,9 @@ pub(crate) async fn page<B: Backend>(
         .lang
         .get_or_insert_with(|| oteryn_web::negotiate(&headers).code().to_owned());
     let mut page = view(&scoped, actor, input).await?;
+    if state.check(actor, "game.sanction.read").await.is_ok() {
+        page.sanction_reviews = Some(tr(page.lang, "sanction-reviews"));
+    }
     if page.search && state.backend.advertised("player.search").await {
         page.csrf = session.csrf_token().await?;
     }
@@ -408,12 +440,18 @@ pub(super) async fn search<B: Backend>(
     State(state): State<Arc<Console<B>>>,
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
+    headers: axum::http::HeaderMap,
     axum::Form(form): axum::Form<SearchForm>,
 ) -> Result<axum::response::Redirect, Error> {
     let input = Input {
         q: Some(form.q),
-        lang: form.lang,
+        lang: Some(
+            super::locale::select(form.lang.as_deref(), &headers)
+                .ok_or(Error::BadInput)?
+                .to_owned(),
+        ),
         character: None,
+        remediation: None,
     };
     let query = serde_urlencoded::to_string(&input).map_err(|_| Error::BadInput)?;
     input.validate()?;
@@ -453,6 +491,7 @@ pub(super) async fn retry<B: Backend>(
         q: None,
         lang: form.lang,
         character: Some(form.character),
+        remediation: None,
     };
     input.validate()?;
     state.check(actor, "game.player.read").await?;

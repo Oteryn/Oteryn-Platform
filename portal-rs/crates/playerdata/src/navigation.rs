@@ -37,4 +37,36 @@ pub fn register(registry: &mut Registry) {
         Group::World,
         false,
     );
+    registry.section(
+        true,
+        "item-journal",
+        "shell-item-journal",
+        "account/journal/items",
+        Group::Account,
+        false,
+    );
+    registry.section(
+        true,
+        "weekly-notes",
+        "shell-weekly-notes",
+        "account/journal/reports/weekly-note",
+        Group::Account,
+        false,
+    );
+    registry.section(
+        true,
+        "player-journal",
+        "shell-player-journal",
+        "account/journal",
+        Group::Account,
+        false,
+    );
+    registry.section(
+        true,
+        "account-dashboard",
+        "shell-account-dashboard",
+        "account/dashboard",
+        Group::Account,
+        false,
+    );
 }

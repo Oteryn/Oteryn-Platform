@@ -57,12 +57,12 @@ pub fn fixed_rational(
     if expected > MAX_KILLS as f64 {
         return Err(EstimateError::NumericEnvelope);
     }
-    let threshold = |confidence| minimum(required, p, confidence);
+    let threshold = |confidence| minimum(required, (numerator, denominator), p, confidence);
     Ok(Estimate {
         expected_kills: expected,
-        p50_kills: threshold(0.5)?,
-        p80_kills: threshold(0.8)?,
-        p95_kills: threshold(0.95)?,
+        p50_kills: threshold(50)?,
+        p80_kills: threshold(80)?,
+        p95_kills: threshold(95)?,
     })
 }
 
@@ -104,15 +104,170 @@ fn tail(kills: u64, p: f64, required: u64) -> f64 {
     }
 }
 
-fn minimum(required: u64, p: f64, confidence: f64) -> Result<u64, EstimateError> {
-    if p == 1.0 {
+fn meets_confidence(
+    kills: u64,
+    required: u64,
+    (numerator, denominator): (u64, u64),
+    p: f64,
+    percent: u8,
+) -> Result<bool, EstimateError> {
+    // The P80 and P95 rational ties occur only with a single trial.
+    if kills == 1 {
+        return Ok(100 * numerator >= u64::from(percent) * denominator);
+    }
+    // At 2r−1 trials the median boundary is exactly p=1/2 by binomial symmetry.
+    if percent == 50 && kills == 2 * required - 1 {
+        return Ok(2 * numerator >= denominator);
+    }
+    let difference = tail(kills, p, required) - f64::from(percent) / 100.0;
+    // Log-space recurrence and summation round each term. Near the threshold,
+    // require outward-rounded probability bounds to establish the sign.
+    let tolerance = 32.0 * f64::EPSILON * required as f64 * (1.0 + (kills as f64).ln());
+    if difference.abs() > tolerance {
+        return Ok(difference > 0.0);
+    }
+    let probability = (numerator, denominator);
+    bounded_comparison::<4>(kills, required, probability, percent)
+        .or_else(|| bounded_comparison::<6>(kills, required, probability, percent))
+        .or_else(|| bounded_comparison::<8>(kills, required, probability, percent))
+        .ok_or(EstimateError::NumericEnvelope)
+}
+
+// Fixed-point masses with big-endian limbs for integer comparison. The mode
+// has unit mass, with 38 high bits of headroom for up to 100 * (MAX_KILLS + 1)
+// such masses. Adding limbs increases fractional precision (90, 154, 218 bits).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Mass<const LIMBS: usize>([u32; LIMBS]);
+
+impl<const LIMBS: usize> Mass<LIMBS> {
+    fn from_units(units: u32) -> Self {
+        let mut limbs = [0; LIMBS];
+        limbs[LIMBS - 1] = units;
+        Self(limbs)
+    }
+
+    fn add(&mut self, rhs: Self) {
+        let mut carry = false;
+        for (lhs, rhs) in self.0.iter_mut().zip(rhs.0).rev() {
+            (*lhs, carry) = lhs.carrying_add(rhs, carry);
+        }
+    }
+
+    fn mul_div(mut self, factor: u128, divisor: u128, round_up: bool) -> Self {
+        // Each ratio operand is at most MAX_KILLS times a 53-bit probability
+        // component. A 32-bit limb plus carry fits in a u128 in both passes.
+        let mut carry = 0;
+        for limb in self.0.iter_mut().rev() {
+            let product = u128::from(*limb) * factor + carry;
+            *limb = product as u32;
+            carry = product >> 32;
+        }
+        for limb in &mut self.0 {
+            let dividend = (carry << 32) | u128::from(*limb);
+            *limb = (dividend / divisor) as u32;
+            carry = dividend % divisor;
+        }
+        if round_up && carry != 0 {
+            self.add(Self::from_units(1));
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MassBounds<const LIMBS: usize> {
+    lower: Mass<LIMBS>,
+    upper: Mass<LIMBS>,
+}
+
+fn bounded_comparison<const LIMBS: usize>(
+    kills: u64,
+    required: u64,
+    (numerator, denominator): (u64, u64),
+    percent: u8,
+) -> Option<bool> {
+    // Ratios of adjacent binomial masses are exact. Starting at a mode
+    // avoids underflow and makes each step away from it nonincreasing.
+    let successes = u128::from(numerator);
+    let failures = u128::from(denominator - numerator);
+    let mode = ((u128::from(kills + 1) * successes) / u128::from(denominator)) as u64;
+    let mut unit = Mass([0; LIMBS]);
+    unit.0[1] = 1 << 26;
+    let mode_mass = MassBounds {
+        lower: unit,
+        upper: unit,
+    };
+    // The rounding error per term is at most one unit per step. At distance d
+    // from the mode, the exact mass is at most exp(-d*(d-1)/(2*kills)) times
+    // the mode mass, so the cutoff avoids walking long tails one trial at a time.
+    let cutoff = Mass::from_units(kills as u32);
+    let zero = Mass::from_units(0);
+    let mut sums = [MassBounds {
+        lower: zero,
+        upper: zero,
+    }; 2];
+    sums[usize::from(mode >= required)] = mode_mass;
+    for (upward, length) in [(false, mode), (true, kills - mode)] {
+        let mut mass = mode_mass;
+        for offset in 1..=length {
+            let (k, factor, divisor) = if upward {
+                let k = mode + offset;
+                (
+                    k,
+                    u128::from(kills - k + 1) * successes,
+                    u128::from(k) * failures,
+                )
+            } else {
+                let k = mode - offset;
+                (
+                    k,
+                    u128::from(k + 1) * failures,
+                    u128::from(kills - k) * successes,
+                )
+            };
+            mass.lower = mass.lower.mul_div(factor, divisor, false);
+            mass.upper = mass.upper.mul_div(factor, divisor, true);
+            if mass.upper <= cutoff {
+                // Every omitted term is bounded by the current upper mass.
+                let remainder = mass
+                    .upper
+                    .mul_div(u128::from(length - offset + 1), 1, false);
+                for sum in &mut sums {
+                    sum.upper.add(remainder);
+                }
+                break;
+            }
+            let sum = &mut sums[usize::from(k >= required)];
+            sum.lower.add(mass.lower);
+            sum.upper.add(mass.upper);
+        }
+    }
+    let [miss, hit] = sums;
+    let hit_weight = u128::from(100 - percent);
+    let miss_weight = u128::from(percent);
+    if hit.lower.mul_div(hit_weight, 1, false) >= miss.upper.mul_div(miss_weight, 1, false) {
+        Some(true)
+    } else if hit.upper.mul_div(hit_weight, 1, false) < miss.lower.mul_div(miss_weight, 1, false) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn minimum(
+    required: u64,
+    probability: (u64, u64),
+    p: f64,
+    percent: u8,
+) -> Result<u64, EstimateError> {
+    if probability.0 == probability.1 {
         return Ok(required);
     }
     let mut low = required - 1;
     let mut high = ((required as f64 / p).ceil() as u64)
         .max(required)
         .min(MAX_KILLS);
-    while tail(high, p, required) < confidence {
+    while !meets_confidence(high, required, probability, p, percent)? {
         if high == MAX_KILLS {
             return Err(EstimateError::NumericEnvelope);
         }
@@ -121,7 +276,7 @@ fn minimum(required: u64, p: f64, confidence: f64) -> Result<u64, EstimateError>
     }
     while high - low > 1 {
         let mid = low + (high - low) / 2;
-        if tail(mid, p, required) >= confidence {
+        if meets_confidence(mid, required, probability, p, percent)? {
             high = mid;
         } else {
             low = mid;

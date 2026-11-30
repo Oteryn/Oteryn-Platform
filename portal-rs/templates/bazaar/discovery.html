@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.text("discovery-title") }}</title>
+</head>
+<body>
+<header>
+  <nav aria-label="{{ self.text("title") }}">
+    <a href="/{{ lang }}/bazaar">{{ self.text("title") }}</a>
+    <a href="/{{ lang }}/account/bazaar">{{ self.text("own") }}</a>
+  </nav>
+</header>
+<main>
+  <h1>{{ self.text("discovery-title") }}</h1>
+  {% if csrf.is_some() %}
+    <p><a href="{{ toggle_tab_url }}">{% if criteria.tab == SearchTab::Watched %}{{ self.text("discovery-current") }}{% else %}{{ self.text("discovery-watched") }}{% endif %}</a></p>
+  {% endif %}
+  <form method="get" action="/{{ lang }}/bazaar/discovery">
+    {% if criteria.tab == SearchTab::Watched %}<input type="hidden" name="tab" value="watched">{% endif %}
+    <p><label>{{ self.text("discovery-name") }} <input type="search" name="text" maxlength="100" value="{{ criteria.text }}"></label></p>
+    <p><label>{{ self.text("kind") }}
+      <select name="kind">
+        <option value="">{{ self.text("discovery-any") }}</option>
+        <option value="character"{% if criteria.kind == "character" %} selected{% endif %}>{{ self.text("character") }}</option>
+        <option value="item"{% if criteria.kind == "item" %} selected{% endif %}>{{ self.text("item") }}</option>
+      </select>
+    </label></p>
+    <p><label>{{ self.text("currency") }}
+      <select name="currency">
+        <option value="">{{ self.text("discovery-any") }}</option>
+        <option value="coins"{% if criteria.currency == "coins" %} selected{% endif %}>{{ self.text("discovery-coins") }}</option>
+        <option value="gold"{% if criteria.currency == "gold" %} selected{% endif %}>{{ self.text("discovery-gold") }}</option>
+      </select>
+    </label></p>
+    <p><label>{{ self.text("discovery-price-min") }} <input name="price_min" type="number" min="0" max="999999999999" value="{{ criteria.price_min }}"></label></p>
+    <p><label>{{ self.text("discovery-price-max") }} <input name="price_max" type="number" min="0" max="999999999999" value="{{ criteria.price_max }}"></label></p>
+    <p><label>{{ self.text("world") }} ID <input name="world" maxlength="36" value="{{ criteria.world }}"></label></p>
+    <p><label>{{ self.text("discovery-level-min") }} <input name="level_min" type="number" min="1" max="5000" value="{{ criteria.level_min }}"></label></p>
+    <p><label>{{ self.text("discovery-level-max") }} <input name="level_max" type="number" min="1" max="5000" value="{{ criteria.level_max }}"></label></p>
+    <p><label><input type="checkbox" name="with_bids" value="true"{% if criteria.with_bids %} checked{% endif %}> {{ self.text("discovery-with-bids") }}</label></p>
+    <p><label>{{ self.text("discovery-sort") }}
+      <select name="sort">
+        <option value="ending"{% if criteria.sort == SearchSort::Ending %} selected{% endif %}>{{ self.text("discovery-ending") }}</option>
+        <option value="ending_desc"{% if criteria.sort == SearchSort::EndingDesc %} selected{% endif %}>{{ self.text("discovery-ending-desc") }}</option>
+        <option value="newest"{% if criteria.sort == SearchSort::Newest %} selected{% endif %}>{{ self.text("discovery-newest") }}</option>
+        <option value="oldest"{% if criteria.sort == SearchSort::Oldest %} selected{% endif %}>{{ self.text("discovery-oldest") }}</option>
+        <option value="price_asc"{% if criteria.sort == SearchSort::PriceAsc %} selected{% endif %}>{{ self.text("discovery-price-asc") }}</option>
+        <option value="price_desc"{% if criteria.sort == SearchSort::PriceDesc %} selected{% endif %}>{{ self.text("discovery-price-desc") }}</option>
+        <option value="level_asc"{% if criteria.sort == SearchSort::LevelAsc %} selected{% endif %}>{{ self.text("discovery-level-asc") }}</option>
+        <option value="level_desc"{% if criteria.sort == SearchSort::LevelDesc %} selected{% endif %}>{{ self.text("discovery-level-desc") }}</option>
+      </select>
+    </label></p>
+    <button type="submit">{{ self.text("discovery-search") }}</button>
+  </form>
+
+  {% if let Some(token) = csrf %}
+  <section>
+    <h2>{{ self.text("discovery-saved") }}</h2>
+    <form method="post" action="{{ current_url }}">
+      <input type="hidden" name="_csrf" value="{{ token }}">
+      <label>{{ self.text("discovery-save-name") }} <input name="name" maxlength="80" required></label>
+      <button name="action" value="save">{{ self.text("discovery-save") }}</button>
+    </form>
+    {% if !saved.is_empty() %}
+    <ul>
+      {% for (name, url) in saved %}
+      <li>
+        {% if let Some(url) = url %}<a href="{{ url }}">{{ name }}</a>{% else %}{{ name }}{% endif %}
+        <form method="post" action="{{ current_url }}">
+          <input type="hidden" name="_csrf" value="{{ token }}">
+          <input type="hidden" name="name" value="{{ name }}">
+          <button name="action" value="delete" aria-label="{{ self.text("discovery-delete") }} {{ name }}">{{ self.text("discovery-delete") }}</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <section>
+    <h2>{% if criteria.tab == SearchTab::Watched %}{{ self.text("discovery-watched") }}{% else %}{{ self.text("discovery-current") }}{% endif %}</h2>
+    {% for listing in listings %}
+    <article>
+      <h3><a href="/{{ lang }}/bazaar/{{ listing.id }}">{{ listing.name }}</a></h3>
+      <p>{% if listing.kind == "character" %}{{ self.text("character") }}{% else %}{{ self.text("item") }}{% endif %}
+        {% if let Some(level) = listing.level %} · {{ self.text("level") }} {{ level }}{% endif %}
+        {% if let Some(price) = listing.price %} · {{ price }} {% if listing.currency == "gold" %}{{ self.text("discovery-gold") }}{% else %}{{ self.text("discovery-coins") }}{% endif %}{% endif %}</p>
+      {% if let Some(worlds) = listing.facets.get(&SearchField::World) %}
+      {% for world in worlds %}<p>{{ self.text("world") }}: {{ world }}</p>{% endfor %}
+      {% endif %}
+      <p>{{ self.text("deadline") }}: {{ listing.ends_at }}</p>
+      {% if let Some(token) = csrf %}
+      <form method="post" action="{{ current_url }}">
+        <input type="hidden" name="_csrf" value="{{ token }}">
+        <input type="hidden" name="listing" value="{{ listing.id }}">
+        {% if criteria.tab == SearchTab::Watched %}
+        <button name="action" value="unwatch" aria-label="{{ self.text("discovery-unwatch") }} {{ listing.name }}">{{ self.text("discovery-unwatch") }}</button>
+        {% else %}
+        <button name="action" value="watch" aria-label="{{ self.text("discovery-watch") }} {{ listing.name }}">{{ self.text("discovery-watch") }}</button>
+        {% endif %}
+      </form>
+      {% endif %}
+    </article>
+    {% else %}
+    <p>{{ self.text("discovery-empty") }}</p>
+    {% endfor %}
+    {% if let Some(url) = previous %}<a rel="prev" href="{{ url }}">{{ self.text("discovery-previous") }}</a>{% endif %}
+    {% if let Some(url) = next %}<a rel="next" href="{{ url }}">{{ self.text("next") }}</a>{% endif %}
+  </section>
+</main>
+</body>
+</html>

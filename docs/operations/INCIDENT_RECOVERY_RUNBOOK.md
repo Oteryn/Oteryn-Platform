@@ -1,249 +1,318 @@
-# Oteryn Platform Incident and Recovery Runbook
+# Oteryn Platform incident and recovery runbook
 
-## Status
+Use this runbook for the live Rust Portal on `oteryn-vps`. The deployment
+layout and encrypted backup procedure are in the [Oracle operator guide](../../deploy/oracle/README.md).
+Run host commands from the authorized operator console. Keep raw logs, private
+configuration, dumps, account data and witness files in restricted custody.
+Put only redacted findings and references in the incident record.
 
-Provider-neutral Phase 7 runbook baseline — 2026-07-20.
+## Declare, page and hand over
 
-This runbook defines safe decision order and repository-owned checks. It intentionally does not invent provider-specific commands, production endpoints, private network details or backup tooling that are not proven by current deployment evidence.
+Treat suspected credential or MFA compromise, unauthorized role changes,
+database corruption, a failed release with unknown schema state, and loss of
+origin control as urgent. The first responder owns the incident until an
+authorized incident lead explicitly accepts it.
 
-Never paste secrets, credentials, tokens, private keys, production `.env` contents or unnecessary personal data into incident tickets, chat, Git commits or this document.
+- Page the Platform on-call (incident coordination), Oracle deployment owner
+  (runner, host, edge and release journal), and database/backup owner (write
+  fence, backup identity and restore). Page the security owner for compromised
+  accounts, role changes or credentials, the mail/DNS owner for sender or
+  domain incidents, and the Game integration owner for native auth, evidence
+  or cross-system state. The release owner authorizes reopening.
+- Use the owner-approved duty roster retained off-host, with the primary and
+  alternate phone or pager and an independent incident channel. Keep that copy
+  available without the VPS, Portal, its SMTP provider or its DNS. If the
+  primary fails to acknowledge within the roster deadline, call the alternate
+  and then the release owner. An unavailable roster, unacknowledged page or
+  missing authorization keeps affected capabilities fenced.
+- Send the incident ID, UTC time and impact, environment, candidate and
+  last-known-good SHAs, representative `X-Request-ID` values, containment so
+  far, decisions needed and next update time. Record the receiving owner's
+  acknowledgement and the exact authority transferred (for example, staging
+  only, or production read-only). The incoming lead confirms the active
+  fences and who can lift them. Record delivery and acknowledgement separately.
+- Publish a redacted EN/PL update through `/admin/status` when the Portal and
+  DB are reachable and an authorized staff member is available. During a
+  Portal or DB outage use the owner-approved off-host channel and record the
+  timestamp and link in the incident record. Treat the Portal's public status
+  pages and Atom feeds as part of the Portal failure domain.
 
-## Severity orientation
+## Read status and isolate
 
-Treat an event as potentially critical when it involves any of:
+The live Compose project is `oteryn-portal`, using
+`/opt/oteryn-portal/compose.yml`. Its roles are `portal` (HTTP and internal
+issuer), `portal-worker` (outbox and scheduled work), `portal-gateway` (native
+gateway), and `portal-pg` (PostgreSQL). The separate `portal migrate` one-off
+uses the schema owner. The manual Oracle qualification composition is a
+different layout.
 
-- suspected credential/token/session/MFA-secret exposure;
-- administrator privilege escalation or unauthorized role changes;
-- unauthorized legacy engine shared writes;
-- database corruption/loss or unverified restore state;
-- broad authentication failure/bypass;
-- confirmed remote code execution;
-- loss of control of the production origin or secret-injection mechanism.
-
-Exact organizational severity labels/on-call routing remain deployment/operations evidence and are currently `UNKNOWN`.
-
-## Universal first response
-
-1. Preserve evidence without copying secrets into public or repository-visible channels.
-2. Identify the exact environment, observed time window and affected commit/release SHA if known.
-3. Record representative server-generated `X-Request-ID` values where available.
-4. Determine whether the incident is application-only, dependency-specific, shared-write related or infrastructure/provider related.
-5. Prefer disabling the affected capability or failing closed over weakening authentication/authorization/privilege boundaries.
-6. Do not rotate, revoke or destroy data blindly before identifying rollback/recovery dependencies.
-7. After containment, run the relevant repository verifiers and regression suite on the candidate recovery version.
-
-## Application production-configuration failure
-
-Examples:
-
-- debug accidentally enabled;
-- non-production environment mode;
-- missing application key;
-- insecure cookie configuration;
-- wrong/non-HTTPS application URL;
-- non-delivery mail transport preventing password recovery.
-
-Immediate actions:
-
-1. Stop or block promotion of the affected release when safe to do so.
-2. Run:
-
-```text
-php legacy/artisan production:verify-configuration
+```bash
+portal_compose() {
+  docker compose -p oteryn-portal -f /opt/oteryn-portal/compose.yml "$@"
+}
+portal_compose ps --all portal portal-worker portal-gateway portal-pg
+sudo env SSH_ORIGINAL_COMMAND=status /usr/bin/python3 /opt/oteryn-oracle/actions-deploy.py platform
 ```
 
-3. Correct effective environment configuration through the actual deployment/secret-management mechanism. Do not commit production secrets.
-4. Re-run the verifier and health checks.
-5. Re-test login/session/password-recovery behavior as applicable.
-6. Record exact release SHA and corrected configuration class, not secret values.
+The same status action is available in `Oracle Operations` on `main` with
+`action=status` and no source SHA. Success prints `platform_ready=true` after
+all four containers pass status, the three application roles share the
+recorded revision, and direct `/readyz`, `/en/register` and `/pl/register`
+return HTTP 200. A pending journal or missing current receipt refuses this
+check. Keep that refusal in the incident record even if the public site loads.
 
-If the deployment mechanism itself is unknown, escalate to the deployment owner rather than inventing a provider command.
+From the host, use the private bridge to separate application and edge
+failures. Require each expected HTTP status without following redirects.
 
-## Suspected Platform credential or session compromise
-
-Immediate containment:
-
-1. Identify affected Platform Identity/identities without exposing credentials.
-2. Use existing supported password-change/reset and session-revocation mechanisms where appropriate.
-3. For administrator identities, review administrator audit events and role assignments.
-4. Require MFA recovery/reset handling as a privileged security action when MFA factors are suspected compromised.
-5. Review relevant request IDs and bounded application logs for the incident window.
-6. Do not assume legacy engine/login-server sessions are revoked by Platform session revocation; cross-path revocation remains a separate contract boundary.
-
-Recovery verification:
-
-- Platform login works for the recovered Identity;
-- previous Platform sessions are revoked according to policy;
-- administrator access still requires confirmed MFA plus explicit permission;
-- no unauthorized role assignment remains.
-
-## Suspected administrator privilege escalation
-
-1. Restrict administrator access at the strongest available application/edge boundary without removing forensic evidence.
-2. Review `admin_audit_events` for bootstrap, role assignment/removal and privileged CMS changes.
-3. Confirm current role assignments directly from Platform-owned RBAC state.
-4. Remove unauthorized role assignments through the supported audited role-management path when possible.
-5. Preserve at least one legitimate `platform_admin`; the supported path prevents deleting the final assignment.
-6. Reset/recover affected administrator credentials/MFA as appropriate.
-7. Verify deny-by-default routes with an authorized and unauthorized test identity before reopening access.
-
-Cloudflare Access may be an additional containment layer only if deployment evidence proves it is actually configured. Do not rely on it otherwise.
-
-## Suspected legacy engine generic read credential over-privilege
-
-Run:
-
-```text
-php legacy/artisan canary:verify-db-privileges
+```bash
+portal_ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "oteryn-oracle_private").IPAddress}}' oteryn-portal-portal-1)
+test -n "$portal_ip"
+for path in /healthz /readyz /en/register /pl/register; do
+  printf '%s ' "$path"
+  curl --noproxy '*' --silent --show-error --max-time 10 --output /dev/null \
+    --write-out '%{http_code}\n' "http://$portal_ip:8080$path"
+done
 ```
 
-Expected behavior: fail closed if the effective generic legacy engine credential exceeds the approved read-only boundary.
+`/healthz` tests the process. `/readyz` returns 503 on a failed DB probe. From
+off-host, check HTTPS on `oteryn.com` and the affected configured host. If native
+gateway service is already authorized, check its `/ready` and `/version` on
+`gateway.oteryn.com`. A ready gateway does not qualify native login.
 
-Actions on failure:
+Pause runner dispatch and obtain the Oracle owner's confirmation that any
+in-flight deploy or migration has stopped or reached a known state before
+changing Compose. With incident-lead approval, have the edge owner block
+affected ingress through the configured controls. For an unsafe writer or
+suspect DB, stop all three app roles and confirm they are no longer running.
 
-1. Stop using the affected credential for Oteryn Platform where operationally safe.
-2. Rotate/reprovision the credential through the actual secret-management/database owner process.
-3. Re-run the verifier before restoring the integration.
-4. Review whether unauthorized writes occurred using database/provider evidence.
+```bash
+portal_compose stop portal portal-worker portal-gateway
+portal_compose ps --all portal portal-worker portal-gateway portal-pg
+```
 
-Do not broaden application permissions to accommodate an over-privileged credential.
+The DB owner must also fence other writers, including one-off migration or
+operator clients. Retain the DB, journals, backups and witness. Leave real
+payments off (`OTERYN_PAYMENTS_ENABLED`, `OTERYN_STRIPE_ENABLED` and
+`PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED` disabled). Game incident checks use
+only capabilities already authorized and enabled under their existing flags.
+Leave those flags at their default off in drills.
 
-## Public server runtime state
+For suspected account compromise, use supported identity recovery and session
+revocation with security-owner approval. Review `account_roles` and the
+append-only `audit_log`, using the audited staff role-management path for
+changes and preserving a legitimate platform administrator. Require MFA and
+permission checks with approved authorized and unauthorized accounts before
+reopening staff routes. Browser session revocation alone cannot establish
+native session revocation. Coordinate enabled native capabilities with the
+Game integration owner through the applicable contract.
 
-The Platform no longer reads a runtime Redis store. The public server and home pages always show the live server/channel runtime as unavailable (the `/online` character list is unaffected and still reads `cluster_sessions` while the legacy public-data source is enabled), without offline or zero counts, until the native projection provides it.
+## Reconcile a failed release journal
 
-Actions:
+1. On `oteryn-vps`, inspect the retained records under
+   `/opt/oteryn-oracle/state/actions`. Record candidate SHA, phase, schema and
+   image IDs from `platform-pending.json`, and the previously accepted SHA
+   from `platform-current.json` and its `<sha>-platform.json` receipt. Review
+   the private `failure-*.log` for the actual failure. Compare the retained
+   `<candidate>-portal.compose.before` and `<candidate>-portal.gateway.before`
+   with the active files in private. Inspect each running app image and its
+   `org.opencontainers.image.revision` label. The helper can restart the
+   previous images after migration or readiness failure while leaving the
+   pending marker and database in place.
 
-1. Confirm the application health route and the public server page render their unavailable state, not an error.
-2. Do not provision or restore a runtime Redis principal for the Platform; none is read.
-3. Escalate native runtime-status ingestion problems to the Game integration owner.
+   ```bash
+   actions_state=/opt/oteryn-oracle/state/actions
+   jq '{sha, phase, schema, previous_image, platform_image}' \
+     "$actions_state/platform-pending.json" "$actions_state/platform-current.json"
+   for role in portal portal-worker portal-gateway; do
+     docker inspect --format '{{.Name}} {{.Image}} {{.State.Status}} {{.RestartCount}}' "oteryn-portal-$role-1"
+   done
+   docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
+     "$(docker inspect --format '{{.Image}}' oteryn-portal-portal-1)"
+   ```
 
-## Mail delivery incident
+   Compare the gateway and worker image IDs with the portal's before relying
+   on its label. A missing current record on a first release leaves no
+   runner-qualified predecessor.
+2. Treat `prepared` as incomplete release evidence, `schema_unknown` as
+   ambiguous migration outcome, `schema_known` as migration exit success
+   requiring independent schema and readiness verification, and a retained
+   `ready` as an interrupted finalization until verified against the running
+   roles and both receipts. Inspect the live migration ledger as described
+   below. Compare the applied versions and checksums with the qualified
+   source inventories of both revisions. A missing ledger, failed migration,
+   unexpected row, or unreadable schema keeps the writers fenced. An app
+   image rollback says nothing about the schema.
+3. The Oracle and DB owners choose the recovery direction. Use the predecessor
+   only if the actual schema is compatible. Otherwise require a qualified
+   forward fix or a separately authorized restore. Retain the pending record,
+   pre-release dump, and both file snapshots. There is no automatic migration
+   reversal or journal-clear command. Any host-side retirement of a pending
+   marker requires an approved reconciliation record with the identified
+   schema, running image, receipt consistency, preserved original journal and
+   evidence that no runner is active. An unknown outcome remains pending.
+4. After the authorized reconciliation, run ordinary `platform status` again,
+   verify the expected revision, take two consecutive passing readiness
+   samples with unchanged app restart counts, and repeat the affected login,
+   registration, mail and staff checks. Dispatch a subsequent deploy only via
+   `Oracle Operations` for qualified protected main. Never fabricate a
+   current receipt to make status pass.
 
-1. Run `production:verify-configuration` to catch obvious non-delivery/test transport configuration.
-2. Confirm provider/transport health using the actual mail provider evidence.
-3. Verify password-recovery delivery end to end with a controlled test account.
-4. Do not weaken password-recovery token security or bypass ownership checks to compensate for mail failure.
-5. Record provider incident/delivery evidence without credentials or message bodies containing sensitive data.
+## PostgreSQL and retained witness recovery
 
-## Logging/monitoring degradation
+1. With writers fenced, have the DB owner identify the live Compose DB,
+   PostgreSQL major version, system identifier and desired UTC recovery point
+   before selecting backup artifacts. The Oracle [R2 procedure](../../deploy/oracle/README.md#recovery-from-r2)
+   starts from a base before the target and requires verified, contiguous WAL
+   and any timeline history. Confirm the Platform spool actually belongs to
+   `portal-pg`; a successful drill for a retained cluster does not qualify the
+   live DB. The release's `<sha>-platform.dump` is a separate logical backup.
+   List it with `pg_restore --list` and fully restore it into a disposable DB
+   before considering it as an alternative. It has no WAL coverage.
+2. Recover PostgreSQL 18.6 into a new network-isolated instance and volume
+   with no application, worker, gateway, or Game clients attached. Verify the
+   encrypted and plaintext checksums, run `pg_verifybackup` on the physical
+   base before starting the restore, and require recovery to reach and
+   promote at the intended target. Preserve the original live volume. The
+   Oracle weekly job runs through `oteryn-restore-test.service`; assess
+   `/opt/oteryn-oracle/state/offsite/restore-test.json` for `ok`, timestamps,
+   target, migration version, row counts and replayed remote WAL for the
+   right cluster. A failed or stale drill is escalation evidence.
+3. Inspect the migration ledger, accounts and RBAC counts against the expected
+   snapshot, and verify recent audit, CMS and provisioning state using
+   restricted access. Use this host-console query for journal diagnosis on
+   the live DB and the same SQL against the isolated restore using its own
+   separately verified connection.
 
-Application-side facts:
+   ```bash
+   docker exec -i oteryn-portal-portal-pg-1 sh -c \
+     'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "${POSTGRES_DB:-$POSTGRES_USER}"' <<'SQL'
+   BEGIN READ ONLY;
+   SELECT current_database(), current_setting('server_version'), system_identifier
+     FROM pg_control_system();
+   SELECT version, success, encode(checksum, 'hex') AS checksum
+     FROM _sqlx_migrations ORDER BY version;
+   SELECT count(*) AS accounts FROM accounts;
+   SELECT count(*) AS assigned_roles FROM account_roles;
+   SELECT max(created_at) AS latest_audit_at FROM audit_log;
+   COMMIT;
+   SQL
+   ```
 
-- requests receive a server-generated `X-Request-ID`;
-- bounded completion events can be emitted;
-- `stderr_json` is an available optional channel.
+4. For an already enabled native evidence deployment, verify the actual
+   portal mount and custody off the DB volume. The documented Oracle path is
+   `/opt/oteryn-oracle/native-evidence-witness`, mounted at
+   `/var/lib/oteryn/witness` and referenced by
+   `GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY`. Preserve the existing
+   `witness-store.id` and all floors together, with their ownership and modes.
+   Compare the restored `native_evidence_witness_stores.store_id` at `id=1`
+   privately with the retained marker. A different marker, missing witness or
+   unproven provenance blocks reopening. A pre-binding restore can rebind a
+   proven retained store through the normal evidence path. Rust reconciles
+   committed forward state via that path under locks. A restored source
+   below a retained floor must remain unavailable. Select a qualified restore
+   point at or above the floor, or escalate for reviewed fix-forward. Never
+   lower, empty or recreate a witness to make a restore pass. Keep signing
+   custody and any approved witness backup outside the DB backup spool.
+5. With the Game integration owner, confirm allowed evidence observations and
+   expected fail-closed replies on the configured internal mTLS surface with
+   a scoped test identity before allowing native traffic. A Platform PITR can
+   lose both a command intent and its idempotency record while Game keeps the
+   decision. Keep affected commands fenced until reconciled by both owners
+   under the [cross-system restore contract](../contracts/OTERYN_V2_GAME_RESTORE_RECONCILIATION_CONTRACT.md#platform-restore-the-other-direction).
+   Review pending and dead outbox work against external effects before
+   starting the worker. Record actual RTO, recovery point and measured data
+   loss (RPO), including any unknowns. Only the DB and incident owners can
+   authorize cutover to the verified new volume, followed by readiness,
+   scoped flows, a fresh backup and recorded release-owner approval.
 
-If centralized logs are missing:
+## SMTP and sender-domain verification
 
-1. Determine whether the application is still emitting logs locally/stderr using the actual deployment tooling.
-2. Preserve request IDs from user/error reports where possible.
-3. Verify sink/collector routing only with real deployment evidence.
-4. Do not claim alerts were delivered unless the configured monitoring/on-call system proves it.
-5. Restore collection/retention/access controls through the actual provider mechanism.
+Compare the effective `portal` and `portal-worker` settings privately for
+`OTERYN_SMTP_HOST`, `OTERYN_SMTP_USERNAME`, `OTERYN_SMTP_PASSWORD`,
+`OTERYN_MAIL_FROM`, `OTERYN_SMTP_TLS_MODE`, `OTERYN_SMTP_PORT` and
+`OTERYN_PUBLIC_ORIGIN`. Alerts can override the sender via `OTERYN_SMTP_FROM`.
+Use edge HTTPS for user links. Partial or invalid registration mail settings
+can refuse worker startup and registration POSTs return 503 when delivery is
+disabled. Keep verification jobs queued until the approved configuration is
+restored.
 
-A working application-side logger does not prove a working centralized observability pipeline.
+From an approved network path, substitute the configured SMTP host and port.
+Use STARTTLS (default port 587) or implicit TLS (default port 465), as configured.
 
-## Deployment regression or failed release
+```bash
+openssl s_client -starttls smtp -connect "${smtp_host}:${smtp_port}" \
+  -servername "$smtp_host" -verify_hostname "$smtp_host" -verify_return_error </dev/null
+# For implicit TLS, omit the two arguments: -starttls smtp
+dig +short TXT "$envelope_sender_domain"
+dig +short TXT "${dkim_selector}._domainkey.${dkim_domain}"
+dig +short TXT "_dmarc.${from_domain}"
+```
 
-Because the actual deployment provider/release mechanism is not yet documented, this repository cannot provide a safe universal rollback command.
+Resolve SPF at the envelope sender domain, DKIM at the provider's selector
+and signing domain, and DMARC at the visible From domain (check its
+organizational domain if it has no policy of its own). Compare DNS with the
+mail owner's approved provider settings. The TLS check does not establish
+SMTP authentication or delivery. Use a controlled mailbox and approved test
+account to submit registration and, where enabled, password recovery through
+the actual Portal and worker. Verify provider acceptance and receipt,
+Authentication-Results (SPF, DKIM and DMARC alignment), and the HTTPS link
+origin and expected account flow. No plaintext fallback, bypass, or bulk
+outbox replay. Report the time, message reference, redacted results and delivery
+lag to the mail owner.
 
-Decision order:
+## Alert and telemetry triage
 
-1. Identify the exact bad and last-known-good Oteryn Platform SHAs.
-2. Identify whether the release executed Platform-owned database migrations.
-3. Determine whether rollback is code-only, requires compatible schema state, or requires forward-fix/forward-recovery.
-4. Use the provider/deployment owner's documented rollback mechanism.
-5. Do not manually reverse database migrations in production without a reviewed data-preservation plan.
-6. Re-run:
-   - required CI on the recovery SHA;
-   - `production:verify-configuration` against effective runtime configuration;
-   - applicable legacy engine privilege verifiers;
-   - targeted critical flows.
-7. Record the incident timeline and root cause.
+- Compare off-host HTTPS and on-host readiness. If the app is healthy
+  directly but unreachable off-host, escalate to the edge/DNS owner.
+  Check `portal_compose logs --since 15m --tail 200 portal portal-worker portal-gateway portal-pg`
+  privately and correlate request IDs, releases and restart counts.
+- Use the approved collector for bearer-protected `/metrics`
+  (`OTERYN_METRICS_TOKEN`). Treat absence, 429 and `portal_metrics_db_up 0`
+  separately. For a 5xx spike, inspect the redacted error group and trend.
+  Check `portal_worker_jobs`, `portal_outbox_oldest_age_seconds` and mail
+  backlog to distinguish a consumer failure from a Portal read outage.
+  Operations email uses `OTERYN_ALERT_EMAILS`, `OTERYN_ALERT_5XX_THRESHOLD`
+  and the worker mail outbox. Confirm off-host alert receipt independently
+  when DB, worker or SMTP is suspected.
+- For backup alarms run `systemctl status oteryn-offsite-backup.service oteryn-restore-test.service`
+  and `journalctl -u oteryn-offsite-backup.service -u oteryn-restore-test.service --since today`
+  privately. Check `ok` and freshness of both offsite JSON records even if a
+  unit is no longer failed. Report stalled WAL, checksum failure or absent
+  receipts to the DB/backup owner and keep restore approval pending.
 
-If no deployment/rollback runbook exists for the real provider, production readiness remains blocked.
+Close with UTC timeline, exact affected/recovery SHAs, service and dependency
+checks, off-host acknowledgement, and explicit sign-off by the incident lead
+and relevant owners. A passed local drill qualifies its fixtures only.
 
-## Platform database corruption/loss or restore event
+## Drill record (2026-11-29 UTC)
 
-Do not improvise a restore from undocumented backups.
+Local tabletop and fixture drills on base
+`24f6eb6d2ca4d703757e0a7db14f255e3bac0228`. No live traffic, provider credentials,
+paid operations or Game traffic were used.
 
-1. Stop/fence writes if continued writes could worsen corruption, using the actual deployment controls.
-2. Identify affected data scope and last known healthy point.
-3. Escalate to the database/backup owner.
-4. Verify backup authenticity/integrity and intended restore target before destructive action.
-5. Restore only through the documented operational backup procedure.
-6. After restore, verify at minimum:
-   - Platform Identity/RBAC/CMS/audit/provisioning migrations/state;
-   - immutable Identity-to-legacy engine bindings;
-   - administrator role assignments;
-   - recent security/admin audit availability.
-7. Re-run critical application flows and applicable integration privilege verifiers.
-8. Record measured recovery time and data loss.
+| Exercise | Injected condition and decision |
+|---|---|
+| Handover tabletop | Candidate failed during migration and Portal SMTP was unavailable. Walked the off-host paging path with simulated Platform, Oracle and DB owners. With a simulated DB-owner acknowledgement, delegated read-only diagnosis and retained the write fence. With acknowledgement missing, escalated to the alternate and withheld recovery authority. Both scenarios kept the Portal status and mail channels out of the handover dependency chain. |
+| Failed-release drill | The Oracle helper tests injected migration and readiness failures. The predecessor Compose and gateway files returned, and the pending journal retained `schema_unknown` or `schema_known` respectively. The migration failure refused normal status. The qualified success path and malformed deploy commands exercised the same helper. |
+| Restore drill | The Oracle restore suite replayed archived WAL into real, isolated PostgreSQL 18.6 databases and checked the target, row counts and migration version. Corrupt ciphertext and missing WAL failed the drill. The ledger query ran separately against a disposable PostgreSQL 18.6 fixture. |
+| Witness drill | PostgreSQL-backed Rust evidence tests exercised successful forward reconciliation, a replaced store, a database below its floor and malformed requests. The fixture left the floor intact and the affected reads unavailable on a rollback. |
+| Mail and alert tabletop | An off-host probe failed while direct readiness passed, so the edge/DNS owner took the reachability check. SMTP was also unavailable, so the incident lead used the off-host route, left recovery mail queued and withheld mail clearance pending TLS, DNS alignment and delivery evidence. |
 
-Current repository state does not prove that an operational backup/restore mechanism exists for production. Until a dated production restore test succeeds, production readiness remains blocked.
+Reproduce the local suite from the repository root with Docker available
+(`test_restore_test.py` uses the pinned PostgreSQL image and a stand-in R2
+transport). Use disposable PostgreSQL 18.6 with
+`max_locks_per_transaction=256` for the Rust evidence tests.
 
-### Platform PostgreSQL on the retired staging NAS (historical)
+```bash
+python3 -B -m unittest discover -s deploy/oracle -p 'test_actions_deploy.py'
+python3 -B -m unittest discover -s deploy/oracle -p 'test_offsite_backup.py'
+python3 -B -m unittest discover -s deploy/oracle -p 'test_restore_test.py'
+(cd portal-rs && : "${PORTAL_TEST_DATABASE_URL:?set a disposable PostgreSQL URL}" &&
+  cargo test --locked -p oteryn-gameauth --lib evidence::tests:: -- --nocapture --test-threads=2)
+```
 
-The staging NAS has been decommissioned and its tooling removed; this section is kept as a record. The current production target is the Oracle ARM64 host `oteryn-vps` (`deploy/oracle/README.md`).
-
-The staging mechanism is documented in `PLATFORM_POSTGRES_BACKUP_PITR.md`: WAL archive, daily base backup and dump, retention, the restore drill and the PITR procedure. Its dated drill results are in `PLATFORM_POSTGRES_RESTORE_DRILL_EVIDENCE.md`. It keeps backups on the NAS only. It is not a production backup until an encrypted off-NAS copy and a drill restored from it exist.
-
-Restore order:
-
-1. **Database.** Restore to the chosen target time T through `PLATFORM_POSTGRES_BACKUP_PITR.md`, *Real point-in-time restore*. First run the drill against T, then restore into a new volume and never over `postgres_data`.
-2. **Native evidence witness.** Restore it only after the database. The witness directory (`GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY` on `platform_storage`) is never lowered, emptied, edited or deleted. If the database at T is below the witness's retained floor, evidence reads stay fail-closed by design. Then either choose a restore point at or above the floor, or fix forward under an owner decision. Never lower the witness to match the database.
-3. **Reconcile.** Run `game-auth:native-evidence:reconcile` where the native evidence contract allows it, then `game-auth:native-admission:self-check` when native admission is on.
-4. **Verify and record.** Run the checks in step 6 above, then the health check. Take a fresh base backup and record the measured RTO and data loss.
-
-Backup of the witness directory and of the external `oteryn-native-admission-keys` volume is not automated yet. Copying admission keys changes their custody (`legacy/deploy/synology/scripts/generate-native-admission-key.sh`). Owner decision (2026-10-12): a follow-up adds a separate root-only job that writes an encrypted copy of both, outside the PostgreSQL backup spool and outside the `postgres-backup` sidecar. Until that job exists, losing `platform_storage` or the key volume is recovered by fix-forward under an owner decision, not from a backup.
-
-**Cross-system restore (F-04).** This is the Platform side only. When the Game node is deployed, a restore of either side follows the joint Platform and Game procedure, which Game owns on its side. Until then no Game state depends on a Platform restore point.
-
-## Legacy engine shared-data inconsistency after partial failure
-
-
-For character creation, rely on the operation contract's idempotent/recovery semantics and exact account binding; do not create ad-hoc raw shared-table fixes through the Platform.
-
-If manual database repair is considered necessary:
-
-- stop application automation affecting the same records;
-- obtain database-owner review;
-- preserve evidence/backups;
-- document the exact invariant and repair;
-- add a regression/contract test if the incident exposed a missing invariant.
-
-## Authoritative game-login incident boundary
-
-The Platform-authoritative game-login bridge is not implemented.
-
-Do not claim that Platform password reset, MFA or session revocation controls current native/external game-login sessions globally.
-
-Incidents involving game-login authentication/revocation require the actual legacy engine/login-server contract and may require separately authorized cross-repository action.
-
-## Post-incident closure
-
-Before closing a material incident:
-
-1. Record exact affected/recovery SHAs and environment.
-2. Record root cause and containment action without secrets.
-3. Record which evidence was PROVEN versus inferred.
-4. Run relevant repository regression/privilege/configuration gates.
-5. Add regression tests when practical.
-6. Update architecture/contracts/runbooks if a durable assumption changed.
-7. Document remaining risk or owner-approved risk acceptance.
-8. For backup/restore incidents, record the measured recovery result as operational evidence.
-
-## Current environment-specific blockers
-
-The following cannot be made executable from repository evidence alone:
-
-- Cloudflare/WAF/Access incident commands;
-- origin firewall/security-group changes;
-- database provider failover/restore commands;
-- production Redis/provider commands;
-- centralized logging/metrics/alerting provider actions;
-- deployment/rollback commands;
-- backup restore commands.
-
-These must be added only after the actual deployment topology is proven and reviewed.
+Release sign-off still requires the owners to verify the off-host roster,
+receive and acknowledge an actual test page, rehearse with the approved
+deployment, and record the live cluster's backup identity and measured RTO
+and RPO. The mail/DNS owner records received-message authentication and
+delivery results using approved accounts.

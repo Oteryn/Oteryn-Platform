@@ -2,7 +2,7 @@
 # actions-deploy.py from the qualified source archive with `portal-rs` as the
 # context:
 #
-#   docker build -f deploy/oracle/portal.Dockerfile -t oteryn-portal:<short8>-arm64 portal-rs
+#   docker build --build-arg OTERYN_BUILD_COMMIT=<full-sha> -f deploy/oracle/portal.Dockerfile -t oteryn-portal:<short8>-arm64 portal-rs
 #
 # It matches the image the live composition already runs: uid 10001, binary
 # at /app/oteryn-portal, /app/static and /app/migrations, ports 8080/8091.
@@ -15,6 +15,7 @@ FROM docker.io/library/rust:1.97.0-slim-trixie@sha256:686a437ead83701e8f871e66e8
 ENV RUSTUP_TOOLCHAIN=1.97.0 \
     CARGO_TERM_COLOR=never
 WORKDIR /src
+ARG OTERYN_BUILD_COMMIT
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY bin ./bin
 COPY crates ./crates
@@ -22,8 +23,10 @@ COPY migrations ./migrations
 COPY templates ./templates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --locked --release -p oteryn-portal \
-    && install -D -m 0755 target/release/oteryn-portal /out/oteryn-portal
+    test "${#OTERYN_BUILD_COMMIT}" = 40 \
+    && cargo build --locked --release -p oteryn-portal \
+    && install -D -m 0755 target/release/oteryn-portal /out/oteryn-portal \
+    && grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal
 
 FROM ubuntu:26.04
 RUN apt-get update \

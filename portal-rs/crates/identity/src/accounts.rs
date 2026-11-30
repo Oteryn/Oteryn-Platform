@@ -75,7 +75,14 @@ impl Accounts {
     ) -> Result<Option<Account>, sqlx::Error> {
         let email = normalize_email(email);
         claim_lock(conn, &email).await?;
-        if !address_available(conn, None, &email).await? {
+        // Both signup routes may notify the account they found. Recheck the
+        // address under its account lock and keep the lock through enqueue.
+        let existing: Option<AccountId> =
+            sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1 FOR UPDATE")
+                .bind(&email)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if existing.is_some() || !address_available(conn, None, &email).await? {
             return Ok(None);
         }
         sqlx::query_as("INSERT INTO accounts (email,password_hash,locale) VALUES ($1,$2,$3) ON CONFLICT (lower(email)) DO NOTHING RETURNING *")
@@ -111,6 +118,6 @@ pub async fn address_available(
     if !email.contains('@') {
         return Ok(false);
     }
-    sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM accounts WHERE lower(email)=lower($2) AND id IS DISTINCT FROM $1) AND NOT EXISTS(SELECT 1 FROM account_backup_emails b JOIN accounts a ON a.id=b.account_id WHERE a.status<>'closed' AND lower(b.email)=lower($2) AND b.account_id IS DISTINCT FROM $1) AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE lower(new_email)=lower($2) AND account_id IS DISTINCT FROM $1 AND (NOT initiated_by_staff OR owner_approved_at IS NOT NULL) AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE kind='primary' AND lower(old_email)=lower($2) AND account_id IS DISTINCT FROM $1 AND applied_at IS NOT NULL AND reverted_at IS NULL AND revert_until>clock_timestamp())")
+    sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM accounts WHERE lower(email)=lower($2) AND id IS DISTINCT FROM $1) AND NOT EXISTS(SELECT 1 FROM account_backup_emails b JOIN accounts a ON a.id=b.account_id WHERE a.status<>'closed' AND lower(b.email)=lower($2) AND b.account_id IS DISTINCT FROM $1) AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE lower(new_email)=lower($2) AND account_id IS DISTINCT FROM $1 AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE kind='primary' AND lower(old_email)=lower($2) AND account_id IS DISTINCT FROM $1 AND applied_at IS NOT NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND revert_until>clock_timestamp())")
         .bind(owner).bind(email).fetch_one(conn).await
 }

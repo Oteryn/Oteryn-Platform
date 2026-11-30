@@ -377,7 +377,7 @@ mod tests {
     #[tokio::test]
     async fn late_mounted_page_and_admission_refusals_share_policy()
     -> Result<(), Box<dyn std::error::Error>> {
-        let app = secure_public(surface::module_routes().with_state(crate::AppState {
+        let app = secure_public(surface::module_routes(false).with_state(crate::AppState {
             db: oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?,
         }));
         let oversized = "a".repeat(MAX_FIELD_BYTES + 1);

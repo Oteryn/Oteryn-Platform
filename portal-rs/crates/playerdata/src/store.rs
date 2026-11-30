@@ -24,6 +24,9 @@ pub mod http;
 #[cfg(test)]
 mod tests;
 
+#[path = "opt_out.rs"]
+pub mod opt_out;
+
 const ITEMS_FUTURE_ALLOWANCE_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,10 +74,11 @@ pub enum Admission {
     /// The record's character scope carries a deletion tombstone of its account;
     /// the store answers it (revision 4: a lease is not refused for deletion).
     Deleted,
-    /// The record's character was transferred away from its account by a
-    /// committed receipt: a fence. A replay gets the fence's 409; a first G-11
-    /// delivery is the `CHARACTER_SCOPE_DELETED` terminal refusal (transfer cut).
+    /// A committed receipt transferred the character away. G-11 can replay a
+    /// retained acknowledgement; a first delivery is terminally refused.
     Transferred,
+    /// A tombstone fences a closed ownership period, including after buyback.
+    ClosedOwnershipPeriod,
 }
 impl Admission {
     fn is_owner(self) -> bool {
@@ -241,7 +245,7 @@ pub fn stream_key(s: &Scope) -> String {
         ])
     }
 }
-fn subject_key(s: &Scope) -> String {
+pub(crate) fn subject_key(s: &Scope) -> String {
     tuple(vec![
         s.character.as_deref(),
         s.world.as_deref(),
@@ -302,7 +306,9 @@ pub(crate) async fn character_deleted(
     ownership_revision: Option<u64>,
 ) -> Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pd_deleted_scopes WHERE scope_digest=$1 AND (closed_revision IS NULL OR $4::text::numeric IS NULL OR closed_revision >= $4::text::numeric)) OR EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$2 AND (character_id IS NULL OR character_id=$3))")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pd_deleted_scopes WHERE scope_digest=$1 AND (closed_revision IS NULL OR $4::text::numeric IS NULL OR closed_revision >= $4::text::numeric))
+            OR EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$2 AND (character_id IS NULL OR character_id=$3))
+            OR EXISTS(SELECT 1 FROM accounts WHERE id=$2::text::uuid AND journal_opted_out)")
             .bind(scope_digest(account, Some(character)))
             .bind(account)
             .bind(character)
@@ -325,6 +331,16 @@ const CHARACTER_SCOPE_DELETED: &str = "CHARACTER_SCOPE_DELETED";
 /// Terminal, deterministic refusals tied to subject state (G-11 §8.2, revision 4). Only these consume their revision on the
 /// account-wide G-11 stream; every other refusal fails closed without advance.
 const TERMINAL_REFUSALS: [&str; 1] = [CHARACTER_SCOPE_DELETED];
+
+async fn journal_opted_out(tx: &mut PgConnection, account: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1::text::uuid AND journal_opted_out)",
+    )
+    .bind(account)
+    .fetch_one(tx)
+    .await?)
+}
+
 /// A record inside a deleted scope is refused, an exact replay included.
 async fn deleted(tx: &mut Transaction<'_, Postgres>, s: &Scope) -> Result<Deleted> {
     let account = scope_digest(&s.account, None);
@@ -341,12 +357,14 @@ async fn deleted(tx: &mut Transaction<'_, Postgres>, s: &Scope) -> Result<Delete
     .await?;
     // Authoritative writers enqueue in their own transaction. Hide immediately;
     // the worker replaces the pending handoff with durable tombstones on purge.
-    let pending = sqlx::query("SELECT EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$1 AND character_id IS NULL) AS account, EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$1 AND character_id=$2) AS character")
+    let fences = sqlx::query("SELECT (EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$1 AND character_id IS NULL)
+            OR EXISTS(SELECT 1 FROM accounts WHERE id=$1::text::uuid AND journal_opted_out)) AS account,
+            EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$1 AND character_id=$2) AS character")
         .bind(&s.account).bind(&s.character).fetch_one(&mut **tx).await?;
     Ok(
-        if found.contains(&account) || pending.try_get::<bool, _>("account")? {
+        if found.contains(&account) || fences.try_get::<bool, _>("account")? {
             Deleted::Account
-        } else if found.is_empty() && !pending.try_get::<bool, _>("character")? {
+        } else if found.is_empty() && !fences.try_get::<bool, _>("character")? {
             Deleted::No
         } else {
             Deleted::Character
@@ -378,7 +396,10 @@ async fn lock(tx: &mut Transaction<'_, Postgres>, authority: &str) -> Result<()>
 }
 // Ordinary operations share the authority fence: per-account locks serialize
 // their streams, while lifecycle and legacy expiration retain the exclusive fence.
-async fn shared_authority(tx: &mut Transaction<'_, Postgres>, authority: &str) -> Result<()> {
+pub(crate) async fn shared_authority(
+    tx: &mut Transaction<'_, Postgres>,
+    authority: &str,
+) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,72))")
         .bind(authority)
         .execute(&mut **tx)
@@ -481,16 +502,19 @@ impl Store {
         // A G-11 stream is account-wide, so a record of a deleted character is a
         // terminal refusal that consumes its revision. A deleted account closes
         // the stream, and a G-10 stream with a character closes with it: both
-        // fail closed without advance. A transfer cut is a fence first: G-10
-        // and prior acceptances conflict; G-11 terminal refusals replay.
+        // fail closed without advance. A transfer fences G-10 and new G-11
+        // effects. Exact retained G-11 bindings still replay their receipts.
         let terminal = match deleted(&mut tx, &r.scope).await? {
             Deleted::No if admission == Admission::Deleted => return Err(Error::Conflict),
             Deleted::No => None,
             Deleted::Character if r.progress => Some(CHARACTER_SCOPE_DELETED),
             Deleted::Character | Deleted::Account => return Err(Error::Conflict),
         };
-        let transferred = admission == Admission::Transferred;
-        if transferred && (!r.progress || r.scope.character.is_none()) {
+        let transfer_fenced = matches!(
+            admission,
+            Admission::Transferred | Admission::ClosedOwnershipPeriod
+        );
+        if transfer_fenced && (!r.progress || r.scope.character.is_none()) {
             return Err(Error::Conflict);
         }
         let key = stream_key(&r.scope);
@@ -539,7 +563,7 @@ impl Store {
                 return Err(Error::Conflict);
             };
             let kind = existing[0].try_get::<String, _>("kind")?;
-            if (transferred && kind != CHARACTER_SCOPE_DELETED)
+            if (admission == Admission::ClosedOwnershipPeriod && kind != CHARACTER_SCOPE_DELETED)
                 || (!r.progress && existing[0].try_get::<bool, _>("expired")?)
             {
                 return Err(Error::Conflict);
@@ -558,7 +582,7 @@ impl Store {
         if c.stored.checked_add(1) != Some(r.revision) {
             return Err(Error::Conflict);
         };
-        let terminal = if transferred {
+        let terminal = if transfer_fenced {
             // The committed receipt's lifecycle job owns the closed-cut
             // tombstone. Never derive its cut from a former owner's record.
             Some(CHARACTER_SCOPE_DELETED)
@@ -818,7 +842,9 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         lock_account(&mut tx, &s.account).await?;
         shared_authority(&mut tx, &s.authority).await?;
-        if !lease.fence(&mut tx, s).await?.is_owner() {
+        if journal_opted_out(&mut tx, &s.account).await?
+            || !lease.fence(&mut tx, s).await?.is_owner()
+        {
             return Err(Error::Unavailable);
         }
         let key = stream_key(s);

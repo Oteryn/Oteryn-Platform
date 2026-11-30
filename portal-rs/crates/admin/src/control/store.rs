@@ -26,6 +26,21 @@ text_enum!(Status {
 });
 text_enum!(Decision { Approved => "approved", Rejected => "rejected" });
 
+impl From<super::signer::Status> for Status {
+    fn from(status: super::signer::Status) -> Self {
+        use super::signer::Status as Wire;
+        match status {
+            Wire::Accepted => Self::Accepted,
+            Wire::InProgress => Self::InProgress,
+            Wire::Succeeded => Self::Succeeded,
+            Wire::Failed => Self::Failed,
+            Wire::Rejected => Self::Rejected,
+            Wire::Expired => Self::Expired,
+            Wire::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
 impl Status {
     /// Short operations may return a final result directly after delivery.
     /// Only progress may repeat. `record_result` separately reconciles final
@@ -48,6 +63,8 @@ impl Status {
         )
     }
 }
+
+pub(super) const MAX_ADVERTISED_OPERATIONS: usize = 1024;
 
 /// This flag is off unless explicitly enabled. Unknown environment values deny.
 #[derive(Debug, Clone, Copy, Default)]
@@ -84,7 +101,7 @@ pub enum Error {
     Storage(#[from] sqlx::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub world_id: Option<String>,
@@ -94,16 +111,15 @@ pub struct Target {
 }
 impl Target {
     fn valid(&self) -> bool {
-        (self.world_id.is_some() || self.node_id.is_some())
-            && [
-                &self.world_id,
-                &self.node_id,
-                &self.character_id,
-                &self.account_ref,
-            ]
-            .into_iter()
-            .flatten()
-            .all(|value| bounded(value, 256))
+        [
+            &self.world_id,
+            &self.node_id,
+            &self.character_id,
+            &self.account_ref,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| bounded(value, 256))
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +150,13 @@ pub struct Agent {
     pub owner_epoch: i64,
     pub last_seen_at: OffsetDateTime,
     pub connected: bool,
+}
+
+/// Configured result authority and scope for the ratified read transport.
+pub(crate) struct ReadDelivery<'a> {
+    pub worlds: &'a [String],
+    pub nodes: &'a [String],
+    pub validity: super::signer::Validity,
 }
 
 /// A signed, schema-checked request supplied by the trusted signing layer.
@@ -251,8 +274,7 @@ impl Store {
             || !bounded(&hello.build, 256)
             || hello.catalog_digest.len() != 32
             || hello.owner_epoch <= 0
-            || hello.advertised_operations.len() > 1024
-            || hello.served_worlds.len() + hello.served_nodes.len() == 0
+            || hello.advertised_operations.len() > MAX_ADVERTISED_OPERATIONS
             || hello.served_worlds.len() + hello.served_nodes.len() > 1024
             || !hello
                 .served_worlds
@@ -403,6 +425,9 @@ impl Store {
                 || existing.actor != input.actor
                 || existing.dry_run != input.dry_run
                 || existing.risk_class != input.risk_class
+                || normalized_reason(&existing.reason) != normalized_reason(&input.reason)
+                || existing.approvals
+                    != serde_json::to_value(&input.approvals).map_err(|_| Error::InvalidInput)?
             {
                 return Err(Error::Conflict);
             }
@@ -510,6 +535,27 @@ impl Store {
         epoch: i64,
         limit: u32,
     ) -> Result<Vec<Request>, Error> {
+        self.claim_pending_in_scope(agent, epoch, limit, None).await
+    }
+
+    pub(crate) async fn claim_read_queries(
+        &self,
+        agent: &str,
+        epoch: i64,
+        limit: u32,
+        scope: ReadDelivery<'_>,
+    ) -> Result<Vec<Request>, Error> {
+        self.claim_pending_in_scope(agent, epoch, limit, Some(scope))
+            .await
+    }
+
+    async fn claim_pending_in_scope(
+        &self,
+        agent: &str,
+        epoch: i64,
+        limit: u32,
+        scope: Option<ReadDelivery<'_>>,
+    ) -> Result<Vec<Request>, Error> {
         self.enabled()?;
         if !bounded(agent, 128) || epoch <= 0 || !(1..=32).contains(&limit) {
             return Err(Error::InvalidInput);
@@ -534,11 +580,30 @@ impl Store {
                 SELECT r.request_id FROM admin_control_requests r, admin_control_agents a
                 WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND r.status='queued'
                 AND r.issued_at <= clock_timestamp() AND r.expires_at > clock_timestamp()
+                AND ($6::text[] IS NULL OR (
+                    r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
+                    AND r.operation=ANY($6)
+                    AND a.served_worlds <@ $7::text[] AND a.served_nodes <@ $8::text[]
+                    AND floor(extract(epoch FROM clock_timestamp())) >= $9::bigint
+                    AND floor(extract(epoch FROM clock_timestamp())) < $10::bigint))
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
                     'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind))
-                AND ((r.target->>'world_id') IS NOT NULL OR (r.target->>'node_id') IS NOT NULL)
+                AND (
+                    (r.kind='query' AND r.operation=ANY($4)
+                     AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
+                     AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM audit_log admission
+                         WHERE admission.request_id=r.request_id AND admission.actor=r.actor
+                         AND admission.action='console.query.admitted' AND admission.target<>a.agent_id))
+                    OR (
+                        NOT (r.kind='query' AND r.operation=ANY($4))
+                        AND (r.kind<>'query' OR NOT (r.operation=ANY($5))
+                             OR cardinality(a.served_worlds)>0)
+                        AND (r.target->>'world_id' IS NOT NULL OR r.target->>'node_id' IS NOT NULL)
+                    )
+                )
                 AND ((r.target->>'world_id') IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
                 AND ((r.target->>'node_id') IS NULL OR r.target->>'node_id'=ANY(a.served_nodes))
                 AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
@@ -553,6 +618,17 @@ impl Store {
         .bind(agent)
         .bind(epoch)
         .bind(i64::from(limit))
+        .bind(&super::catalog::GLOBAL_READS[..])
+        .bind(&super::catalog::REGISTERED_READS[..])
+        .bind(
+            scope
+                .as_ref()
+                .map(|_| super::catalog::REGISTERED_READS.as_slice()),
+        )
+        .bind(scope.as_ref().map(|scope| scope.worlds))
+        .bind(scope.as_ref().map(|scope| scope.nodes))
+        .bind(scope.as_ref().map(|scope| scope.validity.not_before))
+        .bind(scope.as_ref().map(|scope| scope.validity.not_after))
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
@@ -634,7 +710,10 @@ impl Store {
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
-        let mut reconcile = completed_before_expiry(&request, input, now);
+        let mut reconcile = (request.status == Status::Expired
+            && request.delivered_at.is_some()
+            && input.status == Status::Expired)
+            || completed_before_expiry(&request, input, now);
         if reconcile && request.status == Status::Expired {
             // An agent's terminal expiry is authoritative. Only a local timeout,
             // with no prior terminal agent result, is ambiguous.
@@ -810,7 +889,20 @@ fn valid_error(s: &str) -> bool {
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
     })
 }
+fn normalized_reason(reason: &Value) -> Value {
+    let mut normalized = reason.clone();
+    // Older requests can omit the optional ticket reference.
+    if let Some(fields) = normalized.as_object_mut()
+        && fields.get("ticket_ref").is_some_and(Value::is_null)
+    {
+        fields.remove("ticket_ref");
+    }
+    normalized
+}
+
 fn validate_request(input: &NewRequest) -> Result<(), Error> {
+    let global_read = input.kind == Kind::Query
+        && super::catalog::GLOBAL_READS.contains(&input.operation.as_str());
     if input.request_id.get_version_num() != 7
         || input.admin_operation_id.get_version_num() != 7
         || input.actor.is_nil()
@@ -818,6 +910,9 @@ fn validate_request(input: &NewRequest) -> Result<(), Error> {
         || input.operation_version <= 0
         || (input.kind == Kind::Query && input.admin_operation_id != input.request_id)
         || !input.target.valid()
+        || (!global_read && input.target.world_id.is_none() && input.target.node_id.is_none())
+        || (input.kind == Kind::Query
+            && !super::catalog::valid_read_target(&input.operation, &input.target))
         || !input.params.is_object()
         || input.params.to_string().len() > 1048576
         || input.params_digest.len() != 32
@@ -942,7 +1037,9 @@ fn completed_before_expiry(request: &Request, input: &NewResult, now: OffsetDate
         && envelope.game_ledger_id == input.game_ledger_id
         && envelope.error.as_ref().map(|error| &error.code) == input.error_code.as_ref()
         && !envelope.signature.is_empty()
-        && completed >= request.issued_at
+        && (completed >= request.issued_at
+            || (super::result_schema::qualified_read(request)
+                && super::result_schema::completed_after_issuance(request, completed)))
         && completed < request.expires_at
         && completed <= now
 }

@@ -1,6 +1,5 @@
 //! Localized SSR routes with server-side sessions and synchronizer-token CSRF.
 use super::*;
-use crate::browser_error::BrowserError;
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -18,6 +17,10 @@ pub fn router(pool: PgPool, policy: Policy) -> Router {
     router_with_origin(pool, policy, std::env::var("OTERYN_PUBLIC_ORIGIN").ok())
 }
 
+// A Unicode scalar can require four UTF-8 bytes, each percent-encoded as three bytes.
+// The remaining allowance covers the other fields and the CSRF token.
+const FORM_LIMIT: usize = (MAX_TARGET_CHARS + MAX_EVIDENCE_CHARS) * 12 + 1024;
+
 pub(super) fn router_with_origin(pool: PgPool, policy: Policy, origin: Option<String>) -> Router {
     if !policy.enabled || !policy.valid() {
         return Router::new();
@@ -32,7 +35,7 @@ pub(super) fn router_with_origin(pool: PgPool, policy: Policy, origin: Option<St
             sessions,
             oteryn_web::session::middleware,
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(FORM_LIMIT))
         .layer(middleware::from_fn(private_headers))
         .with_state(Reports::new(pool, policy))
 }
@@ -54,7 +57,15 @@ pub fn configured_router(pool: PgPool) -> Router {
 }
 
 #[derive(Clone, Copy)]
-struct Locale(&'static str);
+pub(crate) struct Locale(&'static str);
+impl From<oteryn_notify::Locale> for Locale {
+    fn from(locale: oteryn_notify::Locale) -> Self {
+        match locale {
+            oteryn_notify::Locale::Pl => Self("pl"),
+            oteryn_notify::Locale::En => Self("en"),
+        }
+    }
+}
 impl Locale {
     fn parse(lang: &str) -> Result<Self, StatusCode> {
         match lang {
@@ -63,7 +74,7 @@ impl Locale {
             _ => Err(StatusCode::NOT_FOUND),
         }
     }
-    fn text(self, key: &str) -> String {
+    pub(crate) fn text(self, key: &str) -> String {
         let source = if self.0 == "pl" {
             include_str!("pl.ftl")
         } else {
@@ -121,7 +132,8 @@ struct Flash {
     input: Input,
     error: String,
 }
-const FLASH: SessionKey<Option<Flash>> = SessionKey::new("support.reports.flash");
+const FLASH_KEY: &str = "support.reports.flash";
+const FLASH: SessionKey<Option<Flash>> = SessionKey::new(FLASH_KEY);
 
 #[derive(Template)]
 #[template(
@@ -137,9 +149,13 @@ const FLASH: SessionKey<Option<Flash>> = SessionKey::new("support.reports.flash"
 <div class="op-field"><label for="evidence_summary">{{ self.text("evidence") }}</label><textarea class="op-input" id="evidence_summary" name="evidence_summary" maxlength="4000" rows="8">{{ input.evidence_summary.as_deref().unwrap_or_default() }}</textarea></div>
 <button class="op-button" type="submit">{{ self.text("submit") }}</button></form>{% else %}
 {% if reports.is_empty() %}<p class="op-empty">{{ self.text("empty") }}</p>{% endif %}
-{% for report in reports %}<article class="op-panel op-stack"><h2><a href="/{{ locale.0 }}/support/reports/{{ report.id }}">{{ report.target_reference }}</a></h2><p>{{ self.text(&report.report_type) }} · {{ self.text(&report.category) }}</p><p>{{ self.text("status") }}: {{ self.text(&report.status) }}</p><p>{{ self.text("date") }}: {{ report.created_at.date() }}</p>
-{% if detail %}<p>{{ report.evidence_summary.as_deref().unwrap_or_default() }}</p>{% if let Some(outcome) = report.public_outcome %}<h3>{{ self.text("outcome") }}</h3><p>{{ outcome }}</p>{% endif %}{% endif %}</article>{% endfor %}
-{% if !detail %}<nav class="op-row" aria-label="{{ self.text("pagination") }}">{% if page > 1 %}<a class="op-button op-button--secondary" href="?page={{ page - 1 }}">{{ self.text("previous") }}</a>{% endif %}{% if reports.len() == 20 %}<a class="op-button op-button--secondary" href="?page={{ page + 1 }}">{{ self.text("next") }}</a>{% endif %}</nav>{% endif %}
+{% for report in reports %}<article class="op-panel op-stack"><h2><a href="/{{ locale.0 }}/support/reports/{{ report.id }}">{{ report.target_reference }}</a></h2><p>{{ self.text(&report.report_type) }} · {{ self.text(&report.category) }}</p><p>{{ self.text("status") }}: {{ self.status_text(report) }}</p><p>{{ self.text("date") }}: {{ report.created_at.date() }}</p>
+{% if detail %}<p>{{ report.evidence_summary.as_deref().unwrap_or_default() }}</p>{% endif %}
+{% if detail || report.report_type == "atlas" %}{% if let Some(outcome) = report.public_outcome %}{% if detail %}<h3>{{ self.text("outcome") }}</h3>{% else %}<p><strong>{{ self.text("outcome") }}</strong></p>{% endif %}<p>{{ outcome }}</p>{% endif %}{% endif %}
+{% if detail && matches!(report.status.as_str(), "actioned" | "rejected" | "closed") %}
+<p>{{ self.text("sanctions-handoff") }} <a href="/{{ locale.0 }}/account/sanctions">{{ self.text("sanctions-title") }}</a></p>
+{% endif %}</article>{% endfor %}
+{% if !detail && (page > 1 || has_next) %}<nav class="op-row" aria-label="{{ self.text("pagination") }}">{% if page > 1 %}<a class="op-button op-button--secondary" href="?page={{ page - 1 }}">{{ self.text("previous") }}</a>{% endif %}{% if has_next %}<a class="op-button op-button--secondary" href="?page={{ page + 1 }}">{{ self.text("next") }}</a>{% endif %}</nav>{% endif %}
 {% endif %}</main></body></html>"#,
     ext = "html"
 )]
@@ -153,6 +169,7 @@ struct Page {
     form: bool,
     detail: bool,
     page: u32,
+    has_next: bool,
 }
 impl Page {
     fn new(locale: Locale) -> Self {
@@ -166,10 +183,14 @@ impl Page {
             form: false,
             detail: false,
             page: 1,
+            has_next: false,
         }
     }
     fn text(&self, key: &str) -> String {
         self.locale.text(key)
+    }
+    fn status_text(&self, report: &Report) -> String {
+        self.text(status_key(&report.report_type, &report.status))
     }
     fn categories(&self, kind: &str) -> &'static [&'static str] {
         categories(kind)
@@ -186,11 +207,26 @@ impl Page {
 fn redirect(location: &str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
 }
-async fn owner(session: &BrowserSession, locale: Locale) -> Result<AccountId, BrowserError> {
+
+struct Rejection(Box<Response>);
+
+impl Rejection {
+    fn new(response: impl IntoResponse) -> Self {
+        Self(Box::new(response.into_response()))
+    }
+}
+
+impl IntoResponse for Rejection {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
+async fn owner(session: &BrowserSession, locale: Locale) -> Result<AccountId, Rejection> {
     session
         .account_id()
         .await
-        .ok_or_else(|| redirect(&format!("/{}/login", locale.0)).into())
+        .ok_or_else(|| Rejection::new(redirect(&format!("/{}/login", locale.0))))
 }
 fn status(error: Error) -> StatusCode {
     match error {
@@ -215,32 +251,38 @@ async fn index(
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
     Query(paging): Query<Paging>,
-) -> Result<Response, BrowserError> {
-    let locale = Locale::parse(&lang)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
     let mut page = Page::new(locale);
     page.page = paging.page;
-    page.reports = service.list(owner, paging.page).await.map_err(status)?;
-    page.render().map_err(Into::into)
+    (page.reports, page.has_next) = service
+        .history_page(owner, paging.page)
+        .await
+        .map_err(|e| Rejection::new(status(e)))?;
+    page.render().map_err(Rejection::new)
 }
 async fn create(
     State(service): State<Reports>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
-) -> Result<Response, BrowserError> {
-    let locale = Locale::parse(&lang)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
-    service.list(owner, 1).await.map_err(status)?;
+    service
+        .list(owner, 1)
+        .await
+        .map_err(|e| Rejection::new(status(e)))?;
     let mut page = Page::new(locale);
     page.form = true;
     page.csrf = session
         .csrf_token()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(flash) = session
         .get(FLASH)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?
         .flatten()
     {
         page.input = flash.input;
@@ -250,7 +292,7 @@ async fn create(
         page.input.report_type = "player".to_owned();
         page.input.category = "harassment".to_owned();
     }
-    page.render().map_err(Into::into)
+    page.render().map_err(Rejection::new)
 }
 async fn store(
     State(service): State<Reports>,
@@ -258,10 +300,10 @@ async fn store(
     Extension(session): Extension<BrowserSession>,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
     input: Result<Form<Input>, axum::extract::rejection::FormRejection>,
-) -> Result<Response, BrowserError> {
-    let locale = Locale::parse(&lang)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
-    let input = input.map(|Form(input)| input).unwrap_or_default();
+    let Form(input) = input.map_err(Rejection::new)?;
     let request_key = input.request_key.parse().unwrap_or(Uuid::nil());
     let result = {
         service
@@ -280,7 +322,11 @@ async fn store(
     match result {
         Ok(report) => {
             sqlx::query("UPDATE web_sessions SET data=data-'support.reports.flash' WHERE id_hash=$1 AND data #>> '{support.reports.flash,input,request_key}'=$2")
-                .bind(session.identity_hash().await).bind(&input.request_key).execute(&service.pool).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                .bind(session.identity_hash().await)
+                .bind(&input.request_key)
+                .execute(&service.pool)
+                .await
+                .map_err(|_| Rejection::new(StatusCode::SERVICE_UNAVAILABLE))?;
             Ok(redirect(&format!(
                 "/{}/support/reports/{}",
                 locale.0, report.id
@@ -305,7 +351,7 @@ async fn store(
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
-            Err(response.into())
+            Err(Rejection::new(response))
         }
         Err(error @ (Error::Invalid | Error::PendingLimit | Error::UnjustifiedLimit)) => {
             let key = match error {
@@ -315,45 +361,56 @@ async fn store(
             };
             // Invalid oversized input must never become unbounded session data.
             let mut input = input;
-            input.target_reference = input.target_reference.chars().take(160).collect();
+            let bounded =
+                |text: &str, limit| text.chars().filter(|&ch| ch != '\0').take(limit).collect();
+            input.target_reference = bounded(&input.target_reference, MAX_TARGET_CHARS);
             input.evidence_summary = input
                 .evidence_summary
-                .map(|s| s.chars().take(2000).collect());
-            input.report_type = input.report_type.chars().take(16).collect();
-            input.category = input.category.chars().take(32).collect();
+                .map(|s| bounded(&s, MAX_EVIDENCE_CHARS));
+            input.report_type = bounded(&input.report_type, 16);
+            input.category = bounded(&input.category, 32);
             // The hidden key must remain usable when the owner retries the saved form.
             input.request_key = if request_key.is_nil() {
                 oteryn_core::new_id().to_string()
             } else {
                 request_key.to_string()
             };
-            session
-                .set(
-                    FLASH,
-                    &Some(Flash {
-                        input,
-                        error: key.to_owned(),
-                    }),
-                )
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            crate::form_draft::save(
+                &service.pool,
+                &session,
+                owner,
+                FLASH_KEY,
+                Flash {
+                    input,
+                    error: key.to_owned(),
+                },
+            )
+            .await
+            .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?;
             Ok(redirect(&format!("/{}/support/reports/create", locale.0)))
         }
-        Err(e) => Err(status(e).into()),
+        Err(e) => Err(Rejection::new(status(e))),
     }
 }
 async fn show(
     State(service): State<Reports>,
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
-) -> Result<Response, BrowserError> {
-    let locale = Locale::parse(&lang)?;
+) -> Result<Response, Rejection> {
+    let locale = Locale::parse(&lang).map_err(Rejection::new)?;
     let owner = owner(&session, locale).await?;
-    let id = id.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    let id = id
+        .parse()
+        .map_err(|_| Rejection::new(StatusCode::NOT_FOUND))?;
     let mut page = Page::new(locale);
     page.detail = true;
-    page.reports = vec![service.get(owner, id).await.map_err(status)?];
-    page.render().map_err(Into::into)
+    page.reports = vec![
+        service
+            .get(owner, id)
+            .await
+            .map_err(|e| Rejection::new(status(e)))?,
+    ];
+    page.render().map_err(Rejection::new)
 }
 async fn private_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;

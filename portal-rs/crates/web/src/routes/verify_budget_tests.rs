@@ -219,3 +219,289 @@ async fn r7_anonymous_resend() -> Result<(), Box<dyn std::error::Error>> {
     );
     db.close().await
 }
+
+const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
+
+fn correction_app(
+    db: &database::Database,
+    enabled: bool,
+) -> Result<Router, std::net::AddrParseError> {
+    let flags: oteryn_identity::consents::FeatureFlags = if enabled {
+        [CORRECTION_FEATURE.to_owned()].into()
+    } else {
+        Default::default()
+    };
+    Ok(crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(flags))
+    .layer(Extension(ConnectInfo(
+        "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
+    ))))
+}
+
+async fn correction_form(app: &Router) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let response = app
+        .clone()
+        .oneshot(Request::get("/en/verify-email/correct").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing session cookie")?
+        .to_owned();
+    let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+    let csrf = std::str::from_utf8(&body)?
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("missing correction form CSRF token")?
+        .0
+        .to_owned();
+    Ok((cookie, csrf))
+}
+
+fn correction_request(
+    locale: &str,
+    cookie: &str,
+    csrf: &str,
+    email: &str,
+    new_email: &str,
+    password: &str,
+) -> Result<Request<Body>, Box<dyn std::error::Error>> {
+    let body = serde_urlencoded::to_string([
+        ("_csrf", csrf),
+        ("email", email),
+        ("new_email", new_email),
+        ("password", password),
+    ])?;
+    Ok(Request::post(format!("/{locale}/verify-email/correct"))
+        .header("cookie", cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))?)
+}
+
+async fn latest_verification_token(
+    db: &database::Database,
+    id: oteryn_identity::AccountId,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT o.payload->>'token' FROM outbox o JOIN account_email_tokens t
+         ON t.token_hash=sha256(convert_to(o.payload->>'token','UTF8'))
+         WHERE o.kind='email.verify' AND t.account_id=$1 AND t.used_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+}
+
+#[tokio::test]
+async fn pending_signup_email_correction_replaces_the_link()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::accounts::Accounts;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let password = "A pending signup password";
+    let original = "typo@example.test";
+    let corrected = "correct@example.test";
+    let taken = "taken@example.test";
+    let hash = oteryn_identity::password::hash(password)?;
+    let mut tx = db.pool.begin().await?;
+    let account = Accounts::create(&mut tx, original, &hash, "en")
+        .await?
+        .ok_or("could not create pending account")?;
+    let other = Accounts::create(&mut tx, taken, &hash, "en")
+        .await?
+        .ok_or("could not claim taken address")?;
+    verify::issue(&mut tx, account.id, "en").await?;
+    tx.commit().await?;
+    let old_token = latest_verification_token(&db, account.id).await?;
+    let reset_key = oteryn_identity::reset::DeliveryKey::parse(&"d".repeat(64))
+        .ok_or("invalid test delivery key")?;
+    oteryn_identity::reset::request(&db.pool, original, &reset_key).await?;
+    let reset_is_live = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT used_at IS NULL FROM account_password_resets WHERE account_id=$1",
+        )
+        .bind(account.id)
+        .fetch_one(&db.pool)
+    };
+
+    let app = correction_app(&db, true)?;
+    let (cookie, csrf) = correction_form(&app).await?;
+    for (form_csrf, target, proof, status) in [
+        ("", corrected, password, StatusCode::FORBIDDEN),
+        (
+            &csrf,
+            corrected,
+            "wrong password",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (&csrf, taken, password, StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            &csrf,
+            "invalid-address",
+            password,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(correction_request(
+                "en", &cookie, form_csrf, original, target, proof,
+            )?)
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+
+    // Force the final write to fail and prove the old address and link both survive.
+    sqlx::query("ALTER TABLE outbox ADD CONSTRAINT reject_verification_mail CHECK (kind <> 'email.verify') NOT VALID")
+        .execute(&db.pool)
+        .await?;
+    let request = || {
+        correction_request(
+            "en",
+            &cookie,
+            &csrf,
+            original,
+            " Correct@Example.Test ",
+            password,
+        )
+    };
+    let failed = app.clone().oneshot(request()?).await?;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let accounts = Accounts {
+        pool: db.pool.clone(),
+    };
+    assert!(accounts.find_by_email(original).await?.is_some());
+    assert!(accounts.find_by_email(corrected).await?.is_none());
+    assert!(verify::available(&db.pool, &old_token).await?);
+    assert!(reset_is_live().await?);
+    sqlx::query("ALTER TABLE outbox DROP CONSTRAINT reject_verification_mail")
+        .execute(&db.pool)
+        .await?;
+
+    let success = app.clone().oneshot(request()?).await?;
+    assert_eq!(success.status(), StatusCode::SEE_OTHER);
+    assert_eq!(success.headers()["location"], "/en/register/check-inbox");
+    assert!(!success.headers().contains_key("set-cookie"));
+    let pending = accounts
+        .find_by_email(corrected)
+        .await?
+        .ok_or("missing corrected account")?;
+    assert_eq!(pending.id, account.id);
+    assert_eq!(pending.status, "pending_verification");
+    assert!(pending.email_verified_at.is_none());
+    assert!(accounts.find_by_email(original).await?.is_none());
+    assert!(!reset_is_live().await?);
+
+    let new_token = latest_verification_token(&db, account.id).await?;
+    for (token, status) in [
+        (old_token, StatusCode::UNPROCESSABLE_ENTITY),
+        (new_token, StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/verify-email?token={token}"))
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    let (cookie, csrf) = correction_form(&app).await?;
+    let response = app
+        .clone()
+        .oneshot(correction_request(
+            "en", &cookie, &csrf, corrected, original, password,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let verified = accounts
+        .find_by_email(corrected)
+        .await?
+        .ok_or("missing verified account")?;
+    assert_eq!(verified.id, account.id);
+    assert_eq!(verified.status, "active");
+    assert!(verified.email_verified_at.is_some());
+    assert!(accounts.find_by_email(original).await?.is_none());
+
+    // Staff-directed reverification also uses pending_verification, with an email
+    // change hold that remains set after expiry.
+    sqlx::query(
+        "UPDATE accounts SET email_change_blocked_until=now()-interval '1 day' WHERE id=$1",
+    )
+    .bind(other.id)
+    .execute(&db.pool)
+    .await?;
+    let response = app
+        .oneshot(correction_request(
+            "en", &cookie, &csrf, taken, original, password,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(accounts.find_by_email(original).await?.is_none());
+    db.close().await
+}
+
+#[tokio::test]
+async fn pending_signup_email_correction_shares_rate_limits_across_locales()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = correction_app(&db, true)?;
+    let (cookie, csrf) = correction_form(&app).await?;
+    let disabled = correction_app(&db, false)?;
+    for request in [
+        Request::get("/en/verify-email/correct").body(Body::empty())?,
+        correction_request(
+            "en",
+            &cookie,
+            &csrf,
+            "old@example.test",
+            "new@example.test",
+            "wrong password",
+        )?,
+    ] {
+        assert_eq!(
+            disabled.clone().oneshot(request).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    for attempt in 0..12 {
+        let locale = if attempt % 2 == 0 { "en" } else { "pl" };
+        let email = if attempt < 6 {
+            "old@example.test"
+        } else {
+            "other@example.test"
+        };
+        let response = app
+            .clone()
+            .oneshot(correction_request(
+                locale,
+                &cookie,
+                &csrf,
+                email,
+                "new@example.test",
+                "wrong password",
+            )?)
+            .await?;
+        if attempt == 5 || attempt >= 10 {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(response.headers().contains_key("retry-after"));
+        } else {
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
+    db.close().await
+}

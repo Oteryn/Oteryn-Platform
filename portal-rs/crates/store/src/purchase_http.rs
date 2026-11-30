@@ -201,7 +201,7 @@ fn failure(error: Error) -> Response {
         Error::UnknownAccount => StatusCode::NOT_FOUND,
         Error::Conflict => StatusCode::CONFLICT,
         Error::Limited(_) => StatusCode::TOO_MANY_REQUESTS,
-        Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Unavailable | Error::Funding(_) => StatusCode::SERVICE_UNAVAILABLE,
     };
     let mut response = guard::failure(status);
     if let Error::Limited(seconds) = error

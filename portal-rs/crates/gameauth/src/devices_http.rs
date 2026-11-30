@@ -66,7 +66,9 @@ pub fn router<S: Clone + Send + Sync + 'static>(sessions: Sessions) -> Router<S>
 }
 /// Native device routes remain unavailable unless explicitly enabled.
 pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
-    let settings = configured_settings(|key| std::env::var(key).ok());
+    let settings = configured_settings(|key| {
+        std::env::var_os(key).map(|value| value.into_string().unwrap_or_default())
+    });
     // The application supplies its guarded authority through the same explicit
     // authority injection used by the OAuth ticket composition. Missing wiring denies.
     router(Sessions::new(
@@ -76,16 +78,56 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
     ))
 }
 pub(super) fn configured_settings(get: impl Fn(&str) -> Option<String>) -> Settings {
+    let defaults = Settings::default();
     Settings {
         enabled: get("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED").as_deref() == Some("true")
             && oteryn_core::restricted_environment(&get),
         environment: get("APP_ENV").unwrap_or_default(),
-        ..Settings::default()
+        // A supplied invalid value fails the same bounds check as an explicit zero.
+        absolute_seconds: get("OTERYN_NATIVE_REMEMBERED_DEVICES_ABSOLUTE_SECONDS")
+            .map_or(defaults.absolute_seconds, |value| {
+                value.parse().unwrap_or_default()
+            }),
+        idle_seconds: get("OTERYN_NATIVE_REMEMBERED_DEVICES_IDLE_SECONDS")
+            .map_or(defaults.idle_seconds, |value| {
+                value.parse().unwrap_or_default()
+            }),
+        requests_per_minute: get("OTERYN_NATIVE_REMEMBERED_DEVICES_REQUESTS_PER_MINUTE")
+            .map_or(defaults.requests_per_minute, |value| {
+                value.parse().unwrap_or_default()
+            }),
     }
 }
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+    #[test]
+    fn invalid_device_bounds_refuse_configuration() {
+        for (name, value) in [
+            (
+                "OTERYN_NATIVE_REMEMBERED_DEVICES_ABSOLUTE_SECONDS",
+                "2592001",
+            ),
+            ("OTERYN_NATIVE_REMEMBERED_DEVICES_IDLE_SECONDS", "0"),
+            ("OTERYN_NATIVE_REMEMBERED_DEVICES_REQUESTS_PER_MINUTE", "61"),
+            (
+                "OTERYN_NATIVE_REMEMBERED_DEVICES_REQUESTS_PER_MINUTE",
+                "bad",
+            ),
+        ] {
+            let settings = configured_settings(|key| {
+                match key {
+                    "OTERYN_ENV" | "APP_ENV" => Some("testing"),
+                    "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED" => Some("true"),
+                    key if key == name => Some(value),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            });
+            assert!(settings.check().is_err(), "{name}");
+        }
+    }
+
     #[test]
     fn canonical_production_vetoes_device_enrollment() {
         for canonical in ["production", "testing", "preprod"] {

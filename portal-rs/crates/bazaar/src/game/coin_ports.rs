@@ -68,6 +68,32 @@ impl Accounts for PlatformAccounts {
         }))
     }
 }
+pub(super) async fn consume_bid_authorization(
+    db: &mut PgConnection,
+    operation: Uuid,
+    buyer: Uuid,
+    seller: Uuid,
+    maximum: i64,
+    context: &str,
+    session_hash: &[u8],
+) -> Result<(), Error> {
+    use oteryn_wallet::op_auth::{Binding, Effect};
+    oteryn_wallet::op_auth::consume_in(
+        db,
+        &Binding {
+            operation,
+            effect: Effect::BazaarBid,
+            sender: buyer,
+            recipient: seller,
+            amount: maximum,
+            context,
+        },
+        session_hash,
+    )
+    .await
+    .map_err(wallet_error)
+}
+
 #[derive(Clone, Debug)]
 pub struct CoinReservations {
     pub authority: Authority,
@@ -83,6 +109,24 @@ impl CoinReservations {
         let mut accounts = [s.buyer, s.seller];
         accounts.sort();
         self.lock_accounts(db, &accounts).await?;
+        if tracked_hold(db, s.reservation, s.buyer).await? {
+            let held: Option<(i64, String)> = sqlx::query_as(
+                "SELECT h.amount,d.binding FROM bazaar_coin_holds h
+                 JOIN bazaar_coin_dispositions d ON d.settlement_id=h.settlement_id
+                 WHERE h.id=$1 AND h.account_id=$2 AND h.settlement_id=$3
+                     AND NOT h.completed AND NOT d.completed",
+            )
+            .bind(s.reservation)
+            .bind(s.buyer)
+            .bind(s.id)
+            .fetch_optional(&mut *db)
+            .await?;
+            if !held
+                .is_some_and(|(amount, binding)| amount >= s.amount && binding == mature_binding(s))
+            {
+                return Err(Error::Denied);
+            }
+        }
         let promised: Option<i64> = sqlx::query_scalar(
             "SELECT amount FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2",
         )
@@ -172,6 +216,48 @@ impl CoinReservations {
         )
     }
 }
+pub(super) async fn tracked_hold(
+    db: &mut PgConnection,
+    id: Uuid,
+    account: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wallet_bazaar_reserve_sources WHERE reservation=$1 AND account_id=$2)",
+    ).bind(id).bind(account).fetch_one(db).await
+}
+
+async fn lot_funding(db: &mut PgConnection, listing_id: Uuid) -> Result<bool, sqlx::Error> {
+    if oteryn_wallet::coin_maturity_enabled()
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1 AND mature_coin_funding)",
+        )
+        .bind(listing_id)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(true);
+    }
+    // Match Wallet's transfer allocator: disabling issuance leaves retained
+    // lots and allocations in force. An older schema may lack the tables.
+    let has_inventory: bool =
+        sqlx::query_scalar("SELECT to_regclass('wallet_purchase_lots') IS NOT NULL")
+            .fetch_one(&mut *db)
+            .await?;
+    if !has_inventory {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wallet_purchase_lots)
+             OR EXISTS(SELECT 1 FROM wallet_lot_allocations)",
+    )
+    .fetch_one(db)
+    .await
+}
+
+fn mature_binding(s: &Settlement) -> String {
+    format!("{}:mature-coins", CoinReservations::binding(s))
+}
+
 impl Reservations for CoinReservations {
     async fn lock_accounts(&self, db: &mut PgConnection, accounts: &[Uuid]) -> Result<(), Error> {
         crate::locking::accounts(db, accounts).await?;
@@ -207,7 +293,7 @@ impl Reservations for CoinReservations {
         if h.currency != Currency::Coins || h.amount <= 0 {
             return Err(Error::Denied);
         }
-        Self::account(db, h.account, false).await?;
+        self.lock_accounts(db, &[h.account]).await?;
         let old=sqlx::query("SELECT amount,settlement_id,completed FROM bazaar_coin_holds WHERE id=$1 AND account_id=$2 FOR UPDATE").bind(h.id).bind(h.account).fetch_optional(&mut *db).await?;
         let amount = if let Some(old) = old {
             if old.try_get::<Option<Uuid>, _>("settlement_id")?.is_some()
@@ -219,6 +305,9 @@ impl Reservations for CoinReservations {
         } else {
             0
         };
+        // Lowering a hold returns existing coins and stays available to a
+        // suspended bidder. An equal or larger hold keeps the bid admission rule.
+        Self::account(db, h.account, h.amount < amount).await?;
         if amount == h.amount {
             return Ok(());
         }
@@ -237,6 +326,8 @@ impl Reservations for CoinReservations {
         if delta > available {
             return Err(Error::InsufficientFunds);
         }
+        let tracked = tracked_hold(db, h.id, h.account).await?;
+        let allocate = delta > 0 && (tracked || lot_funding(db, h.listing_id).await?);
         let op = Self::operation(
             db,
             if delta > 0 { "reserve" } else { "release" },
@@ -246,7 +337,28 @@ impl Reservations for CoinReservations {
             None,
         )
         .await?;
-        Self::entry(db, op, h.account, -delta, delta).await?;
+        if allocate {
+            if amount > 0 && !tracked {
+                let opening = Self::operation(db, "reserve", h.account, amount, h.id, None).await?;
+                oteryn_wallet::bazaar_funding::retain_legacy_reserve_in(
+                    db,
+                    opening,
+                    (h.id, h.account),
+                    amount,
+                )
+                .await
+                .map_err(wallet_error)?;
+            }
+            oteryn_wallet::bazaar_funding::reserve_in(db, op, (h.id, h.account), delta)
+                .await
+                .map_err(wallet_error)?;
+        } else if tracked {
+            oteryn_wallet::bazaar_funding::dispose_in(db, op, (h.id, h.account), -delta, true)
+                .await
+                .map_err(wallet_error)?;
+        } else {
+            Self::entry(db, op, h.account, -delta, delta).await?;
+        }
         sqlx::query("INSERT INTO bazaar_coin_holds(id,account_id,amount) VALUES($1,$2,$3) ON CONFLICT(id,account_id) DO UPDATE SET amount=EXCLUDED.amount").bind(h.id).bind(h.account).bind(h.amount).execute(&mut *db).await?;
         Ok(())
     }
@@ -311,7 +423,14 @@ impl Reservations for CoinReservations {
             None,
         )
         .await?;
-        Self::entry(db, op, account, amount, -amount).await?;
+        if tracked_hold(db, id, account).await? {
+            self.lock_accounts(db, &[account]).await?;
+            oteryn_wallet::bazaar_funding::dispose_in(db, op, (id, account), amount, true)
+                .await
+                .map_err(wallet_error)?;
+        } else {
+            Self::entry(db, op, account, amount, -amount).await?;
+        }
         sqlx::query("UPDATE bazaar_coin_holds SET amount=0 WHERE id=$1 AND account_id=$2")
             .bind(id)
             .bind(account)
@@ -357,6 +476,11 @@ impl Reservations for CoinReservations {
         let mut accounts = [s.buyer, s.seller];
         accounts.sort();
         self.lock_accounts(db, &accounts).await?;
+        let binding = if tracked_hold(db, s.reservation, s.buyer).await? {
+            mature_binding(s)
+        } else {
+            Self::binding(s)
+        };
         let old: Option<String> = sqlx::query_scalar(
             "SELECT binding FROM bazaar_coin_dispositions WHERE settlement_id=$1 FOR UPDATE",
         )
@@ -366,7 +490,7 @@ impl Reservations for CoinReservations {
         if let Some(old) = old {
             // An exact replay finishes an existing obligation (a delivered
             // capture stays completable after a later suspension).
-            return if old == Self::binding(s) {
+            return if old == binding {
                 Ok(())
             } else {
                 Err(Error::IdempotencyConflict)
@@ -386,12 +510,15 @@ impl Reservations for CoinReservations {
         {
             return Err(Error::Denied);
         }
+        oteryn_wallet::check_payer_in(db, s.buyer)
+            .await
+            .map_err(wallet_error)?;
         oteryn_wallet::reserve_incoming_in(db, s.id, s.seller, s.seller_net)
             .await
             .map_err(wallet_error)?;
         sqlx::query("INSERT INTO bazaar_coin_dispositions(settlement_id,binding) VALUES($1,$2)")
             .bind(s.id)
-            .bind(Self::binding(s))
+            .bind(binding)
             .execute(&mut *db)
             .await?;
         sqlx::query("UPDATE bazaar_coin_holds SET settlement_id=$3 WHERE id=$1 AND account_id=$2")
@@ -445,8 +572,34 @@ impl Reservations for CoinReservations {
             .checked_sub(s.amount)
             .filter(|n| *n >= 0)
             .ok_or(Error::InsufficientFunds)?;
+        let tracked = tracked_hold(db, s.reservation, s.buyer).await?;
+        if tracked && excess > 0 {
+            let release = Self::operation(db, "release", s.buyer, excess, s.id, None).await?;
+            oteryn_wallet::bazaar_funding::dispose_in(
+                db,
+                release,
+                (s.reservation, s.buyer),
+                excess,
+                true,
+            )
+            .await
+            .map_err(wallet_error)?;
+        }
         let op = Self::operation(db, "capture", s.buyer, s.amount, s.id, Some(s.seller)).await?;
-        Self::entry(db, op, s.buyer, excess, -held).await?;
+        if tracked {
+            Self::entry(db, op, s.buyer, 0, -s.amount).await?;
+            oteryn_wallet::bazaar_funding::dispose_in(
+                db,
+                op,
+                (s.reservation, s.buyer),
+                s.amount,
+                false,
+            )
+            .await
+            .map_err(wallet_error)?;
+        } else {
+            Self::entry(db, op, s.buyer, excess, -held).await?;
+        }
         // Consume only our promise under both wallet locks, in the payout
         // transaction; every other pending sale retains its capacity.
         sqlx::query("DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2")
@@ -455,9 +608,28 @@ impl Reservations for CoinReservations {
             .execute(&mut *db)
             .await?;
         // Proceeds are a credit: they repay the seller's coin debt first.
-        oteryn_wallet::credit_in(db, op, s.seller, s.seller_net)
+        let character: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1 AND kind='character')",
+        )
+        .bind(s.listing_id)
+        .fetch_one(&mut *db)
+        .await?;
+        if tracked && character {
+            oteryn_wallet::bazaar_funding::credit_sale_in(
+                db,
+                op,
+                s.id,
+                s.seller,
+                s.amount,
+                s.seller_net,
+            )
             .await
             .map_err(wallet_error)?;
+        } else {
+            oteryn_wallet::credit_in(db, op, s.seller, s.seller_net)
+                .await
+                .map_err(wallet_error)?;
+        }
         sqlx::query(
             "UPDATE bazaar_coin_holds SET amount=0,completed=true WHERE id=$1 AND account_id=$2",
         )
@@ -483,12 +655,18 @@ fn gold_error(e: super::Error) -> Error {
 
 /// Wallet refusals on the coin path. Outstanding coin debt reads as
 /// insufficient funds: those coins are not the account's to spend.
-fn wallet_error(e: oteryn_wallet::Error) -> Error {
+pub(super) fn wallet_error(e: oteryn_wallet::Error) -> Error {
     use oteryn_wallet::Refusal;
     match e {
         oteryn_wallet::Error::Storage(e) => Error::Database(e),
         oteryn_wallet::Error::Refused(Refusal::DebtOutstanding | Refusal::InsufficientFunds) => {
             Error::InsufficientFunds
+        }
+        oteryn_wallet::Error::Refused(
+            refusal @ (Refusal::OutgoingFrozen | Refusal::SensitiveHold { .. }),
+        ) => Error::OutgoingGuard(refusal),
+        oteryn_wallet::Error::Refused(Refusal::CoinsPendingMaturity { .. }) => {
+            Error::CoinsPendingMaturity
         }
         oteryn_wallet::Error::Refused(Refusal::Overflow) => Error::Overflow,
         oteryn_wallet::Error::Refused(_) => Error::Denied,

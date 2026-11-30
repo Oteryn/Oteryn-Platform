@@ -104,13 +104,13 @@ const EN: &str = "step = Confirm with a new TOTP code\ncode = Six-digit authenti
 const PL: &str = "step = Potwierdź nowym kodem TOTP\ncode = Sześciocyfrowy kod z aplikacji uwierzytelniającej\nsubmit = Potwierdź\napproval = Sprawdź podgląd i zatwierdź\nreview = Sprawdź operację, powód i dokładny podgląd. Zatwierdza inny administrator po własnym potwierdzeniu TOTP.\ndigest = Skrót podglądu\noperation = Operacja\nreason = Powód\nback = Administracja\ndone = Potwierdzenie zapisane. Wróć do pierwotnej operacji i wyślij ją ponownie.\ninvalid = Nieprawidłowe dane\ndenied = Odmowa wykonania operacji\nunavailable = Ta operacja jest niedostępna\nlimited = Zbyt wiele prób. Spróbuj ponownie za minutę.\n";
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-panel op-stack\"><h1>{{ title }}</h1>{% if step %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"code\">{{ code_label }}</label><input class=\"op-input\" id=\"code\" name=\"code\" type=\"text\" size=\"6\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" minlength=\"6\" maxlength=\"6\" required><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% else %}<p>{{ review }}</p><dl><dt>{{ operation_label }}</dt><dd>{{ operation }}</dd><dt>{{ reason_label }}</dt><dd>{{ reason }}</dd><dt>{{ digest_label }}</dt><dd><code>{% for part in digest_parts %}{{ part }}<wbr>{% endfor %}</code></dd></dl><details class=\"op-disclosure\" open><summary>{{ review }}</summary>{% for line in preview_lines %}<p>{{ line }}</p>{% endfor %}</details><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% endif %}<p><a href=\"/admin\">{{ back }}</a></p></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-panel op-stack\"><h1>{{ title }}</h1>{% if let Some(request_id) = step_request %}<form class=\"op-stack\" method=\"post\" action=\"/admin/control/step-up?request_id={{ request_id }}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"code\">{{ code_label }}</label><input class=\"op-input\" id=\"code\" name=\"code\" type=\"text\" size=\"6\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" minlength=\"6\" maxlength=\"6\" required><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% else %}<p>{{ review }}</p><dl><dt>{{ operation_label }}</dt><dd>{{ operation }}</dd><dt>{{ reason_label }}</dt><dd>{{ reason }}</dd><dt>{{ digest_label }}</dt><dd><code>{% for part in digest_parts %}{{ part }}<wbr>{% endfor %}</code></dd></dl><details class=\"op-disclosure\" open><summary>{{ review }}</summary>{% for line in preview_lines %}<p>{{ line }}</p>{% endfor %}</details><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% endif %}<p><a href=\"/admin\">{{ back }}</a></p></main></body></html>",
     ext = "html"
 )]
 struct Page {
     lang: &'static str,
     title: String,
-    step: bool,
+    step_request: Option<Uuid>,
     csrf: String,
     code_label: String,
     submit: String,
@@ -125,11 +125,15 @@ struct Page {
     back: String,
 }
 impl Page {
-    fn new(locale: Locale, csrf: String, step: bool) -> Self {
+    fn new(locale: Locale, csrf: String, step_request: Option<Uuid>) -> Self {
         Self {
             lang: locale.0,
-            title: locale.text(if step { "step" } else { "approval" }),
-            step,
+            title: locale.text(if step_request.is_some() {
+                "step"
+            } else {
+                "approval"
+            }),
+            step_request,
             csrf,
             code_label: locale.text("code"),
             submit: locale.text("submit"),
@@ -148,14 +152,21 @@ impl Page {
 async fn step_page<A: Authority, T: TotpVerifier>(
     State(s): State<Arc<Controls<A, T>>>,
     Extension(session): Extension<BrowserSession>,
+    query: Result<Query<StepRequest>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     let locale = Locale::from(&headers);
+    let Ok(Query(query)) = query else {
+        return refusal(locale, Refusal::InvalidInput);
+    };
+    if query.request_id.get_version_num() != 7 {
+        return refusal(locale, Refusal::InvalidInput);
+    }
     if let Err(e) = s.authority.staff(&session).await {
         return refusal(locale, e);
     }
     match session.csrf_token().await {
-        Ok(csrf) => oteryn_web::render(&Page::new(locale, csrf, true)),
+        Ok(csrf) => oteryn_web::render(&Page::new(locale, csrf, Some(query.request_id))),
         Err(_) => refusal(locale, Refusal::Unavailable),
     }
 }
@@ -209,7 +220,7 @@ async fn approval_page<A: Authority, T: TotpVerifier>(
         {
             return Err(Refusal::Denied);
         }
-        let mut page = Page::new(locale, session.csrf_token().await?, false);
+        let mut page = Page::new(locale, session.csrf_token().await?, None);
         page.operation = p.operation;
         page.reason = format!(
             "{}: {} {}",

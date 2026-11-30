@@ -42,12 +42,25 @@ fn verified(account: Uuid) -> CheckContext {
 
 #[test]
 fn permission_catalog_is_stable_unique_and_covered() {
-    assert_eq!(Permission::ALL.len(), 80);
+    assert_eq!(Permission::ALL.len(), 128);
     for role in BuiltInRole::ALL {
         for permission in [
             Permission::AdminAnalyticsView,
             Permission::AdminAnalyticsExport,
             Permission::PublishDailyPuzzles,
+            Permission::MailView,
+            Permission::MailRetry,
+            Permission::MailRetryBatch,
+            Permission::MailCancel,
+            Permission::ListStaffInvites,
+            Permission::CreateStaffInvite,
+            Permission::RevokeStaffInvite,
+            Permission::ViewRegistrationPolicy,
+            Permission::ManageRegistrationPolicy,
+            Permission::ViewPortalErrors,
+            Permission::ResolvePortalErrors,
+            Permission::IgnorePortalErrors,
+            Permission::ViewSystem,
         ] {
             assert_eq!(
                 role.permissions().contains(&permission),
@@ -62,10 +75,17 @@ fn permission_catalog_is_stable_unique_and_covered() {
             permission.as_str().parse::<Permission>().unwrap(),
             *permission
         );
-        assert!(
+        assert_eq!(
             BuiltInRole::ALL
                 .iter()
-                .any(|role| role.permissions().contains(permission))
+                .any(|role| role.permissions().contains(permission)),
+            !matches!(
+                permission,
+                Permission::MailRecipient
+                    | Permission::ComposeOperationalMail
+                    | Permission::ReviewOperationalMail
+                    | Permission::ReviewCharacterCases
+            )
         );
     }
     for invalid in [
@@ -95,7 +115,6 @@ async fn account_and_mfa_fail_closed_without_database_access() {
         Ok(AccountState::Unknown),
         Ok(AccountState::Ambiguous),
         Ok(AccountState::Disabled),
-        Err(AccountStateUnavailable),
     ] {
         let auth = Authorizer::new(pool.clone(), Accounts(state));
         assert!(matches!(
@@ -103,6 +122,11 @@ async fn account_and_mfa_fail_closed_without_database_access() {
             Err(Error::Denied)
         ));
     }
+    let unavailable = Authorizer::new(pool.clone(), Accounts(Err(AccountStateUnavailable)));
+    assert!(matches!(
+        unavailable.check(verified(id), Permission::Access).await,
+        Err(Error::Storage(_))
+    ));
     let auth = Authorizer::new(pool, Accounts(Ok(AccountState::Active)));
     assert!(matches!(
         auth.check(CheckContext::new(id), Permission::Access).await,
@@ -139,13 +163,13 @@ async fn guard_rejects_missing_or_unverified_identity() {
     );
 }
 
-struct Database {
-    pool: PgPool,
+pub(crate) struct Database {
+    pub(crate) pool: PgPool,
     root: PgPool,
     schema: String,
 }
 impl Database {
-    async fn open() -> Option<Self> {
+    pub(crate) async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -179,7 +203,7 @@ impl Database {
         Some(Self { pool, root, schema })
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -495,10 +519,13 @@ async fn db_audit_update_delete_and_truncate_are_rejected() {
         )
         .await
         .unwrap();
-    for query in [
-        "UPDATE audit_log SET action = 'tampered'",
-        "DELETE FROM audit_log",
-        "TRUNCATE audit_log",
+    // A bare TRUNCATE hits the foreign-key guard before the append-only trigger.
+    // CASCADE gets past that check so the test still exercises the trigger.
+    for (query, code) in [
+        ("UPDATE audit_log SET action = 'tampered'", "42501"),
+        ("DELETE FROM audit_log", "42501"),
+        ("TRUNCATE audit_log", "0A000"),
+        ("TRUNCATE audit_log CASCADE", "42501"),
     ] {
         let error = sqlx::query(AssertSqlSafe(query))
             .execute(&db.pool)
@@ -506,7 +533,8 @@ async fn db_audit_update_delete_and_truncate_are_rejected() {
             .unwrap_err();
         assert_eq!(
             error.as_database_error().unwrap().code().as_deref(),
-            Some("42501")
+            Some(code),
+            "{query}"
         );
     }
     assert_eq!(db.audit_count(request).await, 1);
@@ -1331,3 +1359,5 @@ async fn db_role_managers_can_delegate_only_permissions_they_hold() {
     assert_eq!(db.audit_count(request).await, 2);
     db.close().await;
 }
+#[path = "staff_tests.rs"]
+mod staff_tests;

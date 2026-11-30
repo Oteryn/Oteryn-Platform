@@ -1,8 +1,7 @@
 //! Composition tests: each mounted router answers through the internal-listener
 //! adapter only for its own identity, and is unavailable with its flag off.
-//! No database is reachable here; requests stop at the guard (400 for a body
-//! that is not the contract's JSON) or, for Store delivery, at its database
-//! rate budget (503).
+//! Guard tests use an unreachable pool. The restore round trip uses PostgreSQL
+//! to verify transactional state alongside the mounted responses.
 use super::*;
 use axum::{
     http::{StatusCode, header},
@@ -852,8 +851,20 @@ async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> Tes
             );
         }
     }
-    // Results stay off while the restore notice cannot reopen them (§6.4).
+    // Results and restore can coexist when both have a qualified identity.
     let app = app_without_lcfa(&enforcement_on(true)).await?;
+    assert_eq!(
+        status(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(&app, RESTORE, ENFORCEMENT_RESULTS_PATH).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    // Results stay off while the restore notice cannot reopen them (§6.4).
+    let mut values = enforcement_on(true);
+    values.remove(RESTORE_IDENTITY);
+    let app = app_without_lcfa(&values).await?;
     assert_eq!(
         status(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH).await?,
         StatusCode::SERVICE_UNAVAILABLE
@@ -1052,4 +1063,245 @@ async fn recovery_locator_metadata_preserves_unrelated_purpose_admission() -> Te
     values.insert(PREMIUM_IDENTITY.into(), "locator.oteryn.internal".into());
     assert!(bindings(&values).is_err());
     Ok(())
+}
+
+const ENFORCEMENT_APPLY: &str =
+    include_str!("../../../../docs/contracts/fixtures/game-enforcement-wire-v1/command-apply.json");
+const ENFORCEMENT_RESULT: &str = include_str!(
+    "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+);
+const ENFORCEMENT_ACK: &str =
+    include_str!("../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-ack.json");
+const ENFORCEMENT_RESTORE: &str =
+    include_str!("../../../crates/characters/src/restore/fixtures/notice.json");
+
+#[tokio::test]
+async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestResult {
+    use uuid::Uuid;
+
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIP mounted enforcement restore: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let schema = format!("enforcement_restore_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+
+    let command: serde_json::Value = serde_json::from_str(ENFORCEMENT_APPLY)?;
+    let id = |field: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
+        Ok(command[field]
+            .as_str()
+            .ok_or("expected fixture identifier")?
+            .parse()?)
+    };
+    let operation = id("operation_id")?;
+    sqlx::query("INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,character_id,command,command_digest) VALUES(1,$1,$2,1,'APPLY','MUTE',$3,$4,$5,$6)")
+        .bind(operation)
+        .bind(id("sanction_stream_id")?)
+        .bind(id("account_id")?)
+        .bind(id("character_id")?)
+        .bind(ENFORCEMENT_APPLY.as_bytes())
+        .bind(enforcement::digest(ENFORCEMENT_APPLY.as_bytes()))
+        .execute(&pool)
+        .await?;
+    let initial = ENFORCEMENT_RESULT
+        .replace("\"state\":\"APPLIED\"", "\"state\":\"ACCEPTED_PENDING\"")
+        .replace(
+            "\"result_code\":\"OK\"",
+            "\"result_code\":\"PENDING_RUNTIME\"",
+        );
+    let values = enforcement_on(false);
+    let app = Routes::configured(pool.clone(), &values, environment(&values))
+        .await
+        .mount(Router::new());
+    assert_eq!(
+        call(
+            &app,
+            ENFORCEMENT_RESULTS,
+            ENFORCEMENT_RESULTS_PATH,
+            &initial
+        )
+        .await?,
+        (StatusCode::OK, ENFORCEMENT_ACK.into())
+    );
+
+    let notice = ENFORCEMENT_RESTORE
+        .replace("oteryn-game-eu1", AUTHORITY)
+        .replace(
+            "\"restored_generation\":\"3\"",
+            "\"restored_generation\":\"1\"",
+        );
+    let values = enforcement_on(true);
+    let app = Routes::with_registry(
+        pool.clone(),
+        &values,
+        environment(&values),
+        bindings(&values),
+        None,
+    )
+    .await
+    .mount(Router::new());
+    let without_participant = call(&app, RESTORE, RESTORE_PATH, &notice).await?.0;
+    let notices_without_participant: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_restore_notices")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(without_participant, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(notices_without_participant, 0);
+
+    sqlx::query(
+        "CREATE TABLE test_enforcement_reopens (
+             event uuid REFERENCES character_restore_notices,
+             operation uuid REFERENCES support_enforcement_commands(operation_id),
+             generation bigint NOT NULL,
+             PRIMARY KEY (event, operation)
+         )",
+    )
+    .execute(&pool)
+    .await?;
+
+    let participant = Arc::new(TestEnforcementReconciliation);
+    let mut missing_results_identity = values.clone();
+    missing_results_identity.remove(enforcement::RESULTS_IDENTITY);
+    let app = Routes::with_registry(
+        pool.clone(),
+        &missing_results_identity,
+        environment(&missing_results_identity),
+        bindings(&missing_results_identity),
+        Some(participant.clone()),
+    )
+    .await
+    .mount(Router::new());
+    assert_eq!(
+        call(&app, RESTORE, RESTORE_PATH, &notice).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        status(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let rolled_back: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_restore_notices),
+                (SELECT count(*) FROM test_enforcement_reopens)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(rolled_back, (0, 0));
+
+    let app = Routes::with_registry(
+        pool.clone(),
+        &values,
+        environment(&values),
+        bindings(&values),
+        Some(participant),
+    )
+    .await
+    .mount(Router::new());
+    let expected = include_str!("../../../crates/characters/src/restore/fixtures/reconciling.json")
+        .replace("\"reopened\":2", "\"reopened\":1");
+    let response = call(&app, RESTORE, RESTORE_PATH, &notice).await?;
+    assert_eq!(response, (StatusCode::OK, expected));
+    assert_eq!(call(&app, RESTORE, RESTORE_PATH, &notice).await?, response);
+    // Simulate the character receipt trigger's character-only acknowledgement
+    // to verify that the mounted notice still reports open enforcement work.
+    sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp()")
+        .execute(&pool)
+        .await?;
+    assert_eq!(call(&app, RESTORE, RESTORE_PATH, &notice).await?, response);
+
+    let fresh = ENFORCEMENT_RESULT
+        .replace("\"receipt_revision\":1", "\"receipt_revision\":2")
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":4");
+    assert_eq!(
+        call(&app, RESTORE, ENFORCEMENT_RESULTS_PATH, &fresh)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH, &fresh).await?,
+        (StatusCode::OK, ENFORCEMENT_ACK.into())
+    );
+    let expected =
+        include_str!("../../../crates/characters/src/restore/fixtures/acknowledged.json")
+            .replace("\"reopened\":2", "\"reopened\":1");
+    let response = call(&app, RESTORE, RESTORE_PATH, &notice).await?;
+    assert_eq!(response, (StatusCode::OK, expected));
+    assert_eq!(call(&app, RESTORE, RESTORE_PATH, &notice).await?, response);
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+// This participant exercises notice composition against the base A3 route,
+// which already permits a pending result to be followed by a terminal result.
+#[derive(Debug)]
+struct TestEnforcementReconciliation;
+
+impl restore::EnforcementReconciliation for TestEnforcementReconciliation {
+    fn reopen<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+        restored: u64,
+        generation: u64,
+    ) -> restore::CountFuture<'a> {
+        Box::pin(async move {
+            let inserted = sqlx::query(
+                "INSERT INTO test_enforcement_reopens(event, operation, generation)
+                 SELECT DISTINCT $1::uuid, operation_id, $3::bigint FROM support_enforcement_results
+                 WHERE (convert_from(result, 'UTF8')::jsonb->>'recovery_generation')::bigint >= $2",
+            )
+            .bind(event)
+            .bind(i64::try_from(restored).map_err(|_| restore::Error::BadInput)?)
+            .bind(i64::try_from(generation).map_err(|_| restore::Error::BadInput)?)
+            .execute(&mut **tx)
+            .await?;
+            Ok(inserted.rows_affected())
+        })
+    }
+
+    fn outstanding<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+    ) -> restore::CountFuture<'a> {
+        Box::pin(async move {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM test_enforcement_reopens e WHERE event=$1 AND NOT EXISTS (
+                     SELECT 1 FROM support_enforcement_results r
+                     WHERE r.operation_id=e.operation AND r.terminal
+                       AND (convert_from(r.result, 'UTF8')::jsonb->>'recovery_generation')::bigint >= e.generation
+                 )",
+            )
+            .bind(event)
+            .fetch_one(&mut **tx)
+            .await?;
+            u64::try_from(pending).map_err(|_| restore::Error::Unavailable)
+        })
+    }
 }

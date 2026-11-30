@@ -146,7 +146,12 @@ pub(super) async fn prepare_admission(
         (3, Some(settings)) => Some(settings),
         _ => return Err(Error::UnsupportedVersion.into()),
     };
-    let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+    // The route reads must see a publisher that committed while we waited
+    // for the World fence, even if the connection has a different default.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .map_err(|_| Error::Unavailable)?;
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *tx)
         .await
@@ -162,10 +167,10 @@ pub(super) async fn prepare_admission(
     .await
     .map_err(|_| Error::Unavailable)?;
     let account_lock = match located {
-        Some(account) => accounts.state(&mut tx, account).await.map(|_| ()),
-        None => Ok(()),
+        Some(account) => accounts.state(&mut tx, account).await.map(Some),
+        None => Ok(None),
     };
-    let existing = sqlx::query("SELECT account_id, ticket_hash, request_digest, response_body, expires_at_ms FROM native_admissions WHERE attempt_ref = $1 FOR UPDATE")
+    let existing = sqlx::query("SELECT account_id, security_generation, ticket_hash, request_digest, response_body, expires_at_ms FROM native_admissions WHERE attempt_ref = $1 FOR UPDATE")
         .bind(request.attempt_ref).fetch_optional(&mut *tx).await.map_err(|_| Error::Unavailable)?;
     if let Some(row) = existing {
         let ticket: Vec<u8> = row
@@ -184,13 +189,28 @@ pub(super) async fn prepare_admission(
             .try_get("expires_at_ms")
             .map_err(|_| Error::ReconciliationRequired)?;
         let response = wire::replay(&body, expires, now(&mut tx).await?)?;
-        account_lock?;
-        if Some(
-            row.try_get::<Uuid, _>("account_id")
-                .map_err(|_| Error::ReconciliationRequired)?,
-        ) != located
-        {
+        let account: Uuid = row
+            .try_get("account_id")
+            .map_err(|_| Error::ReconciliationRequired)?;
+        if Some(account) != located {
             return Err(Error::ReconciliationRequired.into());
+        }
+        if account_lock? != Some(AccountState::Active) {
+            return Err(Error::SecurityDenied.into());
+        }
+        let committed: Option<i64> = row
+            .try_get("security_generation")
+            .map_err(|_| Error::ReconciliationRequired)?;
+        // The account state lookup already holds the account lock. Check the
+        // generation before either re-signing the grant or replacing a handle.
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
+                .bind(account)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        if committed.is_none() || committed != current {
+            return Err(Error::SecurityDenied.into());
         }
         authority.validate_replay(&mut tx, request, &body).await?;
         // A signed grant is stored as its signing input only (contract §6.1);
@@ -248,7 +268,9 @@ pub(super) async fn prepare_admission(
         return Err(Error::TicketRejected.into());
     }
     let account = authority.redeem(&mut tx, request).await?;
-    if account.security_generation == 0 || wire::uuid(&account.id.to_string()).is_err() {
+    let security_generation =
+        i64::try_from(account.security_generation).map_err(|_| Error::SecurityDenied)?;
+    if security_generation == 0 || wire::uuid(&account.id.to_string()).is_err() {
         return Err(Error::SecurityDenied.into());
     }
     lock(&mut tx, account.id.as_bytes()).await?;
@@ -323,8 +345,9 @@ pub(super) async fn prepare_admission(
             }
         },
     };
-    sqlx::query("INSERT INTO native_admissions (attempt_ref, ticket_hash, request_digest, account_id, response_body, expires_at_ms) VALUES ($1,$2,$3,$4,$5,$6)")
+    sqlx::query("INSERT INTO native_admissions (attempt_ref, ticket_hash, request_digest, account_id, response_body, expires_at_ms, security_generation) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(request.attempt_ref).bind(request.ticket_hash()).bind(request.digest()).bind(account.id).bind(&stored).bind(material.expires_at_ms)
+        .bind(security_generation)
         .execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
     let response = final_validity(&mut tx, request, &response, material.expires_at_ms).await?;
     Ok(PreparedAttempt {

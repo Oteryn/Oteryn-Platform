@@ -1,17 +1,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "../../../../test-support/clock.rs"]
 mod test_clock;
+
 use super::*;
+
 use axum::{
     body::{Body, to_bytes},
     http::{Request, header},
 };
+
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+
 use std::sync::atomic::{AtomicUsize, Ordering};
+
 use tower::ServiceExt;
 
 #[derive(Clone)]
 struct Staff(Uuid);
+
 impl web::StaffSession for Staff {
     async fn resolve(&self, _: &BrowserSession) -> Option<web::StaffIdentity> {
         Some(web::StaffIdentity {
@@ -20,6 +26,7 @@ impl web::StaffSession for Staff {
         })
     }
 }
+
 impl AccountStateReader for Staff {
     // Synthetic session authority for this fixture; production denies missing proofs.
     async fn authenticated_in(
@@ -38,17 +45,21 @@ impl AccountStateReader for Staff {
         Ok(rbac::AccountState::Active)
     }
 }
+
 struct Grants(bool);
+
 impl Permissions for Grants {
     async fn check(&self, _: CheckContext, _: Operation) -> Result<(), Error> {
         if self.0 { Ok(()) } else { Err(Error::Denied) }
     }
 }
+
 #[derive(Clone)]
 struct Fixture {
     mode: u8,
     calls: Arc<AtomicUsize>,
 }
+
 impl Channel for Fixture {
     async fn read(
         &self,
@@ -112,12 +123,14 @@ impl Channel for Fixture {
         Ok(Uuid::now_v7())
     }
 }
+
 fn fixture(mode: u8) -> Fixture {
     Fixture {
         mode,
         calls: Arc::new(AtomicUsize::new(0)),
     }
 }
+
 fn app(pool: PgPool, actor: Uuid, fixture: Fixture, allowed: bool, enabled: bool) -> Router {
     router(
         Console {
@@ -134,6 +147,7 @@ fn app(pool: PgPool, actor: Uuid, fixture: Fixture, allowed: bool, enabled: bool
         Staff(actor),
     )
 }
+
 async fn get(app: Router, path: &str) -> Response {
     app.oneshot(
         Request::get(path)
@@ -144,6 +158,7 @@ async fn get(app: Router, path: &str) -> Response {
     .await
     .unwrap()
 }
+
 async fn body(response: Response) -> String {
     String::from_utf8(
         to_bytes(response.into_body(), 1_000_000)
@@ -153,11 +168,13 @@ async fn body(response: Response) -> String {
     )
     .unwrap()
 }
+
 struct Db {
     root: PgPool,
     pool: PgPool,
     schema: String,
 }
+
 impl Db {
     async fn new() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
@@ -218,6 +235,7 @@ impl Db {
         self.root.close().await;
     }
 }
+
 #[test]
 fn capabilities_connection_and_input_fail_closed() {
     let now = SystemTime::now();
@@ -273,6 +291,7 @@ fn capabilities_connection_and_input_fail_closed() {
         }
     }
 }
+
 #[tokio::test]
 async fn postgres_pages_permissions_unavailable_and_happy_render() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -394,6 +413,7 @@ async fn postgres_pages_permissions_unavailable_and_happy_render() {
     );
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_query_csrf_permission_and_local_polling() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -427,8 +447,9 @@ async fn postgres_query_csrf_permission_and_local_polling() {
     ] {
         let response = app(db.pool.clone(), actor, fixture.clone(), allowed, true)
             .oneshot(
-                Request::post("/console/worlds")
+                Request::post("/console/worlds?lang=en")
                     .header("host", "staff.test")
+                    .header(header::ACCEPT_LANGUAGE, "pl")
                     .header("cookie", &cookie)
                     .header("origin", "https://staff.test")
                     .header("content-type", "application/x-www-form-urlencoded")
@@ -440,6 +461,7 @@ async fn postgres_query_csrf_permission_and_local_polling() {
             .await
             .unwrap();
         assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
         if status == StatusCode::SEE_OTHER {
             let location = response.headers()[header::LOCATION].to_str().unwrap();
             assert!(location.contains("request="));
@@ -448,11 +470,19 @@ async fn postgres_query_csrf_permission_and_local_polling() {
                     .await
                     .contains("fixture-healthy")
             );
+        } else {
+            let message = if status == StatusCode::FORBIDDEN {
+                "Access denied"
+            } else {
+                "Check the values in the form."
+            };
+            assert!(body(response).await.contains(message));
         }
     }
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_platform_metrics_and_closed_permission_catalog() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -512,6 +542,66 @@ async fn postgres_platform_metrics_and_closed_permission_catalog() {
     assert!(fields.contains(&("Registrations".into(), "0".into())));
     assert!(fields.contains(&("Successful logins".into(), "0".into())));
     db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_operator_alarms_visible_offline_only_with_ops_permission() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let started = std::time::Instant::now();
+    let db = Db::new().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let actor = db.staff().await;
+    let alarm:Uuid=sqlx::query_scalar("INSERT INTO audit_log(actor,action,target,before,after,request_id) VALUES(NULL,'ops.playerdata_binding_conflict','binding-fingerprint','null',$1,$2) RETURNING id")
+        .bind(serde_json::json!({"authority":"oteryn:journal:primary","family":"BANK","record_id":"019a0000-0000-7000-8000-000000000008"})).bind(Uuid::now_v7()).fetch_one(&db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO character_commands
+         (id, issuer_decision_id, request_key, command, account_id, binding_json, intent_json, state, receipt_json)
+         VALUES
+           (uuidv7(), uuidv7(), 'fixture:pending', 'CreateCharacter', $1, '{}', $2, 'PENDING', NULL),
+           (uuidv7(), uuidv7(), 'fixture:committed', 'CreateCharacter', $1, '{}', '{}', 'TERMINAL', $3),
+           (uuidv7(), uuidv7(), 'fixture:rejected', 'CreateCharacter', $1, '{}', '{}', 'TERMINAL', $4)",
+    )
+    .bind(actor)
+    .bind(r#"{"expires_at_source":"1"}"#)
+    .bind(r#"{"outcome":"COMMITTED"}"#)
+    .bind(r#"{"outcome":"REJECTED"}"#)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let page = body(
+        get(
+            app(db.pool.clone(), actor, fixture(3), true, true),
+            "/console/dashboard?lang=en",
+        )
+        .await,
+    )
+    .await;
+    assert!(page.contains("IMMUTABLE_BINDING"));
+    assert!(page.contains(&alarm.to_string()));
+    assert!(page.contains("binding-fingerprint"));
+    for label in [
+        "Requests awaiting a receipt",
+        "Awaiting a receipt after intent expiry",
+        "Committed receipts in the last 24 hours",
+        "Rejected receipts in the last 24 hours",
+    ] {
+        assert!(page.contains(&format!("<dt>{label}</dt><dd>1</dd>")));
+    }
+
+    let denied = body(
+        get(
+            app(db.pool.clone(), actor, fixture(3), false, true),
+            "/console/dashboard?lang=en",
+        )
+        .await,
+    )
+    .await;
+    assert!(!denied.contains(&alarm.to_string()));
+    assert!(!denied.contains("Requests awaiting a receipt"));
+    db.close().await;
+    eprintln!(
+        "postgres_operator_alarms_visible_offline_only_with_ops_permission duration: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

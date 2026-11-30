@@ -5,6 +5,9 @@ OTERYN_EDGE_CADDY names a Caddy binary built with caddy-l4 (CI builds one
 from the pins in edge.Dockerfile): it starts that Caddy with the production
 listener wrappers and proves the relay is a raw TLS passthrough.
 """
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -108,8 +111,16 @@ class StaticContract(unittest.TestCase):
 
     def test_machine_host_serves_only_native_client_paths(self):
         text = CADDYFILE.read_text()
+        self.assertTrue(global_block(text).startswith(
+            '{\n\torder abort first\n'
+            '\t# The cloudflare_only abort must run before any handle block in a site.\n'))
+        self.assertIn('\n(cloudflare_only) {\n\timport tunnel_only\n}\n', text)
+        self.assertIn(
+            '# Machine host for native clients, served only through the Cloudflare Tunnel\n'
+            '# (no challenges on these paths).', text)
         site = text[text.index('\napi.oteryn.com {\n'):]
         site = site[:site.index('\n}\n')]
+        self.assertTrue(site.startswith('\napi.oteryn.com {\n\timport no_robots\n\timport cloudflare_only\n'))
         self.assertNotIn('tunnel_only', site)
         self.assertIn('@machine path /oauth/token /api/v1/* /v1/client/directory /v1/client/channel-probes /updates/*\n', site)
         self.assertIn('rewrite @native_ticket /api/v1/game-auth/tickets', site)
@@ -243,6 +254,114 @@ class Passthrough(unittest.TestCase):
                           b'Host: site.oteryn.test\r\nConnection: close\r\n\r\n')
             self.assertTrue(plain.recv(64).startswith(b'HTTP/1.1 '))
         self.assertEqual(len(self.seen_alpn), relayed)
+
+
+@unittest.skipUnless(os.environ.get('OTERYN_EDGE_CADDY'), 'OTERYN_EDGE_CADDY is unset')
+class PortalMaintenance(unittest.TestCase):
+    def test_production_routes_switch_to_bilingual_503_and_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            http_port, https, admin = free_port(), free_port(), free_port()
+
+            class Upstream(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(self.path.encode())
+
+                def log_message(self, *args):
+                    pass
+
+            upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+            thread = threading.Thread(target=upstream.serve_forever)
+            thread.start()
+            self.addCleanup(upstream.server_close)
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(upstream.shutdown)
+            config = root / 'Caddyfile'
+            marker = root / 'portal-maintenance'
+            address = f'127.0.0.1:{upstream.server_port}'
+            text = (CADDYFILE.read_text().replace('172.18.0.20', '127.0.0.1')
+                    .replace('root /config', f'root {root}').replace('platform:8080', address)
+                    .replace('platform:8081', address))
+            config.write_text(text.replace('{\n', '{\n\tskip_install_trust\n\tlocal_certs\n'
+                                           f'\thttp_port {http_port}\n\thttps_port {https}\n'
+                                           f'\tadmin 127.0.0.1:{admin}\n', 1))
+            environment = dict(os.environ, XDG_DATA_HOME=str(root / 'data'), XDG_CONFIG_HOME=str(root / 'config'))
+            binary = os.environ['OTERYN_EDGE_CADDY']
+            with (root / 'edge.log').open('w+') as log:
+                process = subprocess.Popen([binary, 'run', '--config', str(config)], env=environment,
+                                           stdout=log, stderr=log)
+                try:
+                    wait_listening(https)
+                    # Confirm the production preflight compares stable routes.
+                    installed = subprocess.run([binary, 'adapt', '--config', str(config)],
+                                               check=True, capture_output=True, text=True)
+                    connection = http.client.HTTPConnection('127.0.0.1', admin, timeout=5)
+                    connection.request('GET', '/config/')
+                    active = json.load(connection.getresponse())
+                    connection.close()
+                    self.assertEqual(active['apps']['http']['servers'],
+                                     json.loads(installed.stdout)['apps']['http']['servers'])
+                    routes = (
+                        ('oteryn.com', '/pl/register', 200),
+                        ('www.oteryn.com', '/en/register', 308),
+                        ('gateway.oteryn.com', '/v1/login', 200),
+                        ('login.oteryn.com', '/v1/login', 200),
+                        ('api.oteryn.com', '/oauth/token', 200),
+                        ('api.oteryn.com', '/v1/game-auth/tickets', 200),
+                        ('api.oteryn.com', '/browser-only', 404),
+                        ('oteryn.com', '/robots.txt', 200),
+                        ('oteryn.com', '/.well-known/security.txt', 200),
+                        ('game.oteryn.com', '/', 404),
+                    )
+                    for enabled in (False, True, False):
+                        if enabled:
+                            marker.touch()
+                        else:
+                            marker.unlink(missing_ok=True)
+                        for host, path, normal in routes:
+                            with self.subTest(enabled=enabled, host=host, path=path):
+                                status, headers, body = self.request(https, host, path)
+                                if enabled and host != 'game.oteryn.com':
+                                    self.assertEqual(status, 503)
+                                    self.assertEqual(headers.get('Retry-After'), '300')
+                                    self.assertEqual(headers.get('Cache-Control'), 'no-store')
+                                    self.assertEqual(headers.get('Content-Language'), 'pl, en')
+                                    self.assertIn('Przerwa techniczna', body)
+                                    self.assertIn('Scheduled maintenance', body)
+                                else:
+                                    self.assertEqual(status, normal)
+                                    self.assertNotIn('Retry-After', headers)
+                                    if path == '/v1/game-auth/tickets':
+                                        self.assertEqual(body, '/api/v1/game-auth/tickets')
+                        if enabled:
+                            with self.assertRaises(http.client.RemoteDisconnected):
+                                self.request(https, 'oteryn.com', '/', source='127.0.0.2')
+                            status, headers, _ = self.request(https, 'api.oteryn.com', '/oauth/token', method='POST')
+                            self.assertEqual(status, 503)
+                            self.assertEqual(headers.get('Retry-After'), '300')
+                finally:
+                    process.terminate()
+                    process.wait(timeout=10)
+
+    @staticmethod
+    def request(port, host, path, *, method='GET', source='127.0.0.1'):
+        context = ssl._create_unverified_context()
+        context.set_alpn_protocols(['http/1.1'])
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=5, source_address=(source, 0)) as raw:
+                    with context.wrap_socket(raw, server_hostname=host) as tls:
+                        tls.sendall(f'{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.encode())
+                        response = http.client.HTTPResponse(tls)
+                        response.begin()
+                        return response.status, response.headers, response.read().decode()
+            except ssl.SSLError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
 
 
 if __name__ == '__main__':

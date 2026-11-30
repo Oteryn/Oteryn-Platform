@@ -6,11 +6,17 @@ pub mod access;
 pub mod approvals;
 pub mod audit;
 pub mod players;
+pub mod wallet_reconcile;
 
+mod locale;
 mod projection;
+mod sanctions;
+pub use remediation::Selection as RemediationSelection;
+mod remediation;
 mod stored;
 pub use stored::StoredChannel;
 mod alerts;
+mod character_creation;
 mod dashboard;
 mod database;
 mod nodes;
@@ -110,16 +116,40 @@ pub enum Error {
     Denied,
     #[error("invalid query")]
     Invalid,
+    #[error("Game read refused")]
+    Read(GameReadError),
     #[error("channel unavailable")]
     Unavailable,
     #[error("storage unavailable")]
     Storage(#[from] sqlx::Error),
+}
+#[derive(Debug, Clone, Copy)]
+pub enum GameReadError {
+    InvalidTarget,
+    CharacterOnline,
+}
+impl GameReadError {
+    fn key(self) -> &'static str {
+        match self {
+            Self::InvalidTarget => "game-read-invalid-target",
+            Self::CharacterOnline => "game-read-character-online",
+        }
+    }
+    fn status(self) -> StatusCode {
+        match self {
+            Self::InvalidTarget => StatusCode::BAD_REQUEST,
+            Self::CharacterOnline => StatusCode::CONFLICT,
+        }
+    }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::Read(error) => {
+                return locale::error_page("en", error.status(), text("en", error.key()));
+            }
             _ => StatusCode::SERVICE_UNAVAILABLE,
         }
         .into_response()
@@ -294,6 +324,7 @@ pub enum QueryStatus {
     Succeeded,
     Failed,
     Rejected,
+    ReadError(GameReadError),
     Expired,
     Cancelled,
 }
@@ -305,6 +336,7 @@ impl QueryStatus {
             Self::Unavailable | Self::Succeeded => "unavailable",
             Self::Failed => "failed",
             Self::Rejected => "rejected",
+            Self::ReadError(error) => error.key(),
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
         }
@@ -462,14 +494,15 @@ pub fn router<P: Permissions, C: Channel, I: web::StaffSession, A: AccountStateR
     accounts: A,
 ) -> Router {
     let pool = console.pool.clone();
-    with_refusal_locale(web::guarded(
+    web::guarded(
         routes(console),
         pool,
         panel,
         identity,
         accounts,
         Permission::Access,
-    ))
+    )
+    .route_layer(axum::middleware::from_fn(console_refusal_locale))
 }
 
 fn with_refusal_locale(router: Router) -> Router {
@@ -565,27 +598,8 @@ fn lang(
         _ => web::page_language(headers, chrome),
     }
 }
-fn text(lang: &str, key: &str) -> String {
-    let Ok(locale) = lang.parse::<unic_langid::LanguageIdentifier>() else {
-        return String::new();
-    };
-    let mut bundle = fluent_bundle::FluentBundle::new(vec![locale]);
-    let source = if lang == "en" {
-        include_str!("en.ftl")
-    } else {
-        include_str!("pl.ftl")
-    };
-    let Ok(resource) = fluent_bundle::FluentResource::try_new(source.to_owned()) else {
-        return String::new();
-    };
-    if bundle.add_resource(resource).is_err() {
-        return String::new();
-    }
-    bundle
-        .get_message(key)
-        .and_then(|m| m.value())
-        .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
-        .unwrap_or_default()
+pub(crate) fn text(lang: &str, key: &str) -> String {
+    locale::message(lang, key, None, false).unwrap_or_default()
 }
 fn connected(view: &AgentView, op: Operation, now: SystemTime) -> bool {
     view.owner_epoch > 0
@@ -652,7 +666,12 @@ async fn render<P: Permissions, C: Channel>(
             .iter()
             .all(|op| matches!(op, Operation::World | Operation::Node))
     {
-        return Err(Error::Invalid);
+        let error = GameReadError::InvalidTarget;
+        return Ok(locale::error_page(
+            language,
+            error.status(),
+            text(language, error.key()),
+        ));
     }
     s.permissions.navigation(context).await?;
     for op in operations {
@@ -690,7 +709,7 @@ async fn render<P: Permissions, C: Channel>(
                 && q.request.is_none_or(|id| id == result.request_id)
                 && let Ok(age) = SystemTime::now().duration_since(result.observed_at)
             {
-                section.freshness = format!("{} {}", age.as_secs(), text(language, "seconds"));
+                section.freshness = locale::seconds_ago(language, age.as_secs());
                 section.state = text(
                     language,
                     if age < Duration::from_secs(60) {
@@ -739,12 +758,27 @@ async fn render<P: Permissions, C: Channel>(
         {
             sections.push(dashboard::section(&s.pool, language).await);
         }
-        if auth
-            .check(context, Permission::ReadPlayerdataBindingAlerts)
-            .await
-            .is_ok()
-        {
-            sections.push(alerts::section(&s.pool, language).await);
+        sections.push(alerts::section(&s.pool, language).await);
+        sections.push(character_creation::section(&s.pool, language).await);
+    }
+    let mut nav = Vec::new();
+    for op in [
+        Operation::Overview,
+        Operation::Worlds,
+        Operation::Nodes,
+        Operation::Database,
+    ] {
+        if s.permissions.check(context, op).await.is_ok() {
+            nav.push((
+                format!("/console/{}?lang={language}", op.page()),
+                text(language, op.title()),
+            ));
+            if matches!(op, Operation::Worlds) {
+                nav.push((
+                    format!("/admin/{language}/world-directories"),
+                    text(language, "world-directories"),
+                ));
+            }
         }
     }
     let nav = navigation(&s.permissions, context, language).await;
@@ -856,10 +890,17 @@ async fn submit<P: Permissions, C: Channel>(
         lang: Some(form.lang.clone()),
     };
     q.validate()?;
-    if uri.path() != format!("/console/{}", form.operation.page())
-        || matches!(form.operation, Operation::World | Operation::Node) != target.is_some()
-    {
+    if uri.path() != format!("/console/{}", form.operation.page()) {
         return Err(Error::Invalid);
+    }
+    if matches!(form.operation, Operation::World | Operation::Node) != target.is_some() {
+        let language = if form.lang == "en" { "en" } else { "pl" };
+        let error = GameReadError::InvalidTarget;
+        return Ok(locale::error_page(
+            language,
+            error.status(),
+            text(language, error.key()),
+        ));
     }
     s.permissions.check(context, form.operation).await?;
     let view = s

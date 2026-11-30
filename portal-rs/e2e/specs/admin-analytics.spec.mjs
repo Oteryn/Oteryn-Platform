@@ -7,6 +7,21 @@ import * as OTPAuth from 'otpauth';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
+test('anonymous analytics denial writes one correlated audit row',async({page})=>{
+ const response=await page.request.get('/admin/analytics/economy/data?filter=discard-me');
+ expect(response.status()).toBe(403);
+ const requestId=response.headers()['x-request-id'];
+ expect(requestId).toBeTruthy();
+ const db=pool();
+ try {
+  const {rows}=await db.query('SELECT actor,action,target,before,after FROM audit_log WHERE request_id=$1',[requestId]);
+  expect(rows).toEqual([{
+   actor:null,action:'admin.analytics.denied',target:'/admin/analytics/economy/data',
+   before:null,after:{result:'denied'},
+  }]);
+ } finally {await db.end();}
+});
+
 test('admin analytics pages fail closed without an accepted resync baseline',async({page},info)=>{
  const lang=info.project.metadata.locale;
  const staff=await register(page,lang);
@@ -96,16 +111,14 @@ test('admin analytics pages fail closed without an accepted resync baseline',asy
  })).toBeVisible();
  await expect(page.locator('main a[href*="/characters/"]')).toHaveCount(0);
  expect((await page.request.get('/admin/analytics/export')).status()).toBe(404);
-
- const preferred=lang==='pl' ? 'en' : 'pl';
- await page.goto(`/language/${preferred}`);
- await expect(page).toHaveURL(new RegExp(`/${preferred}/$`));
- for(const [path,title] of [
-  ['/admin/analytics', preferred==='pl' ? 'Przegląd analityki administratora' : 'Admin analytics overview'],
-  ['/admin/analytics/economy', preferred==='pl' ? 'Analityka gospodarki' : 'Economy analytics'],
- ]) {
-  expect((await page.goto(path)).status()).toBe(200);
-  await expect(page.locator('html')).toHaveAttribute('lang',preferred);
-  await expect(page.getByRole('heading',{name:title,exact:true})).toBeVisible();
+ const roles=pool();
+ try {
+  const {rowCount}=await roles.query("UPDATE account_roles SET role_id=(SELECT id FROM roles WHERE key='game_viewer') WHERE account_id=(SELECT id FROM accounts WHERE email=$1) AND role_id=(SELECT id FROM roles WHERE key='platform_admin')",[staff.email]);
+  expect(rowCount).toBe(1);
+ } finally {await roles.end();}
+ for(const suffix of ['', '/data']) {
+  const denied=await page.request.get(`/admin/analytics/economy${suffix}?world=${fixture.world_id}&start=${fixture.bucket_start}&end=${fixture.bucket_end}`);
+  expect(denied.status()).toBe(403);
+  expect(await denied.text()).toBe('');
  }
 });

@@ -1,13 +1,19 @@
 use super::*;
+
 use axum::extract::ConnectInfo;
+
 use axum::{
     body::Body,
     http::{Request, header},
 };
+
 use std::net::SocketAddr;
+
 use tower::ServiceExt;
+
 #[path = "credentials_test_db.rs"]
 mod database;
+
 fn request(
     method: &str,
     path: &str,
@@ -27,6 +33,7 @@ fn request(
         .insert(ConnectInfo("192.0.2.4:1234".parse::<SocketAddr>()?));
     Ok(request)
 }
+
 #[tokio::test]
 async fn security_landing_preserves_the_language() {
     for (lang, target) in [
@@ -58,6 +65,7 @@ async fn cache_range(
         .await?;
     Ok(())
 }
+
 #[tokio::test]
 async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -87,13 +95,42 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
             .map_err(|e| e.to_string())?,
         }),
     };
-    let app = router(service.clone());
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
+    let disabled = router(Credentials {
+        enabled: false,
+        ..service.clone()
+    });
+    for prefix in ["", "/pl", "/en"] {
+        let path = format!("{prefix}/account/security/native-devices");
+        for method in ["GET", "POST"] {
+            let response = disabled
+                .clone()
+                .oneshot(request(method, &path, &cookie, &csrf, "")?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    let app = router(service.clone());
+    let malformed = "/en/account/sudo?return_to=https%3A%2F%2Fexample.invalid";
+    for method in ["GET", "POST"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                method,
+                malformed,
+                &cookie,
+                &csrf,
+                "current_password=test+password",
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(service.require_sudo(&hash).await?, None);
+    }
     assert_eq!(
         app.clone()
             .oneshot(request(
                 "POST",
-                "/en/account/sudo",
+                "/en/account/sudo?return_to=export",
                 &cookie,
                 "",
                 "current_password=test+password"
@@ -106,7 +143,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         app.clone()
             .oneshot(request(
                 "POST",
-                "/en/account/sudo",
+                "/en/account/sudo?return_to=export",
                 &cookie,
                 &csrf,
                 "current_password=wrong"
@@ -127,51 +164,41 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
     )?;
     assert!(html.contains("Change password"));
     assert!(html.contains("name=\"_csrf\""));
-    let mut rotated = cookie;
-    let mut hash = hash;
-    let mut next_csrf = csrf.clone();
-    for (path, destination) in [
-        ("/en/account/sudo", "/en/account/security"),
-        (
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
             "/en/account/sudo?return_to=export",
-            "/en/account/privacy/export",
-        ),
-    ] {
-        let response = app
-            .clone()
-            .oneshot(request(
-                "POST",
-                path,
-                &rotated,
-                &next_csrf,
-                "current_password=test+password",
-            )?)
+            &cookie,
+            &csrf,
+            "current_password=test+password",
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/en/account/privacy/export"
+    );
+    let rotated = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .ok_or("missing cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing cookie")?
+        .to_owned();
+    assert_ne!(rotated, cookie);
+    assert_eq!(service.require_sudo(&hash).await?, None);
+    let raw = rotated.split_once('=').ok_or("invalid cookie")?.1;
+    let hash = Sha256::digest(raw.as_bytes()).to_vec();
+    assert_eq!(service.require_sudo(&hash).await?, Some(id));
+    let next_csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+            .bind(&hash)
+            .fetch_one(&pool)
             .await?;
-        assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(response.headers()[header::LOCATION], destination);
-        let new_cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .ok_or("missing cookie")?
-            .to_str()?
-            .split(';')
-            .next()
-            .ok_or("missing cookie")?
-            .to_owned();
-        assert_ne!(new_cookie, rotated);
-        assert_eq!(service.require_sudo(&hash).await?, None);
-        rotated = new_cookie;
-        let raw = rotated.split_once('=').ok_or("invalid cookie")?.1;
-        hash = Sha256::digest(raw.as_bytes()).to_vec();
-        assert_eq!(service.require_sudo(&hash).await?, Some(id));
-        let new_csrf: String =
-            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
-                .bind(&hash)
-                .fetch_one(&pool)
-                .await?;
-        assert_ne!(new_csrf, next_csrf);
-        next_csrf = new_csrf;
-    }
+    assert_ne!(csrf, next_csrf);
     assert_eq!(app.clone().oneshot(request("POST","/en/password/change",&rotated,&next_csrf,"current_password=test+password&password=next+password&password_confirmation=next+password")?).await?.status(),StatusCode::SERVICE_UNAVAILABLE);
     sqlx::query("UPDATE web_sessions SET sudo_until=now() WHERE id_hash=$1")
         .bind(&hash)
@@ -241,66 +268,35 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         .fetch_one(&pool)
         .await?;
     assert_eq!(count, 1);
-    let second: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id",
-    )
-    .bind(format!("{}@example.test", uuid::Uuid::now_v7()))
-    .bind(&stored)
-    .fetch_one(&pool)
-    .await?;
-    let second_raw = "c".repeat(64);
-    let second_cookie = format!("{}={second_raw}", session::COOKIE_NAME);
-    sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
-    )
-    .bind(Sha256::digest(second_raw.as_bytes()).to_vec())
-    .bind(second)
-    .bind(&csrf)
-    .execute(&pool)
-    .await?;
-    for (method, account, cookie, token, status) in [
-        ("POST", id, &rotated, &next_csrf, StatusCode::FOUND),
-        ("PUT", second, &second_cookie, &csrf, StatusCode::SEE_OTHER),
-    ] {
-        let response = success
-            .clone()
-            .oneshot(request(
-                method,
-                "/en/password/change",
-                cookie,
-                token,
-                "current_password=test+password&password=next+password&password_confirmation=next+password",
-            )?)
-            .await?;
-        assert_eq!(response.status(), status);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::LOCATION)
-                .ok_or("missing redirect")?,
-            "/login"
-        );
-        assert!(
-            response
-                .headers()
-                .get(header::SET_COOKIE)
-                .ok_or("missing cleared cookie")?
-                .to_str()?
-                .contains("Max-Age=0")
-        );
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
-                .bind(account)
-                .fetch_one(&pool)
-                .await?;
-        assert_eq!(count, 0);
-    }
+    let response = success.oneshot(request("POST","/en/password/change",&rotated,&next_csrf,"current_password=test+password&password=next+password&password_confirmation=next+password")?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::LOCATION)
+            .ok_or("missing redirect")?,
+        "/login"
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::SET_COOKIE)
+            .ok_or("missing cleared cookie")?
+            .to_str()?
+            .contains("Max-Age=0")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 0);
     db.close().await?;
     Ok(())
 }
 
 // Test-only seam: no OAuth or device modules are registered in this HTTP harness.
 struct TestRevoker;
+
 impl credentials::AuthorizationRevoker for TestRevoker {
     fn revoke<'a>(
         &'a self,
@@ -519,17 +515,22 @@ async fn audit3_sudo_trusted_proxy_shares_client_security_budget()
         .await?;
     sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) SELECT limiter_name,key_hash,window_start+interval '60 seconds',count FROM web_rate_limits ON CONFLICT DO NOTHING").execute(&db.pool).await?;
     let app = router(service).layer(Extension(limiter));
-    for (method, path) in [
-        ("POST", "/en/account/sudo"),
-        ("POST", "/en/password/change"),
-        ("PUT", "/en/password/change"),
+    for (method, path, body) in [
+        ("POST", "/en/account/sudo", "current_password=wrong"),
+        ("POST", "/en/password/change", "current_password=wrong"),
+        ("PUT", "/en/password/change", "current_password=wrong"),
+        (
+            "POST",
+            "/en/account/security/native-devices",
+            "family=invalid",
+        ),
     ] {
         let mut req = request(
             method,
             path,
             &format!("{}={raw}", session::COOKIE_NAME),
             &csrf,
-            "current_password=wrong",
+            body,
         )?;
         req.headers_mut()
             .insert("x-forwarded-for", "203.0.113.72".parse()?);

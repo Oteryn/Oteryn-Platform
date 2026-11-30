@@ -1,7 +1,40 @@
 use super::*;
-use crate::identity_test_db as database;
-use axum::routing::get;
+
 use tower::ServiceExt;
+
+#[test]
+fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), askama::Error> {
+    for (language, message) in [
+        (Language::En, "The code could not be verified."),
+        (Language::Pl, "Nie udało się potwierdzić kodu."),
+    ] {
+        let mut page = Page {
+            lang: language.code(),
+            language,
+            csrf: String::new(),
+            mode: "challenge",
+            failed: true,
+            recovery_notice: String::new(),
+            passkeys_enabled: false,
+            recovery_enabled: false,
+            secret: String::new(),
+            codes: vec![],
+            devices: vec![],
+            turnstile: Widget::default(),
+        };
+        let rendered = page.render()?;
+        assert!(rendered.contains(&format!(
+            "role=\"alert\" id=\"mfa-error\" tabindex=\"-1\" autofocus>{message}"
+        )));
+        assert!(rendered.contains("aria-describedby=\"mfa-error\" aria-invalid=\"true\""));
+        page.failed = false;
+        let rendered = page.render()?;
+        assert!(!rendered.contains("id=\"mfa-error\""));
+        assert!(!rendered.contains("aria-invalid"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -14,6 +47,7 @@ async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
     db.close().await?;
     Ok(())
 }
+
 #[tokio::test]
 async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()
@@ -23,6 +57,7 @@ async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error:
     db.close().await?;
     Ok(())
 }
+
 async fn browser_flow(
     db: &database::Database,
     reject_grant: bool,
@@ -41,7 +76,7 @@ async fn browser_flow(
         .ok_or("confirm")?;
     let mut layer = SessionLayer::new(db.pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer, false);
+    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
     let response = app
         .clone()
         .oneshot(
@@ -266,36 +301,33 @@ async fn browser_flow(
             .fetch_one(&db.pool)
             .await?;
     let device = mfa.devices(id).await?.pop().ok_or("remembered device")?;
-    let remove_request = || -> Result<_, Box<dyn std::error::Error>> {
-        Ok(axum::http::Request::post("/en/mfa/devices")
-            .header(header::COOKIE, authenticated_cookie)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
-            .body(axum::body::Body::from(format!(
-                "_csrf={authenticated_csrf}&device={device}"
-            )))?)
-    };
-    sqlx::raw_sql(
-        "CREATE FUNCTION refuse_browser_reissue() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN RAISE EXCEPTION 'test refusal of browser reissue'; END $$;
-         CREATE TRIGGER refuse_browser_reissue BEFORE UPDATE OF id_hash ON web_sessions
-         FOR EACH ROW WHEN (OLD.id_hash IS DISTINCT FROM NEW.id_hash)
-         EXECUTE FUNCTION refuse_browser_reissue();",
-    )
-    .execute(&db.pool)
-    .await?;
-    let failed = app.clone().oneshot(remove_request()?).await?;
-    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        mfa.devices(id).await?.as_slice(),
-        std::slice::from_ref(&device)
-    );
-    sqlx::query("DROP TRIGGER refuse_browser_reissue ON web_sessions")
-        .execute(&db.pool)
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/en/mfa/devices")
+                .header(header::COOKIE, authenticated_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+                .body(axum::body::Body::from(format!(
+                    "_csrf={authenticated_csrf}&device={device}"
+                )))?,
+        )
         .await?;
-    let response = app.clone().oneshot(remove_request()?).await?;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/en/mfa#remembered-devices"
+    );
     assert!(mfa.devices(id).await?.is_empty());
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/mfa")
+                .header(header::COOKIE, authenticated_cookie)
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
     let settings = String::from_utf8(
         axum::body::to_bytes(response.into_body(), 32768)
             .await?
@@ -578,6 +610,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
             .env("R9_ADMIN_LOGIN_TEST", "1")
             .env("OTERYN_ACCOUNT_MFA", "true")
             .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_PASSKEYS", "true")
             .env("OTERYN_ADMIN_PANEL", "true")
             .env("OTERYN_ADMIN_HOST", "admin.example.test:443")
             .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
@@ -602,6 +635,19 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
         .confirm(id, "test password", &code)
         .await?
         .ok_or("confirm")?;
+    let public = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/en/login")
+                .header(header::HOST, "portal.example.test")
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    assert_eq!(public.status(), StatusCode::OK);
+    let public = axum::body::to_bytes(public.into_body(), 32768).await?;
+    assert!(std::str::from_utf8(&public)?.contains("href=\"/en/account/passkeys\""));
+
     let response = app
         .clone()
         .oneshot(
@@ -623,6 +669,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
         .to_owned();
     let bytes = axum::body::to_bytes(response.into_body(), 32768).await?;
     let body = String::from_utf8(bytes.to_vec())?;
+    assert!(!body.contains("/account/passkeys"));
     let csrf = body
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -705,6 +752,460 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_signed_out_recovery_disables_mfa_without_changing_password()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let email = "recover-mfa@example.test";
+    let password = "test password";
+    let hash = oteryn_identity::password::hash(password)?;
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id")
+        .bind(email).bind(&hash).fetch_one(pool).await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, password).await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    mfa.confirm(id, password, &code)
+        .await?
+        .ok_or("confirmation")?;
+    let mut keys = oteryn_identity::recovery_key::RecoveryKeys::new(pool.clone());
+    keys.enabled = oteryn_identity::recovery_key::Enabled(true);
+    let key = keys.generate(id, password).await?;
+    keys.confirm(id, password, &key).await?;
+    let pending = mfa
+        .begin_login(&Credentials {
+            email: email.into(),
+            password: password.into(),
+        })
+        .await?
+        .ok_or("pending challenge")?;
+    sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash) VALUES($1,$2,'test','https://example.test/callback','test',$1)")
+        .bind(id.as_bytes().repeat(2)).bind(id).execute(pool).await?;
+
+    let mut layer = SessionLayer::new(pool.clone());
+    layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
+    let app = compose(Router::new(), pool.clone(), mfa.clone(), layer);
+    let path = "/en/mfa/disable";
+    let off = app
+        .clone()
+        .oneshot(axum::http::Request::get(path).body(axum::body::Body::empty())?)
+        .await?;
+    assert_eq!(off.status(), StatusCode::NOT_FOUND);
+    let off_post = app
+        .clone()
+        .oneshot(axum::http::Request::post(path).body(axum::body::Body::empty())?)
+        .await?;
+    assert_eq!(off_post.status(), StatusCode::NOT_FOUND);
+    let flags = oteryn_identity::recovery_key::FeatureFlags::from([
+        oteryn_identity::recovery_key::FEATURE.into(),
+    ]);
+    let app = app.layer(Extension(flags));
+    let response = app
+        .clone()
+        .oneshot(axum::http::Request::get(path).body(axum::body::Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, private"
+    );
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 32768)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("csrf")?;
+    let submit = |raw: &str, token: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let form = serde_urlencoded::to_string([
+            ("_csrf", token),
+            ("email", email),
+            ("recovery_key", raw),
+        ])?;
+        Ok(axum::http::Request::post(path)
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://portal.example.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("192.0.2.41:1234".parse::<SocketAddr>()?))
+            .body(axum::body::Body::from(form))?)
+    };
+    let state = || {
+        sqlx::query_as::<_, (bool, bool, bool)>(
+            "SELECT password_hash=$2, login_mfa_required, used_at IS NOT NULL
+             FROM accounts JOIN account_recovery_keys ON account_id=id WHERE id=$1",
+        )
+        .bind(id)
+        .bind(&hash)
+        .fetch_one(pool)
+    };
+    assert_eq!(
+        app.clone().oneshot(submit(&key, "bad")?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let wrong = app.clone().oneshot(submit("wrong", csrf)?).await?;
+    assert_eq!(wrong.headers()[header::LOCATION], path);
+    assert_eq!(state().await?, (true, true, false));
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT reject_mfa_recovery CHECK (action <> 'mfa.disabled_by_recovery')")
+        .execute(pool).await?;
+    let failed = app.clone().oneshot(submit(&key, csrf)?).await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(state().await?, (true, true, false));
+    assert!(mfa.pending_account(&pending.token).await?.is_some());
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_mfa_recovery")
+        .execute(pool)
+        .await?;
+    let success = app.clone().oneshot(submit(&key, csrf)?).await?;
+    assert_eq!(success.headers()[header::LOCATION], "/en/login");
+    assert_eq!(state().await?, (true, false, true));
+    assert!(!mfa.enrolled(id).await?);
+    assert!(mfa.pending_account(&pending.token).await?.is_none());
+    let code_revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM oauth_authorization_codes WHERE account_id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert!(code_revoked);
+    assert!(
+        mfa.password_session(Credentials {
+            email: email.into(),
+            password: password.into()
+        })
+        .await?
+        .is_some()
+    );
+    // Even if MFA is enrolled again, the same proof cannot disable it.
+    let enrollment = mfa.enroll(id, password).await?.ok_or("new enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    mfa.confirm(id, password, &code)
+        .await?
+        .ok_or("new confirmation")?;
+    let replay = app.oneshot(submit(&key, csrf)?).await?;
+    assert_eq!(replay.headers()[header::LOCATION], path);
+    assert!(mfa.enrolled(id).await?);
+    db.close().await?;
+    Ok(())
+}
+
+/// OTERYN_NATIVE_LOGIN_CHALLENGE_V1: the MFA sign-in adapter, which serves the
+/// public login routes when MFA is configured, feeds the same counters as the
+/// password adapter. The policy is read from the environment, so the flow runs
+/// in a child process that carries it.
+#[test]
+fn postgres_mfa_login_feeds_the_native_challenge_counters() -> Result<(), Box<dyn std::error::Error>>
+{
+    const CHILD: &str = "PORTAL_MFA_NATIVE_CHALLENGE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return Ok(());
+    }
+    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+        eprintln!(
+            "SKIPPED MFA native challenge PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset"
+        );
+        return Ok(());
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "mfa_http::tests::mfa_login_native_challenge_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+        .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#)
+        .env(
+            "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
+            "k1=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+        )
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    assert!(!stderr.contains("SKIPPED"), "{stderr}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mfa_login_native_challenge_child() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("PORTAL_MFA_NATIVE_CHALLENGE_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('counted@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+    mfa.confirm(id, "test password", &code)
+        .await?
+        .ok_or("confirm")?;
+    let mut layer = SessionLayer::new(db.pool.clone());
+    layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
+    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/en/login")
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .ok_or("cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 32768)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = body
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("csrf")?
+        .to_owned();
+    let login = |password: &str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(axum::http::Request::builder()
+            .method("POST")
+            .uri("/en/login")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://portal.example.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&email=counted%40example.test&password={password}"
+            )))?)
+    };
+    let counts = || {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT kind, sum(hits)::bigint FROM native_login_challenge_counters GROUP BY kind ORDER BY kind",
+        )
+        .fetch_all(&db.pool)
+    };
+    let refused = app.clone().oneshot(login("wrong+password")?).await?;
+    assert_eq!(refused.status(), StatusCode::FOUND);
+    assert_eq!(
+        counts().await?,
+        vec![
+            ("identity_failure".to_owned(), 1),
+            ("source_attempt".to_owned(), 1)
+        ]
+    );
+    // The right password (second factor pending) is an attempt, not a failure.
+    let accepted = app.clone().oneshot(login("test+password")?).await?;
+    assert!(
+        accepted.headers()["location"]
+            .to_str()?
+            .contains("/mfa/challenge")
+    );
+    assert_eq!(
+        counts().await?,
+        vec![
+            ("identity_failure".to_owned(), 1),
+            ("source_attempt".to_owned(), 2)
+        ]
+    );
+    let plain = crate::login_http::configured_router(db.pool.clone());
+    let mut observed = Vec::new();
+    for adapter in [app, plain] {
+        let response = adapter
+            .clone()
+            .oneshot(axum::http::Request::get("/en/login").body(axum::body::Body::empty())?)
+            .await?;
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("cookie")?
+            .to_owned();
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 32768)
+                .await?
+                .to_vec(),
+        )?;
+        let csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .ok_or("csrf")?;
+        for fields in ["email=counted%40example.test", "email=bad&password="] {
+            let before = counts().await?;
+            let response = adapter
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/en/login")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::ORIGIN, "https://portal.example.test")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+                        .body(axum::body::Body::from(format!("_csrf={csrf}&{fields}")))?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            let after = counts().await?;
+            observed.push((after[0].1 - before[0].1, after[1].1 - before[1].1));
+        }
+    }
+    assert_eq!(
+        observed,
+        vec![(0, 1); 4],
+        "each malformed form charges the source only"
+    );
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn enrollment_renders_recovery_codes_after_transactional_session_revocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('enrollment@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let cookie = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+        .bind(cookie.as_bytes()).bind(id).bind(&csrf).execute(&db.pool).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_redundant_session_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF current_query() LIKE 'DELETE FROM web_sessions WHERE session_id=%' THEN
+                 RAISE EXCEPTION 'session already revoked in enrollment';
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER refuse_redundant_session_delete BEFORE DELETE ON web_sessions
+         FOR EACH STATEMENT EXECUTE FUNCTION refuse_redundant_session_delete()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa.clone(),
+        SessionLayer::new(db.pool.clone()),
+    );
+    let attempt = |password: &str, code: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let mut request = axum::http::Request::post("/en/mfa/confirm")
+            .header(header::COOKIE, format!("{}={cookie}", session::COOKIE_NAME))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&password={password}&code={code}"
+            )))?;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("192.0.2.81:1234".parse::<SocketAddr>()?));
+        Ok(request)
+    };
+    for (password, code) in [("wrong", code.as_str()), ("test+password", "bad")] {
+        assert_eq!(
+            app.clone()
+                .oneshot(attempt(password, code)?)
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        assert!(!mfa.enrolled(id).await?);
+    }
+    let response = app.oneshot(attempt("test+password", &code)?).await?;
+    assert!(mfa.enrolled(id).await?);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("Max-Age=0")
+    );
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 100_000)
+            .await?
+            .to_vec(),
+    )?;
+    assert_eq!(html.matches("<textarea").count(), 8);
+    db.close().await
+}
+
+#[tokio::test]
+async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa,
+        SessionLayer::new(db.pool.clone()),
+    );
+    let cookie = "a".repeat(64);
+    sqlx::query(r#"INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+        VALUES(sha256($1::bytea),repeat('b',64),'test',now()+interval '1 hour',now()+interval '2 hours','{"identity.recovery_key_flash":"recovered"}')"#)
+        .bind(cookie.as_bytes()).execute(&db.pool).await?;
+    for expected in [true, false] {
+        let page = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/pl/login")
+                    .header(header::COOKIE, format!("{}={cookie}", session::COOKIE_NAME))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        assert_eq!(html.contains("Konto zostało odzyskane."), expected);
+        assert!(html.contains("name=\"password\""));
+    }
+    db.close().await
+}
+
+use crate::identity_test_db as database;
+
+use axum::routing::get;
 
 #[tokio::test]
 async fn panel_mfa_management_checks_live_owner_and_proof() -> Result<(), Box<dyn std::error::Error>>

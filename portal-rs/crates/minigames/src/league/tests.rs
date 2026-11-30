@@ -600,7 +600,7 @@ async fn league_quota_isolated_by_trusted_client_source() -> TestResult {
     rate_clock::install(&db.pool).await?;
     let proxy = "192.0.2.1:443".parse::<SocketAddr>()?;
     let mut limiter = RateLimiter::new(db.pool.clone());
-    limiter.trusted_proxies = TrustedProxies(vec![proxy.ip()]);
+    limiter.trusted_proxies = TrustedProxies::parse("192.0.2.1")?;
     let app = web::router(frozen_league(
         db.pool.clone(),
         Trusted {
@@ -2033,5 +2033,305 @@ async fn same_epoch_recovery_binds_a_legacy_nonterminal_cursor() -> TestResult {
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(pending, 1);
+    db.close().await
+}
+
+#[test]
+fn prediction_deadline_and_final_score() -> TestResult {
+    let schema::Snapshot::Event(open) =
+        schema::Snapshot::decode(&wire("advance_schedule")?, false, NOW)?
+    else {
+        return Err("missing scheduled event".into());
+    };
+    let event = &open.event[0];
+    let deadline = schema::number(&event.lock_at, false)?;
+    assert!(predictions::open(event, deadline - 2));
+    assert!(!predictions::open(event, deadline - 1));
+    assert!(!predictions::open(event, deadline));
+    assert_eq!(predictions::final_score(event, "completed"), None);
+
+    let schema::Snapshot::Event(closed) =
+        schema::Snapshot::decode(&wire("final_freeze")?, false, NOW)?
+    else {
+        return Err("missing closed event".into());
+    };
+    let mut invalid = closed.clone();
+    invalid.event[0].outcome = vec!["unlisted".into()];
+    assert!(matches!(
+        schema::Snapshot::decode(&serde_json::to_vec(&invalid)?, false, NOW),
+        Err(Error::Invalid)
+    ));
+    let mut event = closed.event[0].clone();
+    assert_eq!(predictions::final_score(&event, "timed-out"), Some(1));
+    assert_eq!(predictions::final_score(&event, "completed"), Some(0));
+    event.state = "SETTLED".into();
+    assert_eq!(predictions::final_score(&event, "timed-out"), None);
+    event.state = "CLOSED".into();
+    event.outcome.clear();
+    assert_eq!(predictions::final_score(&event, "completed"), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_prediction_and_standings_lifecycle() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let league = League::new(
+        db.pool.clone(),
+        flags(),
+        runtime::GameAuthority::new(c.clone()),
+    );
+    let player: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('predictor@example.invalid','unused','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('other-predictor@example.invalid','unused','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let now = runtime::now()?;
+    let closing_time = now + 12;
+    let schema::Snapshot::Event(mut snapshot) =
+        schema::Snapshot::decode(&wire("advance_schedule")?, false, now)?
+    else {
+        return Err("missing event fixture".into());
+    };
+    snapshot.source_observed_at = now.to_string();
+    snapshot.event[0].lock_at = (closing_time - 2).to_string();
+    snapshot.event[0].scheduled_start = (closing_time - 1).to_string();
+    snapshot.event[0].scheduled_end = closing_time.to_string();
+    enqueue_publication(
+        &db,
+        &c,
+        &publication(&c, admission::EVENT, serde_json::to_vec(&snapshot)?)?,
+    )
+    .await?;
+    advance_watermarks(&db, &c, "3").await?;
+    assert_eq!(league.overview(Some(player)).await?.active.len(), 1);
+    let form = |revision: &str, choice: &str| {
+        serde_json::from_value::<predictions::Form>(serde_json::json!({
+            "_csrf": "",
+            "world": snapshot.world_id,
+            "event": snapshot.event_id,
+            "epoch": "3",
+            "generation": "1",
+            "revision": revision,
+            "choice": choice,
+        }))
+    };
+    assert!(matches!(
+        league
+            .predict(Uuid::now_v7(), form("1", "completed")?)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        league.predict(player, form("2", "completed")?).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        league.predict(player, form("01", "completed")?).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        league.predict(player, form("1", "not-an-option")?).await,
+        Err(Error::Invalid)
+    ));
+    let (a, b) = tokio::join!(
+        league.predict(player, form("1", "completed")?),
+        league.predict(player, form("1", "completed")?),
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(()), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(()))
+    ));
+    assert!(league.overview(Some(other)).await?.choices.is_empty());
+    let first = league.overview(Some(player)).await?;
+    assert_eq!(first.choices.values().collect::<Vec<_>>(), ["completed"]);
+
+    while runtime::now()? < closing_time {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    advance_watermarks(&db, &c, "3").await?;
+    assert!(matches!(
+        league.predict(other, form("1", "completed")?).await,
+        Err(Error::Conflict)
+    ));
+
+    for state in ["LOCKED", "SETTLED", "CLOSED"] {
+        snapshot.projection_revision =
+            (schema::number(&snapshot.projection_revision, false)? + 1).to_string();
+        snapshot.source_observed_at = runtime::now()?.to_string();
+        let record = &mut snapshot.event[0];
+        record.state = state.into();
+        if state == "SETTLED" {
+            record.decided_at = vec![snapshot.source_observed_at.clone()];
+            record.evidence_sha256 = vec!["ab".repeat(32)];
+            record.outcome = vec!["completed".into()];
+            record.reason_code = "NATIVE_RESULT".into();
+        }
+        if state == "CLOSED" {
+            record.reason_code = "FINAL_FREEZE".into();
+        }
+        enqueue_publication(
+            &db,
+            &c,
+            &publication(&c, admission::EVENT, serde_json::to_vec(&snapshot)?)?,
+        )
+        .await?;
+        advance_watermarks(&db, &c, "3").await?;
+    }
+    let schema::Snapshot::Season(mut standings) =
+        schema::Snapshot::decode(&wire("tied_guilds_frozen")?, true, runtime::now()?)?
+    else {
+        return Err("missing standings fixture".into());
+    };
+    standings.source_observed_at = runtime::now()?.to_string();
+    let standings = publication(&c, admission::SEASON, serde_json::to_vec(&standings)?)?;
+    enqueue_publication(&db, &c, &standings).await?;
+    advance_watermarks(&db, &c, "3").await?;
+    for _ in 0..2 {
+        let overview = league.overview(Some(player)).await?;
+        assert!(overview.active.is_empty());
+        let mut decisions = overview.decisions.into_iter();
+        let Some(schema::Snapshot::Season(season)) = decisions.next() else {
+            return Err("expected verified standings".into());
+        };
+        assert_eq!(season.season[0].standings.len(), 2);
+        let Some(schema::Snapshot::Event(event)) = decisions.next() else {
+            return Err("expected final verified event".into());
+        };
+        let choice = overview
+            .choices
+            .values()
+            .next()
+            .ok_or("missing saved choice")?;
+        assert_eq!(predictions::final_score(&event.event[0], choice), Some(1));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM league_predictions")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(count, 1);
+    // A conflicting rewrite at the installed revision still closes serving.
+    snapshot.source_observed_at = runtime::now()?.to_string();
+    snapshot.event[0].outcome = vec!["timed-out".into()];
+    let rewrite = publication(&c, admission::EVENT, serde_json::to_vec(&snapshot)?)?;
+    enqueue_publication(&db, &c, &rewrite).await?;
+    let worker = runtime::FeedJob {
+        pool: db.pool.clone(),
+    };
+    assert!(matches!(
+        worker.run_config(c).await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        league.overview(Some(player)).await,
+        Err(Error::Unavailable)
+    ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_each_snapshot_uses_its_own_family_watermark() -> TestResult {
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let clock = runtime::now()?;
+    let raw = String::from_utf8(wire("settlement")?)?.replace(
+        "\"source_observed_at\":\"1790000200\"",
+        &format!("\"source_observed_at\":\"{clock}\""),
+    );
+    let event = publication(&c, admission::EVENT, raw.into_bytes())?;
+    enqueue_publication(&db, &c, &event).await?;
+    let job = runtime::FeedJob {
+        pool: db.pool.clone(),
+    };
+    let watermark = |family: &str,
+                     complete: u64|
+     -> std::result::Result<Publication, Box<dyn std::error::Error>> {
+        publication(
+            &c,
+            admission::WATERMARK,
+            serde_json::to_vec(&admission::Watermark {
+                contract_version: 1,
+                operation: "PublishLeagueWatermarkV1".into(),
+                source_authority: c.authority.clone(),
+                family: family.into(),
+                projection_epoch: "3".into(),
+                complete_through: complete.to_string(),
+                observed_at: clock.to_string(),
+            })?,
+        )
+    };
+    for family in ["world_event_outcome", "guild_season"] {
+        enqueue_publication(&db, &c, &watermark(family, clock - 5)?).await?;
+    }
+    job.run_config(c.clone()).await?;
+    let league = League::new(
+        db.pool.clone(),
+        flags(),
+        runtime::GameAuthority::new(c.clone()),
+    );
+    assert!(matches!(league.read(clock).await, Err(Error::Unavailable)));
+    enqueue_publication(&db, &c, &watermark("world_event_outcome", clock)?).await?;
+    job.run_config(c.clone()).await?;
+    assert_eq!(league.read(clock).await?.len(), 1);
+    sqlx::query("UPDATE league_feed_state SET season_complete=$1")
+        .bind(clock as i64 - 31)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(league.read(clock).await, Err(Error::Unavailable)));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_equal_content_retains_the_first_observation_and_audit() -> TestResult {
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let first = wire("settlement")?;
+    let refresh = String::from_utf8(first.clone())?
+        .replace(
+            "\"source_observed_at\":\"1790000200\"",
+            "\"source_observed_at\":\"1790000201\"",
+        )
+        .into_bytes();
+    let original = publication(&c, admission::EVENT, first.clone())?;
+    let retry = publication(&c, admission::EVENT, refresh)?;
+    enqueue_publication(&db, &c, &original).await?;
+    advance_watermarks(&db, &c, "3").await?;
+    assert!(!enqueue_publication(&db, &c, &retry).await?);
+    let job = runtime::FeedJob {
+        pool: db.pool.clone(),
+    };
+    job.run_config(c.clone()).await?;
+    assert!(enqueue_publication(&db, &c, &retry).await?);
+    for table_query in [
+        "SELECT wire FROM league_subjects",
+        "SELECT wire FROM league_audit",
+    ] {
+        let wires: Vec<Vec<u8>> = sqlx::query_scalar(table_query).fetch_all(&db.pool).await?;
+        assert!(
+            wires == [first.clone()],
+            "{table_query} must retain the first observation"
+        );
+    }
+    let league = League::new(db.pool.clone(), flags(), runtime::GameAuthority::new(c));
+    assert_eq!(league.read(runtime::now()?).await?[0].observed()?, NOW);
     db.close().await
 }

@@ -35,7 +35,7 @@ async fn item_in(state: State) -> BrowserFixture {
     db
 }
 
-async fn authorize_seller(db: &BrowserFixture) {
+pub(super) async fn authorize_seller(db: &BrowserFixture) {
     sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
         .bind(uid("11"))
         .bind([0u8; 32].as_slice())

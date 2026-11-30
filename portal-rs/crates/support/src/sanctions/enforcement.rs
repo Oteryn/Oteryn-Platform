@@ -26,6 +26,10 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "enforcement_restore.rs"]
+mod restore;
+pub use restore::{outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx};
+
 pub const STREAM_PATH: &str = "/internal/v1/support/enforcement-commands/stream/read";
 pub const COMMAND_PATH: &str = "/internal/v1/support/enforcement-commands/commands/read";
 pub const RESULTS_PATH: &str = "/internal/v1/support/enforcement-commands/results";
@@ -577,7 +581,7 @@ pub async fn read_command(pool: &PgPool, operation_id: Uuid) -> Result<Option<Ve
 pub async fn read_reconcile(pool: &PgPool, page: Page) -> Result<Vec<u8>, Error> {
     let mut tx = pool.begin().await?;
     beyond_history(&mut tx, page).await?;
-    let rows = sqlx::query("SELECT c.position,c.operation_id,c.sanction_stream_id,r.state,r.receipt_revision,r.result_digest FROM support_enforcement_commands c LEFT JOIN LATERAL (SELECT state,receipt_revision,result_digest FROM support_enforcement_results WHERE operation_id=c.operation_id ORDER BY receipt_revision DESC LIMIT 1) r ON true WHERE c.position>$1 ORDER BY c.position LIMIT $2")
+    let rows = sqlx::query("SELECT c.position,c.operation_id,c.sanction_stream_id,r.state,r.receipt_revision,r.result_digest FROM support_enforcement_commands c LEFT JOIN LATERAL (SELECT state,receipt_revision,result_digest FROM support_enforcement_current_results WHERE operation_id=c.operation_id ORDER BY receipt_revision DESC LIMIT 1) r ON true WHERE c.position>$1 ORDER BY c.position LIMIT $2")
         .bind(page.after.unwrap_or(0))
         .bind(page.limit)
         .fetch_all(&mut *tx)
@@ -620,6 +624,7 @@ pub struct Receipt {
     pub sanction_stream_id: Uuid,
     pub command_digest: String,
     pub receipt_revision: i32,
+    pub recovery_generation: i64,
     pub state: String,
     pub result_code: String,
     accepted_decision_revision: i64,
@@ -667,9 +672,11 @@ impl Receipt {
         if !code_allowed {
             return Err(Error::Invalid);
         }
-        let accepted_decision_revision =
-            integer(value.get("accepted_decision_revision"), 0, i64::MAX)?;
+        let accepted_revision = integer(value.get("accepted_decision_revision"), 0, i64::MAX)?;
         let stream_state = string(value.get("stream_state"))?;
+        if (accepted_revision == 0) != (stream_state == "NONE") {
+            return Err(Error::Invalid);
+        }
         let open = match stream_state {
             "PENDING" | "ACTIVE" => true,
             "NONE" | "REVOKED" | "EXPIRED" => false,
@@ -698,16 +705,17 @@ impl Receipt {
         {
             return Err(Error::Invalid);
         }
-        integer(value.get("recovery_generation"), 1, i64::MAX)?;
+        let recovery_generation = integer(value.get("recovery_generation"), 1, i64::MAX)?;
         integer(value.get("decided_at_ms"), 1, i64::MAX)?;
         Ok(Self {
             operation_id,
             sanction_stream_id,
             command_digest: command_digest.into(),
             receipt_revision: i32::try_from(receipt_revision).map_err(|_| Error::Invalid)?,
+            recovery_generation,
             state: state.into(),
             result_code: result_code.into(),
-            accepted_decision_revision,
+            accepted_decision_revision: accepted_revision,
             stream_state: stream_state.into(),
         })
     }
@@ -734,17 +742,31 @@ impl Receipt {
     }
 }
 
-/// A3 (§4.3), in one transaction that locks the operation's command row.
+/// A3 (§4.3), in one transaction that takes the shared restore lock before
+/// locking the operation's command row. The restore fence precedes exact retry
+/// detection, and receipt revisions are compared within the active sequence.
 /// `bytes` are the exact canonical body. An identical republication writes
 /// nothing; changed bytes under a stored key, a foreign `command_digest`, a
 /// result above a stored terminal, or a second terminal are `Conflict`.
 pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
-    let command = sqlx::query("SELECT sanction_stream_id,intent,command_digest,decision_revision FROM support_enforcement_commands WHERE operation_id=$1 FOR UPDATE")
-        .bind(receipt.operation_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::NotFound)?;
+    restore::lock_restore(&mut tx, false).await?;
+    let command = sqlx::query(
+        "SELECT sanction_stream_id,intent,command_digest,
+            (SELECT max(new_generation) FROM support_enforcement_reopens
+             WHERE operation_id=$1) AS result_epoch,
+            EXISTS(SELECT 1 FROM character_restore_notices
+                   WHERE new_recovery_generation>$2) AS lost_to_restore
+         FROM support_enforcement_commands WHERE operation_id=$1 FOR UPDATE",
+    )
+    .bind(receipt.operation_id)
+    .bind(format!("{:020}", receipt.recovery_generation))
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    if command.try_get::<bool, _>("lost_to_restore")? {
+        return Err(Error::Conflict);
+    }
     let intent = Intent::parse(&command.try_get::<String, _>("intent")?).ok_or(Error::Encoding)?;
     if command.try_get::<Uuid, _>("sanction_stream_id")? != receipt.sanction_stream_id
         || !receipt.fits(intent)
@@ -755,7 +777,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
         return Err(Error::Conflict);
     }
     let stored: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT result FROM support_enforcement_results WHERE operation_id=$1 AND receipt_revision=$2",
+        "SELECT result FROM support_enforcement_current_results WHERE operation_id=$1 AND receipt_revision=$2",
     )
     .bind(receipt.operation_id)
     .bind(receipt.receipt_revision)
@@ -772,7 +794,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
         return Err(Error::Invalid);
     }
     let terminal: Option<i32> = sqlx::query_scalar(
-        "SELECT receipt_revision FROM support_enforcement_results WHERE operation_id=$1 AND terminal",
+        "SELECT receipt_revision FROM support_enforcement_current_results WHERE operation_id=$1 AND terminal",
     )
     .bind(receipt.operation_id)
     .fetch_optional(&mut *tx)
@@ -786,7 +808,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     // serializes this check with every other receipt for the operation.
     if receipt.terminal()
         && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM support_enforcement_results WHERE operation_id=$1 AND receipt_revision>$2)",
+            "SELECT EXISTS (SELECT 1 FROM support_enforcement_current_results WHERE operation_id=$1 AND receipt_revision>$2)",
         )
         .bind(receipt.operation_id)
         .bind(receipt.receipt_revision)
@@ -795,60 +817,43 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     {
         return Err(Error::Conflict);
     }
-    sqlx::query("INSERT INTO support_enforcement_results(operation_id,receipt_revision,state,terminal,result,result_digest) VALUES ($1,$2,$3,$4,$5,$6)")
+    let epoch: Option<i64> = command.try_get("result_epoch")?;
+    // A fresh epoch can reuse a revision from an older generation. Evidence
+    // from the same or a later generation still owns its revision.
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM support_enforcement_result_history
+                        WHERE operation_id=$1 AND receipt_revision=$2
+                          AND superseded_by_restore_event_id IS NOT NULL
+                          AND ($4::bigint IS NULL OR recovery_generation >= $3))",
+    )
+    .bind(receipt.operation_id)
+    .bind(receipt.receipt_revision)
+    .bind(receipt.recovery_generation)
+    .bind(epoch)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Err(Error::Conflict);
+    }
+    let sql = match epoch {
+        Some(_) => "INSERT INTO support_enforcement_replacement_results
+                      (operation_id,receipt_revision,state,terminal,result,result_digest,result_epoch)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        None => "INSERT INTO support_enforcement_results
+                   (operation_id,receipt_revision,state,terminal,result,result_digest)
+                 VALUES ($1,$2,$3,$4,$5,$6)",
+    };
+    let mut insert = sqlx::query(sql)
         .bind(receipt.operation_id)
         .bind(receipt.receipt_revision)
         .bind(&receipt.state)
         .bind(receipt.terminal())
         .bind(bytes)
-        .bind(digest(bytes))
-        .execute(&mut *tx)
-        .await?;
-    if receipt.terminal() && receipt.state != "REJECTED" {
-        let timed = matches!(receipt.state.as_str(), "APPLIED" | "REPLACED");
-        sqlx::query(
-            "UPDATE support_enforcement_decisions d
-             SET reconcile_at_ms=CASE WHEN d.operation_id=$1 AND $2 THEN d.expires_at_ms END,
-                 expiry_blocked_by=NULL
-             FROM support_enforcement_commands decided,support_enforcement_commands source
-             WHERE decided.operation_id=$1
-               AND d.sanction_id=decided.sanction_stream_id
-               AND d.decision_revision<=decided.decision_revision
-               AND (d.reconcile_at_ms IS NOT NULL OR d.expiry_blocked_by IS NOT NULL OR (d.operation_id=$1 AND $2))
-               AND source.operation_id=d.operation_id AND source.position<=decided.position",
-        )
-        .bind(receipt.operation_id)
-        .bind(timed)
-        .execute(&mut *tx)
-        .await?;
+        .bind(digest(bytes));
+    if let Some(epoch) = epoch {
+        insert = insert.bind(epoch);
     }
-    if intent == Intent::Expire && receipt.state == "REJECTED" {
-        sqlx::query(
-            "UPDATE support_enforcement_decisions d SET reconcile_at_ms=NULL,expiry_blocked_by=c.operation_id
-             FROM support_enforcement_commands c
-             WHERE c.operation_id=$1 AND d.sanction_id=c.sanction_stream_id
-               AND d.decision_revision=c.decision_revision AND d.expires_at_ms IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM support_enforcement_commands newer
-                   WHERE newer.sanction_stream_id=c.sanction_stream_id AND newer.position>c.position)",
-        )
-        .bind(receipt.operation_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if receipt.state == "EXPIRED" {
-        sqlx::query(
-            "UPDATE sanctions s SET status='expired', lock_version=lock_version+1,
-                        updated_at=clock_timestamp()
-                     WHERE s.id=$1 AND s.enforcement_profile IS NOT NULL AND s.status='active'
-                       AND NOT EXISTS (SELECT 1 FROM support_enforcement_commands newer
-                         JOIN support_enforcement_commands expired ON expired.operation_id=$2
-                         WHERE newer.sanction_stream_id=s.id AND newer.position>expired.position)",
-        )
-        .bind(receipt.sanction_stream_id)
-        .bind(receipt.operation_id)
-        .execute(&mut *tx)
-        .await?;
-    }
+    insert.execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1181,7 +1186,7 @@ macro_rules! latest_projection {
               AND h.terminal AND h.state<>'REJECTED'
             ORDER BY p.decision_revision DESC,p.position DESC LIMIT 1
          ) h ON true
-         LEFT JOIN support_enforcement_decisions d
+         LEFT JOIN support_sanction_enforcement_decisions d
            ON d.sanction_id=c.sanction_stream_id AND d.decision_revision=h.decision_revision"
     };
 }
@@ -1211,7 +1216,7 @@ pub(crate) async fn moderation_state(
     pool: &PgPool,
     stream: Uuid,
     profile: &str,
-) -> Result<Option<(String, oteryn_admin::support::CharacterEnforcement)>, sqlx::Error> {
+) -> Result<Option<(String, oteryn_admin::support::SanctionEnforcement)>, sqlx::Error> {
     let profile = match profile {
         "MUTE" => BrowserProfile::Mute,
         "JAIL" => BrowserProfile::Jail,
@@ -1236,7 +1241,7 @@ pub(crate) async fn moderation_state(
         let request = last.request_state();
         Some((
             last.platform_status?,
-            oteryn_admin::support::CharacterEnforcement {
+            oteryn_admin::support::SanctionEnforcement {
                 profile,
                 request,
                 current,
@@ -1700,7 +1705,7 @@ async fn persist_typed_decision(
     command: &Command,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO support_enforcement_decisions(sanction_id,decision_revision,operation_id,
+        "INSERT INTO support_sanction_enforcement_decisions(sanction_id,decision_revision,operation_id,
             profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
@@ -1850,7 +1855,7 @@ impl Expiry {
             let (after_time, after_stream) = cursor.unwrap_or((0, Uuid::nil()));
             let page = sqlx::query_as::<_, (Uuid, i64, i64)>(
                 "SELECT sanction_id,decision_revision,reconcile_at_ms
-                 FROM support_enforcement_decisions
+                 FROM support_sanction_enforcement_decisions
                  WHERE (reconcile_at_ms,sanction_id)>($1,$2) AND reconcile_at_ms<=$3
                  ORDER BY reconcile_at_ms,sanction_id LIMIT $4",
             )
@@ -1887,7 +1892,7 @@ impl Expiry {
                     c.operation_id,head.operation_id AS head_operation,head.decision_revision AS head_revision,
                     terminal.state AS head_state
              FROM unnest($1::uuid[], $2::bigint[]) AS page(sanction_id,decision_revision)
-             JOIN support_enforcement_decisions d USING(sanction_id,decision_revision)
+             JOIN support_sanction_enforcement_decisions d USING(sanction_id,decision_revision)
              JOIN support_enforcement_commands c ON c.operation_id=d.operation_id
              JOIN LATERAL (
                  SELECT operation_id,decision_revision
@@ -1902,7 +1907,7 @@ impl Expiry {
             .bind(self.profiles.enabled(Profile::Jail)).fetch_all(&mut *tx).await?;
         for item in due {
             sqlx::query(
-                "UPDATE support_enforcement_decisions SET reconcile_at_ms=NULL,expiry_blocked_by=$3
+                "UPDATE support_sanction_enforcement_decisions SET reconcile_at_ms=NULL,expiry_blocked_by=$3
                  WHERE sanction_id=$1 AND decision_revision=$2",
             )
             .bind(item.sanction_id)

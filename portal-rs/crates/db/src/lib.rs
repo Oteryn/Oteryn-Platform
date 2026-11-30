@@ -4,7 +4,7 @@ use sqlx::{
     Connection, PgConnection, Postgres, Transaction,
     migrate::{Migrate, MigrateError, Migrator},
     pool::PoolConnection,
-    postgres::{PgPool, PgPoolOptions},
+    postgres::{PgConnectOptions, PgPool, PgPoolOptions},
 };
 use std::time::Duration;
 use tokio::time::Instant;
@@ -14,9 +14,14 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new()
-        .max_connections(16)
-        .connect_lazy(database_url)
+    let options: PgConnectOptions = database_url.parse()?;
+    let hold_hours = std::env::var("OTERYN_WALLET_SENSITIVE_HOLD_HOURS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(24);
+    Ok(PgPoolOptions::new().max_connections(16).connect_lazy_with(
+        options.options([("oteryn.wallet_sensitive_hold_hours", hold_hours.to_string())]),
+    ))
 }
 
 struct MigrationConnection<'a> {
@@ -159,12 +164,12 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
         .await?;
     for (version, index, drop_index) in [
         (
-            20261122160701,
+            20261201081700,
             "accounts_operations_created_at",
             "DROP INDEX accounts_operations_created_at",
         ),
         (
-            20261122160702,
+            20261201081800,
             "security_events_operations_login_created_at",
             "DROP INDEX security_events_operations_login_created_at",
         ),

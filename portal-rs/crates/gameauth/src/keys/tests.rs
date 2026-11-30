@@ -1040,3 +1040,62 @@ async fn unavailable_cause_never_reaches_the_503_body() -> TestResult {
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn signer_logs_the_witness_refusal_cause() -> TestResult {
+    use crate::admission::{Error, GrantSigner, KeyringSigner};
+    use std::sync::{Arc, Mutex};
+    use tracing::{
+        Event,
+        field::{Field, Visit},
+        instrument::WithSubscriber,
+    };
+    use tracing_subscriber::{
+        Layer, Registry,
+        layer::{Context, SubscriberExt},
+    };
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<String>>);
+    impl Visit for Capture {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "error"
+                && let Ok(mut output) = self.0.lock()
+            {
+                use std::fmt::Write;
+                let _ = writeln!(output, "{value:?}");
+            }
+        }
+    }
+    impl Layer<Registry> for Capture {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, Registry>) {
+            event.record(&mut self.clone());
+        }
+    }
+
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let registry = db.registry()?;
+    let mut ring = ring()?;
+    let key = ring.generate_next("witness-log")?;
+    registry.publish(&key).await?;
+    let signer = KeyringSigner::new(ring, registry);
+    let namespace = crate::evidence::trust_state_namespace(ISSUER, PROFILE, "fresh_entry")
+        .map_err(|_| "namespace")?;
+    let held =
+        crate::evidence::Witness::lock(&db.directory.0, &namespace).map_err(|_| "witness lock")?;
+    let output = Capture::default();
+    let subscriber = tracing_subscriber::registry().with(output.clone());
+    let refused = signer.prepare().with_subscriber(subscriber).await;
+    drop(held);
+    assert_eq!(refused, Err(Error::Unavailable));
+    signer.prepare().await?;
+    let log = output.0.lock().map_err(|_| "trace buffer")?.clone();
+    assert!(
+        log.contains("LockBusy") && log.contains("keys/trust.rs:"),
+        "{log}"
+    );
+    assert!(!log.contains(&namespace), "{log}");
+    db.close().await
+}

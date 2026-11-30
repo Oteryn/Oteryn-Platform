@@ -4,6 +4,8 @@
 #[path = "../../../test-support/rate_clock.rs"]
 mod rate_clock;
 
+pub mod observability;
+
 use askama::Template;
 use axum::{
     Router,
@@ -67,7 +69,10 @@ pub fn render(template: &impl Template) -> Response {
         }
         Err(error) => {
             tracing::error!(%error, "template rendering failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            observability::ErrorOrigin::attach(
+                "template_render",
+                StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            )
         }
     }
 }
@@ -142,6 +147,15 @@ fn public_sessions(db: sqlx::PgPool, origin: Option<String>) -> session::Session
 
 /// Builds the public router. Module routers are merged here as their tasks land.
 pub fn router(state: AppState, static_dir: &str) -> Router {
+    router_with_entry_owners(state, static_dir, false)
+}
+
+/// The composed portal supplies its editorial start and typed download index routes.
+pub fn router_with_portal_entry_points(state: AppState, static_dir: &str) -> Router {
+    router_with_entry_owners(state, static_dir, true)
+}
+
+fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_pages: bool) -> Router {
     let device_routes = oteryn_gameauth::devices::routes(state.db.clone());
     let shared_limiter = ratelimit::RateLimiter::new(state.db.clone());
     let session_layer =
@@ -149,9 +163,17 @@ pub fn router(state: AppState, static_dir: &str) -> Router {
     let oauth_sessions = session_layer.clone();
     // Web MFA proof for OAuth authorize: absent when MFA is not configured.
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
-    let oauth_routes = oteryn_gameauth::oauth::browser_routes(
+    let oauth_config = oteryn_gameauth::oauth::Config::from_env();
+    let oauth_challenge = oteryn_gameauth::oauth::challenge::ChallengeConfig::from_env();
+    let oauth_flags = (
         state.db.clone(),
-        oteryn_gameauth::oauth::Config::from_env(),
+        oauth_config.enabled,
+        oauth_challenge.enabled,
+    );
+    let oauth_routes = oteryn_gameauth::oauth::browser_routes_with(
+        state.db.clone(),
+        oauth_config.clone(),
+        oauth_challenge.clone(),
     )
     .route_layer(axum::middleware::from_fn(
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
@@ -241,63 +263,16 @@ pub fn router(state: AppState, static_dir: &str) -> Router {
         oauth_sessions,
         session::middleware,
     ))
-    .merge(oteryn_gameauth::oauth::token_routes(
+    .merge(oteryn_gameauth::oauth::token_routes_with(
         state.db.clone(),
-        oteryn_gameauth::oauth::Config::from_env(),
+        oauth_config,
+        oauth_challenge,
     ))
     .route_layer(axum::middleware::from_fn_with_state(
-        state.db.clone(),
-        |State(pool): State<PgPool>,
-         request: axum::extract::Request,
-         next: axum::middleware::Next| async move {
-            if matches!(request.uri().path(), "/oauth/authorize" | "/oauth/token") {
-                if !oteryn_gameauth::oauth::Config::from_env().enabled {
-                    return StatusCode::NOT_FOUND.into_response();
-                }
-                let Some(limiter) = request
-                    .extensions()
-                    .get::<ratelimit::RateLimiter>()
-                    .cloned()
-                else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let Some(peer) = request
-                    .extensions()
-                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let source = match limiter.trusted_proxies.client_ip(peer.0, request.headers()) {
-                    Ok(v) => v,
-                    Err(e) => return e.response(Language::Pl, true),
-                };
-                if let Err(e) = limiter
-                    .check(
-                        ratelimit::NamedPolicy::IdentityLoginSource,
-                        &[ratelimit::Keys::source(source)],
-                    )
-                    .await
-                {
-                    if oteryn_gameauth::oauth::audit(&pool, None, "oauth_rate_refused")
-                        .await
-                        .is_err()
-                    {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                    return e.response(Language::Pl, true);
-                }
-            }
-            let response = next.run(request).await;
-            if (response.status().is_client_error() || response.status().is_server_error())
-                && oteryn_gameauth::oauth::audit(&pool, None, "oauth_http_refused")
-                    .await
-                    .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            response
-        },
+        oauth_flags,
+        oauth_policy,
     ))
+    .route_layer(TraceLayer::new_for_http().make_span_with(request_span))
     .route_layer(axum::middleware::from_fn(
         oteryn_gameauth::oauth::secure_response,
     ));
@@ -394,8 +369,9 @@ pub fn router(state: AppState, static_dir: &str) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .merge(surface::module_router())
-        .merge(surface::module_routes())
+        .merge(surface::module_routes(module_entry_pages))
         .merge(oteryn_identity::abuse::http::routes(state.db.clone()))
+        .merge(oteryn_characters::overview::display_routes(state.db.clone(), |session: session::BrowserSession| async move { let (Some(account), Some(hash)) = (session.account_id().await, session.identity_hash().await) else { return Ok(None); }; Ok(Some(oteryn_characters::overview::DisplaySession { account, hash, csrf: session.csrf_token().await? })) }, RenderedPage))
         .route("/{lang}/account/consents", get(|State(state): State<AppState>, axum::extract::Path(lang): axum::extract::Path<String>, axum::Extension(session): axum::Extension<session::BrowserSession>, config: Option<axum::Extension<oteryn_identity::consents::OptionalConfig>>, flags: Option<axum::Extension<oteryn_identity::consents::FeatureFlags>>, chrome: Option<axum::Extension<oteryn_ui::Chrome>>| async move {
             let mut config = config.map(|c| c.0).unwrap_or_else(oteryn_identity::consents::OptionalConfig::configured);
             config.enabled |= flags.is_some_and(|flags| flags.contains(oteryn_identity::consents::FEATURE));
@@ -532,13 +508,15 @@ pub fn router(state: AppState, static_dir: &str) -> Router {
             get(
                 |State(state): State<AppState>,
                  axum::Extension(session): axum::Extension<session::BrowserSession>,
-                 axum::Extension(lang): axum::Extension<Language>| async move {
-                    oteryn_characters::overview::show(
+                 axum::Extension(lang): axum::Extension<Language>,
+                 readers: Option<axum::Extension<oteryn_characters::overview::Readers>>| async move {
+                    oteryn_characters::overview::show_with_readers(
                         &state.db,
                         session.account_id().await,
                         lang.code(),
                         std::env::var("OTERYN_ACCOUNT_OVERVIEW_ENABLED").as_deref() == Ok("true"),
                         oteryn_characters::overview::configured_projection(),
+                        readers.as_deref(),
                     )
                     .await
                 },
@@ -554,6 +532,7 @@ pub fn router(state: AppState, static_dir: &str) -> Router {
         )
         .route("/en/account/characters/{name}/profile", profile_routes)
         .route("/{lang}/account/characters/{character}/services", get(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { oteryn_characters::services::show(&state.db, session.account_id().await, &character, &lang, session.csrf_token().await.unwrap_or_default()).await }).post(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>, headers: axum::http::HeaderMap, axum::Form(fields): axum::Form<Vec<(String, String)>>| async move { let actor = session.account_id().await; let recent = oteryn_characters::services::recent(&state.db, actor, &headers).await; oteryn_characters::services::submit(&state.db, actor, &character, &lang, recent, fields).await }))
+        .route("/{lang}/admin/character-services", get(|State(state): State<AppState>, axum::extract::Path(lang): axum::extract::Path<String>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { let grant = session.get(session::SessionKey::<String>::new(oteryn_identity::mfa::SESSION_GRANT_KEY)).await.ok().flatten(); oteryn_characters::services::operator_status(&state.db, session.account_id().await, grant, &lang).await }))
         .route_layer(axum::middleware::from_fn_with_state(
             state.db.clone(),
             oteryn_identity::abuse::http::protect,
@@ -594,6 +573,7 @@ pub fn router(state: AppState, static_dir: &str) -> Router {
             session_layer,
             session::middleware,
         ))
+        .merge(surface::shop_fallback_routes())
         // Static page dependencies must not refresh a browser session.
         .nest_service("/static", ServeDir::new(static_dir))
         .method_not_allowed_fallback(|| async { StatusCode::METHOD_NOT_ALLOWED })
@@ -613,6 +593,70 @@ pub fn router(state: AppState, static_dir: &str) -> Router {
             shared_limiter,
             ratelimit::supply,
         ))
+}
+
+async fn oauth_policy(
+    State((pool, enabled, challenge_enabled)): State<(PgPool, bool, bool)>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if matches!(
+        request.uri().path(),
+        "/oauth/authorize" | "/oauth/token" | "/oauth/challenge"
+    ) {
+        if !enabled {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let Some(limiter) = request
+            .extensions()
+            .get::<ratelimit::RateLimiter>()
+            .cloned()
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Some(peer) = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let source = match limiter.trusted_proxies.client_ip(peer.0, request.headers()) {
+            Ok(v) => v,
+            Err(e) => return e.response(Language::Pl, true),
+        };
+        // OTERYN_NATIVE_LOGIN_CHALLENGE_V1 counts token attempts itself
+        // and challenges past 20 a minute; the hard cap on its token
+        // and challenge routes sits above that, so a challenged client
+        // can still complete the check and retry.
+        let policy = if request.uri().path() != "/oauth/authorize" && challenge_enabled {
+            ratelimit::NamedPolicy::OAuthChallengeSource
+        } else {
+            ratelimit::NamedPolicy::IdentityLoginSource
+        };
+        if let Err(e) = limiter
+            .check(policy, &[ratelimit::Keys::source(source)])
+            .await
+        {
+            // The limiter already accounts for refusals. Only traffic admitted
+            // to an OAuth handler can produce a durable refusal audit event.
+            return e.response(Language::Pl, true);
+        }
+    }
+    // The token route's only 403 is the challenge envelope, audited in
+    // the transaction that issued it; an outer audit failure must not
+    // replace it with a 503.
+    let challenge_required = request.uri().path() == "/oauth/token";
+    let response = next.run(request).await;
+    let challenge_required = challenge_required && response.status() == StatusCode::FORBIDDEN;
+    if (response.status().is_client_error() || response.status().is_server_error())
+        && !challenge_required
+        && oteryn_gameauth::oauth::audit(&pool, None, "oauth_http_refused")
+            .await
+            .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    response
 }
 
 /// Resolves the browser client address once, through the same trusted-proxy
@@ -705,6 +749,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oauth_source_refusals_do_not_write_audit_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = auth_test_database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let pool = &db.pool;
+        let mut limiter = ratelimit::RateLimiter::new(pool.clone());
+        limiter.trusted_proxies = ratelimit::TrustedProxies::parse("192.0.2.10")?;
+        let peer: std::net::SocketAddr = "192.0.2.10:443".parse()?;
+        let app = oteryn_gameauth::oauth::token_routes_with(
+            pool.clone(),
+            oteryn_gameauth::oauth::Config {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            (pool.clone(), true, false),
+            oauth_policy,
+        ))
+        .layer(axum::Extension(limiter.clone()));
+        let request = |forwarded: &str| {
+            Request::post("/oauth/token")
+                .extension(axum::extract::ConnectInfo(peer))
+                .header("x-forwarded-for", forwarded)
+                .body(Body::empty())
+        };
+        let events = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT event FROM oauth_security_events ORDER BY event",
+            )
+            .fetch_all(pool)
+        };
+        let malformed = app.clone().oneshot(request("malformed")?).await?;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert!(events().await?.is_empty());
+
+        let source = "198.51.100.4";
+        let admitted = app.clone().oneshot(request(source)?).await?;
+        assert_eq!(admitted.status(), StatusCode::BAD_REQUEST);
+        let audited = events().await?;
+        assert!(audited.iter().any(|event| event == "oauth_http_refused"));
+
+        let policy = ratelimit::NamedPolicy::IdentityLoginSource;
+        let keys = [ratelimit::Keys::source(source.parse()?)];
+        for _ in 1..policy.limit() {
+            limiter.check(policy, &keys).await?;
+        }
+        for _ in 0..3 {
+            let response = app.clone().oneshot(request(source)?).await?;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                response.headers()[header::RETRY_AFTER]
+                    .to_str()?
+                    .parse::<u64>()?
+                    > 0
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        assert_eq!(events().await?, audited);
+        db.close().await
+    }
+
+    #[tokio::test]
     async fn client_ip_follows_only_configured_trusted_proxies()
     -> Result<(), Box<dyn std::error::Error>> {
         // Without configured proxies a forwarding header is ignored.
@@ -714,7 +823,7 @@ mod tests {
         );
         let db = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
         let mut limiter = ratelimit::RateLimiter::new(db);
-        limiter.trusted_proxies = ratelimit::TrustedProxies(vec!["10.0.0.1".parse()?]);
+        limiter.trusted_proxies = ratelimit::TrustedProxies::parse("10.0.0.1")?;
         assert_eq!(
             resolved(Some(limiter.clone()), "10.0.0.1:443", Some("203.0.113.7")).await?,
             (StatusCode::OK, "203.0.113.7".to_owned())
@@ -771,7 +880,8 @@ mod tests {
         let body = to_bytes(response.into_body(), MAX_BODY_BYTES).await?;
         let html = String::from_utf8(body.to_vec())?;
         assert!(html.contains("<html lang=\"pl\" data-theme=\"dark\">"));
-        assert!(html.contains("<h1 id=\"hero-title\">Aktualności</h1>"));
+        assert!(html.contains("<h1 id=\"hero-title\">Strona główna</h1>"));
+        assert!(html.contains("<h2>Aktualności</h2>"));
         Ok(())
     }
 
@@ -784,6 +894,8 @@ mod tests {
         Ok(())
     }
 }
+
+pub mod entry_points;
 
 mod public_http;
 pub use public_http::secure_public;
@@ -828,6 +940,7 @@ pub async fn internal_character_services_router(
     store_reconciliation: Option<
         std::sync::Arc<dyn oteryn_characters::restore::StoreReconciliation>,
     >,
+    enforcement_exchange: Option<oteryn_characters::restore::EnforcementExchange>,
     command_settings: oteryn_characters::commands::Settings,
     identities: std::sync::Arc<oteryn_internal_api::guard::IdentityMap>,
 ) -> Router {
@@ -835,6 +948,7 @@ pub async fn internal_character_services_router(
         services,
         restore_settings,
         store_reconciliation,
+        enforcement_exchange,
         command_settings,
         identities,
     )

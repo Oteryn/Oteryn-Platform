@@ -507,11 +507,28 @@ async fn pg_forms_csrf_locales_and_step_up_redirect() -> TestResult {
         Staff,
         Staff,
     );
+    let request_id = Uuid::now_v7();
+    for uri in [
+        "/admin/control/step-up".to_owned(),
+        "/admin/control/step-up?request_id=invalid".to_owned(),
+        format!("/admin/control/step-up?request_id={}", Uuid::nil()),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("host", "admin.test")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
     for language in ["en", "pl"] {
         let response = app
             .clone()
             .oneshot(
-                Request::get("/admin/control/step-up")
+                Request::get(format!("/admin/control/step-up?request_id={request_id}"))
                     .header("host", "admin.test")
                     .header("cookie", &cookie)
                     .header("accept-language", language)
@@ -526,6 +543,9 @@ async fn pg_forms_csrf_locales_and_step_up_redirect() -> TestResult {
         )?;
         assert!(html.contains("name=\"_csrf\""));
         assert!(html.contains("label for=\"code\""));
+        assert!(html.contains(&format!(
+            "action=\"/admin/control/step-up?request_id={request_id}\""
+        )));
         if let Ok(directory) = std::env::var("PORTAL_CONTROL_HTML_DIR") {
             std::fs::write(
                 std::path::Path::new(&directory).join(format!("step-{language}.html")),

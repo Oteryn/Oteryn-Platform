@@ -5,6 +5,7 @@ use axum::{
     extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
+    routing::get,
 };
 use oteryn_identity::email_change::*;
 use oteryn_web::{
@@ -25,6 +26,10 @@ pub fn configured_router(pool: PgPool) -> Router {
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
         return Router::new();
     };
+    let mail_ready = matches!(
+        Worker::configured(pool.clone()),
+        Ok(Some(worker)) if worker.service.ready()
+    );
     router(
         Service {
             pool,
@@ -33,9 +38,14 @@ pub fn configured_router(pool: PgPool) -> Router {
             security: Arc::new(TransactionalSecurity(mfa)),
         },
         sessions,
+        mail_ready,
     )
 }
-pub fn router(service: Service, sessions: SessionLayer) -> Router {
+
+#[derive(Clone, Copy)]
+struct MailDeliveryReady(bool);
+
+fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router {
     if !service.ready() {
         return Router::new();
     }
@@ -45,6 +55,10 @@ pub fn router(service: Service, sessions: SessionLayer) -> Router {
             .route(
                 &format!("{prefix}/account/security/email"),
                 oteryn_web::html::get(show).post(request),
+            )
+            .route(
+                &format!("{prefix}/email-change/recover"),
+                get(show_recovery).post(recover),
             )
             .route(
                 &format!("{prefix}/email-change/confirm/{{token}}"),
@@ -67,12 +81,13 @@ pub fn router(service: Service, sessions: SessionLayer) -> Router {
                 oteryn_web::ratelimit::supply,
             ))
             .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
+            .layer(Extension(MailDeliveryReady(mail_ready)))
             .with_state(service),
     )
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\"><h1>{{ title }}</h1><p role=\"status\">{{ status }}</p><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if request %}<p><label>{{ email }} <input class=\"op-input\" type=\"email\" name=\"email\" autocomplete=\"email\" maxlength=\"254\" required></label></p><p><label>{{ repeat }} <input class=\"op-input\" type=\"email\" name=\"email_confirmation\" maxlength=\"254\" required></label></p><p><label>{{ password }} <input class=\"op-input\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></label></p><p><label>{{ proof }} <input class=\"op-input\" type=\"password\" name=\"proof\" maxlength=\"1024\" required></label></p><p><label><input type=\"checkbox\" name=\"recovery\" value=\"true\">{{ recovery }}</label></p><p><label><input type=\"checkbox\" name=\"backup\" value=\"true\">{{ backup }}</label></p>{% else %}<p>{{ explanation }}</p>{% endif %}<button class=\"op-button\" type=\"submit\">{{ submit }}</button></form></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\"><h1>{{ title }}</h1><p role=\"status\">{{ status }}</p><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if request || signed_out %}{% if signed_out %}<p>{{ explanation }}</p><p><label>{{ current_email }} <input class=\"op-input\" type=\"email\" name=\"current_email\" autocomplete=\"email\" maxlength=\"254\" required></label></p>{% endif %}<p><label>{{ email }} <input class=\"op-input\" type=\"email\" name=\"email\" autocomplete=\"email\" maxlength=\"254\" required></label></p><p><label>{{ repeat }} <input class=\"op-input\" type=\"email\" name=\"email_confirmation\" maxlength=\"254\" required></label></p>{% if request %}<p><label>{{ password }} <input class=\"op-input\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></label></p>{% endif %}<p><label>{{ proof }} <input class=\"op-input\" type=\"password\" name=\"proof\" maxlength=\"{% if signed_out %}160{% else %}1024{% endif %}\" required></label></p>{% if request %}<p><label><input type=\"checkbox\" name=\"recovery\" value=\"true\">{{ recovery }}</label></p><p><label><input type=\"checkbox\" name=\"backup\" value=\"true\">{{ backup }}</label></p>{% endif %}{% else %}<p>{{ explanation }}</p>{% endif %}<button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% if request && self.overview_enabled() %}<p><a href=\"/account\">{{ self.back_label() }}</a></p>{% endif %}</main></body></html>",
     ext = "html"
 )]
 struct Page {
@@ -81,6 +96,8 @@ struct Page {
     status: String,
     csrf: String,
     request: bool,
+    signed_out: bool,
+    current_email: String,
     email: String,
     repeat: String,
     password: String,
@@ -89,6 +106,15 @@ struct Page {
     backup: String,
     explanation: String,
     submit: String,
+}
+impl Page {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
+    fn back_label(&self) -> String {
+        oteryn_ui::text(&self.lang, "shell-account-overview-back")
+    }
 }
 async fn page(
     language: Language,
@@ -108,19 +134,22 @@ async fn page(
         .set(FLASH, &String::new())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let signed_out = kind == "recover";
     let p = Page {
         lang: language.code().into(),
-        title: text("title")?,
+        title: text(if signed_out { "recover-title" } else { "title" })?,
         status,
         csrf: session
             .csrf_token()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         request: kind == "request",
+        signed_out,
+        current_email: text("current-email")?,
         email: text("email")?,
         repeat: text("repeat")?,
         password: text("password")?,
-        proof: text("proof")?,
+        proof: text(if signed_out { "recovery-key" } else { "proof" })?,
         recovery: text("recovery")?,
         backup: text("backup")?,
         explanation: if kind == "request" {
@@ -150,6 +179,15 @@ async fn show(
     }
     page(l, s, "request").await
 }
+async fn show_recovery(
+    Extension(l): Extension<Language>,
+    Extension(s): Extension<BrowserSession>,
+) -> Result<Response, StatusCode> {
+    if s.account_id().await.is_some() {
+        return Ok(redirect(&format!("/{}/account/security/email", l.code())));
+    }
+    page(l, s, "recover").await
+}
 async fn show_confirm(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
@@ -162,6 +200,17 @@ async fn show_revert(
 ) -> Result<Response, StatusCode> {
     page(l, s, "revert").await
 }
+fn source_keys(
+    limiter: &RateLimiter,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Result<Keys, Denial> {
+    let Some(Extension(ConnectInfo(peer))) = peer else {
+        return Err(Denial::Unavailable);
+    };
+    let source = limiter.trusted_proxies.client_ip(peer, headers)?;
+    Ok(Keys::source(source))
+}
 async fn limit(
     l: Language,
     limiter: &RateLimiter,
@@ -170,14 +219,8 @@ async fn limit(
     account: Option<Uuid>,
     token: Option<&str>,
 ) -> Result<(), Box<Response>> {
-    let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(Box::new(Denial::Unavailable.response(l, false)));
-    };
-    let source = limiter
-        .trusted_proxies
-        .client_ip(peer, headers)
-        .map_err(|e| e.response(l, false))?;
-    let mut keys = Keys::source(source);
+    let mut keys =
+        source_keys(limiter, peer, headers).map_err(|error| Box::new(error.response(l, false)))?;
     keys.account = account.map(|id| id.to_string());
     keys.token = token.map(|v| format!("{:x}", sha2::Sha256::digest(v.as_bytes())));
     limiter
@@ -207,6 +250,8 @@ async fn finish(
         Outcome::Requested => "requested",
         Outcome::Confirmed => "confirmed",
         Outcome::Changed => "changed",
+        Outcome::BackupConfirmed => "backup-confirmed",
+        Outcome::BackupRemoved => "backup-removed",
         Outcome::Cancelled => "cancelled",
         Outcome::Reverted => "reverted",
         Outcome::Refused => "failed",
@@ -218,11 +263,19 @@ async fn finish(
     s.set(FLASH, &key.to_owned())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if matches!(outcome, Outcome::BackupConfirmed | Outcome::BackupRemoved)
+        && s.account_id().await.is_some()
+    {
+        return Ok(redirect(&format!("/{}/account/security/email", l.code())));
+    }
     Ok(redirect(path))
 }
 async fn request(
     State(service): State<Service>,
-    Extension(l): Extension<Language>,
+    (Extension(l), Extension(MailDeliveryReady(mail_ready))): (
+        Extension<Language>,
+        Extension<MailDeliveryReady>,
+    ),
     Extension(s): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -235,17 +288,78 @@ async fn request(
     if let Err(r) = limit(l, &limiter, peer, &headers, Some(account), None).await {
         return Ok(*r);
     }
+    if !mail_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let (outcome, recovery) = match form {
+        Ok(Form(input)) => {
+            let recovery = input.recovery;
+            let outcome = service
+                .request(
+                    oteryn_identity::mutation_actor::MutationActor::browser(
+                        account,
+                        s.csrf_token()
+                            .await
+                            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+                    ),
+                    input,
+                )
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            (outcome, recovery)
+        }
+        Err(_) => (Outcome::Refused, false),
+    };
+    let path = if recovery && outcome == Outcome::Requested {
+        session::rotate(&s, session::PrivilegeChange::Logout)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        "email-change/recover"
+    } else {
+        "account/security/email"
+    };
+    finish(l, s, outcome, &format!("/{}/{path}", l.code())).await
+}
+async fn recover(
+    State(service): State<Service>,
+    (Extension(l), Extension(MailDeliveryReady(mail_ready))): (
+        Extension<Language>,
+        Extension<MailDeliveryReady>,
+    ),
+    Extension(s): Extension<BrowserSession>,
+    Extension(limiter): Extension<RateLimiter>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    form: Result<Form<RecoveryRequest>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, StatusCode> {
+    if s.account_id().await.is_some() {
+        return Ok(redirect(&format!("/{}/account/security/email", l.code())));
+    }
+    let mut keys = match source_keys(&limiter, peer, &headers) {
+        Ok(keys) => keys,
+        Err(error) => return Ok(error.response(l, false)),
+    };
+    let policy = NamedPolicy::IdentityRecoveryKeyUse;
+    // Share the source-wide and per-address budgets with password recovery.
+    keys.email = Some("aggregate-recovery-source".into());
+    if let Err(error) = limiter.check(policy, std::slice::from_ref(&keys)).await {
+        return Ok(error.response(l, false));
+    }
+    if let Ok(Form(input)) = &form {
+        let email = input.current_email.trim();
+        if !email.is_empty() && email.len() <= 254 {
+            keys.email = Some(email.into());
+            if let Err(error) = oteryn_web::ratelimit::check(&limiter, policy, &[keys]).await {
+                return Ok(error.response(l, false));
+            }
+        }
+    }
+    if !mail_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let outcome = match form {
         Ok(Form(input)) => service
-            .request(
-                oteryn_identity::mutation_actor::MutationActor::browser(
-                    account,
-                    s.csrf_token()
-                        .await
-                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-                ),
-                input,
-            )
+            .recover(input)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         Err(_) => Outcome::Refused,
@@ -254,7 +368,7 @@ async fn request(
         l,
         s,
         outcome,
-        &format!("/{}/account/security/email", l.code()),
+        &format!("/{}/email-change/recover", l.code()),
     )
     .await
 }

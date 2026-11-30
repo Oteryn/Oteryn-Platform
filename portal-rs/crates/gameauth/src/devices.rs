@@ -208,6 +208,44 @@ async fn lock_account(db: &mut PgConnection, auth: &Authorization) -> Result<()>
         Err(Failure::Denied)
     }
 }
+
+/// Called with the account and family locked. Compare the family's enrollment
+/// with the effective window, including suspensions that ended before this use.
+/// The legacy publication marker attests effectiveness after the status changes.
+pub(crate) async fn suspension_invalidated_family(
+    db: &mut PgConnection,
+    account: Uuid,
+    family: Uuid,
+) -> std::result::Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM sanctions s
+            WHERE s.account_id=d.account_id AND s.category='suspension'
+              AND s.status <> 'pending' AND s.effective_at <= statement_timestamp()
+              AND coalesce(least(s.expires_at,
+                    CASE WHEN s.status='revoked' THEN s.updated_at END), 'infinity')
+                    > greatest(d.created_at, s.effective_at)
+              AND ((s.status='active' AND (s.expires_at IS NULL OR s.expires_at > statement_timestamp()))
+                OR s.security_revocation_scheduled
+                OR EXISTS (SELECT 1 FROM identity_security_revocation_suspensions m WHERE m.sanction_id=s.id))
+        ) OR EXISTS (
+            SELECT 1 FROM support_sanction_revisions r
+            JOIN support_sanction_identities i USING (sanction_id)
+            WHERE r.account_id=d.account_id AND i.kind='ban' AND r.active
+              AND r.decision_at <= statement_timestamp()
+              AND coalesce(least(r.expires_at, (
+                    SELECT n.decision_at FROM support_sanction_revisions n
+                    WHERE n.account_id=r.account_id AND n.sanction_id=r.sanction_id AND n.revision>r.revision
+                    ORDER BY n.revision LIMIT 1)), 'infinity') > greatest(d.created_at, r.decision_at)
+        )
+        FROM device_sessions d WHERE d.account_id=$1 AND d.id=$2",
+    )
+    .bind(account)
+    .bind(family)
+    .fetch_one(db)
+    .await
+}
+
 #[derive(Clone)]
 pub struct Sessions {
     pool: PgPool,
@@ -286,7 +324,7 @@ impl Sessions {
                 absolute
             },
         };
-        let inserted = sqlx::query("INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(enrollment_token_id) DO NOTHING")
+        let inserted = sqlx::query("INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),statement_timestamp()) ON CONFLICT(enrollment_token_id) DO NOTHING")
             .bind(credential.family_id).bind(auth.account_id).bind(auth.client_id).bind(enrollment.token_id).bind(auth.game_generation).bind(auth.native_generation).bind(absolute).bind(credential.idle_expires_at).execute(&mut *tx).await.map_err(unavailable)?;
         if inserted.rows_affected() != 1 {
             return Err(Failure::Conflict);
@@ -397,6 +435,9 @@ impl Sessions {
             || sequence == i64::MAX
             || at >= absolute
             || at >= idle
+            || suspension_invalidated_family(&mut tx, account_id, family)
+                .await
+                .map_err(unavailable)?
         {
             sqlx::query("UPDATE device_sessions SET revoked_at=coalesce(revoked_at,$2),updated_at=now() WHERE id=$1").bind(family).bind(at).execute(&mut *tx).await.map_err(unavailable)?;
             tx.commit().await.map_err(unavailable)?;
@@ -435,6 +476,9 @@ impl Sessions {
         // The ticket lifetime is bounded from its issuance, which may fall in a later
         // second than the rotation clock read above.
         let issued = clock(&mut tx).await?;
+        if issued >= absolute || issued >= idle {
+            return Err(Failure::Denied);
+        }
         let credential = credential.payload();
         let payload = match (purpose, native) {
             (Purpose::Characters, NativeResult::Characters(characters))

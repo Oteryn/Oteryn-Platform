@@ -22,6 +22,16 @@ async-trait = "0.1"
 sha2 = "0.10.9"
 time = { version = "0.3", features = ["formatting"] }
 axum = "0.8.9"
+base64 = "0.22.1"
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "ring", "webpki-tokio"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "http1"] }
+p256 = { version = "0.14.0", features = ["ecdh"] }
+aes-gcm = "0.11.1"
+hkdf = "0.12.4"
+getrandom = "0.4.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+url = "2.5"
 askama = "0.16.1"
 fluent-bundle = "0.16"
 unic-langid = { version = "0.9", features = ["macros"] }
@@ -36,6 +46,6 @@ tokio = { version = "1.54.1", features = ["sync", "macros", "rt-multi-thread"] }
 workspace = true
 
 [dev-dependencies]
+ece = "2.4"
 oteryn-db = { workspace = true, features = ["test-support"] }
-http-body-util = "0.1"
 tower = { version = "0.5.3", features = ["util"] }

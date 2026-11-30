@@ -1,12 +1,47 @@
 <!doctype html>
-<html lang="{{ lang }}">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ self.text("title") }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
-<body class="op-theme"><main class="op-stack">
-<h1>{{ self.text("title") }}</h1>
-<p>{{ self.text("description") }}</p>
-<dl><dt>{{ self.text("order") }}</dt><dd><small>{{ order_id }}</small></dd><dt>{{ self.text("coins") }}</dt><dd>{{ coins }}</dd><dt>{{ self.text("price") }}</dt><dd>{{ price }}</dd><dt>{{ self.text("status") }}</dt><dd>{{ self.text(state.as_str()) }}</dd></dl>
-{% if self.awaiting() %}<div class="op-row">
-<form method="post"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="pay"><button class="op-button" type="submit">{{ self.text("pay") }}</button></form>
-<form method="post"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="fail"><button class="op-button op-button--secondary" type="submit">{{ self.text("fail") }}</button></form>
-</div>{% else %}<p>{{ self.text("return") }}</p>{% endif %}
-</main></body></html>
+<html lang="{{ locale.0 }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if sandbox %}{{ locale.text("sandbox-title") }}{% else %}Stripe Checkout{% endif %} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <h1>{% if sandbox %}{{ locale.text("sandbox-title") }}{% else %}Stripe Checkout{% endif %}</h1>
+  {% if sandbox %}<p>{{ locale.text("sandbox-note") }}</p>{% endif %}
+  <dl>
+    <dt>{{ locale.text("sandbox-reference") }}</dt><dd><small>{{ order_id }}</small></dd>
+    <dt>{{ locale.text("sandbox-coins") }}</dt><dd>{{ coins }}</dd>
+    <dt>{{ locale.text("amount") }}</dt><dd>{{ price }}</dd>
+    <dt>{{ locale.text("status") }}</dt><dd data-payment-state>{{ state }}</dd>
+  </dl>
+  {% if review %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
+  {% if awaiting %}
+  <div class="op-row">
+    <form method="post">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="action" value="pay">
+      <button class="op-button" type="submit">{{ locale.text("sandbox-pay") }}</button>
+    </form>
+    <form method="post">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="action" value="fail">
+      <button class="op-button op-button--secondary" type="submit">{{ locale.text("sandbox-fail") }}</button>
+    </form>
+  </div>
+  {% endif %}
+  {% if refundable %}
+  <form class="op-stack" method="post">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="refund">
+    <input type="hidden" name="refund_request" value="{{ refund_request }}">
+    <label>{{ locale.text("coin-refund-coins") }} <input class="op-input" name="coins" type="number" min="1" max="{{ coins }}" required></label>
+    <button class="op-button op-button--secondary" type="submit">{{ locale.text("coin-refund-submit") }}</button>
+  </form>
+  {% endif %}
+  {% if browser %}<p><a href="/{{ locale.0 }}/panel/payments/coin-checkout">{{ locale.text("sandbox-return") }}</a></p>{% endif %}
+</main>
+</body>
+</html>

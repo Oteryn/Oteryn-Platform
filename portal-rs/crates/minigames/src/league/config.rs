@@ -192,13 +192,16 @@ pub(super) fn normalize_spki(raw: &str) -> Result<String> {
 }
 
 mod shared_ingress {
-    use super::*;
+    use super::{
+        super::transport::{acknowledgement, response},
+        *,
+    };
     use axum::{
         Router,
         body::to_bytes,
         extract::{Request, State},
-        http::{StatusCode, Version, header},
-        response::{IntoResponse, Response},
+        http::{StatusCode, Version},
+        response::Response,
         routing::post,
     };
     use std::{
@@ -228,22 +231,6 @@ mod shared_ingress {
                 spki,
                 requests: Arc::default(),
             }))
-    }
-
-    fn response(status: StatusCode) -> Response {
-        if status == StatusCode::OK {
-            (
-                status,
-                [
-                    (header::CACHE_CONTROL, "no-store"),
-                    (header::CONTENT_TYPE, "application/json"),
-                ],
-                "{\"contract_version\":1,\"result\":\"accepted\"}",
-            )
-                .into_response()
-        } else {
-            (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
-        }
     }
 
     async fn ingest(State(ingress): State<Ingress>, request: Request) -> Response {
@@ -299,11 +286,6 @@ mod shared_ingress {
             .await
         }
         .await;
-        response(match result {
-            Ok(true) => StatusCode::OK,
-            Err(Error::Superseded | Error::Conflict) => StatusCode::CONFLICT,
-            Err(Error::Invalid) => StatusCode::BAD_REQUEST,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
-        })
+        acknowledgement(result)
     }
 }

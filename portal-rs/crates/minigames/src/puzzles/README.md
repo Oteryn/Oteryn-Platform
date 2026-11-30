@@ -74,6 +74,43 @@ Repeating the same document and ID returns `replayed: true` without reopening
 its assets or restoring superseded slots. Reusing an ID with changed content,
 replacing a released slot, or mixing catalogue versions on one date returns
 `Conflict`.
+A trusted worker publishes a `Definition` with
+`Puzzles::publish(day, definition, media)`. The staff counterpart is
+`POST /admin/puzzles/publish` from `configured_publication_router`, gated
+by the same daily puzzles flag. Pass the binary's configured staff guard
+with `Permission::PublishWiki` as the router wrapper. The adapter
+constructs `PublicationAuthority` from the guard's `CheckContext` and
+`MutationAuthorization` extensions. On the supplied transaction it rechecks
+`Access` and `PublishWiki` via `rbac::authorize_mutation` and appends
+`puzzles.daily.published` via `audit::append`, targeting the puzzle ID.
+The audit record carries only the date, kind and world UUID.
+
+The staff request sends JSON with `day` (YYYY-MM-DD), `definition` (the
+serialized `Definition`) and optional `media`. Supply the staff Origin and
+the session's `X-CSRF-Token` header. For Atlas, `media` has `kind` set to
+`atlas` and numeric `floor`, `zoom`, `x` and `y` tile coordinates. For a
+monster, supply `kind` set to `monster`, the `manifest_sha256`, an
+`appearance_id` and an optional `pattern` from the sprite builder. Quizzes
+omit media. Success returns HTTP 201 with the puzzle `id`.
+
+The editor verifies that the question, bilingual clues, choice labels,
+correct entity and selected image agree. No source family or appearance
+mapping is guessed. All choices must resolve through the public `WorldStore`
+API to allow-listed entities in the same active version. Missing or hidden
+entities and inactive versions deny reads and submissions.
+
+Publish one immutable definition per UTC date and kind: monster silhouette,
+Atlas location, and world quiz. Future dates may be scheduled. Past dates
+cannot be published or answered. `Media::monster` verifies a creature
+thumbnail against the sprite pipeline's manifest and turns it into a light
+silhouette before storing it. For staff requests, set
+`OTERYN_PUZZLE_SPRITES_DIRECTORY` to the sprite builder's private output root.
+Atlas uses the viewer's `OTERYN_ATLAS_DIRECTORY` root and manifest at
+`<source-commit>/<floor>/manifest.json`. The active world UUID fences entity
+evidence independently, including when two imports share a source commit.
+Both media pipelines verify bytes and bound decoding. When a pipeline or
+source is unavailable, publication remains unavailable.
+The editorial caller supplies a meaningful equivalent clue in both languages.
 
 Each account gets one attempt per puzzle. Repeating the same choice returns
 the stored result; changing it returns a conflict. All three correct answers

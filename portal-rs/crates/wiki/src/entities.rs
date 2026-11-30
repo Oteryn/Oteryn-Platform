@@ -13,18 +13,11 @@ use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::Deserialize;
 use sqlx::PgPool;
 
-use crate::{domain, repository::PublicRepository};
+use crate::{
+    domain::{self, ENTITY_KINDS as KINDS, WORLD_KEY_BYTES},
+    repository::PublicRepository,
+};
 
-const KINDS: [&str; 8] = [
-    "items",
-    "creatures",
-    "npcs",
-    "spells",
-    "quests",
-    "loot",
-    "achievements",
-    "areas",
-];
 const PAGE_SIZE: usize = 24;
 fn world_kind(route: &str) -> &'static str {
     KINDS
@@ -117,13 +110,14 @@ impl EntityState {
 }
 /// Mounts entity routes and extends the existing home/search without replacing T13 routes.
 pub fn mount(app: Router, state: EntityState) -> Router {
-    let entities = Router::new()
-        .route("/wiki/{kind}", get(list))
+    let mut entities = Router::new()
         .route("/wiki/{kind}/{key}", get(detail))
         .route("/{locale}/wiki/{kind}", get(list))
-        .route("/{locale}/wiki/{kind}/{key}", get(detail))
-        .with_state(state.clone());
-    app.merge(entities)
+        .route("/{locale}/wiki/{kind}/{key}", get(detail));
+    for kind in KINDS {
+        entities = entities.route(&format!("/wiki/{kind}"), get(list));
+    }
+    app.merge(entities.with_state(state.clone()))
         .layer(from_fn_with_state(state, dispatch))
         .layer(axum::middleware::from_fn(policy))
 }
@@ -298,7 +292,7 @@ struct Listing {
     filters: Filters,
     rows: Vec<Row>,
     guides: Vec<domain::Translation>,
-    version: String,
+    version: Option<String>,
     next: i64,
     title: String,
     route: String,
@@ -414,18 +408,18 @@ async fn listing(
         collect(state, &filters, lang, version).await
     };
     let (version, rows) = match result {
-        Ok(v) => v,
+        Ok((version, rows)) => (Some(version), rows),
+        Err(StatusCode::SERVICE_UNAVAILABLE) if filters.kind.is_empty() => (None, Vec::new()),
         Err(s) => return error(s, lang),
     };
     let number = filters.page.unwrap_or(1);
-    let mut rows = if empty_search { vec![] } else { rows };
     let start = (number as usize - 1) * PAGE_SIZE;
     let next = if rows.len() > start + PAGE_SIZE {
         number + 1
     } else {
         0
     };
-    rows = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
+    let rows = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
     let guides = if search || filters.kind.is_empty() {
         match PublicRepository::new(state.pool.clone())
             .search(lang, &filters.q, number, !search)
@@ -437,6 +431,9 @@ async fn listing(
     } else {
         vec![]
     };
+    if version.is_none() && guides.is_empty() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, lang);
+    }
     let more_guides = if guides.len() == 12 && number < 1000 {
         match PublicRepository::new(state.pool.clone())
             .search(lang, &filters.q, number + 1, !search)
@@ -481,12 +478,19 @@ struct EntityKind {
 }
 
 async fn list(
-    Path(EntityKind { kind }): Path<EntityKind>,
+    params: Result<Path<EntityKind>, PathRejection>,
     State(state): State<EntityState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     query: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let kind = match params {
+        Ok(Path(params)) => params.kind,
+        Err(_) if uri.path().starts_with("/wiki/") => {
+            uri.path().rsplit('/').next().unwrap_or_default().to_owned()
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
     let lang = match language(&uri, &headers) {
         Ok(v) => v,
         Err(s) => return error(s, "en"),
@@ -519,8 +523,10 @@ async fn dispatch(
     let path = request.uri().path();
     let home = matches!(path, "/wiki" | "/en/wiki" | "/pl/wiki");
     let search = matches!(path, "/wiki/search" | "/en/wiki/search" | "/pl/wiki/search");
-    let entity = path.contains("/wiki/")
-        && params.is_ok_and(|Path(params)| KINDS.contains(&params.kind.as_str()));
+    let entity = path.split_once("/wiki/").is_some_and(|(_, suffix)| {
+        KINDS.contains(&suffix)
+            || params.is_ok_and(|Path(params)| KINDS.contains(&params.kind.as_str()))
+    });
     if !matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
@@ -643,7 +649,7 @@ async fn detail(
     let key = params.get("key").map(String::as_str).unwrap_or_default();
     if !KINDS.contains(&kind)
         || key.is_empty()
-        || key.len() > 512
+        || key.len() > WORLD_KEY_BYTES
         || key.chars().any(char::is_control)
     {
         return error(StatusCode::NOT_FOUND, lang);
@@ -690,22 +696,20 @@ async fn detail(
         }
     }
     // Resolve only the current published revision; multiple bindings are ambiguous.
-    let slugs: Result<Vec<String>, _> = sqlx::query_scalar("SELECT r.slug FROM wiki_guides g JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version WHERE g.entity_key=$1 AND g.status='published' AND g.published_at<=now() AND r.locale=$2 LIMIT 2")
-        .bind(format!("{kind}:{key}")).bind(lang).fetch_all(&state.pool).await;
-    let slugs = match slugs {
-        Ok(v) if v.len() <= 1 => v,
+    let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT r.markdown FROM wiki_guides g
+         JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
+         WHERE COALESCE(g.entity_key_extended,g.entity_key)=$1 AND g.status='published'
+           AND g.published_at<=now() AND r.locale=$2 LIMIT 2",
+    )
+    .bind(format!("{kind}:{key}"))
+    .bind(lang)
+    .fetch_all(&state.pool)
+    .await;
+    let editorial = match markdown.as_deref() {
+        Ok([]) => String::new(),
+        Ok([source]) => domain::render(source),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
-    };
-    let editorial = if let Some(slug) = slugs.first() {
-        match PublicRepository::new(state.pool.clone())
-            .article(lang, slug)
-            .await
-        {
-            Ok(v) => domain::render(&v.markdown),
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
-        }
-    } else {
-        String::new()
     };
     // Recheck after editorial I/O, so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {

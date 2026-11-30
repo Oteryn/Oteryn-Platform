@@ -86,6 +86,37 @@ pub struct AgentBinding {
     pub allowed_nodes: Vec<String>,
     pub result_key: Option<(ed25519_dalek::VerifyingKey, signer::Validity)>,
 }
+impl AgentBinding {
+    pub(crate) fn current_result_key(
+        &self,
+        now: i64,
+    ) -> Option<(ed25519_dalek::VerifyingKey, signer::Validity)> {
+        self.result_key
+            .filter(|(key, window)| !key.is_weak() && window.contains(now))
+    }
+
+    pub(crate) fn allows_target(&self, target: &store::Target) -> bool {
+        target
+            .world_id
+            .as_ref()
+            .is_none_or(|id| self.allowed_worlds.contains(id))
+            && target
+                .node_id
+                .as_ref()
+                .is_none_or(|id| self.allowed_nodes.contains(id))
+    }
+
+    pub(crate) fn allows_agent_scope(&self, agent: &store::Agent) -> bool {
+        agent
+            .served_worlds
+            .iter()
+            .all(|id| self.allowed_worlds.contains(id))
+            && agent
+                .served_nodes
+                .iter()
+                .all(|id| self.allowed_nodes.contains(id))
+    }
+}
 #[derive(Clone)]
 struct Context {
     pool: PgPool,
@@ -101,6 +132,9 @@ impl HttpError {
     }
     fn forbidden() -> Self {
         Self(StatusCode::FORBIDDEN, "ADM_FORBIDDEN")
+    }
+    fn untrusted_signer() -> Self {
+        Self(StatusCode::FORBIDDEN, "ADM_SIGNER_UNTRUSTED")
     }
     fn limit() -> Self {
         Self(StatusCode::PAYLOAD_TOO_LARGE, "ADM_LIMIT_EXCEEDED")
@@ -296,21 +330,29 @@ struct HelloOperation {
 fn advertised(
     operations: Vec<HelloOperation>,
 ) -> Result<Vec<store::AdvertisedOperation>, HttpError> {
-    operations
-        .into_iter()
-        .map(|op| {
-            let kind = match catalog::advertised_kind(&op.operation, op.version) {
-                Some(signer::Kind::Command) => store::Kind::Command,
-                Some(signer::Kind::Query) => store::Kind::Query,
-                None => return Err(HttpError::unknown_operation()),
-            };
-            Ok(store::AdvertisedOperation {
-                operation: op.operation,
-                operation_version: op.version,
-                kind,
-            })
-        })
-        .collect()
+    if operations.len() > store::MAX_ADVERTISED_OPERATIONS {
+        return Err(HttpError::invalid());
+    }
+    let mut accepted = Vec::with_capacity(operations.len());
+    for op in operations {
+        if catalog::GAME_OPERATIONS
+            .iter()
+            .any(|entry| entry.phase == 2 && entry.name == op.operation)
+        {
+            continue;
+        }
+        let kind = match catalog::advertised_kind(&op.operation, op.version) {
+            Some(signer::Kind::Command) => store::Kind::Command,
+            Some(signer::Kind::Query) => store::Kind::Query,
+            None => return Err(HttpError::unknown_operation()),
+        };
+        accepted.push(store::AdvertisedOperation {
+            operation: op.operation,
+            operation_version: op.version,
+            kind,
+        });
+    }
+    Ok(accepted)
 }
 fn valid_clock(clock: &str) -> Result<(), HttpError> {
     time::OffsetDateTime::parse(clock, &time::format_description::well_known::Rfc3339)
@@ -390,17 +432,33 @@ async fn channel(
     if p.wait_seconds > 25 || !(1..=max_batch()).contains(&p.limit) {
         return Err(HttpError::invalid());
     }
+    let (_, validity) = ctx
+        .binding
+        .current_result_key(time::OffsetDateTime::now_utc().unix_timestamp())
+        .ok_or_else(HttpError::untrusted_signer)?;
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     ingress_lock(&mut tx, true).await?;
-    session(&mut tx, &p.agent_id, p.owner_epoch).await?;
+    session(&mut tx, &ctx.binding, p.owner_epoch).await?;
     tx.commit().await?;
     ctx.store.heartbeat(&p.agent_id, p.owner_epoch).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(p.wait_seconds));
     loop {
+        if !validity.contains(time::OffsetDateTime::now_utc().unix_timestamp()) {
+            return Err(HttpError::untrusted_signer());
+        }
         let requests = ctx
             .store
-            .claim_pending(&p.agent_id, p.owner_epoch, p.limit)
+            .claim_read_queries(
+                &p.agent_id,
+                p.owner_epoch,
+                p.limit,
+                store::ReadDelivery {
+                    worlds: &ctx.binding.allowed_worlds,
+                    nodes: &ctx.binding.allowed_nodes,
+                    validity,
+                },
+            )
             .await?;
         if !requests.is_empty() || tokio::time::Instant::now() >= deadline {
             let mut envelopes = Vec::new();
@@ -431,27 +489,15 @@ async fn results(
     if e.agent_id != ctx.binding.agent_id {
         return Err(HttpError::forbidden());
     }
-    if let Some((key, validity)) = &ctx.binding.result_key {
-        signer::verify_result(
-            &e,
-            key,
-            *validity,
-            time::OffsetDateTime::now_utc().unix_timestamp(),
-        )
-        .map_err(|error| {
-            HttpError(
-                StatusCode::FORBIDDEN,
-                match error {
-                    signer::Error::Untrusted => "ADM_SIGNER_UNTRUSTED",
-                    _ => "ADM_BAD_SIGNATURE",
-                },
-            )
-        })?;
-    }
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let (key, validity) = ctx
+        .binding
+        .current_result_key(now)
+        .ok_or_else(HttpError::untrusted_signer)?;
+    signer::verify_result(&e, &key, validity, now)
+        .map_err(|_| HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"))?;
     let payload = serde_json::to_value(&e).map_err(|_| HttpError::invalid())?;
-    let status: store::Status =
-        serde_json::from_value(serde_json::to_value(e.status).map_err(|_| HttpError::invalid())?)
-            .map_err(|_| HttpError::invalid())?;
+    let status = store::Status::from(e.status);
     let _permit = ctx.gate.lock().await;
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
@@ -460,25 +506,29 @@ async fn results(
     ingress_lock(&mut tx, true).await?;
     lock_request(&mut tx, e.request_id).await?;
     let epoch = delivery_epoch(&mut tx, &e.agent_id, e.request_id).await?;
-    owns_request(&mut tx, &e.agent_id, epoch, e.request_id).await?;
-    let (operation_id, operation, version, target): (Uuid, String, i32, sqlx::types::Json<store::Target>) = sqlx::query_as(
-        "SELECT admin_operation_id,operation,operation_version,target FROM admin_control_requests WHERE request_id=$1",
-    )
-    .bind(e.request_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if operation_id != e.admin_operation_id {
+    owns_request(&mut tx, &ctx.binding, epoch, e.request_id).await?;
+    let request: store::Request =
+        sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
+            .bind(e.request_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !ctx.binding.allows_target(&request.target.0) {
+        return Err(store::Error::Unavailable.into());
+    }
+    if !result_schema::qualified_read(&request) {
+        return Err(HttpError::unknown_operation());
+    }
+    let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    if !validity.contains(now.unix_timestamp()) {
+        return Err(HttpError::untrusted_signer());
+    }
+    if !result_schema::valid_receipt(&request, &e, &payload, now) {
         return Err(HttpError::invalid());
     }
     let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
     if !duplicate {
-        if status == store::Status::Succeeded
-            && catalog::READ_OPERATIONS.contains(&operation.as_str())
-            && (!result_schema::valid_success(&operation, version, &e.result.0)
-                || !result_schema::matches_detail_target(&operation, &target.0, &e.result.0))
-        {
-            return Err(HttpError::invalid());
-        }
         ctx.store
             .record_result_in(
                 &mut tx,
@@ -521,12 +571,12 @@ async fn lock_request(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()
 }
 async fn owns_request(
     tx: &mut Transaction<'_, Postgres>,
-    agent: &str,
+    binding: &AgentBinding,
     epoch: i64,
     id: Uuid,
 ) -> Result<(), HttpError> {
-    let owns:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_requests r JOIN admin_control_agents a ON a.agent_id=r.agent_id WHERE r.request_id=$1 AND a.agent_id=$2 AND a.owner_epoch=$3 AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(a.served_worlds)) AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(a.served_nodes)) AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND (r.target->>'world_id'=ANY(b.served_worlds) OR r.target->>'node_id'=ANY(b.served_nodes))))")
-        .bind(id).bind(agent).bind(epoch).fetch_one(&mut **tx).await?;
+    let owns:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_requests r JOIN admin_control_agents a ON a.agent_id=r.agent_id WHERE r.request_id=$1 AND a.agent_id=$2 AND a.owner_epoch=$3 AND a.served_worlds <@ $4 AND a.served_nodes <@ $5 AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(a.served_worlds)) AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(a.served_nodes)) AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND (r.target->>'world_id'=ANY(b.served_worlds) OR r.target->>'node_id'=ANY(b.served_nodes))))")
+        .bind(id).bind(&binding.agent_id).bind(epoch).bind(&binding.allowed_worlds).bind(&binding.allowed_nodes).fetch_one(&mut **tx).await?;
     if !owns {
         return Err(store::Error::Unavailable.into());
     }
@@ -572,7 +622,7 @@ async fn stream(
     crate::rbac::mutation_budget(&mut tx).await?;
     ingress_lock(&mut tx, true).await?;
     lock_request(&mut tx, p.request_id).await?;
-    owns_request(&mut tx, &p.agent_id, p.owner_epoch, p.request_id).await?;
+    owns_request(&mut tx, &ctx.binding, p.owner_epoch, p.request_id).await?;
     for (index, bytes) in chunks {
         let existing:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1 AND chunk_index=$2").bind(p.request_id).bind(i32::from(index)).fetch_optional(&mut *tx).await?;
         if let Some(old) = existing {
@@ -619,7 +669,7 @@ async fn heartbeat(
     crate::rbac::mutation_budget(&mut tx).await?;
     store::ownership_lock(&mut tx, false).await?;
     ingress_lock(&mut tx, true).await?;
-    session(&mut tx, &p.agent_id, p.owner_epoch).await?;
+    session(&mut tx, &ctx.binding, p.owner_epoch).await?;
     sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp(),updated_at=clock_timestamp() WHERE agent_id=$1 AND owner_epoch=$2").bind(&p.agent_id).bind(p.owner_epoch).execute(&mut *tx).await?;
     if let Some(health) = p.health {
         sqlx::query("INSERT INTO admin_control_health(agent_id,owner_epoch,payload) VALUES($1,$2,$3) ON CONFLICT(agent_id) DO UPDATE SET owner_epoch=EXCLUDED.owner_epoch,payload=EXCLUDED.payload,updated_at=clock_timestamp() WHERE admin_control_health.owner_epoch<=EXCLUDED.owner_epoch")
@@ -642,7 +692,7 @@ async fn rollups(
     crate::rbac::mutation_budget(&mut tx).await?;
     store::ownership_lock(&mut tx, false).await?;
     ingress_lock(&mut tx, true).await?;
-    session(&mut tx, &p.agent_id, p.owner_epoch).await?;
+    session(&mut tx, &ctx.binding, p.owner_epoch).await?;
     sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp(),updated_at=clock_timestamp() WHERE agent_id=$1 AND owner_epoch=$2").bind(&p.agent_id).bind(p.owner_epoch).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO analytics_cache(agent_id,cache_key,owner_epoch,payload) VALUES($1,$2,$3,$4) ON CONFLICT(agent_id,cache_key) DO UPDATE SET owner_epoch=EXCLUDED.owner_epoch,payload=EXCLUDED.payload,updated_at=clock_timestamp() WHERE analytics_cache.owner_epoch<=EXCLUDED.owner_epoch")
         .bind(p.agent_id).bind(p.key).bind(p.owner_epoch).bind(p.payload.0).execute(&mut *tx).await?;
@@ -671,9 +721,6 @@ pub(crate) fn configured_bindings() -> Result<Vec<AgentBinding>, Box<dyn std::er
     let bindings = bindings
         .into_iter()
         .map(|b| {
-            if b.allowed_worlds.is_empty() && b.allowed_nodes.is_empty() {
-                return Err(guard::ConfigError);
-            }
             let peer = VerifiedAgent::from_verified_certificate_cn(&b.cn)
                 .map_err(|_| guard::ConfigError)?;
             let identity = match b.identity {
@@ -757,11 +804,11 @@ async fn ingress_lock(tx: &mut Transaction<'_, Postgres>, shared: bool) -> Resul
 }
 async fn session(
     tx: &mut Transaction<'_, Postgres>,
-    agent: &str,
+    binding: &AgentBinding,
     epoch: i64,
 ) -> Result<(), HttpError> {
-    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_agents a WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes)))")
-        .bind(agent).bind(epoch).fetch_one(&mut **tx).await?;
+    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_agents a WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND a.served_worlds <@ $3 AND a.served_nodes <@ $4 AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes)))")
+        .bind(&binding.agent_id).bind(epoch).bind(&binding.allowed_worlds).bind(&binding.allowed_nodes).fetch_one(&mut **tx).await?;
     if !valid {
         return Err(store::Error::Unavailable.into());
     }

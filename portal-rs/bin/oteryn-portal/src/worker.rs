@@ -1,6 +1,15 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
 use oteryn_db::outbox::{self, Job, PgPool};
+use oteryn_notify::money_events;
+use oteryn_playerdata::reports::{self, weekly};
+use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
+use sqlx::Row;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+
+#[path = "observability_alerts.rs"]
+mod observability_alerts;
+mod token_retention;
 
 pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 pub type DeliveryFuture<'a> =
@@ -37,10 +46,44 @@ impl Cleanup for TicketBudgetCleanup {
         Box::pin(async move { self.0.prune().await.map(|_| ()).map_err(|e| e.to_string()) })
     }
 }
-/// Deletes obsolete verification history in bounded batches, retaining the
-/// entire resend-rate window even when a token was consumed immediately.
+/// OTERYN_NATIVE_LOGIN_CHALLENGE_V1 counters and challenges past retention.
 #[derive(Debug)]
-struct VerificationTokenCleanup(PgPool);
+struct NativeChallengeCleanup(oteryn_gameauth::oauth::challenge::Retention);
+impl Cleanup for NativeChallengeCleanup {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            self.0
+                .prune()
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("native login challenge retention failed: {e:?}"))
+        })
+    }
+}
+const ENFORCEMENT_OVERDUE_JOB: &str = "support.enforcement-result-overdue";
+const ENFORCEMENT_OVERDUE_ALARM: &str = "support.enforcement_result_overdue";
+
+#[derive(Debug)]
+struct EnforcementOverdue(oteryn_support::enforcement_overdue::Scan);
+impl Cleanup for EnforcementOverdue {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            for operation_ref in self
+                .0
+                .overdue()
+                .await
+                .map_err(|_| "enforcement overdue check failed".to_owned())?
+            {
+                tracing::warn!(name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}");
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Prunes expired credentials in batches and preserves the verification resend window.
+#[derive(Debug)]
+struct TokenCleanup(PgPool);
 const TOKEN_CLEANUP_SQL: &str = "WITH obsolete AS (
     SELECT token_tid FROM (
         SELECT ctid AS token_tid, token_hash, updated_at, greatest((created_at AT TIME ZONE 'UTC') + interval '60 seconds',
@@ -52,23 +95,143 @@ const TOKEN_CLEANUP_SQL: &str = "WITH obsolete AS (
     ORDER BY eligible_at, token_hash LIMIT 1000 FOR UPDATE SKIP LOCKED
 ) DELETE FROM account_email_tokens WHERE ctid = ANY (ARRAY(SELECT token_tid FROM obsolete))";
 
-impl Cleanup for VerificationTokenCleanup {
+impl Cleanup for TokenCleanup {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move {
             sqlx::query(TOKEN_CLEANUP_SQL)
                 .execute(&self.0)
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|error| error.to_string())?;
+            token_retention::prune(&self.0)
+                .await
+                .map_err(|error| error.to_string())
         })
     }
 }
-/// Placeholder until the owning domain supplies its retention implementation.
+
+const ENFORCEMENT_EXPIRY_JOB: &str = "support.enforcement.expire";
+const ENFORCEMENT_ALARM_JOB: &str = "support.enforcement.result-overdue";
+
 #[derive(Debug)]
-pub struct NoopCleanup;
-impl Cleanup for NoopCleanup {
+struct EnforcementExpiry {
+    pool: PgPool,
+    profiles: Profiles,
+}
+
+#[derive(serde::Deserialize)]
+struct DecisionAudit {
+    policy_revision: i64,
+    decided_at_ms: i64,
+    audit_ref: outbox::Uuid,
+    correlation_id: outbox::Uuid,
+}
+
+impl EnforcementExpiry {
+    async fn expire(&self) -> Result<(), enforcement::Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let due = sqlx::query(
+            "SELECT c.sanction_stream_id, c.decision_revision, c.profile,
+                    c.account_id, c.character_id, c.command
+             FROM support_enforcement_commands c
+             WHERE c.intent IN ('APPLY', 'REPLACE')
+               AND CASE c.profile WHEN 'MUTE' THEN $1 WHEN 'JAIL' THEN $2 END
+               AND (convert_from(c.command,'UTF8')::jsonb->>'expires_at_ms')::bigint
+                   <= floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint
+               AND NOT EXISTS (
+                   SELECT 1 FROM support_enforcement_commands newer
+                   WHERE newer.sanction_stream_id = c.sanction_stream_id
+                     AND (newer.decision_revision, newer.position) > (c.decision_revision, c.position)
+               )
+             ORDER BY c.position LIMIT 32",
+        )
+        .bind(self.profiles.enabled(Profile::Mute))
+        .bind(self.profiles.enabled(Profile::Jail))
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in due {
+            let profile = match row.try_get::<&str, _>("profile")? {
+                "MUTE" => Profile::Mute,
+                "JAIL" => Profile::Jail,
+                _ => return Err(enforcement::Error::Encoding),
+            };
+            let audit: DecisionAudit = serde_json::from_slice(row.try_get("command")?)
+                .map_err(|_| enforcement::Error::Encoding)?;
+            let command = Command {
+                operation_id: oteryn_core::new_id(),
+                sanction_stream_id: row.try_get("sanction_stream_id")?,
+                intent: Intent::Expire,
+                profile,
+                decision_revision: row.try_get("decision_revision")?,
+                prior_decision_revision: None,
+                policy_revision: audit.policy_revision,
+                account_id: row.try_get("account_id")?,
+                character_id: row.try_get("character_id")?,
+                effective_at_ms: None,
+                expires_at_ms: None,
+                reason_code: None,
+                decided_at_ms: audit.decided_at_ms,
+                audit_ref: audit.audit_ref,
+                correlation_id: audit.correlation_id,
+            };
+            // The journal rechecks the revision under its publication lock.
+            match enforcement::record(&mut tx, &self.profiles, &command).await {
+                Ok(_) | Err(enforcement::Error::Stale) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl Cleanup for EnforcementExpiry {
     fn clean(&self) -> HandlerFuture<'_> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { self.expire().await.map_err(|error| error.to_string()) })
+    }
+}
+
+#[derive(Debug)]
+struct EnforcementResultAlarm {
+    pool: PgPool,
+    cursor: AtomicI64,
+}
+
+impl EnforcementResultAlarm {
+    async fn emit(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let after = self.cursor.load(Ordering::Relaxed);
+        let overdue: Vec<(i64, outbox::Uuid)> = sqlx::query_as(
+            "SELECT c.position, c.operation_id FROM support_enforcement_commands c
+             WHERE c.position > $1 AND c.created_at <= statement_timestamp() - interval '5 minutes'
+               AND NOT EXISTS (SELECT 1 FROM support_enforcement_results r
+                               WHERE r.operation_id = c.operation_id)
+             ORDER BY c.position LIMIT 64",
+        )
+        .bind(after)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        // Revisit unresolved operations after reaching the end of the journal.
+        let next = overdue.last().map_or(0, |&(position, _)| position);
+        let _ = self
+            .cursor
+            .compare_exchange(after, next, Ordering::Relaxed, Ordering::Relaxed);
+        for (_, operation_id) in overdue {
+            tracing::warn!(
+                name: "support.enforcement_result_overdue",
+                %operation_id,
+                "support.enforcement_result_overdue"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Cleanup for EnforcementResultAlarm {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move { self.emit().await.map_err(|error| error.to_string()) })
     }
 }
 
@@ -122,8 +285,17 @@ impl Registry {
         }
         Ok(())
     }
-    /// Batch jobs start together and renew leases while handlers are in flight.
+    #[cfg(test)]
     pub(crate) async fn batch(&self, pool: &PgPool) -> Result<usize, Box<dyn std::error::Error>> {
+        self.claim_and_deliver(pool, || {}).await
+    }
+
+    /// Batch jobs start together and renew leases while handlers are in flight.
+    async fn claim_and_deliver(
+        &self,
+        pool: &PgPool,
+        begin_claim: impl FnOnce(),
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         // Preserve connection hooks (including tenant/search_path settings), but
         // reserve independent capacity before handlers can occupy the shared pool.
         let leases = pool
@@ -134,6 +306,7 @@ impl Registry {
             .acquire_timeout(Duration::from_secs(5))
             .connect_with((*pool.connect_options()).clone())
             .await?;
+        begin_claim();
         let jobs = outbox::claim_excluding_with_deadline(
             pool,
             16,
@@ -199,14 +372,33 @@ async fn execute_observed(
     heartbeat_interval: Duration,
     renewal_started: impl Fn(),
 ) -> Result<(), outbox::Error> {
-    let Some(handler) = handler else {
-        outbox::finish(
-            pool,
-            &job,
-            Some(&format!("unknown job kind: {}", job.kind)),
-            true,
+    if job.kind == "email.account_exists" {
+        // Retention skips live leases. Delete residual mail for disposed accounts
+        // while this claim still owns the row, before handing it to the mailer.
+        let removed = sqlx::query(
+            "DELETE FROM outbox j
+             WHERE j.id=$1 AND j.attempts=$2 AND j.state='running'
+               AND j.leased_until>clock_timestamp()
+               AND EXISTS (
+                 SELECT 1 FROM account_terminations t
+                 WHERE t.account_id::text=j.payload->>'account_id' AND t.disposed_at IS NOT NULL
+               )",
         )
-        .await?;
+        .bind(job.id)
+        .bind(job.attempts)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if removed == 1 {
+            return Ok(());
+        }
+    }
+    let Some(handler) = handler else {
+        let error = match job.kind.as_str() {
+            "cleanup.support" => format!("retired job kind: {}", job.kind),
+            _ => format!("unknown job kind: {}", job.kind),
+        };
+        outbox::finish(pool, &job, Some(&error), true).await?;
         return Ok(());
     };
     let future = handler.deliver(&job);
@@ -265,19 +457,29 @@ async fn run_until(
     pool: PgPool,
     registry: Registry,
     shutdown: impl Future<Output = ()>,
+    progress_interval: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(shutdown);
+    let mut progress_due = tokio::time::Instant::now();
     loop {
         tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
             result = registry.schedule(&pool) => result?,
         }
-        let batch = registry.batch(&pool);
+        let claim_started = AtomicBool::new(false);
+        let batch =
+            registry.claim_and_deliver(&pool, || claim_started.store(true, Ordering::Relaxed));
         tokio::pin!(batch);
         let count = tokio::select! {
             biased;
             () = &mut shutdown => {
+                // Pool setup has no claim to drain. Polling it again here could
+                // start a claim after shutdown. Let an issued claim drive to
+                // completion so a committed lease can be delivered.
+                if !claim_started.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 tracing::info!(name: "outbox_worker_drain_started", "outbox worker draining in-flight batch");
                 if let Ok(result) = tokio::time::timeout(registry.shutdown_budget, &mut batch).await {
                     result?;
@@ -290,6 +492,12 @@ async fn run_until(
             }
             result = &mut batch => result?,
         };
+        if tokio::time::Instant::now() >= progress_due {
+            if let Err(error) = oteryn_admin::system::record_worker_heartbeat(&pool).await {
+                tracing::warn!(%error, "worker progress could not be recorded");
+            }
+            progress_due = tokio::time::Instant::now() + progress_interval;
+        }
         if count == 0 {
             tokio::select! {
                 () = &mut shutdown => return Ok(()),
@@ -305,6 +513,64 @@ fn register_journal_cleanup(registry: &mut Registry, pool: &PgPool) -> Result<()
         Arc::new(oteryn_playerdata::retention::Retention(pool.clone())),
     )
 }
+
+fn register_weekly_reports(
+    registry: &mut Registry,
+    reports: reports::Reports,
+    sender: Arc<dyn oteryn_notify::EmailSender>,
+    unsubscribe: oteryn_notify::Unsubscribe,
+    origin: String,
+) -> Result<(), String> {
+    if !reports.flags.enabled || !reports.flags.weekly_email {
+        registry
+            .disabled
+            .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
+        return Ok(());
+    }
+    let worker = Arc::new(
+        weekly::WeeklyEmail::new(reports, sender, unsubscribe, origin)
+            .map_err(|_| "weekly report email origin must be an HTTPS origin")?,
+    );
+    registry.cleanup(weekly::SCHEDULE_JOB, 60, worker.clone())?;
+    registry.register(weekly::DELIVERY_JOB, worker)
+}
+
+fn register_playerdata_jobs(
+    registry: &mut Registry,
+    pool: &PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    register_journal_cleanup(registry, pool)?;
+    let flags = reports::Flags {
+        enabled: std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true"),
+        weekly_email: std::env::var(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp"),
+    };
+    if !flags.enabled || !flags.weekly_email {
+        registry
+            .disabled
+            .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
+        return Ok(());
+    }
+    let reports =
+        reports::Reports::with_session_source(pool.clone(), flags, |key| std::env::var(key).ok());
+    let sender = oteryn_notify::SmtpSender::configured()
+        .map_err(|_| "weekly report email SMTP configuration invalid")?;
+    let unsubscribe = oteryn_notify::Unsubscribe::configured()
+        .map_err(|_| "weekly report email unsubscribe configuration invalid")?;
+    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
+    register_weekly_reports(registry, reports, Arc::new(sender), unsubscribe, origin)?;
+    Ok(())
+}
+
+impl Handler for weekly::WeeklyEmail {
+    fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
+        Box::pin(async move {
+            weekly::WeeklyEmail::deliver(self, job)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
 fn register_security_notifications(
     registry: &mut Registry,
     pool: PgPool,
@@ -314,6 +580,8 @@ fn register_security_notifications(
     }
     Ok(())
 }
+const STATS_WATCHES_JOB: &str = "stats.watches";
+
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
     let mut registry = Registry::default();
     registry.cleanup(
@@ -334,6 +602,44 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             )?;
         }
     }
+    let lookup = |key: &str| std::env::var(key).ok();
+    if let Some(expiry) =
+        oteryn_payments::order_expiry::OrderExpiry::configured(pool.clone(), lookup)
+    {
+        registry.cleanup(
+            oteryn_payments::order_expiry::JOB_KIND,
+            60,
+            Arc::new(expiry),
+        )?;
+    }
+    if let Some(refunds) =
+        oteryn_payments::refund_policy::Dispatch::configured(pool.clone(), lookup)
+    {
+        registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
+    }
+    if let Some(recovery) =
+        oteryn_payments::refund_policy::Dispatch::configured_recovery(pool.clone(), lookup)
+    {
+        registry.cleanup(
+            oteryn_payments::refund_policy::RECOVERY_JOB,
+            60,
+            Arc::new(recovery),
+        )?;
+    }
+    if let Some(scan) = oteryn_payments::stripe::Reconciliation::configured(pool.clone(), lookup) {
+        registry.cleanup(
+            oteryn_payments::stripe::Reconciliation::JOB,
+            3600,
+            Arc::new(scan),
+        )?;
+    }
+    if let Some(recovery) = oteryn_payments::stripe::Recovery::configured(pool.clone()) {
+        registry.cleanup(
+            oteryn_payments::stripe::Recovery::JOB,
+            5,
+            Arc::new(recovery),
+        )?;
+    }
     if std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true")
         && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true")
         && let Some(adapter) = oteryn_admin::commerce::configured_payment_adapter(pool.clone())?
@@ -349,6 +655,11 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         crate::wallet_topup::register(&mut registry, pool.clone())?;
     }
     if let Some(runtime) = oteryn_bazaar::game::runtime::Runtime::configured(pool.clone()).await? {
+        registry.cleanup(
+            oteryn_bazaar::PORTAL_NOTICE_JOB,
+            1,
+            Arc::new(oteryn_bazaar::PortalNotices(runtime.clone())),
+        )?;
         registry.cleanup("bazaar.authority", 1, Arc::new(runtime))?;
     }
     registry.cleanup(
@@ -378,7 +689,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         60,
         Arc::new(oteryn_playerdata::logins::Retention(pool.clone())),
     )?;
-    register_journal_cleanup(&mut registry, &pool)?;
+    register_playerdata_jobs(&mut registry, &pool)?;
+    oteryn_stats::watch::register(&pool, |job| registry.cleanup(STATS_WATCHES_JOB, 1, job))?;
     crate::reset_delivery::register(&mut registry, pool.clone())?;
     crate::registration_delivery::register(&mut registry, pool.clone())?;
     if std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true") {
@@ -407,7 +719,22 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         closure.worker_interval_seconds(),
         Arc::new(closure.terminations),
     )?;
+    registry.cleanup(
+        "identity.platform-retention",
+        3600,
+        Arc::new(oteryn_identity::termination::retention::Retention(
+            pool.clone(),
+        )),
+    )?;
     register_security_notifications(&mut registry, pool.clone())?;
+    if std::env::var(money_events::ENABLED_ENV).as_deref() == Ok("true") {
+        registry.cleanup(
+            money_events::SCAN_JOB,
+            60,
+            Arc::new(money_events::Worker::configured(pool.clone())),
+        )?;
+    }
+    observability_alerts::register(&mut registry, pool.clone())?;
     registry.cleanup(
         "cleanup.deaths",
         3600,
@@ -448,6 +775,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         )),
     )?;
     registry.cleanup(
+        "cleanup.native-login-challenge",
+        60,
+        Arc::new(NativeChallengeCleanup(
+            oteryn_gameauth::oauth::challenge::Retention { pool: pool.clone() },
+        )),
+    )?;
+    registry.cleanup(
         "cleanup.passkeys",
         300,
         Arc::new(oteryn_identity::passkeys::PasskeyCleanup { pool: pool.clone() }),
@@ -462,17 +796,40 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         3600,
         Arc::new(oteryn_playerdata::places::PlacesRetention { pool: pool.clone() }),
     )?;
-    registry.cleanup(
-        "cleanup.tokens",
-        3600,
-        Arc::new(VerificationTokenCleanup(pool.clone())),
-    )?;
-    registry.cleanup("cleanup.support", 3600, Arc::new(NoopCleanup))?;
+    registry.cleanup("cleanup.tokens", 3600, Arc::new(TokenCleanup(pool.clone())))?;
     registry.cleanup(
         "cleanup.support-tickets",
         3600,
         Arc::new(oteryn_support::tickets::Retention { pool: pool.clone() }),
     )?;
+    let enforcement = oteryn_support::sanctions::enforcement::Settings::from_lookup(|key| {
+        std::env::var(key).ok()
+    });
+    if enforcement.reader_enabled {
+        registry.cleanup(
+            ENFORCEMENT_OVERDUE_JOB,
+            15,
+            Arc::new(EnforcementOverdue(
+                oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
+            )),
+        )?;
+        registry.cleanup(
+            ENFORCEMENT_EXPIRY_JOB,
+            10,
+            Arc::new(EnforcementExpiry {
+                pool: pool.clone(),
+                profiles: enforcement.profiles,
+            }),
+        )?;
+        registry.cleanup(
+            ENFORCEMENT_ALARM_JOB,
+            10,
+            Arc::new(EnforcementResultAlarm {
+                pool: pool.clone(),
+                cursor: AtomicI64::new(0),
+            }),
+        )?;
+    }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
     }
@@ -507,19 +864,32 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     // Unknown kinds still reach execute() and are permanently refused.
     for kind in [
         "commerce.refund",
+        oteryn_payments::order_expiry::JOB_KIND,
+        oteryn_payments::refund_policy::JOB_KIND,
+        oteryn_payments::refund_policy::RECOVERY_JOB,
+        oteryn_payments::stripe::Recovery::JOB,
+        oteryn_payments::stripe::Reconciliation::JOB,
         "wallet.top_up",
         "email.password-reset",
         "email.verify",
         "email.account_exists",
-        oteryn_admin::staff_invites::MAIL_KIND,
+        oteryn_admin::rbac::staff::MAIL_JOB,
         oteryn_notify::EMAIL_JOB,
+        money_events::SCAN_JOB,
+        observability_alerts::ALERT_JOB,
+        observability_alerts::MAIL_JOB,
         "bazaar.authority",
+        oteryn_bazaar::PORTAL_NOTICE_JOB,
         "league.ingest",
         "identity.email-change",
         "admin.control.expire",
         "operations.refresh-statistics",
+        ENFORCEMENT_EXPIRY_JOB,
+        ENFORCEMENT_ALARM_JOB,
         "referrals.process",
         "stats.poll",
+        STATS_WATCHES_JOB,
+        ENFORCEMENT_OVERDUE_JOB,
     ] {
         if !registry.handlers.contains_key(kind) {
             registry.disabled.push(kind.into());
@@ -530,20 +900,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
 
 pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let registry = configured(pool.clone()).await?;
-    #[cfg(unix)]
-    let shutdown = {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        async move {
-            tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {}, }
-        }
-    };
-    #[cfg(not(unix))]
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let shutdown = crate::shutdown_signal()?;
     tracing::info!("outbox worker started");
-    run_until(pool, registry, shutdown).await
+    run_until(pool, registry, shutdown, Duration::from_secs(15)).await
 }
 impl Handler for oteryn_notify::Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
@@ -560,6 +919,12 @@ impl Registry {
     #[allow(dead_code)]
     pub fn notifications(&mut self, delivery: oteryn_notify::Delivery) -> Result<(), String> {
         self.register(oteryn_notify::EMAIL_JOB, Arc::new(delivery))
+    }
+}
+
+impl Handler for oteryn_payments::refund_policy::Dispatch {
+    fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
+        Box::pin(async move { self.deliver(job).await.map_err(|error| error.to_string()) })
     }
 }
 
@@ -586,6 +951,442 @@ impl Registry {
 mod tests {
     include!("worker_tests.rs");
     include!("flag_boundary_tests.rs");
+
+    #[test]
+    fn postgres_stats_watches_pending_slot_survives_disable_and_resume() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_STATS_WATCHES_PHASE";
+        const JOB: &str = "stats.watches";
+        if let Ok(phase) = std::env::var(CHILD) {
+            return tokio::runtime::Runtime::new()?.block_on(async {
+                let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+                let schema = std::env::var("PORTAL_TEST_STATS_WATCHES_SCHEMA")?;
+                let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+                let pool = outbox::PgPoolOptions::new()
+                    .connect_with(options.options([("search_path", schema)]))
+                    .await?;
+                let mut registry = configured(pool.clone()).await?;
+                assert_eq!(registry.handlers.contains_key(JOB), phase != "off");
+                assert_eq!(registry.schedules.contains_key(JOB), phase != "off");
+                if phase == "schedule" {
+                    registry.schedules.retain(|kind, _| kind == JOB);
+                    registry.schedule(&pool).await?;
+                } else {
+                    assert_eq!(registry.batch(&pool).await?, usize::from(phase == "resume"));
+                }
+                Ok(())
+            });
+        }
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let db = Database::new().await?.ok_or("PostgreSQL required")?;
+            let mut slot = None;
+            for (phase, state) in [("schedule", "pending"), ("off", "pending"), ("resume", "done")] {
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "worker::tests::postgres_stats_watches_pending_slot_survives_disable_and_resume", "--nocapture"])
+                    .env(CHILD, phase)
+                    .env("PORTAL_TEST_STATS_WATCHES_SCHEMA", &db.schema)
+                    .env("APP_ENV", "testing")
+                    .env("OTERYN_ENV", "testing")
+                    .env("PORTAL_STATS_WATCHES_ENABLED", "true")
+                    .env("PORTAL_STATS_WATCHES_G4_QUALIFIED", "true")
+                    .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+                    .env("PORTAL_DEATHS_V2_INGEST_ENABLED", if phase == "off" { "false" } else { "true" })
+                    .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+                    .env("OTERYN_LCFA_ENABLED", "true")
+                    .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", "game-fixture")
+                    .env("OTERYN_LCFA_SOURCE_AUTHORITY", "ownership-fixture")
+                    .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "u".repeat(32))
+                    .env("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://portal.example.test/unsubscribe")
+                    .output()?;
+                assert!(
+                    result.status.success(),
+                    "{phase}: {}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let (id, actual, attempts): (Uuid, String, i32) = outbox::query_as(
+                    "SELECT id,state,attempts FROM outbox WHERE kind=$1",
+                )
+                .bind(JOB)
+                .fetch_one(&db.pool)
+                .await?;
+                assert_eq!(actual, state, "{phase}");
+                assert_eq!(attempts, i32::from(phase == "resume"), "{phase}");
+                assert_eq!(*slot.get_or_insert(id), id);
+            }
+            db.close().await
+        })
+    }
+
+    #[test]
+    fn configured_money_events_queue_and_deliver_notices_only_when_enabled() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_MONEY_EVENTS_CHILD";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["on", "off", "default"] {
+                let mut child = std::process::Command::new(std::env::current_exe()?);
+                child
+                    .args([
+                        "--exact",
+                        "worker::tests::configured_money_events_queue_and_deliver_notices_only_when_enabled",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, mode)
+                    .env("OTERYN_WALLET_SENSITIVE_HOLD_HOURS", "24")
+                    .env("OTERYN_SMTP_HOST", "localhost")
+                    .env("OTERYN_SMTP_USERNAME", "test-sender")
+                    .env("OTERYN_SMTP_PASSWORD", "test-password")
+                    .env("OTERYN_SMTP_FROM", "security@example.test")
+                    .env("OTERYN_MAIL_FROM", "portal@example.test")
+                    .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test");
+                match mode {
+                    "on" => child.env("OTERYN_NOTIFY_MONEY_EVENTS", "true"),
+                    "off" => child.env("OTERYN_NOTIFY_MONEY_EVENTS", "false"),
+                    _ => child.env_remove("OTERYN_NOTIFY_MONEY_EVENTS"),
+                };
+                let output = child.output()?;
+                assert!(
+                    output.status.success(),
+                    "money notice flag {mode}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return Ok(());
+        };
+        tokio::runtime::Runtime::new()?.block_on(money_events_worker(mode == "on"))
+    }
+
+    async fn money_events_worker(enabled: bool) -> TestResult {
+        const SCAN: &str = "notify.money-events";
+        let db = Database::new().await?.ok_or("PostgreSQL required")?;
+        let buyer_email = "money-buyer@example.test";
+        let buyer: Uuid = query_scalar(
+            "INSERT INTO accounts (email,email_verified_at,password_hash,status,locale)
+             VALUES ($1,now(),'test','active','en') RETURNING id",
+        )
+        .bind(buyer_email)
+        .fetch_one(&db.pool)
+        .await?;
+        let listing: Uuid = query_scalar(
+            "WITH seller AS (
+                 INSERT INTO accounts (email,password_hash,status,locale)
+                 VALUES ('money-seller@example.test','test','active','en') RETURNING id
+             ), listing AS (
+                 INSERT INTO bazaar_listings
+                     (id,owner,kind,form,currency,price,accept_offers,state,ends_at,leader,leader_max,
+                      reservation,tibia_funding,listing_deposit_tc)
+                 SELECT uuidv7(),id,'character','auction','coins',101,false,'active',
+                        now()-interval '1 minute',$1,200,uuidv7(),true,50 FROM seller
+                 RETURNING id, leader, reservation, price
+             )
+             INSERT INTO bazaar_auction_payment_windows
+                 (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+             SELECT id,leader,reservation,price,20,now()+interval '71 hours',uuidv7() FROM listing
+             RETURNING listing_id",
+        )
+        .bind(buyer)
+        .fetch_one(&db.pool)
+        .await?;
+        query("INSERT INTO account_recovery_key_events (account_id,kind) VALUES ($1,'used')")
+            .bind(buyer)
+            .execute(&db.pool)
+            .await?;
+
+        let mut registry = configured(db.pool.clone()).await?;
+        let capture = Arc::new(oteryn_notify::CaptureSender::default());
+        let mut delivery = crate::sessions_http::delivery(db.pool.clone())?
+            .ok_or("SMTP configuration must provide the shared consumer")?;
+        delivery.sender = capture.clone();
+        *registry
+            .handlers
+            .get_mut("notify.email")
+            .ok_or("configured worker omitted the shared email consumer")? = Arc::new(delivery);
+
+        registry.schedule(&db.pool).await?;
+        let scheduled: bool = query_scalar("SELECT EXISTS (SELECT FROM outbox WHERE kind=$1)")
+            .bind(SCAN)
+            .fetch_one(&db.pool)
+            .await?;
+        let parked_scan = if enabled {
+            None
+        } else {
+            Some(db.enqueue(SCAN, "previously-scheduled", 1).await?)
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while registry.batch(&db.pool).await? != 0 {}
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await??;
+
+        let notices: Vec<(String, String, bool)> = outbox::query_as(
+            "SELECT n.subject,n.body, m.delivered_at IS NOT NULL AND o.state IS NOT DISTINCT FROM 'done'
+             FROM notifications n
+             LEFT JOIN email_outbox m ON m.id=n.id
+             LEFT JOIN outbox o ON o.idempotency_key=m.id::text AND o.kind='notify.email'
+             WHERE n.account_id=$1 ORDER BY n.subject",
+        )
+        .bind(buyer)
+        .fetch_all(&db.pool)
+        .await?;
+        let parked_state: Option<(String, i32)> =
+            outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                .bind(parked_scan)
+                .fetch_optional(&db.pool)
+                .await?;
+        db.close().await?;
+
+        let subjects = notices
+            .iter()
+            .map(|(subject, _, _)| subject.as_str())
+            .collect::<Vec<_>>();
+        let emails = capture.emails.lock().map_err(|e| e.to_string())?;
+        if enabled {
+            assert_eq!(
+                subjects,
+                ["Account recovery hold started", "Auction won — payment due"]
+            );
+            let payment_notice = notices[1].1.replace(['\u{2068}', '\u{2069}'], "");
+            assert!(payment_notice.contains(&listing.to_string()));
+            assert!(payment_notice.contains("81 TC"));
+            assert_eq!(emails.len(), notices.len());
+            for (subject, body, delivered) in &notices {
+                assert!(delivered);
+                let email = emails
+                    .iter()
+                    .find(|email| &email.subject == subject)
+                    .ok_or("portal notice had no corresponding email")?;
+                assert_eq!(email.recipient, buyer_email);
+                assert_eq!(&email.text, body);
+            }
+        } else {
+            assert!(notices.is_empty());
+            assert!(emails.is_empty());
+            assert_eq!(parked_state, Some(("pending".into(), 0)));
+        }
+        assert_eq!(scheduled, enabled);
+        assert_eq!(registry.schedules.contains_key(SCAN), enabled);
+        assert_eq!(registry.handlers.contains_key(SCAN), enabled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_lease_pool_setup_leaves_job_unclaimed() -> TestResult {
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for outbox test")?;
+        let id = db.enqueue("unclaimed", "shutdown-before-claim", 5).await?;
+        let connecting = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let worker_pool = {
+            let connecting = connecting.clone();
+            let resume = resume.clone();
+            let schema = db.schema.clone();
+            let first = AtomicBool::new(true);
+            outbox::PgPoolOptions::new()
+                .after_connect(move |connection, _| {
+                    let connecting = connecting.clone();
+                    let resume = resume.clone();
+                    let schema = schema.clone();
+                    let first = first.swap(false, Ordering::Relaxed);
+                    Box::pin(async move {
+                        if first {
+                            connecting.notify_one();
+                            resume.notified().await;
+                        }
+                        query("SELECT set_config('search_path', $1, false)")
+                            .bind(schema)
+                            .execute(connection)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect_lazy_with((*db.pool.connect_options()).clone())
+        };
+        let shutdown = async {
+            connecting.notified().await;
+            resume.notify_waiters();
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_until(
+                worker_pool.clone(),
+                Registry::default(),
+                shutdown,
+                Duration::from_secs(15),
+            ),
+        )
+        .await?;
+        worker_pool.close().await;
+        let state: (String, i32) = sqlx::query_as("SELECT state, attempts FROM outbox WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+        db.close().await?;
+        result?;
+        assert_eq!(state, ("pending".into(), 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn posting_limit_queries_use_account_indexes() -> TestResult {
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for party plan test")?;
+        let mut tx = db.pool.begin().await?;
+        query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
+        let account = Uuid::now_v7();
+        let active: Vec<String> = query_scalar(
+            "EXPLAIN SELECT count(*) FROM pd_party_posts
+             WHERE account_id=$1 AND status='active' AND expires_at>clock_timestamp()",
+        )
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await?;
+        let recent: Vec<String> = query_scalar(
+            "EXPLAIN SELECT count(*) FROM pd_party_posts
+             WHERE account_id=$1 AND created_at>clock_timestamp()-interval '1 hour'",
+        )
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        db.close().await?;
+        for plan in [active, recent] {
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("Index Cond: (account_id =")),
+                "posting limit has no account lookup: {plan:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn league_audit_retention_uses_cutoff_expression_index() -> TestResult {
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for league plan test")?;
+        let mut tx = db.pool.begin().await?;
+        query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
+        let plan: Vec<String> = query_scalar(
+            "EXPLAIN DELETE FROM league_audit WHERE ctid IN (
+                 SELECT ctid FROM league_audit WHERE occurred_at_unix_ms / 1000 <= $1 LIMIT 256
+             )",
+        )
+        .bind(1_700_000_000_i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        db.close().await?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("Index Cond:")
+                    && line.contains("occurred_at_unix_ms / 1000")),
+            "retention has no indexed cutoff: {plan:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deletion_page_hides_request_during_game_restoration() -> TestResult {
+        use axum::{Extension, body::Body, http::Request};
+        use oteryn_identity::termination::{Config, Terminations};
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        const CHILD: &str = "PORTAL_TEST_RESTORING_DELETION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "worker::tests::deletion_page_hides_request_during_game_restoration",
+                ])
+                .env(CHILD, "1")
+                .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
+                .status()?;
+            assert!(status.success(), "deletion page subprocess: {status}");
+            return Ok(());
+        }
+        let db = Database::new()
+            .await?
+            .ok_or("PostgreSQL required for deletion page test")?;
+        let account: Uuid = query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('restoration@example.test','test-only','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        let token = "a".repeat(64);
+        query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,$3,'',now()+interval '5 minutes',now()+interval '10 minutes')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(account)
+        .bind("b".repeat(64))
+        .execute(&db.pool)
+        .await?;
+        let terminations = Terminations::new(
+            db.pool.clone(),
+            Config {
+                enabled: true,
+                ..Config::default()
+            },
+            Arc::new(crate::account_lifecycle_http::TerminationBoundary),
+        )?;
+        let app = crate::account_lifecycle_http::configured_router(db.pool.clone(), terminations)
+            .layer(Extension(oteryn_web::Language::En));
+        let get_page = || async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/en/account/privacy/delete")
+                        .header(
+                            "cookie",
+                            format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                        )
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), 200);
+            let body = axum::body::to_bytes(response.into_body(), 100_000).await?;
+            Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(body.to_vec())?)
+        };
+        let available = get_page().await?;
+        let termination: Uuid = query_scalar(
+            "INSERT INTO account_terminations(account_id,scheduled_for)
+             VALUES($1,now()+interval '14 days') RETURNING id",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        let scheduled = get_page().await?;
+        query("UPDATE account_terminations SET cancelled_at=now() WHERE id=$1")
+            .bind(termination)
+            .execute(&db.pool)
+            .await?;
+        query(
+            "INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id,resolution)
+             VALUES($1,$2,1,uuidv7(),'CANCEL')",
+        )
+        .bind(termination)
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+        let restoring = get_page().await?;
+        db.close().await?;
+        assert!(available.contains("action=\"/en/account/privacy/delete\""));
+        assert!(scheduled.contains("action=\"/en/account/privacy/delete/cancel\""));
+        assert!(restoring.contains("data-closure-game=\"restoration-pending\""));
+        assert!(!restoring.contains("action=\"/en/account/privacy/delete\""));
+        assert!(!restoring.contains("name=\"current_password\""));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn idle_token_cleanup_avoids_history_scan() -> TestResult {

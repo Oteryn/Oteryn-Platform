@@ -168,7 +168,12 @@ mod tests {
         // Session-local tables shadow production data, including the singleton lock.
         sqlx::raw_sql("CREATE TEMP TABLE character_restore_locks(id smallint);
             CREATE TEMP TABLE character_restore_notices(new_recovery_generation text);
-            CREATE TEMP TABLE character_commands(id uuid,command text,binding_json text,receipt_json text)")
+            CREATE TEMP TABLE character_commands(id uuid,command text,binding_json text,receipt_json text);
+            CREATE TEMP TABLE character_restore_queue (
+                operation_id uuid NOT NULL,
+                reason text NOT NULL,
+                PRIMARY KEY (operation_id, reason)
+            )")
             .execute(&pool).await?;
         let authority = Authority {
             config: AuthorityConfig {
@@ -214,6 +219,13 @@ mod tests {
         assert_eq!(
             router.oneshot(request()?).await?.status(),
             StatusCode::NOT_FOUND
+        );
+        let reasons: Vec<String> = sqlx::query_scalar("SELECT reason FROM character_restore_queue")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(
+            reasons,
+            ["character_authority.command_receipt_without_intent"]
         );
         Ok(())
     }

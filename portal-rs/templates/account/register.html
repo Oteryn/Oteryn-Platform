@@ -1,7 +1,7 @@
 {% extends "account/register_base.html" %}
 {% block content %}
 <h1>{{ self.text("register-title") }}</h1>
-{% if !errors.is_empty() %}<p class="op-error" role="alert">{{ self.text("register-errors") }}</p>{% endif %}
+{% if !errors.is_empty() || character_invalid %}<p class="op-error" role="alert">{{ self.text("register-errors") }}</p>{% endif %}
 <form class="op-stack" method="post" action="/{{ lang }}/register">
 <input type="hidden" name="work_token" value="">
 <input type="hidden" name="work_nonce" value="">
@@ -12,5 +12,44 @@
 <div class="op-field"><label for="password_confirmation">{{ self.text("register-confirm") }}</label><input class="op-input" id="password_confirmation" name="password_confirmation" type="password" autocomplete="new-password" required aria-describedby="confirmation-error"{% if !self.error("password_confirmation").is_empty() %} aria-invalid="true"{% endif %}><p class="op-error" id="confirmation-error">{{ self.error("password_confirmation") }}</p></div>
 <div class="op-field"><label for="terms"><input id="terms" type="checkbox" name="terms" value="{{ config.terms_version }}" required aria-describedby="terms-error"{% if !self.error("terms").is_empty() %} aria-invalid="true"{% endif %}> {{ self.text("register-terms") }} ({{ config.terms_version }})</label><a href="/{{ lang }}/legal/terms">{{ self.text("register-read-terms") }}</a><p class="op-error" id="terms-error">{{ self.error("terms") }}</p></div>
 <div class="op-field"><label for="privacy"><input id="privacy" type="checkbox" name="privacy" value="{{ config.privacy_version }}" required aria-describedby="privacy-error"{% if !self.error("privacy").is_empty() %} aria-invalid="true"{% endif %}> {{ self.text("register-privacy") }} ({{ config.privacy_version }})</label><a href="/{{ lang }}/legal/privacy">{{ self.text("register-read-privacy") }}</a><p class="op-error" id="privacy-error">{{ self.error("privacy") }}</p></div>
-<button class="op-button op-button--primary" type="submit">{{ self.text("register-submit") }}</button>
+{% if let Some(character) = character %}
+<fieldset class="op-stack" aria-describedby="character-error">
+<legend>{% if lang == "pl" %}Pierwsza postać{% else %}First character{% endif %}</legend>
+<p class="op-error" id="character-error">{% if character_invalid %}{% if lang == "pl" %}Wpisz dozwolone imię i wybierz świat, płeć oraz profesję.{% else %}Enter a valid name and choose a world, sex and vocation.{% endif %}{% endif %}</p>
+<div class="op-field">
+<label for="character_name">{% if lang == "pl" %}Imię postaci{% else %}Character name{% endif %}</label>
+<input class="op-input" id="character_name" name="character_name" value="{{ character.fields.character_name }}" required minlength="3" maxlength="29" aria-describedby="character-name-hint">
+<p class="op-hint" id="character-name-hint">{% if lang == "pl" %}Możesz zmienić propozycję. Użyj od jednego do trzech słów po 2–15 liter ASCII. Całe imię może mieć 3–29 znaków ze spacjami. Gra sprawdzi dostępność imienia.{% else %}You can edit the suggestion. Use one to three words of 2–15 ASCII letters each. The full name must be 3–29 characters including spaces. Game checks name availability.{% endif %}</p>
+</div>
+<div class="op-field">
+<label for="world">{% if lang == "pl" %}Świat{% else %}World{% endif %}</label>
+<select class="op-input" id="world" name="world" required>
+<option value="">{% if lang == "pl" %}Wybierz świat{% else %}Choose a world{% endif %}</option>
+{% for world in character.worlds %}
+{% let id = world.id.to_string() %}
+<option value="{{ id }}"{% if character.fields.world == id %} selected{% endif %}>{{ world.name }}</option>
+{% endfor %}
+</select>
+</div>
+<div class="op-field">
+<label for="sex">{% if lang == "pl" %}Płeć{% else %}Sex{% endif %}</label>
+<select class="op-input" id="sex" name="sex" required>
+<option value="">{% if lang == "pl" %}Wybierz płeć{% else %}Choose a sex{% endif %}</option>
+{% for (value, label) in self.sexes() %}
+<option value="{{ value }}"{% if character.fields.sex.as_str() == value %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+</div>
+<div class="op-field">
+<label for="vocation">{% if lang == "pl" %}Profesja{% else %}Vocation{% endif %}</label>
+<select class="op-input" id="vocation" name="vocation" required>
+<option value="">{% if lang == "pl" %}Wybierz profesję{% else %}Choose a vocation{% endif %}</option>
+{% for (value, label) in self.vocations() %}
+<option value="{{ value }}"{% if character.fields.vocation.as_str() == value %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+</div>
+</fieldset>
+{% endif %}
+{% include "account/turnstile.html" %}<button class="op-button op-button--primary" type="submit">{{ self.text("register-title") }}</button>
 </form>{% endblock %}

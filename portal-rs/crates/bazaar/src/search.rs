@@ -7,11 +7,14 @@
 use std::{collections::BTreeMap, future::Future};
 
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{Accounts, Error};
+
+pub(crate) const PAGE_SIZE: usize = 24;
+pub(crate) const MAX_SEARCH_CANDIDATES: usize = 10_000;
 
 /// Independent discovery gates. Enabling the trading core never enables public
 /// projections or account preferences. Keep all gates off pending G-7 qualification.
@@ -186,7 +189,7 @@ pub struct SearchCandidate {
 }
 
 impl SearchCandidate {
-    fn visible(&self, now: OffsetDateTime) -> bool {
+    pub(crate) fn visible(&self, now: OffsetDateTime) -> bool {
         !self.listing.id.is_nil()
             && matches!(self.listing.kind.as_str(), "character" | "item")
             && matches!(
@@ -224,6 +227,53 @@ pub trait SearchProjection: Send + Sync {
         db: &mut PgConnection,
         actor: Option<Uuid>,
     ) -> impl Future<Output = Result<Vec<SearchCandidate>, Error>> + Send;
+
+    /// Narrow candidates before resolving publication evidence when the projection can.
+    fn candidates_for(
+        &self,
+        db: &mut PgConnection,
+        actor: Option<Uuid>,
+        _query: &SearchQuery,
+    ) -> impl Future<Output = Result<Vec<SearchCandidate>, Error>> + Send {
+        self.candidates(db, actor)
+    }
+
+    /// A watch needs the same publication proof for only one listing.
+    fn watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> impl Future<Output = Result<Option<SearchCandidate>, Error>> + Send {
+        async move {
+            Ok(self
+                .candidates(db, Some(actor))
+                .await?
+                .into_iter()
+                .find(|candidate| candidate.listing.id == listing))
+        }
+    }
+}
+
+/// Resolve one listing's current visibility when enabling a watch.
+pub trait WatchProjection: Send + Sync {
+    fn current_watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> impl Future<Output = Result<Option<SearchCandidate>, Error>> + Send;
+}
+
+impl<P: SearchProjection> WatchProjection for P {
+    async fn current_watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> Result<Option<SearchCandidate>, Error> {
+        self.watch_candidate(db, actor, listing).await
+    }
 }
 
 #[derive(Debug)]
@@ -232,7 +282,7 @@ pub struct SearchPage {
     pub total: usize,
 }
 
-fn matches_query(row: &SearchListing, q: &SearchQuery) -> bool {
+pub(crate) fn matches_query(row: &SearchListing, q: &SearchQuery) -> bool {
     fn within(value: Option<i64>, low: Option<i64>, high: Option<i64>) -> bool {
         (low.is_none() && high.is_none())
             || value.is_some_and(|v| low.is_none_or(|l| v >= l) && high.is_none_or(|h| v <= h))
@@ -272,11 +322,11 @@ fn matches_query(row: &SearchListing, q: &SearchQuery) -> bool {
 pub struct BazaarSearch<A, P> {
     pool: PgPool,
     accounts: A,
-    projection: P,
+    pub(crate) projection: P,
     flags: SearchFlags,
 }
 
-impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
+impl<A: Accounts, P> BazaarSearch<A, P> {
     pub fn new(pool: PgPool, accounts: A, projection: P, flags: SearchFlags) -> Self {
         Self {
             pool,
@@ -310,29 +360,46 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         Ok(())
     }
 
-    pub async fn search(
+    pub(crate) async fn begin_search(
         &self,
         actor: Option<Uuid>,
         query: &SearchQuery,
-    ) -> Result<SearchPage, Error> {
+    ) -> Result<Transaction<'_, Postgres>, Error> {
         self.enabled()?;
         query.validate()?;
         if actor.is_none() && !matches!(query.tab, SearchTab::Current | SearchTab::Ended) {
             return Err(Error::Denied);
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        // Read moderation after the gate is granted. In repeatable read, the
+        // lock-budget query would pin a snapshot before a pending staff commit.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
         crate::locking::listing_gate(&mut tx).await?;
         if let Some(actor) = actor {
             self.authorize(&mut tx, actor).await?;
         }
-        let now: OffsetDateTime = sqlx::query_scalar("SELECT transaction_timestamp()")
+        Ok(tx)
+    }
+
+    pub async fn search(
+        &self,
+        actor: Option<Uuid>,
+        query: &SearchQuery,
+    ) -> Result<SearchPage, Error>
+    where
+        P: SearchProjection,
+    {
+        let mut tx = self.begin_search(actor, query).await?;
+        let candidates = self
+            .projection
+            .candidates_for(&mut tx, actor, query)
+            .await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
-        let candidates = self.projection.candidates(&mut tx, actor).await?;
-        if candidates.len() > 10_000 {
+        if candidates.len() > MAX_SEARCH_CANDIDATES {
             return Err(Error::Denied);
         }
         let candidate_ids: Vec<_> = candidates.iter().map(|r| r.listing.id).collect();
@@ -391,8 +458,8 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         let total = listings.len();
         let listings = listings
             .into_iter()
-            .skip(query.page as usize * 24)
-            .take(24)
+            .skip(query.page as usize * PAGE_SIZE)
+            .take(PAGE_SIZE)
             .collect();
         tx.commit().await?;
         Ok(SearchPage { listings, total })
@@ -400,7 +467,10 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
 
     /// Idempotent set/remove, scoped to the authenticated account. Removing a hidden
     /// listing remains possible; adding one requires current public evidence.
-    pub async fn watch(&self, actor: Uuid, listing: Uuid, enabled: bool) -> Result<(), Error> {
+    pub async fn watch(&self, actor: Uuid, listing: Uuid, enabled: bool) -> Result<(), Error>
+    where
+        P: WatchProjection,
+    {
         self.enabled()?;
         if listing.is_nil() {
             return Err(Error::InvalidInput);
@@ -409,26 +479,42 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         crate::locking::listing_gate(&mut tx).await?;
         self.authorize(&mut tx, actor).await?;
         if enabled {
-            let now: OffsetDateTime = sqlx::query_scalar("SELECT transaction_timestamp()")
+            // Take the FK row lock before the evidence provider can lock the issuer.
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM bazaar_listings WHERE id=$1 FOR KEY SHARE",
+            )
+            .bind(listing)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+            let candidate = self
+                .projection
+                .current_watch_candidate(&mut tx, actor, listing)
+                .await?;
+            let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&mut *tx)
                 .await?;
-            if !self
-                .projection
-                .candidates(&mut tx, Some(actor))
-                .await?
-                .iter()
-                .any(|r| {
-                    r.listing.id == listing
-                        && r.visible(now)
-                        && (self.flags.gold_enabled || r.listing.currency != "gold")
-                })
-            {
+            if !candidate.is_some_and(|r| {
+                r.listing.id == listing
+                    && r.visible(now)
+                    && (r.listing.ended || r.listing.ends_at > now)
+                    && (self.flags.gold_enabled || r.listing.currency != "gold")
+            }) {
                 return Err(Error::NotFound);
             }
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,64005))")
                 .bind(actor.to_string())
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(
+                "DELETE FROM bazaar_watches w USING bazaar_listings l
+                 WHERE w.account=$1 AND w.listing_id=l.id AND w.listing_id<>$2
+                   AND l.state::text IN ('completed','cancelled','expired','annulled')",
+            )
+            .bind(actor)
+            .bind(listing)
+            .execute(&mut *tx)
+            .await?;
             let existing: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM bazaar_watches WHERE account=$1 AND listing_id=$2)",
             )

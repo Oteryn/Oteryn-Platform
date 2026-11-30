@@ -1,10 +1,13 @@
 #[path = "mfa_test_db.rs"]
 mod database;
+
 use super::*;
+
 fn code(secret: &str, offset: u64) -> Result<String, Box<dyn std::error::Error>> {
     let bytes = totp_rs::Secret::Encoded(secret.to_owned()).to_bytes()?;
     Ok(TOTP::new(Algorithm::SHA1, 6, 1, 30, bytes)?.generate(now()? + offset))
 }
+
 #[tokio::test]
 async fn encryption_validation_and_replay_window() -> Result<(), Box<dyn std::error::Error>> {
     let pool = oteryn_db::lazy_pool("postgres://localhost/test")?;
@@ -35,10 +38,12 @@ async fn encryption_validation_and_replay_window() -> Result<(), Box<dyn std::er
     assert!(!valid_token("bad"));
     Ok(())
 }
+
 async fn account(pool: &PgPool, email: &str) -> Result<AccountId, Box<dyn std::error::Error>> {
     let hash = password::hash("test password")?;
     Ok(sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id").bind(email).bind(hash).fetch_one(pool).await?)
 }
+
 async fn ready(mfa: &Mfa, id: AccountId) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let enrollment = mfa
         .enroll(id, "test password")
@@ -49,12 +54,51 @@ async fn ready(mfa: &Mfa, id: AccountId) -> Result<Vec<String>, Box<dyn std::err
         .await?
         .ok_or("confirm refused")?)
 }
+
 fn credentials(email: &str, password: &str) -> Credentials {
     Credentials {
         email: email.to_owned(),
         password: password.to_owned(),
     }
 }
+
+#[tokio::test]
+async fn postgres_credential_changes_retain_and_retire_admission_bindings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "retire@example.test").await?;
+    let mut observed = Vec::new();
+    for confirm in [true, false] {
+        let attempt = Uuid::now_v7();
+        let ticket = attempt.as_bytes().repeat(2);
+        let digest = id.as_bytes().repeat(2);
+        let response = b"stored response";
+        sqlx::query("INSERT INTO native_admissions(attempt_ref,ticket_hash,request_digest,account_id,response_body,expires_at_ms) VALUES($1,$2,$3,$4,$5,(extract(epoch FROM clock_timestamp())*1000)::bigint+60000)")
+            .bind(attempt).bind(&ticket).bind(&digest).bind(id).bind(response.as_slice()).execute(&db.pool).await?;
+        if confirm {
+            ready(&mfa, id).await?;
+        } else {
+            sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+                .bind(id)
+                .bind(password::hash("changed password")?)
+                .execute(&db.pool)
+                .await?;
+        }
+        let row = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, bool)>(
+            "SELECT ticket_hash,request_digest,response_body,expires_at_ms < (extract(epoch FROM clock_timestamp())*1000)::bigint FROM native_admissions WHERE attempt_ref=$1 AND account_id=$2")
+            .bind(attempt).bind(id).fetch_optional(&db.pool).await?;
+        observed.push((row, Some((ticket, digest, response.to_vec(), true))));
+    }
+    for (actual, expected) in observed {
+        assert_eq!(actual, expected);
+    }
+    db.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_mfa_enrollment_and_refusals() -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = database::Database::open().await? else {
@@ -152,6 +196,7 @@ async fn postgres_mfa_enrollment_and_refusals() -> Result<(), Box<dyn std::error
     db.close().await?;
     Ok(())
 }
+
 #[tokio::test]
 async fn postgres_mfa_recovery_email_and_concurrent_consumption()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -173,6 +218,7 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     let (_, old) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
     let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    mfa.email_delivered(&challenge.token, &email).await?;
     assert!(mfa.complete(&challenge.token, &old, false).await?.is_none());
     let other = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     assert!(mfa.complete(&other.token, &email, false).await?.is_none());
@@ -215,6 +261,7 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     db.close().await?;
     Ok(())
 }
+
 #[tokio::test]
 async fn postgres_mfa_trusted_device_ownership_revocation_and_credential_changes()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -254,7 +301,7 @@ async fn postgres_mfa_trusted_device_ownership_revocation_and_credential_changes
     let auth = mfa.trust(&challenge.token, &device).await?.ok_or("trust")?;
     assert!(mfa.trust(&challenge.token, &device).await?.is_none());
     let rotated = auth.trusted.ok_or("rotated")?;
-    let identifiers = mfa.devices(id).await?;
+    assert_eq!(mfa.devices(id).await?, identifiers);
     assert!(mfa.remove_device(id, &identifiers[0]).await?);
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     assert!(mfa.trust(&challenge.token, &rotated).await?.is_none());
@@ -549,6 +596,107 @@ async fn audit02_mfa_password_snapshot_refuses_email_security_generation_change(
     assert!(proof.current(&mfa).await?);
     sqlx::query("UPDATE accounts SET email='new-mfa@example.test',native_security_generation=native_security_generation+1 WHERE id=$1").bind(id).execute(&db.pool).await?;
     assert!(!proof.current(&mfa).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn trusted_device_removed_while_login_waits_preserves_challenge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "expiry-race@example.test").await?;
+    let codes = ready(&mfa, id).await?;
+    let creds = credentials("expiry-race@example.test", "test password");
+    let first = mfa.begin_login(&creds).await?.ok_or("challenge")?;
+    let device = mfa
+        .complete(&first.token, &codes[0], true)
+        .await?
+        .and_then(|auth| auth.trusted)
+        .ok_or("trusted device")?;
+    let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
+    use sqlx::Connection;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    let mut connection =
+        sqlx::PgConnection::connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    sqlx::query("SELECT set_config('search_path',$1,false)")
+        .bind(schema)
+        .execute(&mut connection)
+        .await?;
+    let mut sweep = connection.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *sweep)
+        .await?;
+    let hash = digest(&device);
+    sqlx::query("SELECT token_hash FROM account_mfa_tokens WHERE token_hash=$1 FOR UPDATE")
+        .bind(&hash)
+        .fetch_one(&mut *sweep)
+        .await?;
+    let login = tokio::spawn({
+        let mfa = mfa.clone();
+        let token = challenge.token.clone();
+        async move { mfa.trust(&token, &device).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&mut *sweep)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1")
+        .bind(hash)
+        .execute(&mut *sweep)
+        .await?;
+    sweep.commit().await?;
+    assert!(login.await??.is_none());
+    assert!(
+        mfa.complete(&challenge.token, &codes[1], false)
+            .await?
+            .is_some()
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn preparing_email_resend_preserves_delivered_code_until_acceptance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "resend@example.test").await?;
+    ready(&mfa, id).await?;
+    let challenge = mfa
+        .begin_login(&credentials("resend@example.test", "test password"))
+        .await?
+        .ok_or("challenge")?;
+    let (_, delivered) = mfa
+        .email_code(&challenge.token)
+        .await?
+        .ok_or("first email")?;
+    let (_, undelivered) = mfa.email_code(&challenge.token).await?.ok_or("resend")?;
+    assert!(
+        mfa.complete(&challenge.token, &delivered, false)
+            .await?
+            .is_some()
+    );
+    assert!(
+        mfa.complete(&challenge.token, &undelivered, false)
+            .await?
+            .is_none()
+    );
     db.close().await
 }
 

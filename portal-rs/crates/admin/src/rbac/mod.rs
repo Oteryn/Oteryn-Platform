@@ -6,6 +6,8 @@
 
 mod catalog;
 pub mod guard;
+pub(crate) mod privileged_grants;
+pub mod staff;
 mod storage;
 
 pub use catalog::{ADMIN_PANEL_SECTIONS, BuiltInRole, GM_PANEL_SECTIONS, Permission};
@@ -321,8 +323,16 @@ pub enum Error {
     InvalidInput,
     #[error("role not found")]
     RoleNotFound,
+    #[error("role change conflicts with existing state")]
+    Conflict,
     #[error("authorization storage unavailable")]
     Storage(#[from] sqlx::Error),
+}
+
+impl From<AccountStateUnavailable> for Error {
+    fn from(_: AccountStateUnavailable) -> Self {
+        Self::Storage(sqlx::Error::Protocol("account state unavailable".into()))
+    }
 }
 
 /// Game permissions and deployment each require explicit application enablement.
@@ -358,10 +368,7 @@ impl<A: AccountStateReader> Authorizer<A> {
     async fn validate_account(&self, context: CheckContext) -> Result<(), Error> {
         if context.account.is_nil()
             || (context.require_staff_mfa && !context.mfa_verified)
-            || !matches!(
-                self.accounts.state(context.account).await,
-                Ok(AccountState::Active)
-            )
+            || self.accounts.state(context.account).await? != AccountState::Active
         {
             return Err(Error::Denied);
         }
@@ -370,7 +377,37 @@ impl<A: AccountStateReader> Authorizer<A> {
 
     /// Checks one explicit permission. Missing roles and unknown account state deny.
     pub async fn check(&self, context: CheckContext, permission: Permission) -> Result<(), Error> {
-        self.check_permission_flag(permission)?;
+        self.check_with_game_flags(context, permission, self.game_flags)
+            .await
+    }
+
+    pub(crate) async fn check_console_audit(&self, context: CheckContext) -> Result<(), Error> {
+        if self.check(context, Permission::ViewAudit).await.is_ok() {
+            return Ok(());
+        }
+        self.check_with_game_flags(
+            context,
+            Permission::GameAuditRead,
+            GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            },
+        )
+        .await
+    }
+
+    async fn check_with_game_flags(
+        &self,
+        context: CheckContext,
+        permission: Permission,
+        game_flags: GamePermissionFlags,
+    ) -> Result<(), Error> {
+        if permission.as_str().starts_with("game.")
+            && (!game_flags.enabled
+                || (permission == Permission::GameNodeDeploy && !game_flags.deploy))
+        {
+            return Err(Error::Denied);
+        }
         self.validate_account(context).await?;
         let mut connection = self.pool.acquire().await?;
         Self::check_permission(&mut connection, context.account, permission).await
@@ -430,12 +467,8 @@ impl<A: AccountStateReader> Authorizer<A> {
             || !self
                 .accounts
                 .authenticated_in(&mut *connection, context)
-                .await
-                .unwrap_or(false)
-            || !matches!(
-                self.accounts.state_in(connection, context.account).await,
-                Ok(AccountState::Active)
-            )
+                .await?
+            || self.accounts.state_in(connection, context.account).await? != AccountState::Active
         {
             return Err(Error::Denied);
         }
@@ -489,7 +522,7 @@ impl<A: AccountStateReader> Authorizer<A> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod panel_tests;

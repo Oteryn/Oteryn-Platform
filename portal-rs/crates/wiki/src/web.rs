@@ -1,16 +1,19 @@
 //! SSR wiki routes and trusted staff-session integration.
 use crate::{
     domain::{self, Action, Error, Translation},
-    repository::{Guide, HISTORY_PAGE_VERSIONS, PublicRepository, Repository, Revision},
+    repository::{
+        Guide, HISTORY_PAGE_VERSIONS, PublicRepository, Repository, Revision, STAFF_PAGE_SIZE,
+    },
 };
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{DefaultBodyLimit, OriginalUri, Path, Query, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    body::{Body, to_bytes},
+    extract::{DefaultBodyLimit, MatchedPath, OriginalUri, Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use oteryn_admin::{
     rbac::{AccountStateReader, CheckContext, Permission},
@@ -19,9 +22,23 @@ use oteryn_admin::{
 use oteryn_web::ratelimit::{RateLimit, RateLimiter, WikiSearch};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, types::time::OffsetDateTime};
 use std::sync::Arc;
 use uuid::Uuid;
+
+const ARTICLES: &str = "/admin/wiki/articles";
+const EDIT_ARTICLE: &str = "/admin/wiki/articles/{id}";
+// A Unicode scalar can take four UTF-8 bytes, each encoded as %XX. Slugs
+// contain only unescaped ASCII. Reserve bytes for the entity key, i64 lock
+// version, CSRF token, and field names and delimiters.
+const MAX_EDITOR_BODY_BYTES: usize =
+    2 * (12 * (domain::TITLE_CHARS + domain::SUMMARY_CHARS + domain::MARKDOWN_CHARS)
+        + domain::SLUG_BYTES)
+        + 12 * domain::NOTE_CHARS
+        + 3 * domain::ENTITY_BINDING_BYTES
+        + 20
+        + 64
+        + "_csrf=&note=&lock_version=&entity_key=&pl_title=&pl_slug=&pl_summary=&pl_markdown=&en_title=&en_slug=&en_summary=&en_markdown=".len();
 
 #[derive(Debug)]
 struct Staff<A> {
@@ -30,6 +47,7 @@ struct Staff<A> {
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let routes = staff_routes(pool.clone(), PortalIdentity::configured(pool.clone()));
     let staff = oteryn_admin::web::configured_guard(routes, pool.clone(), Permission::WikiAccess)?;
+    let staff = editor_body_limits(staff, &|key| std::env::var(key).ok())?;
     Ok(public_router(pool).merge(staff))
 }
 pub fn public_router(pool: PgPool) -> Router {
@@ -52,14 +70,20 @@ pub fn staff_router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
     accounts: A,
 ) -> Router {
     let routes = staff_routes(pool.clone(), accounts.clone());
-    oteryn_admin::web::guarded(
+    let staff = oteryn_admin::web::guarded(
         routes,
         pool,
-        config,
+        config.clone(),
         identity,
         accounts,
         Permission::WikiAccess,
-    )
+    );
+    editor_body_limits(staff.clone(), &|key| match key {
+        "OTERYN_ADMIN_PANEL" => Some(config.admin_panel.to_string()),
+        "OTERYN_ADMIN_HOST" => Some(config.host.clone()),
+        _ => None,
+    })
+    .unwrap_or(staff)
 }
 fn staff_routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> Router {
     let state = Arc::new(Staff {
@@ -68,9 +92,16 @@ fn staff_routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> R
     Router::new()
         .route("/admin/wiki", get(list::<A>))
         .route("/admin/wiki/articles/create", get(create_form::<A>))
-        .route("/admin/wiki/articles", get(list::<A>).post(create::<A>))
+        .route(
+            ARTICLES,
+            get(list::<A>)
+                .merge(post(create::<A>).route_layer(DefaultBodyLimit::max(MAX_EDITOR_BODY_BYTES))),
+        )
         .route("/admin/wiki/articles/{id}/edit", get(edit_form::<A>))
-        .route("/admin/wiki/articles/{id}", axum::routing::post(edit::<A>))
+        .route(
+            EDIT_ARTICLE,
+            post(edit::<A>).route_layer(DefaultBodyLimit::max(MAX_EDITOR_BODY_BYTES)),
+        )
         .route("/admin/wiki/articles/{id}/revisions", get(history::<A>))
         .route(
             "/admin/wiki/articles/{id}/preview/{locale}",
@@ -84,11 +115,58 @@ fn staff_routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> R
             "/admin/wiki/articles/{id}/{action}",
             axum::routing::post(transition::<A>),
         )
+        .route("/admin/wiki/game-evidence", get(crate::places::operator))
         .layer(DefaultBodyLimit::max(900_000))
         .layer(middleware::from_fn(response_policy))
         .with_state(state)
 }
-fn language(headers: &HeaderMap) -> &'static str {
+
+fn editor_body_limits(
+    staff: Router,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    oteryn_admin::web::configured_host_boundary_from(
+        staff.route_layer(middleware::from_fn(read_editor_body)),
+        lookup,
+    )
+}
+
+async fn read_editor_body(mut request: Request, next: Next) -> Result<Response, StatusCode> {
+    if request.method() != Method::POST
+        || !request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|path| matches!(path.as_str(), ARTICLES | EDIT_ARTICLE))
+    {
+        return Ok(next.run(request).await);
+    }
+    let body = std::mem::replace(request.body_mut(), Body::empty());
+    let bytes = to_bytes(body, MAX_EDITOR_BODY_BYTES)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+
+    // Present the native form token to the shared verifier via its header path.
+    // The verifier still checks the session, origin and token.
+    let form = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/x-www-form-urlencoded"));
+    if form && !request.headers().contains_key("x-csrf-token") {
+        let mut tokens = url::form_urlencoded::parse(&bytes).filter(|(name, _)| name == "_csrf");
+        let (_, token) = tokens.next().ok_or(StatusCode::FORBIDDEN)?;
+        if tokens.next().is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        request.headers_mut().insert(
+            "x-csrf-token",
+            token.parse().map_err(|_| StatusCode::FORBIDDEN)?,
+        );
+    }
+    *request.body_mut() = Body::from(bytes);
+    Ok(next.run(request).await)
+}
+pub(crate) fn language(headers: &HeaderMap) -> &'static str {
     if headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|v| v.to_str().ok())
@@ -253,20 +331,51 @@ async fn article(
 struct List<'a> {
     lang: &'a str,
     rows: Vec<Guide>,
+    next: Option<String>,
 }
 impl List<'_> {
     fn t(&self, key: &str) -> String {
         text(self.lang, key)
     }
 }
+#[derive(Deserialize)]
+struct StaffListQuery {
+    before: Option<String>,
+}
+
+fn staff_cursor(value: &str) -> Result<(OffsetDateTime, Uuid), StatusCode> {
+    let bad = StatusCode::BAD_REQUEST;
+    let (timestamp, id) = value.split_once('~').ok_or(bad)?;
+    let timestamp = timestamp.parse().map_err(|_| bad)?;
+    let timestamp = OffsetDateTime::from_unix_timestamp_nanos(timestamp).map_err(|_| bad)?;
+    Ok((timestamp, id.parse().map_err(|_| bad)?))
+}
+
 async fn list<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
+    Query(query): Query<StaffListQuery>,
     headers: HeaderMap,
 ) -> Response {
     let lang = language(&headers);
-    match s.repository.list(context).await {
-        Ok(rows) => page(List { lang, rows }),
+    let before = match query.before.as_deref().map(staff_cursor).transpose() {
+        Ok(before) => before,
+        Err(status) => return status.into_response(),
+    };
+    match s.repository.list_page(context, before).await {
+        Ok(mut rows) => {
+            let has_more = rows.len() > STAFF_PAGE_SIZE;
+            rows.truncate(STAFF_PAGE_SIZE);
+            let next = rows
+                .last()
+                .filter(|_| has_more)
+                .map(|row| format!("{}~{}", row.updated_at.unix_timestamp_nanos(), row.guide.id));
+            page(List {
+                lang,
+                rows: rows.into_iter().map(|row| row.guide).collect(),
+                next,
+            })
+        }
         Err(e) => failure(e, lang),
     }
 }
@@ -283,6 +392,10 @@ struct Edit<'a> {
     entity_key: String,
 }
 impl Edit<'_> {
+    fn entity_binding_bytes(&self) -> usize {
+        domain::ENTITY_BINDING_BYTES
+    }
+
     fn t(&self, key: &str) -> String {
         text(self.lang, key)
     }
@@ -491,6 +604,8 @@ struct History<'a> {
     rows: Vec<Revision>,
     older: i64,
     csrf: String,
+    editable: bool,
+    has_restore_permission: bool,
 }
 impl History<'_> {
     fn t(&self, key: &str) -> String {
@@ -530,17 +645,20 @@ async fn history<A: AccountStateReader>(
             0
         };
         let csrf = session.csrf_token().await?;
-        Ok::<_, Error>((guide, rows, csrf, older))
+        let has_restore_permission = s.repository.has_restore_permission(context).await;
+        Ok::<_, Error>((guide, rows, csrf, older, has_restore_permission))
     }
     .await;
     match result {
-        Ok((guide, rows, csrf, older)) => page(History {
+        Ok((guide, rows, csrf, older, has_restore_permission)) => page(History {
             lang,
             id,
             version: guide.version,
             older,
             rows,
             csrf,
+            editable: guide.is_editable(),
+            has_restore_permission,
         }),
         Err(e) => failure(e, lang),
     }

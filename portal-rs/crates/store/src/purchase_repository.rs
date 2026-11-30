@@ -1,5 +1,6 @@
 use super::*;
 use crate::catalog::Offer;
+use oteryn_wallet::op_auth::{self, Binding, Effect};
 use oteryn_wallet::{
     AccountStateReader, AdjustmentKind, AuditHook, Ledger, NumericHistoryPage, Refusal,
     TransferBlockCheck,
@@ -29,6 +30,8 @@ pub struct Purchases<A, B, H, C> {
     pool: PgPool,
     settings: Settings,
     wallet: Ledger<A, B, H>,
+    own_use_wallet: Ledger<A, B, H>,
+    coin_maturity: bool,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
@@ -43,11 +46,45 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         wallet: Ledger<A, B, H>,
         accounts: C,
         premium: crate::premium::repository::Ledger,
-    ) -> Self {
+    ) -> Self
+    where
+        A: Clone,
+        B: Clone,
+        H: Clone,
+    {
+        Self::new_with_maturity(
+            pool,
+            settings,
+            wallet,
+            accounts,
+            premium,
+            oteryn_wallet::coin_maturity_enabled(),
+        )
+    }
+
+    pub(super) fn new_with_maturity(
+        pool: PgPool,
+        settings: Settings,
+        wallet: Ledger<A, B, H>,
+        accounts: C,
+        premium: crate::premium::repository::Ledger,
+        coin_maturity: bool,
+    ) -> Self
+    where
+        A: Clone,
+        B: Clone,
+        H: Clone,
+    {
+        let wallet = wallet.with_coin_maturity(coin_maturity);
+        let own_use_wallet = wallet
+            .clone()
+            .with_adjustment_kind(AdjustmentKind::StoreOwnUse);
         Self {
             pool,
             settings,
             wallet: wallet.with_adjustment_kind(AdjustmentKind::StorePurchase),
+            own_use_wallet,
+            coin_maturity,
             accounts,
             premium,
         }
@@ -139,6 +176,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         Ok(tx)
     }
     pub async fn purchase(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
+        self.purchase_for(raw, false).await
+    }
+
+    pub(crate) async fn purchase_browser(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
+        self.purchase_for(raw, true).await
+    }
+
+    async fn purchase_for(&self, raw: &[u8], browser: bool) -> Result<Vec<u8>, Error> {
         self.enabled()?;
         self.source_head(raw, 1024, "PurchaseStoreOfferV1")?;
         let request = PurchaseRequest::decode(raw)?;
@@ -150,7 +195,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             self.settings.purchases_per_account_per_minute,
         )
         .await?;
-        oteryn_db::retry::transaction(|| self.purchase_attempt(raw, &request, account, key)).await
+        oteryn_db::retry::transaction(|| {
+            self.purchase_attempt(raw, &request, account, key, browser)
+        })
+        .await
     }
     async fn purchase_attempt(
         &self,
@@ -158,6 +206,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         request: &PurchaseRequest,
         account: Uuid,
         key: Uuid,
+        browser: bool,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
         let mut tx = self.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
@@ -259,6 +308,22 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         let total = total.ok_or(Error::Unavailable)?;
+        let allows_pending = offer.allows_pending_coins();
+        let checkout = if op_auth::enabled() && !allows_pending {
+            if !browser {
+                return Err(Error::Unavailable.into());
+            }
+            let session = crate::web::CHECKOUT_SESSION
+                .try_with(|(actor, operation, session)| {
+                    (*actor == account && *operation == key).then(|| session.clone())
+                })
+                .ok()
+                .flatten()
+                .ok_or(Error::Unavailable)?;
+            Some((session, format!("{:x}", Sha256::digest(raw))))
+        } else {
+            None
+        };
         let mut units = offer.units;
         units.sort_by(|a, b| {
             a.product_id
@@ -282,19 +347,59 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .execute(&mut *tx)
             .await?;
         let reason = format!("store-purchase:{key}");
-        match self
-            .wallet
-            .adjust_in(&mut tx, key, account, -total, account, &reason)
-            .await
-        {
+        let wallet = if allows_pending {
+            &self.own_use_wallet
+        } else {
+            &self.wallet
+        };
+        let maturity_accounting = if self.coin_maturity || allows_pending {
+            Ok(self.coin_maturity)
+        } else {
+            wallet.retained_maturity_in(&mut tx, account).await
+        };
+        let report_funding = matches!(maturity_accounting, Ok(true));
+        let preflight = match maturity_accounting {
+            Ok(true) if !allows_pending => {
+                wallet
+                    .check_store_purchase_in(&mut tx, account, total)
+                    .await
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let debit = match preflight {
+            Ok(()) => {
+                if let Some((session, context)) = &checkout {
+                    op_auth::bind_store_grant_in(&mut tx, context, session).await?;
+                }
+                wallet
+                    .adjust_in(&mut tx, key, account, -total, account, &reason)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match debit {
             Ok(receipt) if !receipt.replayed => (),
             Ok(_) => {
                 tracing::warn!("products_entitlements.store_wallet_idempotency_conflict");
                 return Err(Error::Unavailable.into());
             }
             Err(oteryn_wallet::Error::Refused(
-                reason @ (Refusal::InsufficientFunds | Refusal::DebtOutstanding),
+                reason @ (Refusal::InsufficientFunds
+                | Refusal::DebtOutstanding
+                | Refusal::CoinsPendingMaturity { .. }
+                | Refusal::SensitiveHold { .. }
+                | Refusal::OutgoingFrozen
+                | Refusal::PurchaseEvidenceRequired),
             )) => {
+                // The browser can retry a funding refusal after maturity or an
+                // account hold or pending provider loss is resolved.
+                if browser
+                    && (reason == Refusal::PurchaseEvidenceRequired
+                        || (report_funding && reason != Refusal::DebtOutstanding))
+                {
+                    return Err(Error::Funding(reason).into());
+                }
                 sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
                     .execute(&mut *tx)
                     .await?;
@@ -302,10 +407,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     tx,
                     request,
                     raw,
-                    if reason == Refusal::DebtOutstanding {
-                        "ACCOUNT_RESTRICTED"
-                    } else {
-                        "INSUFFICIENT_BALANCE"
+                    match reason {
+                        Refusal::InsufficientFunds | Refusal::CoinsPendingMaturity { .. } => {
+                            "INSUFFICIENT_BALANCE"
+                        }
+                        _ => "ACCOUNT_RESTRICTED",
                     },
                     vec![],
                 )
@@ -320,6 +426,28 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     tracing::warn!("products_entitlements.store_wallet_idempotency_conflict");
                 }
                 return Err(Error::Unavailable.into());
+            }
+        }
+        if let Some((session, context)) = &checkout
+            && oteryn_wallet::purchase_maturity_receipt_in(&mut tx, key, account)
+                .await
+                .map_err(Error::from)?
+                .is_none()
+        {
+            // A debit outside maturity accounting has no receipt and has not
+            // consumed its checkout proof. Consume it under the same locks.
+            let binding = Binding {
+                operation: key,
+                effect: Effect::StoreGrant,
+                sender: account,
+                recipient: account,
+                amount: total,
+                context,
+            };
+            match op_auth::consume_in(&mut tx, &binding, session).await {
+                Ok(()) => {}
+                Err(oteryn_wallet::Error::Storage(error)) => return Err(error.into()),
+                Err(error) => return Err(Error::from(error).into()),
             }
         }
         let after = self

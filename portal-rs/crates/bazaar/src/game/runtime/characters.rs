@@ -181,6 +181,38 @@ pub(crate) async fn validate_bind(
     }
     Ok(())
 }
+pub(super) fn verify_bound_custody(
+    status: &Value,
+    bind: &PreparedIntent,
+    receipt: &Receipt,
+    snapshot: &Value,
+) -> Result<(), Error> {
+    if bind.command != Command::Bind
+        || text(status, "state")? != "locked"
+        || text(status, "asset_kind")? != "CHARACTER"
+        || status.get("last_operation_id") == bind.value.get("transfer_operation_id")
+    {
+        return Err(Error::Denied);
+    }
+    for key in ["world_id", "seller_account_id"] {
+        same(status, key, &bind.value, key)?;
+    }
+    same(status, "asset_id", &bind.value, "character_id")?;
+    same(status, "custody_id", &bind.value, "lock_id")?;
+    same(status, "snapshot_hash", snapshot, "snapshot_hash")?;
+
+    // STATUS may still describe the lock immediately before this Bind. Its
+    // audited commitment accounts for exactly one lock revision advance.
+    let revision = number(status, "custody_revision")?;
+    let facts = receipt.value.get("result_data").ok_or(Error::Invalid)?;
+    if revision != number(&bind.value, "expected_lock_revision")?
+        && revision != number(facts, "lock_revision")?
+    {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 pub(crate) async fn funded(
     a: &Authority,
     db: &mut PgConnection,

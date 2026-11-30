@@ -20,7 +20,7 @@ async fn flags_deny_and_locales_are_complete() -> TestResult {
         let Json(text) = texts(Path(lang.into()))
             .await
             .map_err(|s| format!("translation status {s}"))?;
-        assert_eq!(text.len(), 18);
+        assert_eq!(text.len(), 20);
         assert!(text.values().all(|value| !value.is_empty()));
     }
     assert!(texts(Path("unknown".into())).await.is_err());
@@ -90,7 +90,9 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
-    let app = router(pool.clone(), true, true);
+    let directory = tempfile::tempdir()?;
+    let version = publish_test_map(&pool, directory.path()).await?;
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
     let first = Uuid::now_v7();
     let second = Uuid::now_v7();
     let token = "a".repeat(64);
@@ -119,21 +121,65 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         .status(),
         StatusCode::FORBIDDEN
     );
-    let body = r#"{"x":100,"y":200,"floor":7,"text":"My home"}"#;
+    for path in ["/atlas/private-markers", "/atlas/map-reports"] {
+        let stale = serde_json::json!({
+            "version": Uuid::now_v7(), "x": 100, "y": 200, "floor": 7,
+            "text": "A location from an earlier publication"
+        });
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                path,
+                Some(&token),
+                Some(&csrf),
+                &stale.to_string()
+            )
+            .await?
+            .status(),
+            StatusCode::CONFLICT,
+            "{path}"
+        );
+    }
+    for path in ["/atlas/private-markers", "/atlas/map-reports"] {
+        for (x, floor, expected) in [
+            (512, 7, StatusCode::UNPROCESSABLE_ENTITY),
+            (100, 8, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let outside = serde_json::json!({
+                "version": version, "x": x, "y": 200, "floor": floor,
+                "text": "A location outside the floor manifest"
+            });
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    path,
+                    Some(&token),
+                    Some(&csrf),
+                    &outside.to_string()
+                )
+                .await?
+                .status(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+    let body = format!(r#"{{"version":"{version}","x":100,"y":200,"floor":7,"text":"My home"}}"#);
     let response = call(
         &app,
         "POST",
         "/atlas/private-markers",
         Some(&token),
         Some(&csrf),
-        body,
+        &body,
     )
     .await?;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let id = json(response).await?["id"]
-        .as_str()
-        .ok_or("missing id")?
-        .to_owned();
+    let marker = json(response).await?;
+    assert_eq!(marker["version"], version.to_string());
+    let id = marker["id"].as_str().ok_or("missing id")?.to_owned();
     let response = call(
         &app,
         "GET",
@@ -183,8 +229,11 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         StatusCode::NOT_FOUND
     );
     for body in [
-        r#"{"x":-1,"y":200,"floor":7,"text":"a"}"#,
-        r#"{"x":100,"y":200,"floor":7,"text":"a","account_id":"foreign"}"#,
+        format!(r#"{{"version":"{version}","x":-1,"y":200,"floor":7,"text":"a"}}"#),
+        format!(
+            r#"{{"version":"{version}","x":100,"y":200,"floor":7,"text":"a","account_id":"foreign"}}"#
+        ),
+        r#"{"x":100,"y":200,"floor":7,"text":"A marker without a publication"}"#.to_owned(),
     ] {
         assert_eq!(
             call(
@@ -193,7 +242,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
                 "/atlas/private-markers",
                 Some(&token),
                 Some(&csrf),
-                body
+                &body
             )
             .await?
             .status(),
@@ -207,13 +256,15 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "/atlas/map-reports",
             Some(&token),
             Some(&csrf),
-            body
+            &body
         )
         .await?
         .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    let report = r#"{"x":100,"y":200,"floor":7,"text":"The map tile is incorrect."}"#;
+    let report = format!(
+        r#"{{"version":"{version}","x":100,"y":200,"floor":7,"text":"The map tile is incorrect."}}"#
+    );
     for _ in 0..5 {
         assert_eq!(
             call(
@@ -222,7 +273,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
                 "/atlas/map-reports",
                 Some(&token),
                 Some(&csrf),
-                report
+                &report
             )
             .await?
             .status(),
@@ -236,7 +287,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "/atlas/map-reports",
             Some(&token),
             Some(&csrf),
-            report
+            &report
         )
         .await?
         .status(),
@@ -255,6 +306,52 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         .status(),
         StatusCode::NO_CONTENT
     );
+    let report_versions: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT world_version_id FROM atlas_map_reports WHERE account_id=$1")
+            .bind(first)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(report_versions, vec![Some(version); 5]);
+
+    let legacy: Uuid = sqlx::query_scalar(
+        "INSERT INTO atlas_private_markers(account_id,x,y,floor,label)
+         VALUES ($1,100,200,7,'Old marker') RETURNING id",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await?;
+    let legacy_rows = json(
+        call(
+            &app,
+            "GET",
+            "/atlas/private-markers",
+            Some(&token),
+            None,
+            "",
+        )
+        .await?,
+    )
+    .await?;
+    assert_eq!(legacy_rows["markers"][0]["id"], legacy.to_string());
+    assert!(legacy_rows["markers"][0]["version"].is_null());
+    for (actor, expected) in [
+        (&other, StatusCode::NOT_FOUND),
+        (&token, StatusCode::NO_CONTENT),
+    ] {
+        assert_eq!(
+            call(
+                &app,
+                "DELETE",
+                &format!("/atlas/private-markers/{legacy}"),
+                Some(actor),
+                Some(&csrf),
+                ""
+            )
+            .await?
+            .status(),
+            expected
+        );
+    }
     sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
         .bind(second)
         .execute(&pool)
@@ -293,16 +390,6 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         StatusCode::UNAUTHORIZED
     );
 
-    let version = Uuid::now_v7();
-    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
-        .bind(version)
-        .bind("a".repeat(40))
-        .execute(&pool)
-        .await?;
-    sqlx::query("UPDATE world_active_version SET version_id=$1")
-        .bind(version)
-        .execute(&pool)
-        .await?;
     // SOURCE: Oteryn/Oteryn-Game @857f15f376907c592bb28d854fccff18a15cdf87,
     // content/world/spawns/spawns-00000-01999.json (small declaration shape, synthetic keys).
     let spawn = serde_json::json!({"declaration":{"points":[
@@ -326,7 +413,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         }
     }
     let path = format!(
-        "/atlas/spawns?version={}&floor=7&min_x=100&min_y=200&max_x=101&max_y=200",
+        "/atlas/spawns?version={}&publication={version}&floor=7&min_x=100&min_y=200&max_x=101&max_y=200",
         "a".repeat(40)
     );
     let points = json(call(&app, "GET", &path, None, None, "").await?).await?;
@@ -349,7 +436,28 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     .bind(first)
     .execute(&pool)
     .await?;
-    browser_check(&pool, &app, &token).await?;
+    browser_check(&pool, &app, directory.path(), &token).await?;
+    let same_commit = publish_test_map(&pool, directory.path()).await?;
+    assert_ne!(same_commit, version);
+    assert_eq!(
+        call(&app, "GET", &path, None, None, "").await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    for (path, input) in [
+        ("/atlas/private-markers", &body),
+        ("/atlas/map-reports", &report),
+    ] {
+        assert_eq!(
+            call(&app, "POST", path, Some(&token), Some(&csrf), input)
+                .await?
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
+        .bind(version)
+        .execute(&pool)
+        .await?;
     for (age, expected) in [
         (23, StatusCode::TOO_MANY_REQUESTS),
         (25, StatusCode::CREATED),
@@ -365,7 +473,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "/atlas/map-reports",
             Some(&token),
             Some(&csrf),
-            report,
+            &report,
         )
         .await?;
         assert_eq!(
@@ -385,7 +493,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "/atlas/map-reports",
             Some(&token),
             Some(&csrf),
-            report
+            &report
         )
         .await?
         .status(),
@@ -399,7 +507,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "/atlas/private-markers",
             Some(&token),
             Some(&csrf),
-            body
+            &body
         )
         .await?
         .status(),
@@ -460,21 +568,16 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     Ok(())
 }
 
-/// Optional real-browser qualification, using the same PostgreSQL fixture and HTTP handlers.
-async fn browser_check(pool: &PgPool, app: &Router, token: &str) -> TestResult {
-    let Ok(node) = std::env::var("PORTAL_ATLAS_BROWSER_NODE") else {
-        return Ok(());
-    };
-    sqlx::query("UPDATE web_sessions SET idle_expires_at=now()+interval '1 hour'")
-        .execute(pool)
-        .await?;
-    let directory = tempfile::tempdir()?;
+async fn publish_test_map(
+    pool: &PgPool,
+    directory: &std::path::Path,
+) -> Result<Uuid, Box<dyn std::error::Error>> {
     let version = "a".repeat(40);
-    let target = directory.path().join(&version).join("7");
+    let target = directory.join(&version).join("7");
     std::fs::create_dir_all(&target)?;
     let manifest = crate::tiles::Manifest {
         format_version: 1,
-        world_version: version,
+        world_version: version.clone(),
         floor: 7,
         tile_size: 256,
         bounds: crate::tiles::Bounds {
@@ -502,13 +605,39 @@ async fn browser_check(pool: &PgPool, app: &Router, token: &str) -> TestResult {
         tiles: vec![],
     };
     std::fs::write(target.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+    let publication = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(publication)
+        .bind(version)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
+        .bind(publication)
+        .execute(pool)
+        .await?;
+    Ok(publication)
+}
+
+/// Optional real-browser qualification, using the same PostgreSQL fixture and HTTP handlers.
+async fn browser_check(
+    pool: &PgPool,
+    app: &Router,
+    directory: &std::path::Path,
+    token: &str,
+) -> TestResult {
+    let Ok(node) = std::env::var("PORTAL_ATLAS_BROWSER_NODE") else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE web_sessions SET idle_expires_at=now()+interval '1 hour'")
+        .execute(pool)
+        .await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let app = app
         .clone()
         .merge(crate::web::router(crate::web::Viewer {
             enabled: true,
-            directory: directory.path().into(),
+            directory: directory.into(),
             world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
         }))
         .nest_service(
@@ -572,7 +701,9 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
-    let app = router(pool.clone(), true, true);
+    let directory = tempfile::tempdir()?;
+    let version = publish_test_map(&pool, directory.path()).await?;
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
     let account = Uuid::now_v7();
     let token = "a".repeat(64);
     let csrf = "c".repeat(64);
@@ -586,17 +717,19 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
     for (path, body) in [
         (
             "/atlas/private-markers",
-            r#"{"x":100,"y":200,"floor":7,"text":"My home"}"#,
+            format!(r#"{{"version":"{version}","x":100,"y":200,"floor":7,"text":"My home"}}"#),
         ),
         (
             "/atlas/map-reports",
-            r#"{"x":100,"y":200,"floor":7,"text":"The map tile is incorrect."}"#,
+            format!(
+                r#"{{"version":"{version}","x":100,"y":200,"floor":7,"text":"The map tile is incorrect."}}"#
+            ),
         ),
     ] {
         let started = std::time::Instant::now();
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            call(&app, "POST", path, Some(&token), Some(&csrf), body),
+            call(&app, "POST", path, Some(&token), Some(&csrf), &body),
         )
         .await
         .map_err(|_| {

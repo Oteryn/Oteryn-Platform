@@ -1,4 +1,5 @@
 //! Purpose-isolated T10b aggregate consumer. Export has no route.
+mod audit_retention;
 pub mod purchased;
 pub mod store;
 pub mod web;
@@ -223,7 +224,7 @@ impl IngestAvailability {
 /// Configuration here supplies only a SAN mapping, never a bearer credential.
 pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
-    let (identities, _) = configured_ingest(&config)?;
+    configured_ingest(&config)?;
     let maintenance = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -232,9 +233,26 @@ pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::erro
             let _ = store::purge(&maintenance, now()).await;
         }
     });
-    let internal = router(pool.clone(), config.clone(), Arc::new(identities));
-    Ok(internal.merge(web::configured_router(pool, config)?))
+    let bindings = match std::env::var("OTERYN_ADMIN_ANALYTICS_PEER_SAN") {
+        Ok(san) if san == "game-admin-analytics" => vec![guard::Binding {
+            identity: guard::Identity::san(&san)?,
+            group: "game-admin-analytics".into(),
+        }],
+        Ok(_) => return Err(Box::new(guard::ConfigError)),
+        Err(_) => Vec::new(),
+    };
+    let internal = router(
+        pool.clone(),
+        config.clone(),
+        Arc::new(IdentityMap::new(bindings)?),
+    );
+    let presentation = web::configured_router(pool.clone(), config)?;
+    audit_retention::start(pool);
+    Ok(internal.merge(presentation))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod audit_retention_tests;

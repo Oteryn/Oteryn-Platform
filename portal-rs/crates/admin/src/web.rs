@@ -2,31 +2,38 @@
 use crate::staff_actions;
 use crate::{
     audit::{self, AuditContext, Entry},
+    hireling_status,
     rbac::{
         AccountState, AccountStateReader, AccountStateUnavailable, Authorizer, Change,
         CheckContext, Error, Permission,
-    },
-    support::{
-        Area,
-        web::{REPORTS_FLAG, REPORTS_PATH},
+        privileged_grants::{self, PendingGrant},
     },
 };
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Query, Request, State, rejection::FormRejection},
-    http::{StatusCode, header},
+    extract::{OriginalUri, Query, Request, State, rejection::FormRejection},
+    http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
-use oteryn_ui::panels::{self, Panel as PanelKind};
 use oteryn_web::session::{BrowserSession, SessionLayer, SessionMutationDeadline};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
 use std::{future::Future, sync::Arc};
 use uuid::Uuid;
+
+#[path = "staff_web.rs"]
+mod invitations;
+
+mod public_projections;
+#[path = "registration_policy.rs"]
+mod registration_policy;
+
+#[path = "incidents/mod.rs"]
+mod incidents;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StaffIdentity {
@@ -149,15 +156,15 @@ impl PanelConfig {
     }
 }
 
-struct Panel<I, A> {
+pub(crate) struct Panel<I, A> {
     config: PanelConfig,
     /// Set for feature routes wrapped by [`guarded`]; the panel itself picks per path.
-    required: Option<Vec<Permission>>,
-    reports_enabled: bool,
+    required: Vec<Permission>,
+    players_enabled: bool,
     grant_confirmation: bool,
     identity: I,
-    auth: Arc<Authorizer<A>>,
-    pool: PgPool,
+    pub(crate) auth: Arc<Authorizer<A>>,
+    pub(crate) pool: PgPool,
 }
 
 pub(crate) fn config_from_env() -> Result<PanelConfig, Box<dyn std::error::Error>> {
@@ -186,18 +193,50 @@ pub fn configured_dashboard_host() -> Result<Option<String>, Box<dyn std::error:
     Ok(config.admin_panel.then_some(config.host))
 }
 
+/// Links to other staff routes composed by the portal.
+#[derive(Clone, Copy)]
+struct PortalNavigation {
+    reports_enabled: bool,
+    console_enabled: bool,
+    tickets_enabled: bool,
+    commerce_enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PrivilegedGrantsEnabled;
+
 pub fn configured_router(
     pool: PgPool,
     grant_confirmation: bool,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    Ok(router_with_reports(
+    let reports_enabled = std::env::var("OTERYN_REPORTS_ENABLED").as_deref() == Ok("true")
+        && std::env::var("OTERYN_REPORTS_PENDING_LIMIT").map_or(true, |v| {
+            v.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
+        })
+        && std::env::var("OTERYN_REPORTS_UNJUSTIFIED_LIMIT")
+            .map_or(true, |v| v.parse::<u8>().is_ok_and(|n| n > 0));
+    let router = panel_router(
         pool.clone(),
         config_from_env()?,
         PortalIdentity::configured(pool.clone()),
-        PortalIdentity::configured(pool),
-        std::env::var(REPORTS_FLAG).is_ok_and(|value| value == "true"),
+        PortalIdentity::configured(pool.clone()),
+        std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
         grant_confirmation,
-    ))
+    );
+    let router = router.merge(invitations::acceptance_router(pool.clone()));
+    let router = router.merge(crate::errors::configured_router(pool.clone())?);
+    let router = router.merge(crate::newsletter::configured_router(pool)?);
+    let router = if std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() == Ok("true") {
+        router.layer(Extension(PrivilegedGrantsEnabled))
+    } else {
+        router
+    };
+    Ok(router.layer(Extension(PortalNavigation {
+        reports_enabled,
+        console_enabled: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
+        tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
+        commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
+    })))
 }
 
 /// [`guarded`] with the panel's environment configuration and the server-side
@@ -217,23 +256,39 @@ pub fn configured_guard_from(
     permission: Permission,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_guard_any_from(routes, pool, &[permission], lookup)
+    configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
-pub(crate) fn configured_guard_any_from(
+fn configured_guard_with_permissions(
     routes: Router,
     pool: PgPool,
     permissions: &[Permission],
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    Ok(guarded_any(
+    let identity = PortalIdentity::configured_from(pool.clone(), lookup);
+    let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
+        crate::rbac::GamePermissionFlags {
+            enabled: permissions == [Permission::GameWorldRead]
+                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
+            deploy: false,
+        },
+    );
+    Ok(guarded_with_authorizer(
         routes,
-        pool.clone(),
+        pool,
         config_from(lookup)?,
-        PortalIdentity::configured_from(pool.clone(), lookup),
-        PortalIdentity::configured_from(pool, lookup),
+        identity,
+        auth,
         permissions,
     ))
+}
+
+pub(super) fn configured_guard_all(
+    routes: Router,
+    pool: PgPool,
+    permissions: &[Permission],
+) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_guard_with_permissions(routes, pool, permissions, &|key| std::env::var(key).ok())
 }
 
 /// Check the staff identity and permissions before an upload body is read.
@@ -290,8 +345,8 @@ pub fn configured_staff_preflight_from(
     let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let state = Arc::new(Panel {
         config,
-        required: Some(vec![permission]),
-        reports_enabled: false,
+        required: vec![permission],
+        players_enabled: false,
         grant_confirmation: false,
         auth: Arc::new(Authorizer::new(pool.clone(), identity.clone())),
         identity,
@@ -401,7 +456,60 @@ pub fn guarded<I: StaffSession, A: AccountStateReader + 'static>(
     accounts: A,
     permission: Permission,
 ) -> Router {
-    guarded_any(routes, pool, config, identity, accounts, &[permission])
+    guarded_with_permissions(routes, pool, config, identity, accounts, &[permission])
+}
+
+fn guarded_with_permissions<I: StaffSession, A: AccountStateReader + 'static>(
+    routes: Router,
+    pool: PgPool,
+    config: PanelConfig,
+    identity: I,
+    accounts: A,
+    permissions: &[Permission],
+) -> Router {
+    let auth = Authorizer::new(pool.clone(), accounts);
+    guarded_with_authorizer(routes, pool, config, identity, auth, permissions)
+}
+
+fn guarded_with_authorizer<I: StaffSession, A: AccountStateReader + 'static>(
+    routes: Router,
+    pool: PgPool,
+    config: PanelConfig,
+    identity: I,
+    auth: Authorizer<A>,
+    permissions: &[Permission],
+) -> Router {
+    let mut session = SessionLayer::new(pool.clone());
+    if permissions.contains(&Permission::ManageSupportEnforcement) {
+        session = session.with_bounded_refresh();
+    }
+    session.csrf.trusted_origins = vec![config.csrf_origin()];
+    let state = Arc::new(Panel {
+        config,
+        required: permissions.to_vec(),
+        players_enabled: false,
+        grant_confirmation: false,
+        identity,
+        auth: Arc::new(auth),
+        pool,
+    });
+    guard_routes(routes, session, state)
+}
+
+pub(crate) fn configured_guard_any_from(
+    routes: Router,
+    pool: PgPool,
+    permissions: &[Permission],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    Ok(guarded_any(
+        routes,
+        pool.clone(),
+        config_from(lookup)?,
+        PortalIdentity::configured_from(pool.clone(), lookup),
+        PortalIdentity::configured_from(pool, lookup),
+        permissions,
+    ))
 }
 
 pub(crate) fn guarded_any<I: StaffSession, A: AccountStateReader + 'static>(
@@ -412,22 +520,11 @@ pub(crate) fn guarded_any<I: StaffSession, A: AccountStateReader + 'static>(
     accounts: A,
     permissions: &[Permission],
 ) -> Router {
-    let mut session = SessionLayer::new(pool.clone());
-    if permissions.contains(&Permission::ManageSupportEnforcement) {
-        session = session.with_bounded_refresh();
-    }
-    session.csrf.trusted_origins = vec![config.csrf_origin()];
-    let state = Arc::new(Panel {
-        config,
-        required: Some(permissions.to_vec()),
-        reports_enabled: false,
-        grant_confirmation: false,
-        identity,
-        auth: Arc::new(Authorizer::new(pool.clone(), accounts)),
-        pool,
-    });
-    guard_routes(routes, session, state)
+    guarded(routes, pool, config, identity, accounts, Permission::Access)
+        .route_layer(Extension(AnyStaffPermission(permissions.to_vec())))
 }
+#[derive(Clone)]
+struct AnyStaffPermission(Vec<Permission>);
 
 fn guard_routes<I: StaffSession, A: AccountStateReader + 'static>(
     routes: Router,
@@ -454,15 +551,15 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     identity: I,
     accounts: A,
 ) -> Router {
-    router_with_reports(pool, config, identity, accounts, false, true)
+    panel_router(pool, config, identity, accounts, false, true)
 }
 
-fn router_with_reports<I: StaffSession, A: AccountStateReader + 'static>(
+fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
     pool: PgPool,
     config: PanelConfig,
     identity: I,
     accounts: A,
-    reports_enabled: bool,
+    players_enabled: bool,
     grant_confirmation: bool,
 ) -> Router {
     let mut session = SessionLayer::new(pool.clone());
@@ -470,16 +567,70 @@ fn router_with_reports<I: StaffSession, A: AccountStateReader + 'static>(
     let admin_csrf = session.csrf.clone();
     let state = Arc::new(Panel {
         config,
-        required: None,
-        reports_enabled,
+        required: Vec::new(),
+        players_enabled,
         grant_confirmation,
         identity,
         auth: Arc::new(Authorizer::new(pool.clone(), accounts)),
-        pool,
+        pool: pool.clone(),
     });
     Router::new()
         .route("/admin", get(page::<I, A>))
+        .route(
+            crate::client_build::PATH,
+            get(crate::client_build::page::<I, A>),
+        )
         .route("/admin/roles", get(page::<I, A>).post(change::<I, A>))
+        .merge(crate::character_cases::web::routes::<I, A>())
+        .merge(crate::world_operations::routes::<I, A>())
+        .route("/admin/mail-outbox", get(crate::mail_ops::page::<I, A>))
+        .route("/admin/native-login", get(crate::native_login::page))
+        .route(
+            "/admin/mail-outbox/retry",
+            post(crate::mail_ops::retry::<I, A>),
+        )
+        .route(
+            "/admin/mail-outbox/retry-kind",
+            post(crate::mail_ops::retry_kind::<I, A>),
+        )
+        .route(
+            "/admin/mail-outbox/cancel",
+            post(crate::mail_ops::cancel::<I, A>),
+        )
+        .route(
+            invitations::PATH,
+            get(invitations::list::<I, A>).post(invitations::create::<I, A>),
+        )
+        .route(
+            "/admin/roles/invitations/{id}/revoke",
+            post(invitations::revoke::<I, A>),
+        )
+        .route(
+            registration_policy::PATH,
+            get(registration_policy::show::<I, A>).post(registration_policy::save::<I, A>),
+        )
+        .route(
+            registration_policy::CONFIRM_PATH,
+            axum::routing::post(registration_policy::confirm::<I, A>),
+        )
+        .merge(crate::system::routes(pool))
+        .merge(crate::charts::routes(
+            state.pool.clone(),
+            std::env::var("OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED")
+                .is_ok_and(|value| value == "true"),
+        ))
+        .route("/admin/public-projections", get(public_projections::page))
+        .route(
+            "/admin/audit-evidence",
+            get(crate::audit_evidence::page::<I, A>).post(crate::audit_evidence::export::<I, A>),
+        )
+        .route(
+            "/admin/incidents",
+            get(incidents::index::<I, A>).post(incidents::create::<I, A>),
+        )
+        .route("/admin/incidents/{id}", get(incidents::detail::<I, A>))
+        .route("/admin/incidents/assign", post(incidents::assign::<I, A>))
+        .merge(crate::operational_mail::http::routes::<I, A>())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             authenticate::<I, A>,
@@ -582,44 +733,66 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let deadline = request.extensions().get::<SessionMutationDeadline>();
-    let lang = request
-        .extensions()
-        .get::<oteryn_web::Language>()
-        .copied()
-        .map_or_else(
-            || {
-                page_language(
-                    request.headers(),
-                    request.extensions().get::<oteryn_ui::Chrome>(),
-                )
-            },
-            oteryn_web::Language::code,
-        );
-    let context = match request_staff_context(&s, session, lang, request.uri().path(), deadline)
-        .await
-    {
-        Ok(context) => context,
-        Err(StaffGuardError::Login)
-            if request.method() == axum::http::Method::GET && request.uri().path() == "/admin" =>
-        {
-            return Redirect::to(oteryn_web::staff_host::DASHBOARD_LOGIN_PATH).into_response();
+    let lang = page_language(
+        request.headers(),
+        request.extensions().get::<oteryn_ui::Chrome>(),
+    );
+    let path = request.uri().path();
+    let panel_permissions: &[Permission] = match (request.uri().path(), request.method()) {
+        (crate::client_build::PATH, _) => &[Permission::ManageDownloads],
+        ("/admin/character-cases", _) => &[Permission::ManageSupportTickets],
+        ("/admin/public-projections", _) => &[Permission::GameCatalogAccess],
+        ("/admin/native-login", _) => &[Permission::ViewAudit],
+        ("/admin/roles", _) => &[Permission::ManageRoles],
+        ("/admin/mail-outbox", _) => &[Permission::MailView],
+        ("/admin/mail-outbox/retry", _) => &[Permission::MailRetry],
+        ("/admin/mail-outbox/retry-kind", _) => &[Permission::MailRetryBatch],
+        ("/admin/mail-outbox/cancel", _) => &[Permission::MailCancel],
+        (invitations::PATH, &Method::POST) => &[Permission::CreateStaffInvite],
+        (path, &Method::POST) if path.starts_with("/admin/roles/invitations/") => {
+            &[Permission::RevokeStaffInvite]
         }
-        Err(StaffGuardError::Status(StatusCode::FORBIDDEN)) => {
-            let fallback = oteryn_ui::Registry::default().chrome(
-                lang,
-                request.uri().path(),
-                oteryn_ui::Account::Anonymous,
-            );
-            return oteryn_ui::error(
-                request
-                    .extensions()
-                    .get::<oteryn_ui::Chrome>()
-                    .unwrap_or(&fallback),
-                StatusCode::FORBIDDEN,
-            );
+        (registration_policy::PATH, &axum::http::Method::GET | &axum::http::Method::HEAD) => {
+            &[Permission::ViewRegistrationPolicy]
         }
-        Err(error) => return error.into_response(),
+        (registration_policy::PATH | registration_policy::CONFIRM_PATH, _) => &[
+            Permission::ManageRegistrationPolicy,
+            Permission::ViewRegistrationPolicy,
+        ],
+        ("/admin/system" | "/admin/system/data", _) => &[Permission::ViewSystem],
+        (crate::charts::PAGE | crate::charts::STYLESHEET, _) => &[Permission::AdminAnalyticsView],
+        (path, _) if path.starts_with("/admin/charts/") => &[
+            Permission::AdminAnalyticsView,
+            Permission::AdminAnalyticsExport,
+        ],
+        ("/admin/audit-evidence", _) => &[Permission::ViewAudit],
+        ("/admin/incidents/assign", _) => &[Permission::ManageRoles],
+        (path, _) if path.starts_with("/admin/incidents") => &[Permission::ViewAudit],
+        _ => &[],
     };
+    let configured_permissions = s.required.as_slice();
+    let permissions = if configured_permissions.is_empty() {
+        panel_permissions
+    } else {
+        configured_permissions
+    };
+    let any = request.extensions().get::<AnyStaffPermission>();
+    let (permissions, any) = any.map_or((permissions, false), |configured| (&configured.0, true));
+    let context =
+        match request_staff_context(&s, session, lang, (path, permissions, any), deadline).await {
+            Ok(context) => context,
+            Err(error) => return error.into_response(),
+        };
+    if configured_permissions.is_empty() && request.uri().path() == crate::charts::PAGE {
+        let export = s
+            .auth
+            .check(context, Permission::AdminAnalyticsExport)
+            .await
+            .is_ok();
+        request
+            .extensions_mut()
+            .insert(crate::charts::CanExport(export));
+    }
     request.extensions_mut().insert(context);
     request
         .extensions_mut()
@@ -630,7 +803,7 @@ async fn request_staff_context<I: StaffSession, A: AccountStateReader + 'static>
     s: &Panel<I, A>,
     session: &BrowserSession,
     lang: &'static str,
-    path: &str,
+    (path, required, any): (&str, &[Permission], bool),
     deadline: Option<&SessionMutationDeadline>,
 ) -> Result<CheckContext, StaffGuardError> {
     let Some(identity) = read_request(deadline, s.identity.resolve(session)).await? else {
@@ -640,11 +813,15 @@ async fn request_staff_context<I: StaffSession, A: AccountStateReader + 'static>
         return Err(StaffGuardError::Mfa(lang));
     }
     let context = read_request(deadline, staff_context(session, identity)).await?;
-    let required = staff_permissions(s, path);
     let authorized = read_request(deadline, async {
-        match s.auth.check(context, Permission::Access).await {
-            Ok(()) if !required.is_empty() => s.auth.check_any(context, required).await,
-            result => result,
+        s.auth.check(context, Permission::Access).await?;
+        if any {
+            s.auth.check_any(context, required).await
+        } else {
+            for &permission in required {
+                s.auth.check(context, permission).await?;
+            }
+            Ok(())
         }
     })
     .await?;
@@ -698,13 +875,11 @@ async fn session_proof(
 }
 
 fn staff_permissions<'a, I, A>(s: &'a Panel<I, A>, path: &str) -> &'a [Permission] {
-    s.required.as_deref().unwrap_or_else(|| {
-        if path == "/admin/roles" {
-            &[Permission::ManageRoles]
-        } else {
-            &[]
-        }
-    })
+    if s.required.is_empty() && path == "/admin/roles" {
+        &[Permission::ManageRoles]
+    } else {
+        &s.required
+    }
 }
 
 #[derive(Template)]
@@ -809,42 +984,88 @@ pub(crate) fn page_language(
     )
 }
 
-pub(crate) fn language(headers: &axum::http::HeaderMap) -> &'static str {
-    oteryn_web::negotiate(headers).code()
-}
 pub(crate) fn selected_language(
     headers: &axum::http::HeaderMap,
     lang: Option<&str>,
 ) -> &'static str {
-    match lang {
-        Some("pl") => "pl",
-        Some("en") => "en",
-        _ => language(headers),
-    }
+    language_for(lang, headers)
 }
-pub(crate) fn text(lang: &str, key: &str) -> String {
-    text_with_args(lang, key, None)
-}
+
 pub(crate) fn text_with_args(
     lang: &str,
     key: &str,
     args: Option<&fluent_bundle::FluentArgs<'_>>,
 ) -> String {
-    translated_with_args(translations(lang).as_ref(), key, args)
+    translated_with_args(messages(lang).as_ref(), key, args)
 }
-pub(crate) fn translations(
+
+fn language_for(requested: Option<&str>, headers: &axum::http::HeaderMap) -> &'static str {
+    match requested {
+        Some("pl") => "pl",
+        Some("en") => "en",
+        _ => language(headers),
+    }
+}
+
+pub(crate) async fn charge_staff_quota(
+    pool: &PgPool,
+    actor: Uuid,
+    name: &str,
+    limit: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    let (count, retry_after): (i64, i64) = sqlx::query_as(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+         VALUES($1,sha256(uuid_send($2)),date_trunc('minute',statement_timestamp()),1)
+         ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE
+         SET count=least(web_rate_limits.count+1,$3+1)
+         RETURNING count,greatest(1,ceil(extract(epoch FROM
+           window_start + interval '1 minute' - statement_timestamp())))::bigint",
+    )
+    .bind(name)
+    .bind(actor)
+    .bind(limit)
+    .fetch_one(pool)
+    .await?;
+    Ok((count > limit).then_some(retry_after))
+}
+
+pub(crate) fn language(headers: &axum::http::HeaderMap) -> &'static str {
+    oteryn_web::Language::negotiate(headers).code()
+}
+
+pub(super) fn panel_language(headers: &axum::http::HeaderMap) -> &'static str {
+    language(headers)
+}
+pub(crate) fn messages(
     lang: &str,
 ) -> Option<fluent_bundle::FluentBundle<fluent_bundle::FluentResource>> {
-    let locale = lang.parse().ok()?;
-    let mut bundle = fluent_bundle::FluentBundle::new(vec![locale]);
-    let source = if lang == "en" {
-        include_str!("../../../templates/admin/en.ftl")
-    } else {
-        include_str!("../../../templates/admin/pl.ftl")
-    };
-    let resource = fluent_bundle::FluentResource::try_new(source.to_owned()).ok()?;
+    let mut bundle = fluent_bundle::FluentBundle::new(vec![lang.parse().ok()?]);
+    let resource = fluent_bundle::FluentResource::try_new(locale_source(lang).to_owned()).ok()?;
     bundle.add_resource(resource).ok()?;
     Some(bundle)
+}
+
+pub(crate) fn text(lang: &str, key: &str) -> String {
+    messages(lang)
+        .map(|bundle| message(&bundle, key))
+        .unwrap_or_default()
+}
+
+pub(crate) fn message(
+    bundle: &fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,
+    key: &str,
+) -> String {
+    bundle
+        .get_message(key)
+        .and_then(|message| {
+            let pattern = message.value()?;
+            Some(
+                bundle
+                    .format_pattern(pattern, None, &mut vec![])
+                    .into_owned(),
+            )
+        })
+        .unwrap_or_default()
 }
 pub(crate) fn translated(
     bundle: Option<&fluent_bundle::FluentBundle<fluent_bundle::FluentResource>>,
@@ -869,15 +1090,61 @@ fn translated_with_args(
         })
         .unwrap_or_default()
 }
+pub(crate) fn locale_source(lang: &str) -> &'static str {
+    if lang == "en" {
+        include_str!("../../../templates/admin/en.ftl")
+    } else {
+        include_str!("../../../templates/admin/pl.ftl")
+    }
+}
+
+/// Account-read composition status supplied by portal startup.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountReadStatus {
+    pub configured: bool,
+}
+
 #[derive(Template)]
 #[template(path = "admin/roles.html", config = "src/web_askama.toml")]
 struct Page {
     lang: &'static str,
     title: String,
     roles_label: String,
-    invites_label: String,
     reports_label: String,
-    reports_url: Option<&'static str>,
+    world_catalog_link: Option<(String, String)>,
+    moderate_reports: bool,
+    mail_link: Option<String>,
+    client_build_link: Option<String>,
+    world_daily_link: Option<String>,
+    character_cases_link: Option<String>,
+    projections_link: Option<String>,
+    native_login_link: Option<String>,
+    pages_link: Option<String>,
+    account_reads: Option<AccountReadStatus>,
+    optional_consents: bool,
+    closure_link: Option<String>,
+    incidents_link: Option<String>,
+    operational_mail_link: Option<String>,
+    players_label: String,
+    operations_link: Option<String>,
+    players: bool,
+    registration_policy_label: Option<String>,
+    errors_label: Option<String>,
+    system_label: Option<String>,
+    status_label: Option<String>,
+    charts_label: String,
+    can_view_charts: bool,
+    newsletter_label: Option<String>,
+    forum_label: Option<String>,
+    editorial_links: Vec<(&'static str, String)>,
+    section_links: Vec<(&'static str, String)>,
+    privileged_grants: Option<Vec<PendingGrant>>,
+    grant_viewer: Uuid,
+    next_grant: Option<Uuid>,
+    enforcement_link: Option<String>,
+    audit_link: Option<String>,
+    downloads_link: Option<String>,
+    audit_evidence_link: Option<String>,
     account_label: String,
     role_label: String,
     grant: String,
@@ -885,22 +1152,41 @@ struct Page {
     reason_label: String,
     reason_assignment: String,
     step_up_label: String,
-    navigation: Vec<panels::Link>,
     revoke: String,
     csrf: String,
     roles: Vec<(Uuid, String)>,
     manage: bool,
+    invitations_label: Option<String>,
     next: Option<Uuid>,
+    hireling_status: Option<hireling_status::Status>,
+    translations: fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,
 }
 impl Page {
+    fn text(&self, key: &str) -> String {
+        message(&self.translations, key)
+    }
+
+    fn can_approve(&self, grant: &PendingGrant) -> bool {
+        self.grant_viewer != grant.requester && self.grant_viewer != grant.target
+    }
+
     fn permission_catalog(&self) -> &'static [Permission] {
         Permission::ALL
+    }
+
+    fn referral_operations(&self) -> String {
+        text(self.lang, "referral-operations")
+    }
+
+    fn hireling_text(&self, key: &str) -> String {
+        message(&self.translations, key)
     }
 }
 const ROLE_PAGE_SIZE: i64 = 50;
 #[derive(Deserialize, Default)]
 struct RolePageQuery {
     after: Option<Uuid>,
+    grant_after: Option<Uuid>,
     lang: Option<String>,
 }
 pub(crate) async fn role_page(
@@ -928,8 +1214,12 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
-    headers: axum::http::HeaderMap,
-    chrome: Option<Extension<oteryn_ui::Chrome>>,
+    navigation: Option<Extension<PortalNavigation>>,
+    (account_reads, grant_flag): (
+        Option<Extension<AccountReadStatus>>,
+        Option<Extension<PrivilegedGrantsEnabled>>,
+    ),
+    (OriginalUri(uri), headers): (OriginalUri, axum::http::HeaderMap),
     Query(query): Query<RolePageQuery>,
 ) -> Response {
     let manage = match s.auth.check(context, Permission::ManageRoles).await {
@@ -937,14 +1227,27 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         Err(Error::Denied) => false,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let reports_url = if s.reports_enabled {
-        match s.auth.check_any(context, Area::Reports.permissions()).await {
-            Ok(()) => Some(REPORTS_PATH),
-            Err(Error::Denied) => None,
+    let moderate_reports = if navigation.as_ref().is_some_and(|nav| nav.reports_enabled) {
+        match s
+            .auth
+            .check(context, Permission::ManageSupportReports)
+            .await
+        {
+            Ok(()) => true,
+            Err(Error::Denied) => false,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     } else {
-        None
+        false
+    };
+    let support = match s
+        .auth
+        .check(context, Permission::ManageSupportTickets)
+        .await
+    {
+        Ok(()) => true,
+        Err(Error::Denied) => false,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let roles = if manage {
         match role_page(&s.pool, query.after).await {
@@ -954,6 +1257,19 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     } else {
         vec![]
     };
+    let privileged_grants = if manage && grant_flag.is_some() && uri.path() == "/admin/roles" {
+        match privileged_grants::pending(&s.pool, query.grant_after, ROLE_PAGE_SIZE).await {
+            Ok(rows) => Some(rows),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
+    let next_grant = privileged_grants
+        .as_ref()
+        .filter(|rows| rows.len() == ROLE_PAGE_SIZE as usize)
+        .and_then(|rows| rows.last())
+        .map(|grant| grant.id);
     let csrf = if manage {
         match session.csrf_token().await {
             Ok(v) => v,
@@ -962,91 +1278,310 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     } else {
         String::new()
     };
-    let lang = if query.lang.is_some() {
-        selected_language(&headers, query.lang.as_deref())
-    } else {
-        page_language(&headers, chrome.as_deref())
+    let lang = language_for(query.lang.as_deref(), &headers);
+    let mail_link = match s.auth.check(context, Permission::MailView).await {
+        Ok(()) => Some(text(lang, "mail-title")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let mut registry = panels::Registry::default();
-    for &(route, label, permission, flag) in crate::rbac::ADMIN_PANEL_SECTIONS {
-        registry.register(
-            flag.is_none_or(|key| std::env::var(key).as_deref() == Ok("true"))
-                && s.auth.check(context, permission).await.is_ok(),
-            panels::Entry {
-                panel: PanelKind::Admin,
-                route,
-                label,
-                permission: panels::Permission::Staff(permission.as_str()),
-            },
-        );
-    }
-    if std::env::var("OTERYN_ADMIN_ANALYTICS_PRESENT").as_deref() == Ok("true") {
-        let analytics_auth = crate::analytics::web::view_authorizer(
-            s.pool.clone(),
-            PortalIdentity::configured(s.pool.clone()),
-            true,
-        );
-        if let Some(permission) =
-            crate::analytics::web::view_permission(&analytics_auth, context).await
-        {
-            registry.register(
-                true,
-                panels::Entry {
-                    panel: PanelKind::Admin,
-                    route: crate::analytics::web::OVERVIEW_ROUTE,
-                    label: "ops-analytics",
-                    permission: panels::Permission::Staff(permission.as_str()),
-                },
-            );
+    let invitations_label = match (
+        invitations::allowed(&s, context, Permission::ListStaffInvites).await,
+        invitations::allowed(&s, context, Permission::CreateStaffInvite).await,
+    ) {
+        (Ok(true), _) | (_, Ok(true)) => Some(text(lang, "invite-title")),
+        (Ok(false), Ok(false)) => None,
+        _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let registration_policy_label = match s
+        .auth
+        .check(context, Permission::ViewRegistrationPolicy)
+        .await
+    {
+        Ok(()) => Some(text(lang, "registration-title")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let system_label = s
+        .auth
+        .check(context, Permission::ViewSystem)
+        .await
+        .ok()
+        .map(|()| text(lang, "system-title"));
+    let mut editorial_links = Vec::new();
+    for (permission, href, label) in [
+        (Permission::ManageNews, "/admin/news", "cms-news"),
+        (Permission::ManageEvents, "/admin/events", "cms-events"),
+        (
+            Permission::ManagePortalAnnouncements,
+            "/admin/announcements",
+            "cms-announcements",
+        ),
+    ] {
+        match s.auth.check(context, permission).await {
+            Ok(()) => editorial_links.push((href, text(lang, label))),
+            Err(Error::Denied) => continue,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
-    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true") {
-        let game_auth = Authorizer::new(s.pool.clone(), PortalIdentity::configured(s.pool.clone()))
-            .with_game_flags(crate::rbac::GamePermissionFlags {
-                enabled: true,
-                deploy: false,
-            });
-        for &(_, _, permission, _) in crate::rbac::GM_PANEL_SECTIONS {
-            if game_auth.check(context, permission).await.is_ok() {
-                registry.register(
-                    true,
-                    panels::Entry {
-                        panel: PanelKind::Admin,
-                        route: PanelKind::Gm.root(),
-                        label: PanelKind::Gm.label(),
-                        permission: panels::Permission::Staff(permission.as_str()),
-                    },
-                );
-                break;
+    let incidents_link = match s.auth.check(context, Permission::ViewAudit).await {
+        Ok(()) => Some(text(lang, "incident-title")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let operational_mail_link = match crate::operational_mail::http::visible(&s.auth, context).await
+    {
+        Ok(visible) => visible.then(|| text(lang, "operational-mail-title")),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let hireling_status = if uri.path() == "/admin" {
+        match s.auth.check(context, Permission::AdminAnalyticsView).await {
+            Ok(()) => Some(hireling_status::Status::load(&s.pool).await),
+            Err(Error::Denied) => None,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
+    let client_build_link = match s.auth.check(context, Permission::ManageDownloads).await {
+        Ok(()) => Some(text(lang, "build-title")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let world_daily_link = if navigation.is_some() {
+        match s.auth.check(context, Permission::GameWorldRead).await {
+            Ok(()) => Some(text(lang, "world-daily")),
+            Err(Error::Denied) => None,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
+    let enforcement_link = match s
+        .auth
+        .check(context, Permission::ManageSupportEnforcement)
+        .await
+    {
+        Ok(()) => Some(crate::support::web::text(lang, "enforcement")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let audit_link = if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
+        && s.auth.check_console_audit(context).await.is_ok()
+    {
+        Some(text(lang, "audit-link"))
+    } else {
+        None
+    };
+    let projections_link = match s.auth.check(context, Permission::GameCatalogAccess).await {
+        Ok(()) => Some(text(lang, "public-projections-title")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let operations_link = match crate::world_operations::has_scope(&s.pool, context.account).await {
+        Ok(true) => Some(text(lang, "ops-title")),
+        Ok(false) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let mut can_view_world = std::env::var("OTERYN_WORLD_ADMIN").as_deref() == Ok("true");
+    if can_view_world {
+        for permission in [
+            Permission::GameCatalogAccess,
+            Permission::ViewGameCatalogSnapshots,
+        ] {
+            match s.auth.check(context, permission).await {
+                Ok(()) => continue,
+                Err(Error::Denied) => {
+                    can_view_world = false;
+                    break;
+                }
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
         }
     }
+    let world_catalog_link =
+        can_view_world.then(|| (text(lang, "downloads-catalog"), text(lang, "world-catalog")));
+    let auth = &s.auth;
+    let link = |permission, label| async move {
+        match auth.check(context, permission).await {
+            Ok(()) => Ok(Some(text(lang, label))),
+            Err(Error::Denied) => Ok(None),
+            Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    };
+    let Ok(downloads_link) = link(Permission::ManageDownloads, "downloads-title").await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let audit_evidence_link = match s.auth.check(context, Permission::ViewAudit).await {
+        Ok(()) => Some(text(lang, "audit-evidence-title")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let native_login_link = match s.auth.check(context, Permission::ViewAudit).await {
+        Ok(()) => Some(text(lang, "native-login-title")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let pages_link = match s.auth.check(context, Permission::ManagePages).await {
+        Ok(()) => Some(text(lang, "pages-link")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let closure_link = match s.auth.check(context, Permission::ViewAudit).await {
+        Ok(()) => Some(text(lang, "account-closure-status")),
+        Err(Error::Denied) => None,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let errors_label = s
+        .auth
+        .check(context, Permission::ViewPortalErrors)
+        .await
+        .ok()
+        .map(|()| text(lang, "errors-title"));
+    let status_label = s
+        .auth
+        .check(context, Permission::StatusView)
+        .await
+        .ok()
+        .map(|()| crate::status::text(lang, "staff-title"));
+    let can_view_charts = s
+        .auth
+        .check(context, Permission::AdminAnalyticsView)
+        .await
+        .is_ok();
+    let newsletter_label = s
+        .auth
+        .check(context, Permission::NewsletterView)
+        .await
+        .is_ok()
+        .then(|| crate::newsletter::label(lang, "title"));
+    let forum_label = s
+        .auth
+        .check(context, Permission::ForumModerator)
+        .await
+        .ok()
+        .map(|()| text(lang, "forum"));
+    let section_links = match navigation {
+        Some(Extension(nav)) => match section_links(&s.auth, context, nav, support, lang).await {
+            Ok(links) => links,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        None => Vec::new(),
+    };
+    let can_grant =
+        s.grant_confirmation && s.auth.check(context, Permission::GrantRoles).await.is_ok();
+    let Some(translations) = messages(lang) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let tr = |key| message(&translations, key);
     oteryn_web::render(&Page {
+        section_links,
+        privileged_grants,
+        grant_viewer: context.account,
+        next_grant,
+        pages_link,
         lang,
-        title: text(lang, "title"),
-        roles_label: text(lang, "roles"),
-        invites_label: text(lang, "invite-title"),
-        reports_label: text(lang, "player-reports"),
-        reports_url,
-        account_label: text(lang, "account"),
-        role_label: text(lang, "role"),
-        grant: text(lang, "grant"),
-        can_grant: manage
-            && s.grant_confirmation
-            && s.auth.check(context, Permission::GrantRoles).await.is_ok(),
+        editorial_links,
+        registration_policy_label,
+        title: tr("title"),
+        roles_label: tr("roles"),
+        reports_label: tr("reports"),
+        world_catalog_link,
+        moderate_reports,
+        mail_link,
+        incidents_link,
+        operational_mail_link,
+        players_label: tr("players"),
+        players: s.players_enabled && support,
+        errors_label,
+        client_build_link,
+        world_daily_link,
+        character_cases_link: support.then(|| text(lang, "character-case-title")),
+        projections_link,
+        operations_link,
+        native_login_link,
+        account_reads: account_reads
+            .filter(|_| uri.path() == "/admin")
+            .map(|Extension(status)| status),
+        optional_consents: oteryn_identity::consents::OptionalConfig::configured().enabled,
+        closure_link,
+        system_label,
+        status_label,
+        charts_label: crate::charts::nav_label(lang),
+        can_view_charts,
+        newsletter_label,
+        forum_label,
+        account_label: tr("account"),
+        role_label: tr("role"),
+        grant: tr("grant"),
+        can_grant,
         reason_label: oteryn_ui::text(lang, "staff-action-reason"),
         reason_assignment: oteryn_ui::text(lang, "staff-action-role-assignment"),
         step_up_label: oteryn_ui::text(lang, "staff-action-step-up"),
-        navigation: registry.links(PanelKind::Admin, lang, |_| true),
-        revoke: text(lang, "revoke"),
+        revoke: tr("revoke"),
+        enforcement_link,
+        audit_link,
+        downloads_link,
+        audit_evidence_link,
         csrf,
         next: (roles.len() == ROLE_PAGE_SIZE as usize)
             .then(|| roles.last().map(|r| r.0))
             .flatten(),
         roles,
         manage,
+        invitations_label,
+        hireling_status,
+        translations,
     })
 }
+async fn section_links<A: AccountStateReader>(
+    auth: &Authorizer<A>,
+    context: CheckContext,
+    nav: PortalNavigation,
+    support: bool,
+    lang: &'static str,
+) -> Result<Vec<(&'static str, String)>, Error> {
+    use crate::console::{self, Operation};
+    let mut links = Vec::new();
+    if nav.console_enabled {
+        for (operation, href, label) in [
+            (Operation::Overview, "/console/dashboard", "dashboard"),
+            (Operation::Worlds, "/console/worlds", "worlds"),
+            (Operation::Nodes, "/console/nodes", "nodes"),
+            (Operation::Database, "/console/database", "database"),
+        ] {
+            match auth.check_console_section(context, operation).await {
+                Ok(()) => links.push((href, console::text(lang, label))),
+                Err(Error::Denied) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if nav.tickets_enabled && support {
+        links.push((
+            "/admin/support/tickets",
+            crate::support::web::text(lang, "tickets"),
+        ));
+    }
+    if nav.commerce_enabled {
+        for permission in [
+            Permission::ManagePremiumTime,
+            Permission::ManageMarketplace,
+            Permission::ReconcilePayments,
+        ] {
+            match auth.check(context, permission).await {
+                Ok(()) => {
+                    let label = if lang == "pl" { "Handel" } else { "Commerce" };
+                    links.push(("/admin/commerce", label.into()));
+                    break;
+                }
+                Err(Error::Denied) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(links)
+}
+
 #[derive(Deserialize)]
 struct RoleForm {
     #[serde(default)]
@@ -1059,14 +1594,21 @@ struct RoleForm {
     #[serde(default)]
     permissions: String,
     #[serde(default)]
+    grant_request: Uuid,
+    #[serde(default)]
     reason: String,
+    #[serde(default)]
+    version: i32,
 }
 async fn change<I: StaffSession, A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
+    grant_flag: Option<Extension<PrivilegedGrantsEnabled>>,
     Extension(authority): Extension<crate::rbac::MutationAuthorization>,
-    csrf: Option<Extension<oteryn_web::csrf::Verified>>,
-    chrome: Option<Extension<oteryn_ui::Chrome>>,
+    (csrf, chrome): (
+        Option<Extension<oteryn_web::csrf::Verified>>,
+        Option<Extension<oteryn_ui::Chrome>>,
+    ),
     headers: axum::http::HeaderMap,
     form: Result<Form<RoleForm>, FormRejection>,
 ) -> Response {
@@ -1121,6 +1663,19 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
         step_up: staff_actions::StepUp::RecentPassword,
     };
     let result = match form.action.as_str() {
+        "request-grant" | "approve-grant" if grant_flag.is_none() => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        "request-grant" => {
+            s.auth
+                .request_privileged_grant(context, form.account, form.role)
+                .await
+        }
+        "approve-grant" => {
+            s.auth
+                .approve_privileged_grant(context, form.grant_request, form.version)
+                .await
+        }
         "create" | "create-grant-role" | "set-permissions" => {
             let permissions: Result<Vec<Permission>, _> = form
                 .permissions
@@ -1226,7 +1781,8 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
             Ok(()) => StatusCode::FORBIDDEN.into_response(),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
-        Err(Error::InvalidInput | Error::RoleNotFound) => invalid(),
+        Err(Error::InvalidInput | Error::RoleNotFound) => StatusCode::BAD_REQUEST.into_response(),
+        Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

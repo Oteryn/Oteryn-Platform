@@ -1,10 +1,10 @@
 //! Authenticated browser gift-code dispatch. Item codes stay unavailable.
 use axum::{
-    Extension, Json, Router,
+    Extension, Form, Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use oteryn_store::{codes::*, premium};
@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 pub const GENERATE: &str = "/{lang}/admin/store/codes";
 pub const REDEEM: &str = "/{lang}/shop/codes/redeem";
+const REDEEM_FORM: &str = "/{lang}/shop/codes";
 #[derive(Clone, Debug)]
 struct Policy;
 impl wallet::AccountStateReader for Policy {
@@ -135,7 +136,10 @@ fn configured_from(
     sessions.csrf.trusted_origins = lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
     let player = Router::new()
         .route(REDEEM, post(redeem))
+        .route(REDEEM_FORM, post(submit_redemption_form))
         .route_layer(middleware::from_fn_with_state(state.clone(), budget))
+        // An authenticated read of the form does not spend a redemption attempt.
+        .route(REDEEM_FORM, get(redemption_form))
         .route_layer(middleware::from_fn_with_state(
             sessions,
             oteryn_web::session::middleware,
@@ -293,6 +297,62 @@ async fn generate(
         Err(e) => failure(&lang, e),
     }
 }
+async fn redemption_form(
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+) -> Response {
+    if !matches!(lang.as_str(), "pl" | "en") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if session.account_id().await.is_none() {
+        return Redirect::to(&format!("/{lang}/login")).into_response();
+    }
+    let Ok(csrf) = session.csrf_token().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    oteryn_store::web::gift_code_page(&lang, &csrf, Uuid::now_v7(), None)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemForm {
+    _csrf: String,
+    code: String,
+    operation: Uuid,
+}
+
+async fn submit_redemption_form(
+    Path(lang): Path<String>,
+    State(state): State<Context>,
+    Extension(session): Extension<BrowserSession>,
+    Form(input): Form<RedeemForm>,
+) -> Response {
+    if !matches!(lang.as_str(), "pl" | "en") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(account) = session.account_id().await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(csrf) = session.csrf_token().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (status, operation) =
+        match redeem_account(&state, account, input.code, input.operation).await {
+            Ok(_) => (StatusCode::OK, Uuid::now_v7()),
+            Err(error) => {
+                let status = failure_status(error);
+                // Keep the key when the first attempt's outcome may be unknown.
+                let operation = if status == StatusCode::SERVICE_UNAVAILABLE {
+                    input.operation
+                } else {
+                    Uuid::now_v7()
+                };
+                (status, operation)
+            }
+        };
+    oteryn_store::web::gift_code_page(&lang, &csrf, operation, Some(status))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Redeem {
@@ -312,22 +372,29 @@ async fn redeem(
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match state
-        .codes
-        .redeem_player(&Redemption {
-            code: input.code,
-            key: input.operation,
-            account,
-            character_ref: None,
-        })
-        .await
-    {
+    match redeem_account(&state, account, input.code, input.operation).await {
         Ok(result) => {
             Json(serde_json::json!({"redemption_id":result.redemption_id,"amount":result.amount}))
                 .into_response()
         }
         Err(e) => failure(&lang, e),
     }
+}
+async fn redeem_account(
+    state: &Context,
+    account: Uuid,
+    code: String,
+    operation: Uuid,
+) -> Result<Receipt, Error> {
+    state
+        .codes
+        .redeem_player(&Redemption {
+            code,
+            key: operation,
+            account,
+            character_ref: None,
+        })
+        .await
 }
 fn localized_extraction_error(lang: &str, response: Response) -> Response {
     if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
@@ -352,13 +419,19 @@ fn invalid_input(lang: &str) -> Response {
 }
 
 fn failure(lang: &str, error: Error) -> Response {
+    if matches!(error, Error::Invalid) {
+        return invalid_input(lang);
+    }
+    failure_status(error).into_response()
+}
+
+fn failure_status(error: Error) -> StatusCode {
     match error {
-        Error::Invalid => return invalid_input(lang),
+        Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Denied | Error::Refused => StatusCode::FORBIDDEN,
         Error::Conflict => StatusCode::CONFLICT,
         Error::Disabled | Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
-    .into_response()
 }
 
 #[cfg(test)]

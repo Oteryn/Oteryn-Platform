@@ -667,6 +667,13 @@ async fn postgres_retention_purge_and_replay_cannot_resurrect() -> TestResult {
             .fetch_one(&db)
             .await?;
     assert!(payload.is_none());
+    let session_fence: (bool, i64, i64) = sqlx::query_as(
+        "SELECT erased,observed_at,expires_at FROM stats_v2_subjects
+         WHERE family='character_online_sessions'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(session_fence, (true, 1, 1));
     apply(
         &db,
         Some(Family::WorldDailyKills),
@@ -701,7 +708,15 @@ async fn postgres_retention_purge_and_replay_cannot_resurrect() -> TestResult {
         .await,
         Err(Error::Unavailable)
     );
-    assert_eq!(online::purge(&db, world_expiry).await, Ok(2));
+    // Replay leaves the session scrubbed. Only the world row needs purging.
+    assert_eq!(online::purge(&db, world_expiry).await, Ok(1));
+    let erased: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM stats_v2_subjects
+         WHERE erased AND payload IS NULL AND observed_at=1 AND expires_at=1",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(erased, 2);
     dispose(db).await
 }
 #[tokio::test]

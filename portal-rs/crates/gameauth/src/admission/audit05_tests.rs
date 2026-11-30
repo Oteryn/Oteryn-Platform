@@ -336,7 +336,16 @@ async fn audit05_04_replay_waits_for_account_before_attempt() -> TestResult {
     writer.commit().await?;
     assert_eq!(
         task.await?.err().map(|r| r.error),
-        Some(Error::TicketRejected)
+        Some(Error::GrantExpired)
+    );
+    let expires_at_ms: i64 =
+        sqlx::query_scalar("SELECT expires_at_ms FROM native_admissions WHERE attempt_ref=$1")
+            .bind(f.request.attempt_ref)
+            .fetch_one(&f.db.pool)
+            .await?;
+    assert_eq!(
+        expires_at_ms, 0,
+        "credential rotation must expire the retained attempt"
     );
     f.close().await
 }
@@ -736,6 +745,104 @@ async fn recovery_fixture(
 }
 
 #[tokio::test]
+async fn admission_with_missing_character_watermark_refuses_as_route_unavailable() -> TestResult {
+    let f = Fixture::new().await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='2',watermark_epoch=NULL,source_authority=NULL,complete_through=NULL,observed_at=NULL")
+        .execute(&f.db.pool).await?;
+    let result = store::admit(
+        &f.db.pool,
+        &f.request,
+        &Accounts,
+        &f.authority,
+        Some(f.signer.as_ref()),
+        None,
+    )
+    .await;
+    assert_eq!(result.err().map(|r| r.error), Some(Error::RouteUnavailable));
+    let used: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM game_login_tickets WHERE ticket_hash=$1",
+    )
+    .bind(f.request.ticket_hash())
+    .fetch_one(&f.db.pool)
+    .await?;
+    assert!(!used);
+    f.close().await
+}
+
+#[derive(Debug)]
+struct FeedAgingSigner {
+    inner: Arc<dyn GrantSigner>,
+    pool: sqlx::PgPool,
+}
+
+impl GrantSigner for FeedAgingSigner {
+    fn prepare(&self) -> Future<'_, ()> {
+        self.inner.prepare()
+    }
+
+    fn prepare_on<'a>(&'a self, db: &'a mut PgConnection) -> Future<'a, ()> {
+        self.inner.prepare_on(db)
+    }
+
+    fn sign(&self, payload: &[u8], expires: u64, now: u64) -> Result<String, Error> {
+        self.inner.sign(payload, expires, now)
+    }
+
+    fn sign_async<'a>(&'a self, payload: &'a [u8], expires: u64, now: u64) -> Future<'a, String> {
+        Box::pin(async move {
+            let token = self.inner.sign_async(payload, expires, now).await?;
+            sqlx::query("UPDATE test_recovery_clock SET at=at+interval '2 seconds'")
+                .execute(&self.pool)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            Ok(token)
+        })
+    }
+
+    fn resign(&self, input: &str, expires: u64, now: u64) -> Result<String, Error> {
+        self.inner.resign(input, expires, now)
+    }
+}
+
+#[tokio::test]
+async fn recovery_refuses_when_character_watermark_ages_during_signing() -> TestResult {
+    let f = Fixture::new().await?;
+    let (request, mut issuer) = recovery_fixture(&f).await?;
+    // In this isolated schema, freeze the database clock until signing advances it.
+    sqlx::raw_sql(
+        "CREATE TABLE test_recovery_clock AS SELECT clock_timestamp() AS at;
+         CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+           SET search_path FROM CURRENT AS 'SELECT at FROM test_recovery_clock';
+         UPDATE account_character_feed
+           SET complete_through=floor(extract(epoch FROM (SELECT at FROM test_recovery_clock)))-28;",
+    ).execute(&f.db.pool).await?;
+    issuer.signer = Some(Arc::new(FeedAgingSigner {
+        inner: issuer.signer.take().ok_or("signer")?,
+        pool: f.db.pool.clone(),
+    }));
+    let runtime = runtime::Settings {
+        freshness_seconds: 60,
+        ..f.authority.issuance.runtime.clone()
+    };
+    let result = recovery::recover(&f.db.pool, &request, &Accounts, &issuer, &runtime).await;
+    let aged: bool = sqlx::query_scalar("SELECT extract(epoch FROM at)-complete_through > 29 FROM test_recovery_clock, account_character_feed")
+        .fetch_one(&f.db.pool).await?;
+    assert!(
+        aged,
+        "the watermark must age after the signer produces the grant: {result:?}"
+    );
+    assert_eq!(
+        result.err().map(|r| r.error),
+        Some(recovery::RecoveryError::RouteUnavailable)
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_recoveries")
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    f.close().await
+}
+
+#[tokio::test]
 async fn wave2_01_unrelated_account_lock_does_not_block_recovery() -> TestResult {
     let started = std::time::Instant::now();
     let f = Fixture::new().await?;
@@ -879,6 +986,7 @@ async fn wave2_02_incomplete_bodies_have_absolute_deadline() -> TestResult {
 struct StalledStorage {
     memory: Memory,
     stall: Arc<std::sync::atomic::AtomicBool>,
+    entered: tokio::sync::mpsc::Sender<std::time::Instant>,
 }
 impl keys::KeyStorage for StalledStorage {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, keys::KeyError> {
@@ -886,6 +994,7 @@ impl keys::KeyStorage for StalledStorage {
     }
     fn save(&self, bytes: &[u8]) -> Result<(), keys::KeyError> {
         if self.stall.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.entered.try_send(std::time::Instant::now());
             std::thread::sleep(Duration::from_secs(6));
         }
         self.memory.save(bytes)
@@ -897,6 +1006,7 @@ async fn wave2_05_stalled_custody_preserves_timer_and_request_deadline() -> Test
     let started = std::time::Instant::now();
     let mut f = Fixture::new().await?;
     let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered, mut storage_start) = tokio::sync::mpsc::channel(1);
     let settings = keys::Settings {
         enabled: true,
         key_purpose: "fresh_entry".into(),
@@ -909,6 +1019,7 @@ async fn wave2_05_stalled_custody_preserves_timer_and_request_deadline() -> Test
         StalledStorage {
             memory: Memory::default(),
             stall: stall.clone(),
+            entered,
         },
     )?;
     let key = ring.generate_next("stalled-custody")?;
@@ -926,9 +1037,15 @@ async fn wave2_05_stalled_custody_preserves_timer_and_request_deadline() -> Test
     let clock = std::time::Instant::now();
     let concurrent = f.signer.clone();
     let timer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let entered = tokio::time::timeout(Duration::from_secs(5), storage_start.recv())
+            .await
+            .map_err(|_| "admission did not enter custody storage")?
+            .ok_or("custody storage dropped before the write")?;
         // Another request prepares while the first holds the custody mutex.
-        concurrent.prepare().await?;
+        concurrent
+            .prepare()
+            .await
+            .map_err(|error| error.to_string())?;
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(250),
@@ -938,7 +1055,7 @@ async fn wave2_05_stalled_custody_preserves_timer_and_request_deadline() -> Test
             .is_err(),
             "concurrent signing must await the custody permit"
         );
-        Ok::<_, Error>(clock.elapsed())
+        Ok::<_, String>(entered.elapsed())
     });
     let result = store::admit(
         &f.db.pool,
@@ -1427,6 +1544,65 @@ async fn publish_beta(
     sqlx::query("INSERT INTO game_channels(world_id,channel_id,channel_key,native_login_enabled,native_route_host,native_route_port,native_route_tls_server_name,native_route_version,native_route_revision) VALUES($1,$2,'beta',true,$3,7172,$3,1,$4) ON CONFLICT (world_id,channel_id) DO UPDATE SET native_route_host=excluded.native_route_host,native_route_tls_server_name=excluded.native_route_tls_server_name,native_route_revision=excluded.native_route_revision")
         .bind(world).bind(channel).bind(host).bind(revision).execute(db).await.map_err(|_| Error::Unavailable)?;
     Ok(())
+}
+
+#[tokio::test]
+async fn grant_waits_for_world_route_publication() -> TestResult {
+    let f = Fixture::new().await?;
+    let world: Uuid = runtime::tests::WORLD.parse()?;
+    let mut request = f.request.clone();
+    request.protocol = 3;
+    let settings = Protocol3 {
+        runtime: f.authority.issuance.runtime.clone(),
+        handles: Handles::Off,
+    };
+    {
+        let mut publisher = f.db.pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *publisher)
+            .await?;
+        grant::lock_route_publication(&mut publisher, world).await?;
+        publish_beta(&mut publisher, world, Uuid::now_v7(), "node.example.test").await?;
+
+        let grant = store::prepare_admission(
+            &f.db.pool,
+            &request,
+            &Accounts,
+            &f.authority,
+            Some(f.signer.as_ref()),
+            Some(&settings),
+        );
+        tokio::pin!(grant);
+        let waiting = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = (SELECT application_name FROM pg_stat_activity WHERE pid=$1) AND $1 = ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(&f.db.pool).await?;
+                if blocked {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut grant => {
+                assert!(result.is_err(), "grant prepared while publication was still open");
+                return Err("grant refused before the publication committed".into());
+            }
+            result = tokio::time::timeout(Duration::from_secs(2), waiting) => result??,
+        }
+        publisher.commit().await?;
+        assert_eq!(
+            grant.await.err().map(|r| r.error),
+            Some(Error::RouteUnavailable)
+        );
+    }
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_admissions WHERE attempt_ref=$1")
+            .bind(request.attempt_ref)
+            .fetch_one(&f.db.pool)
+            .await?;
+    assert_eq!(rows, 0);
+    f.close().await
 }
 
 #[tokio::test]

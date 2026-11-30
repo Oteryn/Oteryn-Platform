@@ -26,22 +26,32 @@ mod unit {
         }));
     }
 }
+
 use super::*;
+
 use axum::{
     body::{Body, to_bytes},
     http::{Request as HttpRequest, StatusCode},
 };
+
 use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+
 use sqlx::postgres::PgPoolOptions;
+
 use std::sync::Arc;
+
 use tower::ServiceExt;
+
 const COMMAND_AUTHORITY: &str = "oteryn:character-authority:primary";
+
 const PROJECTION_AUTHORITY: &str = "oteryn:character-services:primary";
+
 struct Database {
     pool: PgPool,
     admin: PgPool,
     schema: String,
 }
+
 impl Database {
     async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
@@ -111,6 +121,7 @@ impl Database {
         self.admin.close().await;
     }
 }
+
 fn settings() -> Settings {
     Settings {
         enabled: true,
@@ -131,6 +142,7 @@ fn settings() -> Settings {
         }),
     }
 }
+
 async fn current(pool: &PgPool) -> u64 {
     let n: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
         .fetch_one(pool)
@@ -138,6 +150,7 @@ async fn current(pool: &PgPool) -> u64 {
         .unwrap();
     n as u64
 }
+
 fn snapshot(
     account: Uuid,
     character: Uuid,
@@ -154,6 +167,7 @@ fn snapshot(
         "{{\"contract_version\":2,\"operation\":\"PublishCharacterServiceStateV2\",\"source_authority\":\"{PROJECTION_AUTHORITY}\",\"account_id\":\"{account}\",\"character_id\":\"{character}\",\"projection_epoch\":\"1\",\"projection_revision\":\"{revision}\",\"source_observed_at\":\"{at}\",\"character_revision\":\"{cr}\",\"world_id\":\"01934f10-7c02-7001-805b-3b1122334401\",\"name\":\"Aldric\",\"sex\":null,\"lifecycle\":\"{lifecycle}\",\"deletion_operation_id\":{id},\"deletion_scheduled_at\":{start},\"deletion_effective_at\":{end}}}"
     )
 }
+
 async fn seed(s: &Services, account: Uuid, character: Uuid, coins: i64) {
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES ($1,$1::text||'@example.invalid','test','active',now(),'en') ON CONFLICT DO NOTHING")
         .bind(account)
@@ -182,6 +196,7 @@ async fn seed(s: &Services, account: Uuid, character: Uuid, coins: i64) {
         sqlx::query("INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta) VALUES ($1,$2,$3,$4,0)").bind(Uuid::now_v7()).bind(id).bind(account).bind(coins).execute(&s.pool).await.unwrap();
     }
 }
+
 fn rename(character: Uuid) -> super::Request {
     super::Request {
         accepted_price: Some(70),
@@ -192,6 +207,7 @@ fn rename(character: Uuid) -> super::Request {
         },
     }
 }
+
 fn receipt(c: &commands::CommandStatus, committed: bool, generation: u64) -> String {
     let v = wire::decode_value(c.intent_json.as_bytes(), 4096).unwrap();
     let cmd = wire::string(&v, "command").unwrap();
@@ -236,10 +252,240 @@ fn receipt(c: &commands::CommandStatus, committed: bool, generation: u64) -> Str
     raw += &format!(",\"recovery_generation\":\"{generation}\",\"decided_at\":\"1790000002\"}}");
     raw
 }
+
 async fn balance(s: &Services, account: Uuid) -> (i64, i64) {
     let b = s.wallet().balance(account).await.unwrap();
     (b.available, b.reserved)
 }
+
+async fn bazaar_character_listing(
+    tx: &mut PgConnection,
+    account: Uuid,
+    character: Uuid,
+    world: Uuid,
+) -> Uuid {
+    let listing = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at)
+                 VALUES($1,$2,'character','auction','coins',100,false,now()+interval '1 day')",
+    )
+    .bind(listing)
+    .bind(account)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,quantity,publication_consent,input_binding)
+                 VALUES($1,$2,$3,$4,$4,8,$5,1,true,jsonb_build_object('asset_id',$4::uuid)::text)")
+        .bind(listing)
+        .bind(Uuid::now_v7())
+        .bind(world)
+        .bind(character)
+        .bind(Sha256::digest(listing.as_bytes()).to_vec())
+        .execute(tx)
+        .await
+        .unwrap();
+    listing
+}
+
+async fn bazaar_intent(tx: &mut PgConnection, account: Uuid, listing: Uuid, intent: &str) {
+    sqlx::query("INSERT INTO bazaar_game_outbox(operation_id,issuance_key,listing_id,actor_id,command,source_revision,intent,binding_digest,projection_epoch,recovery_generation)
+                 SELECT (j->>'operation_id')::uuid,j->>'operation_id',$2,$3,j->>'command',(j->>'source_revision')::numeric,$1,$4,1,1 FROM (SELECT $1::jsonb AS j) i")
+        .bind(intent)
+        .bind(listing)
+        .bind(account)
+        .bind(format!("{:x}", Sha256::digest(intent.as_bytes())))
+        .execute(tx)
+        .await
+        .unwrap();
+}
+
+async fn assert_no_service_issuance(service: &Services, account: Uuid) {
+    assert_eq!(balance(service, account).await, (100, 0));
+    let wrote: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE account_id=$1 AND kind='reserve')
+          OR EXISTS(SELECT 1 FROM character_service_orders WHERE account_id=$1)
+          OR EXISTS(SELECT 1 FROM character_commands WHERE account_id=$1)",
+    )
+    .bind(account)
+    .fetch_one(&service.pool)
+    .await
+    .unwrap();
+    assert!(!wrote);
+}
+
+#[tokio::test]
+async fn postgres_bazaar_lock_committed_while_service_waits_blocks_rename() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+
+    let mut bazaar = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=1, projection_epoch=1, recovery_generation=1 WHERE singleton")
+        .execute(&mut *bazaar).await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *bazaar)
+        .await
+        .unwrap();
+    let world = Uuid::now_v7();
+    let listing = bazaar_character_listing(&mut bazaar, account, character, world).await;
+    let operation = Uuid::now_v7();
+    let decision = Uuid::now_v7();
+    let issued = current(&db.pool).await;
+    let expires = issued + 300;
+    let intent = format!(
+        r#"{{"contract_version":2,"command":"LockBazaarCharacter","variant":"PLATFORM_BAZAAR","issuer_authority":"OTERYN_PLATFORM_BAZAAR_AUTHORITY","issuer_decision_id":"{decision}","source_revision":"1","operation_id":"{operation}","listing_id":"{listing}","seller_account_id":"{account}","world_id":"{world}","character_id":"{character}","expected_character_revision":"8","eligibility_revision":"1","snapshot_schema_version":1,"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_BAZAAR_AUTHORITY"}}"#
+    );
+    bazaar_intent(&mut bazaar, account, listing, &intent).await;
+
+    let writer = service.clone();
+    let request = rename(character);
+    let retry = request.clone();
+    let mut issuance = tokio::spawn(async move { writer.request(account, request).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                result = &mut issuance => panic!("service finished before Bazaar committed: {result:?}"),
+                waiting = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                       WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock')"
+                ).bind(blocker).fetch_one(&db.pool) => {
+                    if waiting.unwrap() {
+                        break;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("service did not wait for the Bazaar issuer");
+    bazaar.commit().await.unwrap();
+    assert!(matches!(issuance.await.unwrap(), Err(Error::Conflict)));
+    assert_no_service_issuance(&service, account).await;
+
+    let mut bazaar = db.pool.begin().await.unwrap();
+    let receipt = format!(
+        r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV1","source_authority":"{COMMAND_AUTHORITY}","command":"LockBazaarCharacter","operation_id":"{operation}","outcome":"REJECTED","result_code":"CHAR_CMD_INTENT_EXPIRED","result_data":null,"recovery_generation":"1","decided_at":"{}"}}"#,
+        current(&db.pool).await
+    );
+    let intent_hash = Sha256::digest(intent.as_bytes());
+    let receipt_hash = Sha256::digest(receipt.as_bytes());
+    sqlx::query("INSERT INTO bazaar_authority_receipts(operation_id,recovery_generation,source_authority,intent_digest,receipt_digest,receipt,outcome)
+                 VALUES($1,1,$2,$3,$4,$5,'REJECTED')")
+        .bind(operation)
+        .bind(COMMAND_AUTHORITY)
+        .bind(format!("{intent_hash:x}"))
+        .bind(format!("{receipt_hash:x}"))
+        .bind(&receipt)
+        .execute(&mut *bazaar)
+        .await
+        .unwrap();
+    bazaar.commit().await.unwrap();
+    assert!(matches!(
+        service.request(account, retry.clone()).await,
+        Err(Error::Conflict)
+    ));
+    assert_no_service_issuance(&service, account).await;
+
+    // BazaarAuthorityDecisionV1 uses two 32-byte digest fields and generation 1.
+    let mut decision = vec![0x0a, 32];
+    decision.extend_from_slice(&intent_hash);
+    decision.extend_from_slice(&[0x12, 32]);
+    decision.extend_from_slice(&receipt_hash);
+    decision.extend_from_slice(&[0x18, 1]);
+    sqlx::query("INSERT INTO bazaar_authority_decisions(event_id,envelope_semantics,transaction_id,ordinal,event_count,operation_id,recovery_generation,source_authority,payload,payload_digest)
+                 VALUES($1,$2,$3,1,1,$4,1,$5,$2,$6)")
+        .bind(Uuid::now_v7())
+        .bind(&decision)
+        .bind(Uuid::now_v7())
+        .bind(operation)
+        .bind(PROJECTION_AUTHORITY)
+        .bind(Sha256::digest(&decision).to_vec())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let result = service.request(account, retry.clone()).await.unwrap();
+    assert_eq!(balance(&service, account).await, (30, 70));
+    let replay = service.request(account, retry).await.unwrap();
+    assert_eq!(replay.operation_id, result.operation_id);
+    assert_eq!(balance(&service, account).await, (30, 70));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_expired_unpublished_bazaar_bind_blocks_rename() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+
+    let mut bazaar = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=1, projection_epoch=1, recovery_generation=1 WHERE singleton")
+        .execute(&mut *bazaar).await.unwrap();
+    let world = Uuid::now_v7();
+    let listing = bazaar_character_listing(&mut bazaar, account, character, world).await;
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *bazaar)
+        .await
+        .unwrap();
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT nextval(pg_get_serial_sequence('character_commands','source_revision'))",
+    )
+    .fetch_one(&mut *bazaar)
+    .await
+    .unwrap();
+    let operation = Uuid::now_v7();
+    let decision = Uuid::now_v7();
+    let escrow = Uuid::now_v7();
+    let expires = current(&db.pool).await - 1;
+    let issued = expires - 300;
+    let binding = format!(
+        r#"{{"character_id":"{character}","expected_from_account_id":"{account}","to_account_id":"{escrow}","purpose":"BAZAAR_LISTING_ESCROW"}}"#
+    );
+    let intent = format!(
+        r#"{{"contract_version":1,"command":"TransferCharacterOwnership","variant":"PLATFORM_BAZAAR_TRANSFER","issuer_authority":"OTERYN_PLATFORM_CHARACTER_AUTHORITY","issuer_decision_id":"{decision}","source_revision":"{revision}","operation_id":"{operation}",{},"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_CHARACTER_AUTHORITY"}}"#,
+        &binding[1..binding.len() - 1]
+    );
+    let digest = format!("{:x}", Sha256::digest(intent.as_bytes()));
+    sqlx::query("INSERT INTO bazaar_authority_transfers(operation_id,listing_id,purpose,decision_id,source_revision,intent,intent_digest,binding,projection_epoch,recovery_generation)
+                 VALUES($1,$2,'BAZAAR_LISTING_ESCROW',$3,$4,$5,$6,$7,1,1)")
+        .bind(operation)
+        .bind(listing)
+        .bind(decision)
+        .bind(revision)
+        .bind(&intent)
+        .bind(&digest)
+        .bind(&binding)
+        .execute(&mut *bazaar)
+        .await
+        .unwrap();
+    let bind = Uuid::now_v7();
+    let lock = Uuid::now_v7();
+    let bind_decision = Uuid::now_v7();
+    let bind_intent = format!(
+        r#"{{"contract_version":2,"command":"BindBazaarCharacterTransfer","variant":"PLATFORM_BAZAAR","issuer_authority":"OTERYN_PLATFORM_BAZAAR_AUTHORITY","issuer_decision_id":"{bind_decision}","source_revision":"1","operation_id":"{bind}","listing_id":"{listing}","seller_account_id":"{account}","world_id":"{world}","character_id":"{character}","lock_id":"{lock}","expected_lock_revision":"1","transfer_operation_id":"{operation}","transfer_binding_digest":"{digest}","purpose":"BAZAAR_LISTING_ESCROW","sale_id":null,"funding":null,"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_BAZAAR_AUTHORITY"}}"#
+    );
+    bazaar_intent(&mut bazaar, account, listing, &bind_intent).await;
+    bazaar.commit().await.unwrap();
+
+    assert!(matches!(
+        service.request(account, rename(character)).await,
+        Err(Error::Conflict)
+    ));
+    assert_no_service_issuance(&service, account).await;
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_reservation_insufficient_funds_and_transaction_rollback() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -268,6 +514,7 @@ async fn postgres_reservation_insufficient_funds_and_transaction_rollback() {
     assert_eq!(balance(&s, a).await, (60, 0));
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_concurrent_reservations_cannot_overspend() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -308,6 +555,7 @@ async fn postgres_concurrent_reservations_cannot_overspend() {
     assert_eq!(balance(&s, a).await, (30, 70));
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_settlement_replay_conflict_and_concurrency() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -362,6 +610,7 @@ async fn postgres_settlement_replay_conflict_and_concurrency() {
     assert_eq!(balance(&s, a).await, (30, 0));
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_rename_receipt_capture_refusal_release_and_exact_replay() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -392,6 +641,315 @@ async fn postgres_rename_receipt_capture_refusal_release_and_exact_replay() {
     assert_eq!(balance(&s, a).await, (130, 0));
     db.close().await;
 }
+
+// Seed Wallet's credited principal and its corresponding available lot.
+async fn service_purchase_lot(
+    s: &Services,
+    account: Uuid,
+    coins: i64,
+    age: i32,
+    hold: i32,
+) -> Uuid {
+    let purchase = Uuid::now_v7();
+    let credit = Uuid::now_v7();
+    sqlx::query(
+        "WITH operation AS (
+            INSERT INTO wallet_operations(id,kind,account_id,amount)
+            VALUES ($2,'top_up',$3,$4) RETURNING id
+         ), entry AS (
+            INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+            SELECT $5,id,$3,$4,0 FROM operation
+         )
+         INSERT INTO wallet_purchase_lots(purchase_id,credit_operation_id,account_id,
+             credited,remaining,provider,capture_id,method_code,sandbox,purchased_at,
+             matures_at,hold_days,policy_revision)
+         SELECT $1,id,$3,$4,$4,'test',$1::uuid::text,'card',false,
+                statement_timestamp()-$6::int*interval '24 hours',
+                statement_timestamp()+($7::int-$6::int)*interval '24 hours',$7,'test'
+         FROM operation",
+    )
+    .bind(purchase)
+    .bind(credit)
+    .bind(account)
+    .bind(coins)
+    .bind(Uuid::now_v7())
+    .bind(age)
+    .bind(hold)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    purchase
+}
+
+async fn service_lots(s: &Services, account: Uuid) -> Vec<(Uuid, i64, String)> {
+    sqlx::query_as(
+        "SELECT purchase_id,remaining,matures_at::text FROM wallet_purchase_lots
+         WHERE account_id=$1 ORDER BY purchased_at,purchase_id",
+    )
+    .bind(account)
+    .fetch_all(&s.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_own_use_release_after_flag_off_restores_original_lots() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    s.coin_maturity = true;
+    let (a, c) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&s, a, c, 100).await;
+    let older = service_purchase_lot(&s, a, 50, 2, 180).await;
+    let newer = service_purchase_lot(&s, a, 40, 1, 30).await;
+    let original = service_lots(&s, a).await;
+    let cmd = s.request(a, rename(c)).await.unwrap();
+    let held = service_lots(&s, a).await;
+    assert_eq!(
+        held,
+        vec![
+            (older, 0, original[0].2.clone()),
+            (newer, 20, original[1].2.clone())
+        ]
+    );
+    assert_eq!(balance(&s, a).await, (120, 70));
+
+    s.coin_maturity = false;
+    let raw = receipt(&cmd, false, 3);
+    s.receive(raw.as_bytes()).await.unwrap();
+    s.receive(raw.as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (190, 0));
+    let restored = service_lots(&s, a).await;
+    db.close().await;
+    assert_eq!(restored, original);
+}
+
+#[tokio::test]
+async fn postgres_own_use_keeps_debt_and_owner_checks() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    s.coin_maturity = true;
+    let (a, b, c, other) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    seed(&s, a, c, 100).await;
+    seed(&s, b, other, 100).await;
+    assert!(matches!(s.request(b, rename(c)).await, Err(Error::Denied)));
+    oteryn_db::test_support::coin_chargeback_hold(&db.pool, a)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM coin_purchase_holds WHERE account_id=$1")
+        .bind(a)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut conn = db.pool.acquire().await.unwrap();
+    assert_eq!(
+        oteryn_wallet::outstanding_debt(&mut conn, a).await.unwrap(),
+        10
+    );
+    drop(conn);
+    assert!(matches!(s.request(a, rename(c)).await, Err(Error::Denied)));
+    assert_eq!(balance(&s, a).await, (100, 0));
+    assert_eq!(balance(&s, b).await, (100, 0));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_service_orders")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_own_use_flag_off_keeps_legacy_reserve_and_release() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    s.coin_maturity = false;
+    let (a, c) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&s, a, c, 100).await;
+    let cmd = s.request(a, rename(c)).await.unwrap();
+    assert_eq!(balance(&s, a).await, (30, 70));
+
+    s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (100, 0));
+    let reserve_reason: Option<String> =
+        sqlx::query_scalar("SELECT reason FROM wallet_operations WHERE kind='reserve'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(reserve_reason, None);
+
+    let cmd = s.request(a, rename(c)).await.unwrap();
+    s.coin_maturity = true;
+    s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (100, 0));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM wallet_lot_allocations),
+                    (SELECT count(*) FROM wallet_maturity_receipts)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        (0, 0)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_own_use_captures_once_and_refunds_original_payer_under_outgoing_freeze() {
+    use oteryn_wallet::{Error as WalletError, Refusal};
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("own-use test requires PostgreSQL");
+    let mut s = Services::new(db.pool.clone(), settings());
+    let (a, b, c, other) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    seed(&s, a, c, 100).await;
+    seed(&s, b, other, 0).await;
+    service_purchase_lot(&s, a, 30, 2, 0).await;
+    service_purchase_lot(&s, a, 20, 1, 30).await;
+    let original = service_lots(&s, a).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    oteryn_wallet::freeze_outgoing_in(&mut tx, Uuid::now_v7(), a, b, "review", "test freeze")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    s.coin_maturity = false;
+    let request = rename(c);
+    assert!(matches!(
+        s.request(a, request.clone()).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(balance(&s, a).await, (150, 0));
+
+    s.coin_maturity = true;
+    let cmd = s.request(a, request.clone()).await.unwrap();
+    assert_eq!(s.request(a, request).await.unwrap(), cmd);
+    let (reservation, capture): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT reservation_id, settlement_id FROM character_service_orders WHERE operation_id=$1",
+    )
+    .bind(cmd.operation_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let allocations: Vec<(Option<Uuid>, i64, bool)> = sqlx::query_as(
+        "SELECT purchase_id,coins,was_pending FROM wallet_lot_allocations
+         WHERE operation_id=$1 ORDER BY position",
+    )
+    .bind(reservation)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        allocations,
+        vec![
+            (Some(original[1].0), 20, true),
+            (Some(original[0].0), 30, false),
+            (None, 20, false)
+        ]
+    );
+
+    let altered = receipt(&cmd, true, 3).replace("Aldric Vale", "Different Name");
+    assert!(s.receive(altered.as_bytes()).await.is_err());
+    assert_eq!(balance(&s, a).await, (80, 70));
+    let raw = receipt(&cmd, true, 3);
+    s.receive(raw.as_bytes()).await.unwrap();
+    s.receive(raw.as_bytes()).await.unwrap();
+    assert_eq!(balance(&s, a).await, (80, 0));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM wallet_operations WHERE kind='capture' AND reference_id=$1",
+        )
+        .bind(reservation)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        1
+    );
+
+    let refund = Uuid::now_v7();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(matches!(
+        s.wallet()
+            .refund_own_use_in(&mut tx, refund, b, capture, 70)
+            .await,
+        Err(WalletError::Refused(Refusal::ReservationMissing))
+    ));
+    assert!(matches!(
+        s.wallet()
+            .refund_own_use_in(&mut tx, refund, a, reservation, 70)
+            .await,
+        Err(WalletError::Refused(Refusal::ReservationMissing))
+    ));
+    tx.rollback().await.unwrap();
+    assert_eq!(balance(&s, b).await, (0, 0));
+
+    // Disabling new maturity issuance must leave captured service fees refundable.
+    let mut tx = db.pool.begin().await.unwrap();
+    let rolled_back = s
+        .wallet()
+        .with_coin_maturity(false)
+        .refund_own_use_in(&mut tx, refund, a, capture, 70)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            rolled_back.pending,
+            rolled_back.transferable,
+            rolled_back.reserved
+        ),
+        (20, 130, 0)
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(balance(&s, a).await, (80, 0));
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let refunded = s
+        .wallet()
+        .with_coin_maturity(false)
+        .refund_own_use_in(&mut tx, refund, a, capture, 70)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(
+        s.wallet()
+            .refund_own_use_in(&mut tx, refund, a, capture, 70)
+            .await
+            .unwrap(),
+        refunded
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        (refunded.pending, refunded.transferable, refunded.reserved),
+        (20, 130, 0)
+    );
+    assert_eq!(balance(&s, a).await, (150, 0));
+    assert_eq!(service_lots(&s, a).await, original);
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -472,6 +1030,7 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
     );
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -566,6 +1125,7 @@ async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
     assert!(wire::receipt(raw.replace("1790000100", "1790000000").as_bytes()).is_err());
     db.close().await;
 }
+
 fn identities() -> Arc<IdentityMap> {
     Arc::new(
         IdentityMap::new(vec![
@@ -581,6 +1141,7 @@ fn identities() -> Arc<IdentityMap> {
         .unwrap(),
     )
 }
+
 async fn http(app: axum::Router, path: &str, body: &str, peer: u8) -> (StatusCode, String) {
     let mut request = HttpRequest::post(path)
         .header("content-type", "application/json")
@@ -597,11 +1158,13 @@ async fn http(app: axum::Router, path: &str, body: &str, peer: u8) -> (StatusCod
     let body = String::from_utf8(to_bytes(r.into_body(), 8192).await.unwrap().to_vec()).unwrap();
     (status, body)
 }
+
 fn list(version: u8) -> String {
     format!(
         "{{\"contract_version\":{version},\"operation\":\"ListPendingCharacterCommandsV{version}\",\"source_authority\":\"{COMMAND_AUTHORITY}\",\"after_source_revision\":\"0\",\"after_operation_id\":\"00000000-0000-0000-0000-000000000000\",\"max_entries\":32}}"
     )
 }
+
 #[tokio::test]
 async fn postgres_v1_v2_isolation_identity_and_receipt_binding() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -708,6 +1271,7 @@ async fn postgres_v1_v2_isolation_identity_and_receipt_binding() {
     assert_eq!(balance(&s, a).await, (30, 0));
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_projection_conflict_epoch_invalidation_and_removal_deny() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -759,6 +1323,7 @@ async fn postgres_projection_conflict_epoch_invalidation_and_removal_deny() {
     );
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -913,6 +1478,7 @@ async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
         started.elapsed()
     );
 }
+
 #[tokio::test]
 async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     const TEST: &str =
@@ -925,9 +1491,13 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .args(["--exact", TEST, "--nocapture"])
             .env("PORTAL_TEST_PAID_RENAME_CHILD", "1")
             .env("OTERYN_ENV", "testing")
+            .env("OTERYN_MFA_KEY", "c".repeat(64))
             .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
             .env("OTERYN_CHARACTER_SERVICES_ENABLED", "true")
             .env("OTERYN_CHARACTER_SERVICES_RENAME_ENABLED", "true")
+            .env("OTERYN_ACCOUNT_OVERVIEW_ENABLED", "true")
+            .env("OTERYN_LCFA_ENABLED", "true")
+            .env("OTERYN_LCFA_SOURCE_AUTHORITY", "lcfa")
             .env("OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED", "true")
             .env("OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED", "true")
             .env("OTERYN_WALLET_ENABLED", "true")
@@ -1095,51 +1665,56 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
         },
         "static",
     );
-    let public_post = |csrf: &str| {
-        HttpRequest::post(format!("/en/account/characters/{c}/services"))
-            .header("origin", "https://portal.example.test")
-            .header("content-type", "application/x-www-form-urlencoded")
+    let public_get = |uri: &str| {
+        HttpRequest::get(uri)
+            .header("accept-language", "en")
             .header("cookie", format!("__Host-oteryn_session={token}"))
-            .body(Body::from(fields(csrf)))
+            .body(Body::empty())
             .unwrap()
     };
-    let public_get = HttpRequest::get(format!("/en/account/characters/{c}/services"))
-        .header("cookie", format!("__Host-oteryn_session={token}"))
-        .body(Body::empty())
+    let service_path = format!("/en/account/characters/{c}/services");
+    let operator_path = "/en/admin/character-services";
+    let overview = public_app
+        .clone()
+        .oneshot(public_get("/account"))
+        .await
         .unwrap();
+    assert_eq!(overview.status(), StatusCode::OK);
+    let html = to_bytes(overview.into_body(), 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&html).contains(&format!("href=\"{service_path}\"")));
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_get)
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        public_app
-            .clone()
-            .oneshot(public_post(&"0".repeat(64)))
+            .oneshot(public_get(operator_path))
             .await
             .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        public_app
+            .clone()
+            .oneshot(public_get("/en/account/characters/bad-id/services"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let public_post = || {
+        HttpRequest::post(format!("/en/account/characters/{c}/services"))
+            .header("origin", "https://portal.example.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("__Host-oteryn_session={token}"))
+            .body(Body::from(fields(&csrf)))
+            .unwrap()
+    };
     oteryn_db::test_support::coin_chargeback_hold(&db.pool, a)
         .await
         .unwrap();
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post(&csrf))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(post(fields(&csrf)))
+            .oneshot(public_post())
             .await
             .unwrap()
             .status(),
@@ -1153,15 +1728,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post(&csrf))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(post(fields(&csrf)))
+            .oneshot(public_post())
             .await
             .unwrap()
             .status(),
@@ -1189,24 +1756,12 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     tx.commit().await.unwrap();
     assert_eq!(
         public_app
-            .oneshot(public_post(&csrf))
+            .clone()
+            .oneshot(public_post())
             .await
             .unwrap()
             .status(),
-        StatusCode::NOT_FOUND
-    );
-    let effects: (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM wallet_reservations), (SELECT count(*) FROM character_commands)",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(effects, (0, 0));
-    let accepted = app.oneshot(post(fields(&csrf))).await.unwrap();
-    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-    assert_eq!(
-        to_bytes(accepted.into_body(), 16_384).await.unwrap(),
-        "Your request is pending confirmation by the game. No further charge will be taken for a retry of this request."
+        StatusCode::ACCEPTED
     );
     assert_eq!(balance(&s, a).await, (30, 70));
     let cmd = commands::Commands::new(db.pool.clone(), commands::Settings::default())
@@ -1218,40 +1773,76 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
         )
         .await
         .unwrap();
-    for (committed, labels) in [
-        (
-            false,
-            [
-                ("en", "Pending game confirmation"),
-                ("pl", "Oczekuje na potwierdzenie gry"),
-            ],
-        ),
-        (
-            true,
-            [
-                ("en", "Confirmed by the game"),
-                ("pl", "Potwierdzone przez grę"),
-            ],
-        ),
-    ] {
-        if committed {
-            s.receive(receipt(&cmd, true, 3).as_bytes()).await.unwrap();
-        }
-        for (lang, label) in labels {
-            let response =
-                super::browser::show_with(&s, Some(a), &character, lang, csrf.clone()).await;
-            assert_eq!(response.status(), StatusCode::OK, "{lang}");
-            let html = to_bytes(response.into_body(), 65_536).await.unwrap();
-            let html = std::str::from_utf8(&html).unwrap();
-            assert!(
-                html.contains(&format!("{}: {label}", cmd.operation_id)),
-                "{lang}"
-            );
-        }
-    }
+    s.receive(receipt(&cmd, true, 3).as_bytes()).await.unwrap();
     assert_eq!(balance(&s, a).await, (30, 0));
+    let page = public_app
+        .clone()
+        .oneshot(public_get(&service_path))
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = to_bytes(page.into_body(), 65536).await.unwrap();
+    let html = String::from_utf8_lossy(&html);
+    assert!(html.contains("Awaiting updated game state"));
+    assert!(html.contains("Confirmed by the game · Aldric Vale"));
+    assert!(html.contains("Reserved coins charged · 70 coins"));
+    assert!(!html.contains("name=\"requested_name\""));
+
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+        .bind(a)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        public_app
+            .clone()
+            .oneshot(public_get(operator_path))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let grant = "d".repeat(64);
+    let generation: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true) RETURNING generation",
+    )
+    .bind(a)
+    .bind(vec![0u8; 32])
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
+        .bind(oteryn_identity::mfa::digest(&grant))
+        .bind(a)
+        .bind(generation)
+        .bind(oteryn_identity::mfa::digest("test"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE web_sessions SET data=jsonb_build_object('mfa_grant',$1::text) WHERE id_hash=$2",
+    )
+    .bind(grant)
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let operator = public_app.oneshot(public_get(operator_path)).await.unwrap();
+    assert_eq!(operator.status(), StatusCode::OK);
+    assert!(
+        operator.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
+    let html = to_bytes(operator.into_body(), 65536).await.unwrap();
+    let html = String::from_utf8_lossy(&html);
+    assert!(html.contains("Character service operations"));
+    assert!(html.contains("data-counter=\"operator-pending\">0</dd>"));
+    assert!(!html.contains("Aldric"));
     db.close().await;
 }
+
 #[tokio::test]
 async fn postgres_service_and_ownership_transfer_cannot_queue_together() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -1696,7 +2287,10 @@ async fn r7_committed_transfer_denies_seller() {
     let a = id("from_account_id");
     let c = id("character_id");
     seed(&s, a, c, 100).await;
+    assert!(s.has_owner_view(a, c).await);
+    assert!(!s.has_owner_view(Uuid::now_v7(), c).await);
     sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$2,'transfer','TransferCharacterOwnership',$3,$4,'{}',$5,$6,'TERMINAL')").bind(id("operation_id")).bind(Uuid::now_v7()).bind(a).bind(id("to_account_id")).bind(include_str!("../commands/fixtures/transfer-intent.json")).bind(raw).execute(&db.pool).await.unwrap();
+    assert!(!s.has_owner_view(a, c).await);
     assert!(
         matches!(
             s.request(a, rename(c)).await,

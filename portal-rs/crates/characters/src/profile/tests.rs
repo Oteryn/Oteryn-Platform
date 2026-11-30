@@ -1,3 +1,4 @@
+use super::authority::Authority;
 use super::*;
 
 struct ProfileFixture {
@@ -644,6 +645,121 @@ async fn wait_for_profile_lock(
         }
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_profile_waits_for_committed_transfer_projection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(ProfileFixture {
+        admin,
+        schema,
+        pool,
+        account: seller,
+        other: buyer,
+        one: character,
+        settings,
+        ..
+    }) = profile_fixture().await?
+    else {
+        return Ok(());
+    };
+    let service = Service::new(pool.clone(), settings, true);
+    let authority = Authority {
+        service: service.clone(),
+    };
+    let world: Uuid =
+        sqlx::query_scalar("SELECT world_id FROM account_characters WHERE character_id=$1")
+            .bind(character)
+            .fetch_one(&pool)
+            .await?;
+    http::save_form(
+        &service,
+        seller,
+        "Aldric",
+        b"comment=Seller&show_guild=true",
+        1000,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        authority
+            .current(character, 1000)
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .map(|p| p.comment),
+        Some("Seller".into())
+    );
+    assert!(service.guild_visible(character, true, 1000).await);
+    assert!(
+        authority
+            .reference(character, &world.to_string(), "Wrong name", 1000)
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .is_none()
+    );
+    let receipt = serde_json::json!({
+        "character_id": character,
+        "outcome": "COMMITTED",
+        "projection_epoch": "1",
+        "character_revision": "2",
+        "from_projection_revision": "2",
+        "to_projection_revision": "3"
+    });
+    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$1,'sale','TransferCharacterOwnership',$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}',$5,'TERMINAL')")
+        .bind(Uuid::now_v7()).bind(seller).bind(buyer).bind(character).bind(receipt.to_string()).execute(&pool).await?;
+
+    assert!(
+        authority
+            .current(character, 1000)
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .is_none()
+    );
+    assert!(
+        authority
+            .reference(character, &world.to_string(), "Aldric", 1000)
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .is_none()
+    );
+    assert!(!service.guild_visible(character, true, 1000).await);
+
+    // A buyer claim left from prior ownership is equally insufficient.
+    sqlx::query("UPDATE account_characters SET account_id=$1 WHERE character_id=$2")
+        .bind(buyer)
+        .bind(character)
+        .execute(&pool)
+        .await?;
+    http::save_form(&service, buyer, "Aldric", b"comment=Buyer", 1000)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(
+        authority
+            .current(character, 1000)
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .is_none()
+    );
+    sqlx::query(
+        "UPDATE account_character_snapshots SET projection_revision='3' WHERE account_id=$1",
+    )
+    .bind(buyer)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        authority
+            .reference(character, &world.to_string(), "Aldric", 1000)
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .map(|p| p.comment),
+        Some("Buyer".into())
+    );
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
     Ok(())
 }
 

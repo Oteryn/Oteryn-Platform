@@ -378,6 +378,7 @@ fn invite_page(lang: &str, status: StatusCode, message: &'static str) -> Respons
 fn failure(lang: &str, error: Error) -> Response {
     match error {
         Error::Denied => invite_page(lang, StatusCode::FORBIDDEN, "invite-refused"),
+        Error::Conflict => invite_page(lang, StatusCode::CONFLICT, "invite-refused"),
         Error::InvalidInput | Error::RoleNotFound => {
             invite_page(lang, StatusCode::BAD_REQUEST, "invite-invalid")
         }

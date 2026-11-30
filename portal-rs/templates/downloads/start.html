@@ -1,0 +1,9 @@
+{% extends "layout.html" %}
+{% block title %}{{ chrome.text("onboarding-guide") }}{% endblock %}
+{% block content %}
+<section class="op-shell__hero op-stack">
+  <h1>{{ chrome.text("onboarding-guide") }}</h1>
+  <p>{{ chrome.text("onboarding-start-intro") }}</p>
+</section>
+{% include "downloads/setup.html" %}
+{% endblock %}

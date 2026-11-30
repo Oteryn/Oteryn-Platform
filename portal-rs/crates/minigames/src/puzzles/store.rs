@@ -1,7 +1,8 @@
 use super::*;
 use oteryn_identity::accounts::{Account, Accounts};
-use oteryn_world::WorldStore;
-use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
+use oteryn_world::{VersionStatus, WorldStore};
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -95,9 +96,8 @@ impl Puzzles {
         definition.validate_publication()?;
         self.visible(&definition).await?;
         let mut tx = crate::browser::begin(&self.pool).await?;
-        self.lock_publication_day(&mut tx, day).await?;
         let id = self
-            .insert_daily(&mut tx, day, &definition, media, None)
+            .insert_publication(&mut tx, day, &definition, media)
             .await?;
         tx.commit().await?;
         Ok(id)
@@ -144,9 +144,31 @@ impl Puzzles {
         Ok(day)
     }
 
+    pub(super) async fn source_commit(&self, version: Uuid) -> Result<String, Error> {
+        let report = self
+            .world
+            .import_report(version)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .filter(|report| report.status == VersionStatus::Ready)
+            .ok_or(Error::Unavailable)?;
+        Ok(report.source_commit)
+    }
+
+    pub(super) async fn insert_publication(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        day: Date,
+        definition: &Definition,
+        media: Option<Media>,
+    ) -> Result<Uuid, Error> {
+        self.lock_publication_day(tx, day).await?;
+        self.insert_daily(tx, day, definition, media, None).await
+    }
+
     pub(super) async fn insert_daily(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut Transaction<'_, Postgres>,
         day: Date,
         definition: &Definition,
         media: Option<Media>,
@@ -156,37 +178,28 @@ impl Puzzles {
         match (&media, definition.kind) {
             (None, Kind::Quiz) => {}
             (Some(media), Kind::Monster | Kind::Atlas) if media.kind == definition.kind => {
-                // The public Atlas viewer and sprite builds use the source commit.
-                let expected = self
-                    .world
-                    .import_report_on(&mut **tx, definition.world_version)
-                    .await
-                    .map_err(|_| Error::Unavailable)?
-                    .ok_or(Error::Unavailable)?
-                    .source_commit;
-                if media.version != expected || !(1..=1_048_576).contains(&media.bytes.len()) {
+                // Entity visibility fences the publication UUID independently of
+                // the source commit that names both media pipelines' artifacts.
+                let expected: Option<String> = sqlx::query_scalar(
+                    "SELECT source_commit FROM world_versions WHERE id=$1 AND status='ready' FOR SHARE",
+                )
+                .bind(definition.world_version)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if expected.as_deref() != Some(media.source_commit.as_str())
+                    || media.bytes.is_empty()
+                    || media.bytes.len() > 1_048_576
+                {
                     return Err(Error::Unavailable);
                 }
             }
             _ => return Err(Error::Invalid),
         }
         let id = Uuid::now_v7();
-        let result = sqlx::query(
-            "INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image,publication_id)
-             SELECT $1,$2,$3,$4,$5,$6,$7
-             WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date
-               AND NOT EXISTS (SELECT 1 FROM puzzles_daily WHERE day=$2 AND world_version<>$4)
-             ON CONFLICT (day,kind) DO NOTHING",
-        )
-        .bind(id)
-        .bind(day)
-        .bind(definition.kind.key())
-        .bind(definition.world_version)
-        .bind(sqlx::types::Json(definition))
-        .bind(media.map(|media| media.bytes))
-        .bind(publication_id)
-        .execute(&mut **tx)
-        .await?;
+        let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image,publication_id) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date AND NOT EXISTS (SELECT 1 FROM puzzles_daily WHERE day=$2 AND world_version<>$4) ON CONFLICT (day,kind) DO NOTHING")
+            .bind(id).bind(day).bind(definition.kind.key()).bind(definition.world_version)
+            .bind(sqlx::types::Json(definition)).bind(media.map(|media| media.bytes)).bind(publication_id)
+            .execute(&mut **tx).await?;
         if result.rows_affected() == 0 {
             return Err(Error::Conflict);
         }
