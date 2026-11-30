@@ -1,7 +1,8 @@
-SELECT event.request_id, event.actor, event.action, event.operation, event.target,
-       event.created_at::text AS recorded_at, projected.before, projected.after
+SELECT event.id, event.request_id, event.admin, event.action, event.operation, event.target,
+       event.created_at, projected.before, projected.after
 FROM (
-    SELECT request_id, actor, action, COALESCE(operation, action) AS operation,
+    SELECT request_id, COALESCE(actor::text, actor_source, '') AS admin, action,
+           COALESCE(operation, action) AS operation,
            visible.target,
            id, created_at, before, after
     FROM audit_log
@@ -20,8 +21,9 @@ FROM (
       AND ($2::uuid IS NULL OR actor = $2)
       AND ($3::text IS NULL OR COALESCE(operation, action) = $3)
       AND ($4::text IS NULL OR visible.target = $4)
+      AND ($12::timestamptz IS NULL OR (created_at, id) < ($12, $13::uuid))
     ORDER BY created_at DESC, id DESC
-    LIMIT 100
+    LIMIT $14
 ) AS event
 CROSS JOIN LATERAL (
     SELECT

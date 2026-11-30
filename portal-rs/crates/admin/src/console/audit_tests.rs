@@ -393,7 +393,7 @@ async fn postgres_audit_projects_only_fields_for_the_stored_action_and_target()
         .await?;
         tx.commit().await?;
     }
-    let rows = platform_rows(
+    let rows = platform_events(
         &db.pool,
         &Filter {
             request_id: Some(request_id),
@@ -428,7 +428,7 @@ async fn postgres_audit_projects_only_fields_for_the_stored_action_and_target()
     assert_eq!(rows[2].target, None);
     assert_eq!(rows[2].target_summary("en"), "Page target hidden");
     for (target, expected) in [("draft-client-case-4821", 0), ("privacy-policy", 1)] {
-        let matching = platform_rows(
+        let matching = platform_events(
             &db.pool,
             &Filter {
                 request_id: Some(request_id),
@@ -475,13 +475,13 @@ async fn postgres_audit_uses_only_the_route_pattern_for_historical_page_denials(
         request_id: Some(request_id),
         ..Default::default()
     };
-    let rows = platform_rows(&db.pool, &filter, false).await?;
+    let rows = platform_events(&db.pool, &filter, false).await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].target_summary("en"), pattern);
     filter.target = Some(path.into());
-    assert!(platform_rows(&db.pool, &filter, false).await?.is_empty());
+    assert!(platform_events(&db.pool, &filter, false).await?.is_empty());
     filter.target = Some(pattern.into());
-    assert_eq!(platform_rows(&db.pool, &filter, false).await?.len(), 1);
+    assert_eq!(platform_events(&db.pool, &filter, false).await?.len(), 1);
     db.close().await?;
     Ok(())
 }
@@ -579,7 +579,7 @@ async fn postgres_audit_normalizes_timestamp_offsets_and_fractional_seconds()
         tx.commit().await?;
     }
 
-    let rows = platform_rows(
+    let rows = platform_events(
         &db.pool,
         &Filter {
             request_id: Some(request_id),

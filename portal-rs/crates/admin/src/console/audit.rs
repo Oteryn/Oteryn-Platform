@@ -24,15 +24,12 @@ pub(crate) struct Change {
 }
 
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::PgPool;
 use std::{str::FromStr, sync::Arc};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const PAGE_SIZE: usize = 100;
-const TARGET: &str =
-    "COALESCE(admin_control_target->>'character_id', admin_control_target->>'view', target)";
-
 #[derive(Debug, Clone, Copy)]
 pub struct Cursor {
     created_at: OffsetDateTime,
@@ -126,6 +123,21 @@ const ACTION_FIELDS: &[(&[&str], &[&str])] = &[
         &["assigned", "role"],
     ),
     (&["players.kick"], &["native_security_generation"]),
+    (
+        &[
+            "rbac.invitation.created",
+            "rbac.invitation.revoked",
+            "rbac.invitation.accepted",
+        ],
+        &["role", "assigned", "status"],
+    ),
+    (&["admin.access.denied"], &["allowed"]),
+    (
+        &["admin.control.transition", "news.discussion.moderated"],
+        &["status"],
+    ),
+    (&["registration.policy.confirmed"], &["confirmed"]),
+    (&["cms.news_media_replaced"], &["media_id"]),
     (
         &[
             "support.enforcement_created",
@@ -402,52 +414,76 @@ struct Event {
     admin: String,
     action: String,
     operation: String,
-    target: String,
+    target: Option<String>,
     created_at: OffsetDateTime,
     before: Value,
     after: Value,
 }
 
-async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Rows, Error> {
-    let mut query = QueryBuilder::<Postgres>::new(
-        "SELECT id, request_id, COALESCE(actor::text, actor_source, '') AS admin,
-                action, COALESCE(operation, action) AS operation, ",
-    );
-    query
-        .push(TARGET)
-        .push(" AS target, created_at, before, after FROM audit_log WHERE TRUE");
-    if let Some(request) = filter.request_id {
-        query.push(" AND request_id = ").push_bind(request);
+impl Event {
+    fn target_summary(&self, lang: &str) -> std::borrow::Cow<'_, str> {
+        match &self.target {
+            Some(target) => target.as_str().into(),
+            None => tr(lang, "audit-target-hidden").into(),
+        }
     }
-    if let Some(admin) = filter.admin {
-        query.push(" AND actor = ").push_bind(admin);
+
+    fn role_context(&self, lang: &str) -> String {
+        if !matches!(
+            self.action.as_str(),
+            "rbac.role.granted" | "rbac.role.revoked"
+        ) {
+            return String::new();
+        }
+        [&self.after, &self.before]
+            .into_iter()
+            .filter_map(|snapshot| snapshot.get("role")?.as_str())
+            .find_map(|role| Uuid::parse_str(role).ok())
+            .map(|role| format!(" · {} {role}", tr(lang, "audit-field-role")))
+            .unwrap_or_default()
     }
-    if let Some(operation) = &filter.operation {
-        query
-            .push(" AND COALESCE(operation, action) = ")
-            .push_bind(operation);
-    }
-    if let Some(target) = &filter.target {
-        query
-            .push(" AND ")
-            .push(TARGET)
-            .push(" = ")
-            .push_bind(target);
-    }
-    if let Some(cursor) = filter.before {
-        query
-            .push(" AND (created_at, id) < (")
-            .push_bind(cursor.created_at)
-            .push(", ")
-            .push_bind(cursor.id)
-            .push(")");
-    }
-    let mut events = query
-        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
-        .push_bind(PAGE_SIZE as i64 + 1)
-        .build_query_as::<Event>()
+}
+
+async fn platform_events(
+    pool: &PgPool,
+    filter: &Filter,
+    binding_alerts: bool,
+) -> Result<Vec<Event>, sqlx::Error> {
+    let allowed: serde_json::Map<String, Value> = ACTION_FIELDS
+        .iter()
+        .flat_map(|(actions, fields)| {
+            let fields = serde_json::json!(fields);
+            actions
+                .iter()
+                .map(move |action| ((*action).to_owned(), fields.clone()))
+        })
+        .collect();
+    sqlx::query_as(include_str!("audit_rows.sql"))
+        .bind(filter.request_id)
+        .bind(filter.admin)
+        .bind(&filter.operation)
+        .bind(&filter.target)
+        .bind(Value::Object(allowed))
+        .bind(EDITORIAL_PAGE_ACTIONS)
+        .bind(LEGAL_PAGE_TARGETS)
+        .bind(serde_json::json!(LEGAL_PAGE_FIELDS))
+        .bind(crate::audit::EDITORIAL_PAGE_PATH_PREFIX)
+        .bind(crate::audit::EDITORIAL_PAGE_ROUTE)
+        .bind(binding_alerts)
+        .bind(filter.before.map(|cursor| cursor.created_at))
+        .bind(filter.before.map(|cursor| cursor.id))
+        .bind(PAGE_SIZE as i64 + 1)
         .fetch_all(pool)
-        .await?;
+        .await
+}
+
+async fn platform_rows(
+    pool: &PgPool,
+    filter: &Filter,
+    lang: &str,
+    binding_alerts: bool,
+) -> Result<Rows, Error> {
+    let mut events = platform_events(pool, filter, binding_alerts).await?;
     let has_more = events.len() > PAGE_SIZE;
     events.truncate(PAGE_SIZE);
     let next_query = if has_more {
@@ -474,13 +510,17 @@ async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Row
             .into_iter()
             .map(|event| Entry {
                 details: format!(
-                    "{} · {} · {} · {}",
-                    event.request_id, event.admin, event.operation, event.target
+                    "{} · {} · {} · {}{}",
+                    event.request_id,
+                    event.admin,
+                    event.operation,
+                    event.target_summary(lang),
+                    event.role_context(lang)
                 ),
                 changes: changes(
                     lang,
                     &event.action,
-                    &event.target,
+                    event.target.as_deref().unwrap_or_default(),
                     &event.before,
                     &event.after,
                 )
@@ -629,7 +669,11 @@ pub(crate) async fn page<B: Backend>(
     let lang = super::locale::select(filter.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let mut page = Page::new(lang, "audit");
     if platform {
-        page.audit_rows = Some(platform_rows(&state.pool, &filter, lang).await?);
+        let binding_alerts = state
+            .check(actor, Permission::ReadPlayerdataBindingAlerts.as_str())
+            .await
+            .is_ok();
+        page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alerts).await?);
     }
     let ledger = if game && state.backend.advertised("admin.ledger.query").await {
         state
