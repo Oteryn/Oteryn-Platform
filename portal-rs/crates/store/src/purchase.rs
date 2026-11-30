@@ -230,14 +230,23 @@ pub struct PurchaseRequest {
 }
 impl PurchaseRequest {
     pub fn decode(raw: &[u8]) -> Result<Self, Error> {
+        Self::decode_version(raw, 1)
+    }
+
+    fn decode_version(raw: &[u8], version: u8) -> Result<Self, Error> {
         canonical::decode_canonical(raw, 1024, 4, &PURCHASE_SHAPE).map_err(|_| Error::Invalid)?;
         let request: Self = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
-        head(
-            request.contract_version,
-            &request.operation,
-            "PurchaseStoreOfferV1",
-            &request.source_authority,
-        )?;
+        if request.contract_version != version
+            || request.operation
+                != if version == 2 {
+                    "PurchaseStoreOfferV2"
+                } else {
+                    "PurchaseStoreOfferV1"
+                }
+            || !source(&request.source_authority)
+        {
+            return Err(Error::Invalid);
+        }
         for id in [
             &request.purchase_request_id,
             &request.account_id,

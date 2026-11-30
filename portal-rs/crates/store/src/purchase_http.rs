@@ -11,9 +11,9 @@ use axum::{
     routing::post,
 };
 use oteryn_internal_api::guard::{
-    self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy, VerifiedClient,
+    self, Binding, Identity, IdentityMap, JsonRule, PublisherKey, RoutePolicy, VerifiedClient,
 };
-use oteryn_wallet::{AccountStateReader, AuditHook, TransferBlockCheck};
+use oteryn_wallet::{AccountStateReader, AuditHook, TransferBlockCheck, native_intent};
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -22,22 +22,83 @@ pub const BALANCE_PATH: &str = "/internal/v1/products-entitlements/store/balance
 pub const HISTORY_PATH: &str = "/internal/v1/products-entitlements/store/history/read";
 pub const PURCHASE_PATH: &str = "/internal/v1/products-entitlements/store/purchases";
 
+pub const PURCHASE_V2_PATH: &str = "/internal/v2/products-entitlements/store/purchases";
+pub const INTENT_V2_PATH: &str = "/internal/v2/products-entitlements/store/intents";
+const PURCHASE_V2_LIMIT: usize = 1536;
+
 struct HttpState<A, B, H, C> {
     purchases: Arc<Purchases<A, B, H, C>>,
     authenticate: Router,
+    native_wire: bool,
 }
 impl<A, B, H, C> Clone for HttpState<A, B, H, C> {
     fn clone(&self) -> Self {
         Self {
             purchases: self.purchases.clone(),
             authenticate: self.authenticate.clone(),
+            native_wire: self.native_wire,
         }
     }
 }
 /// Supply every other configured internal-purpose binding, excluding Store.
 /// This factory adds the single configured Store identity and fails closed on
 /// overlaps, including another identity registered under the Store group.
-pub fn router<A, B, H, C>(purchases: Purchases<A, B, H, C>, mut others: Vec<Binding>) -> Router
+pub fn router<A, B, H, C>(purchases: Purchases<A, B, H, C>, others: Vec<Binding>) -> Router
+where
+    A: AccountStateReader + 'static,
+    B: TransferBlockCheck + 'static,
+    H: AuditHook + 'static,
+    C: Accounts + 'static,
+{
+    routes(purchases, others, false, |_, _, _| Router::new())
+}
+
+pub fn router_with_native<A, B, H, C>(
+    purchases: Purchases<A, B, H, C>,
+    others: Vec<Binding>,
+    wire_enabled: bool,
+    auth: impl native_intent::Authenticator,
+) -> Router
+where
+    A: AccountStateReader + 'static,
+    B: TransferBlockCheck + 'static,
+    H: AuditHook + 'static,
+    C: Accounts + 'static,
+{
+    routes(
+        purchases,
+        others,
+        wire_enabled,
+        |purchases, identities, enabled| {
+            native_intent::issuer(
+                INTENT_V2_PATH,
+                GROUP,
+                enabled,
+                identities,
+                auth,
+                move |auth, req| {
+                    let purchases = purchases.clone();
+                    async move {
+                        if let Err(error) = purchases.peer_limit().await {
+                            return failure(error);
+                        }
+                        match purchases.issue_native(auth, req).await {
+                            Ok(response) => response,
+                            Err(error) => failure(error),
+                        }
+                    }
+                },
+            )
+        },
+    )
+}
+
+fn routes<A, B, H, C>(
+    purchases: Purchases<A, B, H, C>,
+    mut others: Vec<Binding>,
+    wire_enabled: bool,
+    issuer: impl FnOnce(Arc<Purchases<A, B, H, C>>, IdentityMap, bool) -> Router,
+) -> Router
 where
     A: AccountStateReader + 'static,
     B: TransferBlockCheck + 'static,
@@ -71,14 +132,21 @@ where
         },
     );
     let state = HttpState {
-        purchases: Arc::new(purchases),
+        purchases: Arc::new(purchases.with_native_wire(enabled && wire_enabled)),
         authenticate,
+        native_wire: enabled && wire_enabled,
     };
+    let issuer = issuer(
+        state.purchases.clone(),
+        (*identities).clone(),
+        enabled && wire_enabled,
+    );
     let mut routes = Router::new();
-    for (path, max) in [
-        (BALANCE_PATH, 512),
-        (HISTORY_PATH, 512),
-        (PURCHASE_PATH, 1024),
+    for (path, max, enabled) in [
+        (BALANCE_PATH, 512, enabled),
+        (HISTORY_PATH, 512, enabled),
+        (PURCHASE_PATH, 1024, enabled),
+        (PURCHASE_V2_PATH, PURCHASE_V2_LIMIT, enabled && wire_enabled),
     ] {
         let route = guard::protect(
             Router::new().route(path, post(handle::<A, B, H, C>)),
@@ -97,6 +165,7 @@ where
         .with_state(state.clone())
         .route_layer(middleware::from_fn_with_state(state, peer::<A, B, H, C>))
         .layer(middleware::from_fn(no_store))
+        .merge(issuer)
 }
 async fn peer<A, B, H, C>(
     State(state): State<HttpState<A, B, H, C>>,
@@ -109,6 +178,9 @@ where
     H: AuditHook + 'static,
     C: Accounts + 'static,
 {
+    if request.uri().path() == PURCHASE_V2_PATH && !state.native_wire {
+        return guard::failure(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let mut probe = Request::new(Body::from("{}"));
     *probe.method_mut() = ::http::Method::POST;
     probe.headers_mut().insert(
@@ -140,11 +212,7 @@ where
     response
 }
 fn normalize_transport(request: &mut Request) -> Result<(), StatusCode> {
-    let max = if request.uri().path() == PURCHASE_PATH {
-        1024
-    } else {
-        512
-    };
+    let max = body_limit(request.uri().path());
     let headers = request.headers_mut();
     if headers.get_all(header::CONTENT_LENGTH).iter().count() > 1 {
         return Err(StatusCode::BAD_REQUEST);
@@ -183,6 +251,14 @@ fn normalize_transport(request: &mut Request) -> Result<(), StatusCode> {
     }
     Ok(())
 }
+fn body_limit(path: &str) -> usize {
+    match path {
+        PURCHASE_PATH => 1024,
+        PURCHASE_V2_PATH => PURCHASE_V2_LIMIT,
+        _ => 512,
+    }
+}
+
 async fn no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     if response.status() != StatusCode::OK {
@@ -222,15 +298,27 @@ where
     C: Accounts + 'static,
 {
     let path = request.uri().path().to_owned();
-    let max = if path == PURCHASE_PATH { 1024 } else { 512 };
+    let publisher = request.extensions().get::<PublisherKey>().cloned();
+    if path == PURCHASE_V2_PATH && request.uri().query().is_some() {
+        return failure(Error::Invalid);
+    }
+    let max = body_limit(&path);
     let raw = match to_bytes(request.into_body(), max).await {
         Ok(raw) => raw,
         Err(_) => return failure(Error::Invalid),
     };
-    let result = if path == PURCHASE_PATH {
-        state.purchases.purchase(&raw).await
-    } else {
-        state.purchases.read(&raw, path == HISTORY_PATH).await
+    let result = match path.as_str() {
+        PURCHASE_PATH => state.purchases.purchase(&raw).await,
+        PURCHASE_V2_PATH => match publisher {
+            Some(publisher) => {
+                state
+                    .purchases
+                    .purchase_native(&raw, publisher.as_bytes())
+                    .await
+            }
+            None => Err(Error::Unauthorized),
+        },
+        _ => state.purchases.read(&raw, path == HISTORY_PATH).await,
     };
     match result {
         Ok(bytes) => {

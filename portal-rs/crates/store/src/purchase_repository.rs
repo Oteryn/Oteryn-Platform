@@ -1,9 +1,12 @@
 use super::*;
 use crate::catalog::Offer;
-use oteryn_wallet::op_auth::{self, Binding, Effect};
 use oteryn_wallet::{
     AccountStateReader, AdjustmentKind, AuditHook, Ledger, NumericHistoryPage, Refusal,
     TransferBlockCheck,
+};
+use oteryn_wallet::{
+    native_intent,
+    op_auth::{self, Binding, Effect},
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -32,9 +35,16 @@ pub struct Purchases<A, B, H, C> {
     wallet: Ledger<A, B, H>,
     own_use_wallet: Ledger<A, B, H>,
     coin_maturity: bool,
+    native_wire: bool,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
+enum PurchaseChannel<'a> {
+    Legacy,
+    Browser,
+    Native(native_intent::Proof<'a>),
+}
+
 impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
     Purchases<A, B, H, C>
 {
@@ -85,10 +95,19 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             wallet: wallet.with_adjustment_kind(AdjustmentKind::StorePurchase),
             own_use_wallet,
             coin_maturity,
+            native_wire: false,
             accounts,
             premium,
         }
     }
+    pub(super) fn with_native_wire(mut self, enabled: bool) -> Self {
+        self.native_wire = enabled;
+        self.coin_maturity |= enabled;
+        self.wallet = self.wallet.with_coin_maturity(self.coin_maturity);
+        self.own_use_wallet = self.own_use_wallet.with_coin_maturity(self.coin_maturity);
+        self
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -176,17 +195,109 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         Ok(tx)
     }
     pub async fn purchase(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        self.purchase_for(raw, false).await
+        self.purchase_legacy(raw, PurchaseChannel::Legacy).await
     }
 
     pub(crate) async fn purchase_browser(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        self.purchase_for(raw, true).await
+        self.purchase_legacy(raw, PurchaseChannel::Browser).await
     }
 
-    async fn purchase_for(&self, raw: &[u8], browser: bool) -> Result<Vec<u8>, Error> {
+    async fn purchase_legacy(
+        &self,
+        raw: &[u8],
+        channel: PurchaseChannel<'_>,
+    ) -> Result<Vec<u8>, Error> {
         self.enabled()?;
         self.source_head(raw, 1024, "PurchaseStoreOfferV1")?;
-        let request = PurchaseRequest::decode(raw)?;
+        self.purchase_for(raw, PurchaseRequest::decode(raw)?, channel)
+            .await
+    }
+
+    pub(super) async fn issue_native(
+        &self,
+        auth: impl native_intent::Authenticator,
+        req: native_intent::IssueRequest,
+    ) -> Result<axum::response::Response, Error> {
+        self.enabled()?;
+        if req.buyer.is_some() {
+            return Err(Error::Invalid);
+        }
+        let raw = encode(&req.value, 1024)?;
+        let quote = PurchaseRequest::decode_version(&raw, 2)?;
+        self.source(&quote.source_authority)?;
+        let amount = quote
+            .unit_price
+            .parse::<i64>()
+            .map_err(|_| Error::Invalid)?
+            .checked_mul(i64::from(quote.quantity))
+            .filter(|amount| *amount > 0)
+            .ok_or(Error::Invalid)?;
+        let account = uuid(&quote.account_id)?;
+        req.issue(
+            &self.pool,
+            auth,
+            native_intent::Scope {
+                route: native_intent::STORE_ROUTE,
+                operation: uuid(&quote.purchase_request_id)?,
+                account,
+                recipient: account,
+                amount,
+            },
+            super::http::PURCHASE_V2_PATH,
+        )
+        .await
+        .map_err(|error| match error {
+            oteryn_wallet::Error::Refused(Refusal::AccountDenied | Refusal::AuditDenied) => {
+                Error::Unauthorized
+            }
+            oteryn_wallet::Error::Refused(Refusal::IdempotencyConflict) => Error::Conflict,
+            error => Error::from(error),
+        })
+    }
+
+    pub(super) async fn purchase_native(
+        &self,
+        raw: &[u8],
+        publisher: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        self.enabled()?;
+        let value = canonical::decode(raw, 1536, 4).map_err(|_| Error::Invalid)?;
+        if encode(&value, 1536)? != raw {
+            return Err(Error::Invalid);
+        }
+        let Value::Object(mut members) = value else {
+            return Err(Error::Invalid);
+        };
+        let Some((session_key, Value::String(session))) = members.pop() else {
+            return Err(Error::Unauthorized);
+        };
+        let Some((intent_key, Value::String(intent))) = members.pop() else {
+            return Err(Error::Unauthorized);
+        };
+        if session_key != "session_id" || intent_key != "intent_id" {
+            return Err(Error::Unauthorized);
+        }
+        let quote = PurchaseRequest::decode_version(&encode(&Value::Object(members), 1024)?, 2)?;
+        self.source(&quote.source_authority)?;
+        let proof = native_intent::Proof {
+            operation: uuid(&quote.purchase_request_id)?,
+            account: uuid(&quote.account_id)?,
+            route: native_intent::STORE_ROUTE,
+            publisher,
+            bytes: raw,
+            intent: uuid(&intent)?,
+            session: uuid(&session)?,
+        };
+        self.purchase_for(raw, quote, PurchaseChannel::Native(proof))
+            .await
+    }
+
+    async fn purchase_for(
+        &self,
+        raw: &[u8],
+        request: PurchaseRequest,
+        channel: PurchaseChannel<'_>,
+    ) -> Result<Vec<u8>, Error> {
         let account = uuid(&request.account_id)?;
         let key = uuid(&request.purchase_request_id)?;
         self.limit(
@@ -196,7 +307,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         )
         .await?;
         oteryn_db::retry::transaction(|| {
-            self.purchase_attempt(raw, &request, account, key, browser)
+            self.purchase_attempt(raw, &request, account, key, &channel)
         })
         .await
     }
@@ -206,17 +317,28 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         request: &PurchaseRequest,
         account: Uuid,
         key: Uuid,
-        browser: bool,
+        channel: &PurchaseChannel<'_>,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
         let mut tx = self.begin().await?;
+        native_intent::lock_operation_in(&mut tx, key).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
             .bind(format!("store-purchase:{key}"))
             .execute(&mut *tx)
             .await?;
-        if let Some(row)=sqlx::query("SELECT request_bytes,answer_bytes FROM store_purchase_requests WHERE purchase_request_id=$1").bind(key).fetch_optional(&mut *tx).await? {
+        let native = match channel {
+            PurchaseChannel::Native(proof) => Some(proof),
+            _ => None,
+        };
+        if let Some(row)=sqlx::query("SELECT request_bytes,answer_bytes,result FROM store_purchase_requests WHERE purchase_request_id=$1").bind(key).fetch_optional(&mut *tx).await? {
             if row.try_get::<Vec<u8>,_>("request_bytes")? != raw {
                 tracing::warn!("products_entitlements.store_purchase_request_conflict");
                 return Err(Error::Conflict.into());
+            }
+            if let Some(proof) = native
+                && !proof.check(&mut tx, row.try_get::<String,_>("result")? == "ACCEPTED").await
+                    .map_err(Error::from)?
+            {
+                return Err(Error::Unauthorized.into());
             }
             let answer=row.try_get("answer_bytes")?;
             tx.commit().await?;
@@ -240,6 +362,21 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .bind(account).execute(&mut *tx).await?;
         }
         let restricted = self.accounts.state(&mut tx, account).await? != AccountState::Active;
+        if let Some(proof) = native
+            && !proof.check(&mut tx, false).await.map_err(Error::from)?
+        {
+            return Err(Error::Unauthorized.into());
+        }
+        if native.is_none()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM wallet_coin_wire_intents WHERE operation_id=$1)",
+            )
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Err(Error::Conflict.into());
+        }
         // Serialize the review decision and capacity reservation with delivery receipts.
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut *tx)
@@ -309,21 +446,22 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let total = total.ok_or(Error::Unavailable)?;
         let allows_pending = offer.allows_pending_coins();
-        let checkout = if op_auth::enabled() && !allows_pending {
-            if !browser {
-                return Err(Error::Unavailable.into());
-            }
-            let session = crate::web::CHECKOUT_SESSION
-                .try_with(|(actor, operation, session)| {
-                    (*actor == account && *operation == key).then(|| session.clone())
-                })
-                .ok()
-                .flatten()
-                .ok_or(Error::Unavailable)?;
-            Some((session, format!("{:x}", Sha256::digest(raw))))
-        } else {
-            None
-        };
+        let checkout =
+            if native.is_none() && (self.native_wire || op_auth::enabled()) && !allows_pending {
+                if !matches!(channel, PurchaseChannel::Browser) {
+                    return Err(Error::Unavailable.into());
+                }
+                let session = crate::web::CHECKOUT_SESSION
+                    .try_with(|(actor, operation, session)| {
+                        (*actor == account && *operation == key).then(|| session.clone())
+                    })
+                    .ok()
+                    .flatten()
+                    .ok_or(Error::Unavailable)?;
+                Some((session, format!("{:x}", Sha256::digest(raw))))
+            } else {
+                None
+            };
         let mut units = offer.units;
         units.sort_by(|a, b| {
             a.product_id
@@ -369,6 +507,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         };
         let debit = match preflight {
             Ok(()) => {
+                if let Some(proof) = native
+                    && !proof.consume(&mut tx).await.map_err(Error::from)?
+                {
+                    return Err(Error::Unauthorized.into());
+                }
                 if let Some((session, context)) = &checkout {
                     op_auth::bind_store_grant_in(&mut tx, context, session).await?;
                 }
@@ -394,7 +537,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )) => {
                 // The browser can retry a funding refusal after maturity or an
                 // account hold or pending provider loss is resolved.
-                if browser
+                if matches!(channel, PurchaseChannel::Browser)
                     && (reason == Refusal::PurchaseEvidenceRequired
                         || (report_funding && reason != Refusal::DebtOutstanding))
                 {
@@ -693,7 +836,10 @@ fn answer(
     extra: Vec<(&'static str, Value)>,
 ) -> Result<Vec<u8>, Error> {
     let mut members = vec![
-        ("contract_version", number(1)),
+        (
+            "contract_version",
+            number(u64::from(request.contract_version)),
+        ),
         ("purchase_request_id", text(&request.purchase_request_id)),
         ("request_digest", text(format!("{:x}", Sha256::digest(raw)))),
         ("result", text(result)),

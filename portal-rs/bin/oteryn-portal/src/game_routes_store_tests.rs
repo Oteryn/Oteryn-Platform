@@ -301,6 +301,16 @@ impl Database {
 }
 
 async fn call(app: &Router, san: &str, path: &str, body: &[u8]) -> (StatusCode, Vec<u8>) {
+    native_call(app, san, path, body, None).await
+}
+
+async fn native_call(
+    app: &Router,
+    san: &str,
+    path: &str,
+    body: &[u8],
+    token: Option<&str>,
+) -> (StatusCode, Vec<u8>) {
     let client = VerifiedClient::from_verified_tls13_http11(Identity::san(san).unwrap());
     let scoped = crate::internal_tls::scoped(
         app.clone(),
@@ -308,10 +318,12 @@ async fn call(app: &Router, san: &str, path: &str, body: &[u8]) -> (StatusCode, 
         None,
         "127.0.0.1:9".parse().unwrap(),
     );
-    let request = axum::http::Request::post(path)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_vec()))
-        .unwrap();
+    let mut request =
+        axum::http::Request::post(path).header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = request.body(Body::from(body.to_vec())).unwrap();
     let response = scoped.oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
@@ -1827,4 +1839,484 @@ async fn w3_c06_001_production_watermark_dispatch_shared_publisher_budget() {
         "w3_c06_001_production_watermark_dispatch_shared_publisher_budget {:?}",
         started.elapsed()
     );
+}
+
+const NATIVE_CLIENT: &str = "native-commerce-test";
+const NATIVE_REDIRECT: &str = "http://127.0.0.1:5791/callback";
+const NATIVE_OAUTH: &str = r#"{"enabled":true,"clients":[{"client_id":"native-commerce-test","redirect_uris":["http://127.0.0.1:5791/callback"]}]}"#;
+
+async fn native_token(db: &Database, scope: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use oteryn_gameauth::oauth;
+    let config = serde_json::from_str(NATIVE_OAUTH).unwrap();
+    let verifier = "n".repeat(43);
+    let code = oauth::authorize(
+        &db.pool,
+        &config,
+        Uuid::parse_str(ACCOUNT).unwrap(),
+        &oauth::Authorization {
+            response_type: "code".into(),
+            client_id: NATIVE_CLIENT.into(),
+            redirect_uri: NATIVE_REDIRECT.into(),
+            scope: scope.into(),
+            state: "native-commerce-test-state".into(),
+            code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+            code_challenge_method: "S256".into(),
+        },
+    )
+    .await
+    .unwrap();
+    oauth::exchange(
+        &db.pool,
+        &config,
+        &oauth::TokenRequest {
+            grant_type: "authorization_code".into(),
+            client_id: NATIVE_CLIENT.into(),
+            redirect_uri: NATIVE_REDIRECT.into(),
+            code,
+            code_verifier: verifier,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .access_token
+}
+
+fn intent_envelope(
+    request: Value,
+    options: impl IntoIterator<Item = (&'static str, Value)>,
+) -> Vec<u8> {
+    let mut fields = vec![("request".to_owned(), request)];
+    fields.extend(
+        options
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value)),
+    );
+    canonical::encode(&Value::Object(fields)).unwrap()
+}
+
+fn issued(reply: (StatusCode, Vec<u8>), route: &str) -> Value {
+    assert_eq!(
+        reply.0,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.1)
+    );
+    let response = decode(&reply.1);
+    assert_eq!(response.get("path"), Some(&text(route)));
+    response.get("request").unwrap().clone()
+}
+
+#[tokio::test]
+async fn db_mounted_native_store_v2_requires_exact_live_capability() {
+    const ISSUE: &str = "/internal/v2/products-entitlements/store/intents";
+    const PURCHASE_V2: &str = "/internal/v2/products-entitlements/store/purchases";
+    let db = Database::new().await.expect("PostgreSQL fixture required");
+    db.fund(100).await;
+    let token = native_token(&db, oteryn_gameauth::oauth::ACCOUNT_SERVICES_SCOPE).await;
+    let ticket = native_token(&db, oteryn_gameauth::oauth::TICKET_SCOPE).await;
+    let mut config = values();
+    config.insert("PORTAL_OAUTH_CONFIG".into(), NATIVE_OAUTH.into());
+    let disabled = db.app(&config).await;
+    assert_eq!(
+        call(&disabled, STORE, PURCHASE_V2, b"{}").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    config.insert("OTERYN_COINS_V2_WIRE".into(), "true".into());
+    let app = db.app(&config).await;
+    let quote = |id: Uuid| {
+        let mut quote = decode(&request(&db.revision, Some(&id.to_string())));
+        set(&mut quote, "contract_version", Value::Unsigned(2));
+        set(&mut quote, "operation", text("PurchaseStoreOfferV2"));
+        quote
+    };
+    let id = Uuid::now_v7();
+    let original = quote(id);
+    let envelope = intent_envelope(original.clone(), []);
+    assert_eq!(
+        call(&app, STORE, ISSUE, &envelope).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        native_call(&app, STORE, ISSUE, &envelope, Some(&ticket))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        native_call(&app, STRANGER, ISSUE, &envelope, Some(&token))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &app,
+            STORE,
+            PURCHASE_V2,
+            &canonical::encode(&original).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let payload = issued(
+        native_call(&app, STORE, ISSUE, &envelope, Some(&token)).await,
+        PURCHASE_V2,
+    );
+    let mut other_world = payload.clone();
+    set(&mut other_world, "world_id", text(Uuid::now_v7()));
+    assert_eq!(
+        call(
+            &app,
+            STORE,
+            PURCHASE_V2,
+            &canonical::encode(&other_world).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut wrong_id = payload.clone();
+    set(&mut wrong_id, "intent_id", text(Uuid::now_v7()));
+    assert_eq!(
+        call(
+            &app,
+            STORE,
+            PURCHASE_V2,
+            &canonical::encode(&wrong_id).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &app,
+            STORE,
+            PURCHASE,
+            &request(&db.revision, Some(&id.to_string()))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    let stale_token = native_token(&db, oteryn_gameauth::oauth::ACCOUNT_SERVICES_SCOPE).await;
+    let stale_envelope = intent_envelope(quote(Uuid::now_v7()), []);
+    let stale = issued(
+        native_call(&app, STORE, ISSUE, &stale_envelope, Some(&stale_token)).await,
+        PURCHASE_V2,
+    );
+    let Value::String(family) = stale.get("session_id").unwrap() else {
+        panic!("missing OAuth family");
+    };
+    sqlx::query("UPDATE oauth_token_families SET revoked_at=clock_timestamp() WHERE id=$1")
+        .bind(Uuid::parse_str(family).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            STORE,
+            PURCHASE_V2,
+            &canonical::encode(&stale).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(db.written().await, [0; 5]);
+    assert_eq!(db.available().await, 100);
+
+    let bytes = canonical::encode(&payload).unwrap();
+    assert_eq!(
+        call(&app, STRANGER, PURCHASE_V2, &bytes).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let accepted = call(&app, STORE, PURCHASE_V2, &bytes).await;
+    assert_eq!(accepted.0, StatusCode::OK);
+    assert_eq!(result(&accepted.1), "ACCEPTED");
+    assert_eq!(
+        decode(&accepted.1).get("contract_version"),
+        Some(&Value::Unsigned(2))
+    );
+    assert_eq!(call(&app, STORE, PURCHASE_V2, &bytes).await, accepted);
+    assert_eq!(db.available().await, 75);
+    assert_eq!(db.written().await, [1; 5]);
+    assert_eq!(db.count("SELECT count(*) FROM wallet_coin_wire_intents WHERE route='store/purchases' AND consumed_at IS NOT NULL").await, 1);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn db_native_coin_issuer_routes_and_binds_first_effect_and_settlement() {
+    use oteryn_wallet::{native_intent::COIN_PATH, wire};
+    const COINS: &str = "coins.oteryn.internal";
+    const TRANSFER: &str = "/internal/v2/coins/transfers";
+    const OFFER: &str = "/internal/v2/coins/market/offers";
+    const SETTLEMENT: &str = "/internal/v2/coins/market/settlements";
+    const V1: &str = "/internal/v1/coins/transfers";
+    let db = Database::new().await.expect("PostgreSQL fixture required");
+    db.fund(100).await;
+    let buyer = Uuid::parse_str(MODERATOR).unwrap();
+    let third = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'third@example.test',now(),'x','active','en')")
+        .bind(third).execute(&db.pool).await.unwrap();
+    let token = native_token(&db, oteryn_gameauth::oauth::ACCOUNT_SERVICES_SCOPE).await;
+    let identities = IdentityMap::new(vec![Binding {
+        identity: Identity::san(COINS).unwrap(),
+        group: "game-coins".into(),
+    }])
+    .unwrap();
+    let policy = wire::DatabasePolicy;
+    let ledger = Ledger::new(
+        db.pool.clone(),
+        WalletFlags { enabled: true },
+        policy,
+        policy,
+        policy,
+    );
+    let legacy = wire::router(
+        ledger.clone(),
+        wire::Flags {
+            transfers: true,
+            market: true,
+        },
+        identities.clone(),
+    );
+    let internal = legacy
+        .clone()
+        .merge(ledger.coin_v2_router(true, identities.clone()))
+        .merge(crate::coin_purchases::intent_router(
+            db.pool.clone(),
+            true,
+            identities,
+            serde_json::from_str(NATIVE_OAUTH).unwrap(),
+        ));
+    let transfer = |op: Uuid, amount: u32| {
+        oteryn_internal_api::coins_v2::object([
+            ("operation_id", text(op)),
+            ("sender_account_id", text(ACCOUNT)),
+            ("recipient_account_id", text(buyer)),
+            ("amount", text(amount)),
+        ])
+    };
+    let key = Uuid::now_v7();
+    let gift = transfer(key, 5);
+    let original = canonical::encode(&gift).unwrap();
+    assert_eq!(
+        call(&internal, COINS, TRANSFER, &original).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(
+            &internal,
+            COINS,
+            COIN_PATH,
+            &intent_envelope(gift.clone(), [])
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED,
+    );
+    let pending = native_call(
+        &internal,
+        COINS,
+        COIN_PATH,
+        &intent_envelope(gift.clone(), []),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(pending.0, StatusCode::CONFLICT);
+    assert_eq!(decode(&pending.1).get("factor"), Some(&text("email")));
+    let mail: String = sqlx::query_scalar("SELECT text_body FROM email_outbox WHERE account_id=$1 AND subject='Confirm your coin operation'")
+        .bind(Uuid::parse_str(ACCOUNT).unwrap()).fetch_one(&db.pool).await.unwrap();
+    let code = mail.lines().last().unwrap().strip_prefix("Code: ").unwrap();
+    assert_eq!(
+        native_call(
+            &internal,
+            COINS,
+            COIN_PATH,
+            &intent_envelope(transfer(key, 6), [("confirmation", text(code))]),
+            Some(&token)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let gift = issued(
+        native_call(
+            &internal,
+            COINS,
+            COIN_PATH,
+            &intent_envelope(gift, [("confirmation", text(code))]),
+            Some(&token),
+        )
+        .await,
+        TRANSFER,
+    );
+    let bytes = canonical::encode(&gift).unwrap();
+    assert_eq!(
+        call(&internal, COINS, V1, &bytes).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(&internal, COINS, V1, &original).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(db.available().await, 100);
+    let mut wrong_key = gift.clone();
+    set(&mut wrong_key, "operation_id", text(Uuid::now_v7()));
+    let other = canonical::encode(&wrong_key).unwrap();
+    let (one, two, reuse) = tokio::join!(
+        call(&internal, COINS, TRANSFER, &bytes),
+        call(&internal, COINS, TRANSFER, &bytes),
+        call(&internal, COINS, TRANSFER, &other),
+    );
+    assert_eq!(
+        (one.0, two.0, reuse.0),
+        (StatusCode::OK, StatusCode::OK, StatusCode::CONFLICT)
+    );
+    let mut outcomes = [result(&one.1), result(&two.1)];
+    outcomes.sort();
+    assert_eq!(outcomes, ["ok", "replay"]);
+    assert_eq!(decode(&one.1).get("receipt"), decode(&two.1).get("receipt"));
+    assert_eq!(db.available().await, 95);
+    assert_eq!(db.available_of(MODERATOR).await, 5);
+    assert_eq!(db.count("SELECT count(*) FROM wallet_transfers").await, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM wallet_coin_wire_intents WHERE consumed_at IS NOT NULL")
+            .await,
+        1
+    );
+
+    let offer_id = Uuid::now_v7();
+    let offer = oteryn_internal_api::coins_v2::object([
+        ("operation_id", text(offer_id)),
+        ("seller_account_id", text(ACCOUNT)),
+        ("amount", text(20)),
+        ("gold_price", text(11)),
+    ]);
+    let reserve = issued(
+        native_call(
+            &internal,
+            COINS,
+            COIN_PATH,
+            &intent_envelope(offer, [("buyer_account_id", text(buyer))]),
+            Some(&token),
+        )
+        .await,
+        OFFER,
+    );
+    assert_eq!(
+        call(
+            &internal,
+            COINS,
+            OFFER,
+            &canonical::encode(&reserve).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let settle = |key, reservation, buyer, amount| {
+        canonical::encode(&oteryn_internal_api::coins_v2::object([
+            ("operation_id", text(key)),
+            ("reservation_id", text(reservation)),
+            ("buyer_account_id", text(buyer)),
+            ("amount", text(amount)),
+        ]))
+        .unwrap()
+    };
+    let trade = Uuid::now_v7();
+    for (body, expected) in [
+        (
+            settle(trade, offer_id, third, 8),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (settle(trade, offer_id, buyer, 21), StatusCode::CONFLICT),
+        (
+            settle(trade, key, buyer, 8),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(call(&internal, COINS, SETTLEMENT, &body).await.0, expected);
+    }
+    assert_eq!(db.available_of(MODERATOR).await, 5);
+    assert_eq!(
+        db.count("SELECT count(*) FROM wallet_operations WHERE kind='settlement'")
+            .await,
+        0
+    );
+    let fill = settle(trade, offer_id, buyer, 8);
+    let accepted = call(&internal, COINS, SETTLEMENT, &fill).await;
+    assert_eq!(
+        accepted.0,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&accepted.1)
+    );
+    assert_eq!(
+        call(
+            &internal,
+            COINS,
+            SETTLEMENT,
+            &settle(trade, offer_id, third, 8)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(db.available_of(MODERATOR).await, 13);
+    assert_eq!(
+        db.count("SELECT count(*) FROM wallet_coin_wire_intents WHERE route='market/settlements'")
+            .await,
+        0
+    );
+    assert_eq!(db.count("SELECT count(*) FROM wallet_coin_wire_operations WHERE version=2 AND route IN ('transfers','market/offers','market/settlements')").await, 3);
+    let legacy_bytes = canonical::encode(&transfer(Uuid::now_v7(), 2)).unwrap();
+    assert_eq!(
+        call(&internal, COINS, TRANSFER, &legacy_bytes).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(db.available_of(MODERATOR).await, 13);
+    let result = call(&legacy, COINS, V1, &legacy_bytes).await;
+    assert_eq!(result.0, StatusCode::OK);
+    assert_eq!(
+        decode(&result.1)
+            .get("receipt")
+            .unwrap()
+            .get("non_transferable_after"),
+        Some(&text(0))
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM wallet_coin_wire_v1_operations WHERE version=1 AND route='transfers'"
+        )
+        .await,
+        1
+    );
+    // A binary from before v1 metadata was introduced treats every row here as v2.
+    assert_eq!(
+        db.count("SELECT count(*) FROM wallet_coin_wire_operations")
+            .await,
+        3
+    );
+    let retained: Vec<u8> =
+        sqlx::query_scalar("SELECT receipt FROM wallet_coin_wire_v1_operations WHERE version=1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(result.1, retained);
+    let replay = call(&legacy, COINS, V1, &legacy_bytes).await;
+    assert_eq!(
+        replay.1,
+        String::from_utf8(retained)
+            .unwrap()
+            .replacen(r#""ok""#, r#""replay""#, 1)
+            .as_bytes()
+    );
+    db.finish().await;
 }
