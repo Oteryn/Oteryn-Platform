@@ -35,6 +35,7 @@ struct Card {
     payment: Option<Payment>,
     bid_reserve: Option<i64>,
     sale: Option<SaleAmounts>,
+    commission_bps: i64,
     proceeds: Option<Proceeds>,
 }
 #[derive(Debug, sqlx::FromRow)]
@@ -133,6 +134,18 @@ impl<'a> Page<'a> {
     }
     fn progress(&self, bps: &u16) -> String {
         format!("{}.{:02}%", bps / 100, bps % 100)
+    }
+    fn sale_commission_rate(&self, bps: &i64) -> String {
+        let percent = format!("{:.2}", *bps as f64 / 100.0);
+        let percent = percent.trim_end_matches('0').trim_end_matches('.');
+        let percent = if self.lang == "pl" {
+            percent.replace('.', ",")
+        } else {
+            percent.to_owned()
+        };
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("rate", format!("{percent}%"));
+        translated_args(self.lang, "sale-commission-rate", Some(&args))
     }
     fn maturity_date(&self, date: &OffsetDateTime) -> String {
         oteryn_wallet::view::utc_date(self.lang, *date)
@@ -467,6 +480,9 @@ impl Runtime {
                 payment,
                 bid_reserve,
                 sale,
+                // At 10,000 units the charge gives the rate in basis points,
+                // independent of rounding on the actual sale.
+                commission_bps: row.currency.commission(10_000).map_err(core_error)?,
                 proceeds,
             });
         }
@@ -1418,6 +1434,20 @@ mod catalogue_tests {
     use axum::{body::Body, extract::ConnectInfo, http::Request};
     use tower::ServiceExt;
 
+    #[test]
+    fn sale_commission_rate_is_localized() -> Result<(), Box<dyn std::error::Error>> {
+        for (lang, currency, expected) in [
+            ("en", Currency::Coins, "(rate 10%)"),
+            ("pl", Currency::Coins, "(stawka 10%)"),
+            ("en", Currency::Gold, "(rate 2.5%)"),
+            ("pl", Currency::Gold, "(stawka 2,5%)"),
+        ] {
+            let label = Page::new(lang).sale_commission_rate(&currency.commission(10_000)?);
+            assert_eq!(label.replace(['\u{2068}', '\u{2069}'], ""), expected);
+        }
+        Ok(())
+    }
+
     async fn discovery_request(
         db: &BrowserFixture,
         query: &str,
@@ -1620,21 +1650,31 @@ mod catalogue_tests {
         .await?;
         tx.commit().await?;
 
-        for (lang, transferable, pending, date) in [
+        for (lang, commission, rate, transferable, pending, date) in [
             (
                 "en",
+                "Commission",
+                "rate",
                 "Transferable proceeds",
                 "Pending proceeds",
                 "Jan 1, 2090, 10:15:00 UTC",
             ),
             (
                 "pl",
+                "Prowizja",
+                "stawka",
                 "Wpływy do przekazania",
                 "Oczekujące wpływy",
                 "01.01.2090, 10:15:00 UTC",
             ),
         ] {
             let html = render(&db, Some(seller), lang).await?;
+            let commission_row =
+                format!("<p><span>{commission}: 1000 Coins</span> ({rate} 10%)</p>");
+            assert!(
+                html.replace(['\u{2068}', '\u{2069}'], "")
+                    .contains(&commission_row)
+            );
             assert!(html.contains(&format!("<dt>{transferable}</dt><dd>5400 Coins</dd>")));
             assert!(html.contains(&format!("<dt>{pending}</dt><dd>3600 Coins</dd>")));
             assert!(html.contains(&format!("<dt>{date}</dt><dd>3600 Coins</dd>")));

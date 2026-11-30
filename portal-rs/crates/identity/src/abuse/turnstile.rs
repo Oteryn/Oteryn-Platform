@@ -14,6 +14,12 @@ const ENABLED: &str = "OTERYN_TURNSTILE_ENABLED";
 const SITE_KEY: &str = "OTERYN_TURNSTILE_SITE_KEY";
 const SECRET_KEY: &str = "OTERYN_TURNSTILE_SECRET_KEY";
 const VERIFY_URL: &str = "OTERYN_TURNSTILE_VERIFY_URL";
+const TESTING_HOSTNAME: &str = "example.com";
+const TESTING_SECRETS: [&str; 3] = [
+    "1x0000000000000000000000000000000AA",
+    "2x0000000000000000000000000000000AA",
+    "3x0000000000000000000000000000000AA",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -21,6 +27,8 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("invalid environment variable {0}")]
     Invalid(&'static str),
+    #[error("OTERYN_TURNSTILE_SECRET_KEY uses a Cloudflare testing secret in production")]
+    TestingSecretInProduction,
 }
 
 struct SecretKey(String);
@@ -43,6 +51,7 @@ impl fmt::Debug for Verifier {
 struct Settings {
     site_key: String,
     secret: SecretKey,
+    testing_secret: bool,
     endpoint: Url,
     hosts: Vec<String>,
 }
@@ -81,6 +90,13 @@ impl Verifier {
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>, ConfigError> {
+        let secret = lookup(SECRET_KEY);
+        let testing_secret = secret
+            .as_deref()
+            .is_some_and(|key| TESTING_SECRETS.contains(&key));
+        if testing_secret && lookup("OTERYN_ENV").as_deref() == Some("production") {
+            return Err(ConfigError::TestingSecretInProduction);
+        }
         match lookup(ENABLED).as_deref() {
             None | Some("false") => return Ok(None),
             Some("true") => {}
@@ -92,7 +108,11 @@ impl Verifier {
                 .ok_or(ConfigError::Missing(key))
         };
         let site_key = required(SITE_KEY)?;
-        let secret = SecretKey(required(SECRET_KEY)?);
+        let secret = SecretKey(
+            secret
+                .filter(|value| !value.trim().is_empty())
+                .ok_or(ConfigError::Missing(SECRET_KEY))?,
+        );
         let endpoint = lookup(VERIFY_URL).unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned());
         let endpoint = Url::parse(&endpoint).map_err(|_| ConfigError::Invalid(VERIFY_URL))?;
         let loopback = match endpoint.host() {
@@ -129,6 +149,7 @@ impl Verifier {
         Ok(Some(Self(Arc::new(Settings {
             site_key,
             secret,
+            testing_secret,
             endpoint,
             hosts,
         }))))
@@ -172,7 +193,12 @@ impl Verifier {
                 .hostname
                 .filter(|hostname| !hostname.is_empty())
                 .ok_or(Rejection::Unavailable)?;
-            if verified.eq_ignore_ascii_case(&host) {
+            let expected = if self.0.testing_secret {
+                TESTING_HOSTNAME
+            } else {
+                &host
+            };
+            if verified.eq_ignore_ascii_case(expected) {
                 return Ok(());
             }
         } else if verification
@@ -252,6 +278,98 @@ impl Widget {
             } else {
                 String::new()
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+
+    #[derive(Deserialize)]
+    struct SiteverifyForm {
+        response: String,
+    }
+
+    #[tokio::test]
+    async fn siteverify_hostname_depends_on_the_configured_secret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/verify", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/verify",
+                    post(|axum::Form(form): axum::Form<SiteverifyForm>| async move {
+                        Json(serde_json::json!({"success": true, "hostname": form.response}))
+                    }),
+                ),
+            )
+            .await
+        });
+
+        for (secret, hostname, expected) in [
+            ("real-secret-fixture", "localhost", Ok(())),
+            (
+                "real-secret-fixture",
+                TESTING_HOSTNAME,
+                Err(Rejection::Invalid),
+            ),
+            (
+                "1x0000000000000000000000000000000AB",
+                TESTING_HOSTNAME,
+                Err(Rejection::Invalid),
+            ),
+        ]
+        .into_iter()
+        .chain(TESTING_SECRETS.into_iter().flat_map(|secret| {
+            [
+                (secret, TESTING_HOSTNAME, Ok(())),
+                (secret, "localhost", Err(Rejection::Invalid)),
+                (secret, "other.example.test", Err(Rejection::Invalid)),
+            ]
+        })) {
+            let verifier = Verifier::from_lookup(|name| match name {
+                ENABLED => Some("true".into()),
+                SITE_KEY => Some("test-site-key".into()),
+                SECRET_KEY => Some(secret.into()),
+                VERIFY_URL => Some(endpoint.clone()),
+                "OTERYN_ENV" => Some("testing".into()),
+                _ => None,
+            })?
+            .ok_or("Turnstile must be enabled")?;
+            let mut request = Request::builder()
+                .header(header::HOST, "localhost")
+                .body(Body::from(format!("cf-turnstile-response={hostname}")))?;
+            assert_eq!(
+                verifier
+                    .verify_submission(&mut request, IpAddr::from([127, 0, 0, 1]))
+                    .await,
+                expected,
+                "Siteverify hostname {hostname}",
+            );
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn production_rejects_each_testing_secret_even_when_disabled() {
+        for secret in TESTING_SECRETS {
+            for enabled in ["true", "false"] {
+                assert!(matches!(
+                    Verifier::from_lookup(|name| match name {
+                        ENABLED => Some(enabled.into()),
+                        SITE_KEY => Some("test-site-key".into()),
+                        SECRET_KEY => Some(secret.into()),
+                        "OTERYN_ENV" => Some("production".into()),
+                        _ => None,
+                    }),
+                    Err(ConfigError::TestingSecretInProduction)
+                ));
+            }
         }
     }
 }

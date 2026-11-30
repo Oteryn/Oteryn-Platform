@@ -101,6 +101,7 @@ payment-reserve-applied = Bid reserve applied
 payment-reserve-released = Excess bid reserve released
 bid-reserve = Bid reserve
 sale-commission = Commission
+sale-commission-rate = (rate { $rate })
 sale-net-proceeds = Net proceeds
 transferable-proceeds = Transferable proceeds
 pending-proceeds = Pending proceeds
