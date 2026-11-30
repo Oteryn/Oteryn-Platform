@@ -146,10 +146,27 @@ async fn adapt(mut request: Request, next: Next) -> Response {
     }
     let response = next.run(request).await;
     match response.status() {
-        StatusCode::SERVICE_UNAVAILABLE => result(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         StatusCode::BAD_REQUEST
         | StatusCode::PAYLOAD_TOO_LARGE
         | StatusCode::UNSUPPORTED_MEDIA_TYPE => invalid(),
+        _ => adapt_unavailable(response),
+    }
+}
+
+pub fn unavailable_adapter(router: Router) -> Router {
+    router.layer(middleware::from_fn(
+        |request: Request, next: Next| async move { adapt_unavailable(next.run(request).await) },
+    ))
+}
+
+fn adapt_unavailable(response: Response) -> Response {
+    match response.status() {
+        // The guard emits a bare refusal. Wallet replies already carry canonical JSON.
+        StatusCode::SERVICE_UNAVAILABLE
+            if !response.headers().contains_key(header::CONTENT_TYPE) =>
+        {
+            result(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+        }
         _ => response,
     }
 }
@@ -250,6 +267,17 @@ fn raw_response(status: StatusCode, bytes: Vec<u8>) -> Response {
 
 pub fn result(status: StatusCode, code: &str) -> Response {
     response(status, &object([("result", text(code))]), false)
+}
+
+pub fn indeterminate(operation_id: impl ToString) -> Response {
+    response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &object([
+            ("result", text("indeterminate")),
+            ("operation_id", text(operation_id)),
+        ]),
+        false,
+    )
 }
 
 pub fn invalid() -> Response {

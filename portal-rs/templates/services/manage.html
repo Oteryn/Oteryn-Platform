@@ -82,7 +82,7 @@
 {% for operation in operations %}
 <li>
 <strong>{{ self.t(operation.action) }}</strong>
-<p>{{ self.t(operation.outcome) }}{% if let Some(detail) = operation.detail %} · {{ detail }}{% endif %}</p>
+<p><span>{{ self.t(operation.outcome) }}</span>{% if let Some(detail) = operation.detail %} · {{ detail }}{% endif %}</p>
 {% if let Some(financial) = operation.financial %}
 <p>{{ self.t(financial) }}{% if let Some(amount) = operation.amount %} · {{ amount }} {{ self.t("coins") }}{% endif %}</p>
 {% endif %}

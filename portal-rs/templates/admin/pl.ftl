@@ -66,6 +66,8 @@ mail-error-message = Nie udało się przygotować wiadomości.
 mail-error-unavailable = Nie udało się odczytać danych wysyłki.
 mail-error-audit = Nie udało się zapisać wyniku wysyłki.
 mail-error-lease = Blokada zadania wygasła podczas ostatniej próby.
+mail-forum = Powiadomienie z forum
+mail-journal-reminder = Przypomnienie z dziennika
 mail-error-recorded = Zarejestrowano błąd wysyłki.
 mail-limited = Zbyt wiele żądań do kolejki. Spróbuj ponownie za chwilę.
 invite-title = Zaproszenia do zespołu
@@ -477,6 +479,7 @@ downloads-limited = Zbyt wiele prób publikacji. Poczekaj chwilę i spróbuj pon
 downloads-unavailable = Publikacja niedostępna.
 downloads-script = Włącz JavaScript, aby wybrać i przesłać podpisane pliki.
 
+db-console-link = Baza danych
 audit-evidence-title = Dowody audytowe
 audit-evidence-description = Zweryfikuj i pobierz dzienny łańcuch audytu Platformy. Dostępnych jest 90 ostatnich zakończonych dni UTC. Eksport zawiera wrażliwe dane o działaniach zespołu.
 audit-evidence-day = Data dowodów (UTC)

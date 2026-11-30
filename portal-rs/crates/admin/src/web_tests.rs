@@ -186,6 +186,10 @@ fn localized_responsive_labelled_template() {
             registration_policy_label: Some(text(lang, "registration-title")),
             errors_label: None,
             system_label: None,
+            db_console_link: Some((
+                "https://db.example.test/".into(),
+                text(lang, "db-console-link"),
+            )),
             status_label: Some(crate::status::text(lang, "staff-title")),
             charts_label: crate::charts::nav_label(lang),
             can_view_charts: true,
@@ -239,6 +243,14 @@ fn localized_responsive_labelled_template() {
             "World catalog"
         }));
         assert!(html.contains("href=\"/admin/audit-evidence\""));
+        assert!(html.contains(
+            r#"href="https://db.example.test/" target="_blank" rel="noopener noreferrer""#
+        ));
+        assert!(html.contains(if lang == "pl" {
+            "Baza danych"
+        } else {
+            "Database"
+        }));
         assert!(html.contains(if lang == "pl" {
             "href=\"/admin/pages\">Strony"
         } else {
@@ -1099,4 +1111,27 @@ async fn portal_identity_lifecycle(pool: &PgPool) {
         identity.state(account).await.unwrap(),
         AccountState::Disabled
     );
+}
+
+#[test]
+fn db_console_url_accepts_only_absolute_https() {
+    use super::db_console_url;
+    assert_eq!(
+        db_console_url(Some(" https://db.example.test/browser/ ".into())).as_deref(),
+        Some("https://db.example.test/browser/")
+    );
+    for bad in [
+        "",
+        "http://db.example.test/",
+        "https://",
+        "https:///path",
+        "javascript:alert(1)",
+        "//db.example.test/",
+        "https://db.example.test/\"onmouseover=x",
+        "https://db.example.test/<x>",
+        "https://db example.test/",
+    ] {
+        assert_eq!(db_console_url(Some(bad.into())), None, "{bad}");
+    }
+    assert_eq!(db_console_url(None), None);
 }

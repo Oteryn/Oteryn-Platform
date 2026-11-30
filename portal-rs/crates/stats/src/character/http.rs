@@ -554,18 +554,21 @@ async fn compare(
         page.start = start.to_string();
         page.end = end.to_string();
         let metric_name = q.metric.as_deref().unwrap_or("level");
+        let subjects = subjects(&q)?;
+        if let Subjects::Ids(ids) = subjects {
+            page.ids = ids.into();
+        }
         if !metrics().any(|key| key == metric_name) {
             return Err(Error::Invalid);
         }
         page.selected_metric = metric_name.into();
-        let selection = match subjects(&q)? {
+        let selection = match subjects {
             Subjects::Picker(first) => {
                 page.first = first.unwrap_or_default().into();
                 return Ok(());
             }
             Subjects::Ids(raw_ids) => {
                 let ids = raw_ids.split(',').map(id).collect::<Result<Vec<_>, _>>()?;
-                page.ids = raw_ids.into();
                 (ids, None)
             }
             Subjects::Names([first, second]) => {

@@ -1,6 +1,6 @@
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login } from '../helpers.mjs';
-import { messages, missingId, redirect, seedPlayer, visit } from '../public-depth-helpers.mjs';
+import { messages, missingId, probe, redirect, seedPlayer, visit } from '../public-depth-helpers.mjs';
 
 const collectionRoutes = [
   ['get', '/collection'],
@@ -77,9 +77,8 @@ test('puzzles and collection protect every player route and show localized empty
   await visit(page, `${prefix}/collection`, 200, { lang, message: collection.unavailable });
   await expect(page.locator('main h1')).toHaveText(collection.title);
   await expect(page.locator('main form')).toHaveCount(0);
-  await visit(page, `${prefix}/collection/${missingId}`, 503, { lang, message: collection.unavailable });
-  await visit(page, `${prefix}/collection/${missingId}/cards/${missingId}/image`, 503,
-    { lang, message: collection.unavailable });
+  await visit(page, `${prefix}/collection/${missingId}`, 403, { lang });
+  await probe(page, `${prefix}/collection/${missingId}/cards/${missingId}/image`, 403, { lang });
   await visit(page, `${prefix}/collection-pvp`, 200, { lang, message: pvp.unavailable });
   await expect(page.locator('main h1')).toHaveText(pvp.title);
   await expect(page.locator('main form')).toHaveCount(0);
@@ -111,8 +110,8 @@ test('league withholds outcomes and standings when the producer watermark expire
       timeout: 45_000, intervals: [1000, 2000],
     }).toBe(503);
     await visit(page, path, 503, { lang, message: t.unavailable });
-    await expect(page.locator('main h1')).toHaveText(t.title);
-    await expect(page.locator('main h2')).toHaveText([t.outcomes, t.standings]);
+    await expect(page.locator('main h1')).toHaveText(messages('crates/ui/i18n', lang)['shell-league']);
+    await expect(page.locator('main h2, main section')).toHaveCount(0);
     await expect(page.locator('main article, main table, main form')).toHaveCount(0);
   } finally {
     expect((await request.post(`${control}/resume`)).status()).toBe(200);

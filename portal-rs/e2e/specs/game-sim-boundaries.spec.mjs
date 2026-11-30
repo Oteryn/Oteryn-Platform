@@ -34,8 +34,8 @@ test('minigame catalogue and hirelings expose documented unavailable state witho
  const player=await actor(browser,info),lang=info.project.metadata.locale;
  try{
   // Puzzles require an accepted WorldStore catalogue. local.mjs only supplies
-  // an unsupported negative catalogue; no puzzle publisher exists. Collection
-  // config injects Unavailable ownership; pass uses unavailable Game adapters.
+  // an unsupported negative catalogue. Collection checks the live portfolio;
+  // pass uses unavailable Game adapters.
   const db=pool();let published;
   try{published=(await db.query("SELECT EXISTS(SELECT 1 FROM puzzles_daily WHERE day=(clock_timestamp() AT TIME ZONE 'UTC')::date) present")).rows[0].present;}finally{await db.end();}
   // Do not assume an empty table: existing definitions also need the absent
@@ -47,7 +47,7 @@ test('minigame catalogue and hirelings expose documented unavailable state witho
   await expect(player.page.locator('main form[method=post]'),'no answer form may invent an unpublished puzzle').toHaveCount(0);
   await player.page.goto(`/${lang}/account/sudo`);
   expect((await post(player.page,`/${lang}/puzzles/${uuid7()}/answer`,{choice:'0'})).status(),'unknown puzzle refuses an authorized answer').toBe(404);
-  const collection=await player.page.goto(`/${lang}/collection/${uuid7()}`);expect(collection.status(),'collection ownership adapter is unavailable').toBe(503);expect(collection.headers()['cache-control']).toContain('no-store');
+  const collection=await player.page.goto(`/${lang}/collection/${uuid7()}`);expect(collection.status(),'collection refuses a character outside the player portfolio').toBe(403);expect(collection.headers()['cache-control']).toContain('no-store');
   const pass=await player.page.goto(`/${lang}/pass`);expect(pass.status(),'season source adapter is unavailable').toBe(503);expect(pass.headers()['cache-control']).toContain('no-store');
   // hirelings::web only mounts GET; command_outbox=false. There is no browser
   // hire/dismiss route to exercise without changing the product.

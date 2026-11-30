@@ -84,9 +84,7 @@ test('a passkey signs in, manages a second session, and can be removed', async (
     await expectFits(page, lang);
     await page.locator('#passkey-password').fill(account.password);
     await clickForPost(page, page.locator('[data-passkey=register]'), passkeys + '/register/finish', 200);
-    await expect(page.locator('[data-passkey=authenticate]')).toBeVisible();
-
-    await page.goto(loginPath);
+    await expect(page).toHaveURL(loginPath);
     await page.getByRole('link', { name: labels[lang].passkey }).click();
     await expect(page).toHaveURL(new RegExp(`${passkeys}$`));
     const guest = await cookie(context);
@@ -142,8 +140,9 @@ test('a passkey signs in, manages a second session, and can be removed', async (
     await page.goto(passkeys);
     await page.locator('#passkey-password').fill(account.password);
     const id = await remove.getAttribute('data-remove');
-    await clickForPost(page, remove, `${passkeys}/${id}/remove`, 200);
-    await expect(signIn).toBeVisible();
+    await clickForPost(page, remove, `${passkeys}/${id}/remove`, 303);
+    await expect(page).toHaveURL(loginPath);
+    await expect(page.getByRole('link', { name: labels[lang].passkey })).toBeVisible();
     await expectSession(primarySession);
     await login(page, lang, account);
     await page.goto(passkeys);

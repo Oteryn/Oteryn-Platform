@@ -100,7 +100,7 @@ test('report triage, permanent sanction review and player appeal', async ({page,
 
     await page.goto(reportPath);
     await expect(page.getByText(reportOutcome)).toBeVisible();
-    await page.locator(`a[href="${history}"]`).click();
+    await page.locator(`main a[href="${history}"]`).click();
     await expect(page.locator('h1')).toHaveText(lang === 'pl' ? 'Historia kar' : 'Sanction history');
     await page.locator(`a[href="${appealPath}"]`).click();
     await expect(page.getByText(reason)).toBeVisible();
@@ -116,7 +116,7 @@ test('report triage, permanent sanction review and player appeal', async ({page,
     await action(reviewer, 'form:has(input[value=appeal])', {appeal_status: 'accepted', appeal_outcome: decision});
     await page.reload();
     await expect(page.getByText(decision)).toBeVisible();
-    await expect(page.getByText(lang === 'pl' ? 'Cofnięta' : 'Revoked', {exact: true})).toBeVisible();
+    await expect(page.getByText(lang === 'pl' ? 'Uchylona' : 'Revoked', {exact: true})).toBeVisible();
 
     await page.goto(`/${lang}/`);
     if (info.project.use.viewport.width <= 960) await page.locator('#portal-menu-toggle').click();

@@ -67,6 +67,8 @@ mail-error-message = The worker could not prepare the message.
 mail-error-unavailable = The worker could not look up delivery details.
 mail-error-audit = The worker could not record the delivery result.
 mail-error-lease = Worker lease expired on the final attempt.
+mail-forum = Forum notification
+mail-journal-reminder = Journal reminder
 mail-error-recorded = The worker recorded a delivery error.
 invite-title = Staff invitations
 invite-new = New invitation
@@ -477,6 +479,7 @@ downloads-limited = Too many publication attempts. Wait a moment and try again.
 downloads-unavailable = Publication unavailable.
 downloads-script = Enable JavaScript to select and submit the signed files.
 
+db-console-link = Database
 audit-evidence-title = Audit evidence
 audit-evidence-description = Verify and download a daily Platform audit chain. The last 90 completed UTC days are available. The export contains sensitive staff activity records.
 audit-evidence-day = Evidence date (UTC)

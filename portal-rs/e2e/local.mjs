@@ -34,6 +34,12 @@ for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin
 }
 // Restore notice and Store delivery are mutually exclusive at startup (game_routes::validate_store_restore); keep delivery on.
 env.PORTAL_GAME_RESTORE_NOTICE_ENABLED='false';
+// Turnstile needs real site and secret keys and has its own profile (account-flows/start.sh).
+env.OTERYN_TURNSTILE_ENABLED='false';
+// The default browser suite exercises legacy coin routes with the legacy Game
+// Bazaar peer. The dedicated wallet and Bazaar flows opt into the newer modes.
+env.OTERYN_COIN_MATURITY_ENABLED=process.env.OTERYN_COIN_MATURITY_ENABLED ?? 'false';
+env.OTERYN_COIN_OP_AUTH_ENABLED=process.env.OTERYN_COIN_OP_AUTH_ENABLED ?? 'false';
 for(const key of ['OTERYN_ACCOUNT_LOGIN','OTERYN_ACCOUNT_MFA','OTERYN_ACCOUNT_PASSKEYS','OTERYN_ACCOUNT_PASSWORD_RESET','OTERYN_ACCOUNT_SESSIONS','OTERYN_ACCOUNT_CREDENTIALS','OTERYN_ACCOUNT_EMAIL_CHANGE','OTERYN_ACCOUNT_RECOVERY_KEYS','OTERYN_ADMIN_PANEL','OTERYN_ADMIN_CONSOLE','OTERYN_ADMIN_PLAYERS','OTERYN_ADMIN_PLAYER_CHARACTERS','OTERYN_ADMIN_COMMERCE','OTERYN_ADMIN_CONTROL','OTERYN_WORLD_ADMIN','OTERYN_BAZAAR_MODERATION','OTERYN_BAZAAR_PROFILES','OTERYN_BAZAAR_PROMOTIONS','OTERYN_SUPPORT_TICKETS','OTERYN_PLAYERDATA_HUNTS_READ','OTERYN_PLAYERDATA_PLACES_AGGREGATE']) env[key]='true';
 // The loopback-only HTTPS proxy forwards synthetic client addresses in quota tests.
 env.TRUSTED_PROXIES='127.0.0.1';
@@ -46,7 +52,7 @@ Object.assign(env,{
  OTERYN_SMTP_HOST:'localhost',OTERYN_SMTP_USERNAME:'local',OTERYN_SMTP_PASSWORD:crypto.randomBytes(24).toString('hex'),OTERYN_MAIL_FROM:'portal@local.test',OTERYN_SMTP_FROM:'portal@local.test',
  OTERYN_WEBAUTHN_RP_ID:'localhost',OTERYN_MFA_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_RESET_DELIVERY_KEY:crypto.randomBytes(32).toString('hex'),
  OTERYN_NOTIFY_UNSUBSCRIBE_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_NOTIFY_UNSUBSCRIBE_URL:'https://localhost:18443/en/unsubscribe',
- OTERYN_ACTIVE_CHARACTER_LIMIT:'10',OTERYN_TOTAL_CHARACTER_LIMIT:'20',OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_LCFA_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_ACCOUNT_CHARACTERS_AUTHORITY:characterSourceAuthority,
+ OTERYN_ACTIVE_CHARACTER_LIMIT:'10',OTERYN_TOTAL_CHARACTER_LIMIT:'20',OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_LCFA_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_ACCOUNT_CHARACTERS_AUTHORITY:characterSourceAuthority,
  PORTAL_PUBLIC_PROJECTIONS_AUTHORITY:'e2e-local',PORTAL_PUBLIC_PROJECTIONS_SAN:'e2e-local',PORTAL_WORLD_DAILY_WORLDS:'019b0760-0000-7000-8000-000000000001',PORTAL_ATLAS_DELIVERY_ENABLED:'1',PORTAL_WORLD_ENABLED:'1',
  OTERYN_ATLAS_DIRECTORY:path.join(scratch,'atlas'),SSL_CERT_FILE:path.join(scratch,'ca.pem'),
 });
@@ -75,7 +81,8 @@ if(process.env.OTERYN_WORLD_CATALOG_URL){delete env.OTERYN_WORLD_CATALOG_FILE;en
 // Disposable test-provider material enables staff reconciliation without live payments.
 env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE=path.join(scratch,'commerce-test-provider.key');
 fs.writeFileSync(env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE,crypto.randomBytes(32),{mode:0o600});
-fs.mkdirSync(env.OTERYN_ATLAS_DIRECTORY,{recursive:true});
+// Only the annotation scenarios activate this map. The cold viewer remains unpublished.
+fs.cpSync(path.join(root,'test-support','staging-atlas'),env.OTERYN_ATLAS_DIRECTORY,{recursive:true});
 function command(program,args,options={}){const result=spawnSync(program,args,{cwd:root,env,stdio:'inherit',...options});if(result.status!==0)throw new Error(`${program} failed`);}
 function openssl(args){command('openssl',args,{stdio:'ignore'});}
 openssl(['req','-x509','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/ca-key.pem`,'-out',`${scratch}/ca.pem`,'-days','2','-subj','/CN=PortalLocalCA','-addext','basicConstraints=critical,CA:TRUE']);
@@ -93,12 +100,15 @@ Object.assign(env, prepareAdminControl(scratch, openssl, internalOrigin));
 const league=await leagueProducer({root,scratch,env,openssl,internalOrigin});
 const bazaarConfig=prepareBazaar(env,scratch,internalOrigin);
 // Dedicated Character/portfolio certificates; neither is a browser identity.
-function gameCertificate(name){
+function gameCertificate(name, dnsName){
  openssl(['req','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/${name}-key.pem`,'-out',`${scratch}/${name}.csr`,'-subj',`/CN=${name}`]);
- fs.writeFileSync(`${scratch}/${name}.ext`,'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n');
+ fs.writeFileSync(`${scratch}/${name}.ext`,'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n'+(dnsName ? `subjectAltName=DNS:${dnsName}\n` : ''));
  openssl(['x509','-req','-in',`${scratch}/${name}.csr`,'-CA',`${scratch}/ca.pem`,'-CAkey',`${scratch}/ca-key.pem`,'-CAcreateserial','-out',`${scratch}/${name}.pem`,'-days','2','-extfile',`${scratch}/${name}.ext`]);
  return {cert:fs.readFileSync(`${scratch}/${name}.pem`),key:fs.readFileSync(`${scratch}/${name}-key.pem`)};
 }
+const commandIdentity='character-commands.e2e.oteryn.test';
+gameCertificate('character-commands', commandIdentity);
+env.PORTAL_CHARACTER_COMMAND_IDENTITIES=JSON.stringify({[commandIdentity]:[]});
 const character=gameCertificate('closure-character'),portfolio=gameCertificate('closure-portfolio');
 const gameProducer=createGameClosureProducer({baseURL:internalOrigin,ca:fs.readFileSync(`${scratch}/ca.pem`),character,portfolio});
 Object.assign(env,{
@@ -139,7 +149,9 @@ smtp.listen(465,'127.0.0.1');
 const starttls=new SMTPServer({...tls,secure:false,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
 starttls.on('error',error=>console.error('Local SMTP error:',error.code));
 starttls.listen(587,'127.0.0.1');
-const proxy=https.createServer(tls,(req,res)=>{
+// A browser submission can spend seconds on proof of work between API probes.
+// Keep pooled Playwright connections open across that gap.
+const proxy=https.createServer({...tls,keepAliveTimeout:120_000},(req,res)=>{
  // Browser fixture controls invoke the producer, which makes the mTLS exchanges.
  if(req.url.startsWith('/__bazaar_game/')){
   void bazaarGame.control(req,res,req.url.slice('/__bazaar_game'.length));

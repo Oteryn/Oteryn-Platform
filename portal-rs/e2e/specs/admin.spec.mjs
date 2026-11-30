@@ -32,7 +32,18 @@ test('staff bootstrap, mandatory MFA, admin navigation and non-staff refusal',as
  expect(response.status()).toBe(200);
  fs.writeFileSync(path.join(process.env.PORTAL_E2E_AUTH_DIRECTORY,`staff-${info.project.name}.json`),JSON.stringify(await page.context().storageState()),{mode:0o600});
  const linked=await page.locator('nav a[href]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')).filter(h=>/^\/(?:pl\/|en\/)?admin(?:\/|$)|^\/console(?:\/|$)/.test(h)));
- const paths=[...new Set([...linked,'/admin/players','/admin/roles','/admin/console/audit','/admin/news','/admin/pages','/admin/events','/admin/media','/admin/wiki','/admin/world','/admin/commerce','/admin/support/tickets',`/${lang}/admin/support/tickets`,'/admin/moderation/reports','/admin/moderation/enforcement',`/admin/${lang}/bazaar`,'/admin/control/step-up','/console/dashboard','/admin/console/access','/admin/console/players','/admin/console/approvals'])];
+ // The step-up form is rendered only for a syntactically valid request ID.
+ const stepUp='/admin/control/step-up?request_id=019b0760-3bc0-7000-8000-000000000001';
+ const media = `/admin/media?lang=${lang}`;
+ const paths = [...new Set([
+   ...linked.map(path => path === '/admin/media' ? media : path),
+   '/admin/players', '/admin/roles', `/admin/console/audit?lang=${lang}`,
+   '/admin/news', '/admin/pages', '/admin/events', media, '/admin/wiki',
+   '/admin/world', '/admin/commerce', '/admin/support/tickets', `/${lang}/admin/support/tickets`,
+   '/admin/moderation/reports', '/admin/moderation/enforcement', `/admin/${lang}/bazaar`,
+   stepUp, `/console/dashboard?lang=${lang}`, `/admin/console/access?lang=${lang}`,
+   `/admin/console/players?lang=${lang}`, `/admin/console/approvals?lang=${lang}`,
+ ])];
  const failures=[];
  const staffContext=page.context();
  const attempted=[];
@@ -46,11 +57,16 @@ test('staff bootstrap, mandatory MFA, admin navigation and non-staff refusal',as
        attempted.push(path);
        try {
          await test.step(path,async()=>{
-           const localized=['/admin/world','/admin/support/tickets','/admin/moderation/reports','/admin/moderation/enforcement','/admin/control/step-up'].includes(path)||path.startsWith(`/${lang}/admin/`);
-           const response=await screen.goto(localized?path:`${path}?lang=${lang}`);
+           const response=await screen.goto(path);
            const status=response.status();
            if(status===200) {
-             if(await screen.locator('html').getAttribute('lang')!==lang) failures.push(`${path}: wrong page language`);
+             // The announcements editor displays both translations together.
+             const announcements = path === '/admin/announcements';
+             const documentLang = announcements ? 'en' : lang;
+             if(await screen.locator('html').getAttribute('lang')!==documentLang) failures.push(`${path}: wrong page language`);
+             if (announcements) {
+               await expect(screen.getByRole('heading', {level: 1})).toHaveText('Announcements / Ogłoszenia');
+             }
              // assertShell also checks CSRF on every POST form.
              await assertShell(screen);
            } else {

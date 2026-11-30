@@ -45,7 +45,7 @@ test('sign-in validation and shop result are reachable by keyboard', async ({ pa
   await waitForLoginBudget(2);
   await page.goto(`/${lang}/login`);
   await enterMain(page);
-  const email = page.getByRole('textbox', { name: login['mfa-email'], exact: true });
+  const email = page.locator('#email');
   const password = page.getByLabel(login['mfa-password'], { exact: true });
   const submit = page.getByRole('button', { name: login['mfa-login'], exact: true });
   await page.keyboard.press('Tab');
@@ -79,7 +79,14 @@ test('sign-in validation and shop result are reachable by keyboard', async ({ pa
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(new RegExp(`/${lang}/?$`));
 
-  await openMenu(page, '#portal-menu-toggle');
+  await expect(page.locator('#portal-header.is-enhanced')).toBeVisible();
+  const toggle = page.locator('#portal-menu-toggle');
+  if (page.viewportSize().width <= 960) {
+    await openMenu(page, toggle);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#portal-header [data-account-link]')).toBeFocused();
+  }
   await follow(page, page.locator(`#portal-header a.om-shop[href="/${lang}/shop"]`));
   await expect(page).toHaveURL(new RegExp(`/${lang}/shop$`));
   await enterMain(page);

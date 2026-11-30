@@ -424,7 +424,7 @@ async fn load(
         label: t(label),
     })
     .collect();
-    let creation_mounted = crate::create_web::Settings::configured().mounted();
+    let creation_mounted = crate::create_web::Settings::configured().exchange_ready();
     let recent_requests = if creation_mounted {
         crate::create_web::recent_requests(pool, account)
             .await

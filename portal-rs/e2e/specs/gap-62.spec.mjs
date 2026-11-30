@@ -202,12 +202,23 @@ test('players buy fixed cards and finish a collection tournament', async ({ page
   } finally {
     try {
       if (fixtureReady) {
-        await db.query('UPDATE collection_pvp_sets SET published=false WHERE id=$1', [sku]);
-        await db.query("DELETE FROM collection_cards WHERE definition->>'key'=$1", [key]);
-        await db.query("DELETE FROM world_visibility WHERE kind='Creature' AND key=$1", [key]);
-        await db.query("DELETE FROM world_entities WHERE version_id=$1 AND kind='Creature' AND key=$2", [publishedWorld, key]);
-        if (temporaryWorld) {
-          await db.query('UPDATE world_active_version SET version_id=NULL WHERE singleton AND version_id=$1', [temporaryWorld]);
+        const cleanup = await db.connect();
+        try {
+          await cleanup.query('BEGIN');
+          await cleanup.query('UPDATE collection_pvp_sets SET published=false WHERE id=$1', [sku]);
+          await cleanup.query('DELETE FROM collection_pvp_set_grants WHERE card_id=$1', [card]);
+          await cleanup.query("DELETE FROM collection_cards WHERE definition->>'key'=$1", [key]);
+          await cleanup.query("DELETE FROM world_visibility WHERE kind='Creature' AND key=$1", [key]);
+          await cleanup.query("DELETE FROM world_entities WHERE version_id=$1 AND kind='Creature' AND key=$2", [publishedWorld, key]);
+          if (temporaryWorld) {
+            await cleanup.query('UPDATE world_active_version SET version_id=NULL WHERE singleton AND version_id=$1', [temporaryWorld]);
+          }
+          await cleanup.query('COMMIT');
+        } catch (error) {
+          await cleanup.query('ROLLBACK');
+          throw error;
+        } finally {
+          cleanup.release();
         }
       }
     } finally {

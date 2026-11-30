@@ -19,6 +19,16 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
   const challenge = 'main form[action$="/mfa/challenge"]';
   const challengePath = new RegExp(`/${lang}/mfa/challenge$`);
   const home = new RegExp(`/${lang}/$`);
+  const complete = async (fields, factor) => {
+    const [response] = await Promise.all([
+      page.waitForResponse(reply => reply.request().isNavigationRequest() && reply.request().method() === 'POST'
+        && new URL(reply.url()).pathname === `/${lang}/mfa/challenge`),
+      submit(page, challenge, fields),
+    ]);
+    expect(response.status(), `${factor} completion returned a redirect`).toBe(302);
+    expect(response.headers().location, `${factor} completion redirect`).toBe(`/${lang}/`);
+    await expect(page, `${factor} completion reaches the home page`).toHaveURL(home);
+  };
 
   await login(page, lang, account);
   await expect(page).toHaveURL(challengePath);
@@ -39,8 +49,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
     const stepMs = totp.period * 1000;
     const timestamp = Date.now();
     const code = totp.generate({ timestamp });
-    await submit(page, challenge, { code, remember: true });
-    await expect(page).toHaveURL(home);
+    await complete({ code, remember: true }, 'TOTP');
 
     const response = await postForm(replay, challenge, { code });
     expect(Math.floor(Date.now() / stepMs) - Math.floor(timestamp / stepMs),
@@ -61,7 +70,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
 
   const remembered = await cookie(context, deviceCookie);
   await login(page, lang, account);
-  await expect(page).toHaveURL(home);
+  await expect(page, 'remembered-device password login reaches the home page').toHaveURL(home);
   await expectSession(await cookie(context), account.id);
   const replacement = await cookie(context, deviceCookie);
   expect(replacement !== remembered, 'trusted login rotated the device cookie').toBe(true);
@@ -79,8 +88,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
   await expect(page).toHaveURL(challengePath);
   const recovery = seeded.recoveryCodes[0];
   expect(Boolean(recovery), 'seeded recovery code exists').toBe(true);
-  await submit(page, challenge, { code: recovery });
-  await expect(page).toHaveURL(home);
+  await complete({ code: recovery }, 'recovery code');
   await expectSession(await cookie(context), account.id);
 
   await login(page, lang, account);

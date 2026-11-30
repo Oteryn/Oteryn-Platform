@@ -55,7 +55,15 @@ impl Challenge {
 }
 
 impl Binding<'_> {
-    async fn needs_step_up(&self, db: &mut PgConnection) -> Result<bool, Error> {
+    pub(crate) async fn needs_step_up(&self, db: &mut PgConnection) -> Result<bool, Error> {
+        self.needs_step_up_with_native(db, false).await
+    }
+
+    pub(crate) async fn needs_step_up_with_native(
+        &self,
+        db: &mut PgConnection,
+        native: bool,
+    ) -> Result<bool, Error> {
         let threshold = match std::env::var("OTERYN_COIN_OP_AUTH_THRESHOLD") {
             Ok(value) => value
                 .parse::<u64>()
@@ -78,6 +86,19 @@ impl Binding<'_> {
                ON t.id=p.operation_id AND t.sender_id=p.sender_id AND t.recipient_id=p.recipient_id
                WHERE p.effect='browser_transfer' AND p.consumed_at IS NOT NULL
                  AND p.sender_id=$1 AND p.recipient_id=$2)",
+        )
+        .bind(self.sender)
+        .bind(self.recipient)
+        .fetch_one(&mut *db)
+        .await?;
+        if known || !native {
+            return Ok(!known);
+        }
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM wallet_coin_wire_operations w
+               JOIN wallet_transfers t ON t.id=w.operation_id
+               WHERE w.version=2 AND w.route='transfers'
+                 AND t.sender_id=$1 AND t.recipient_id=$2)",
         )
         .bind(self.sender)
         .bind(self.recipient)
@@ -210,7 +231,7 @@ pub async fn prepare_in(
     Ok(challenge)
 }
 
-async fn enqueue_confirmation(
+pub(crate) async fn enqueue_confirmation(
     db: &mut PgConnection,
     binding: &Binding<'_>,
     token: Uuid,

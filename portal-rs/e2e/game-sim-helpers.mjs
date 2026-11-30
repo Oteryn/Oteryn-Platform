@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import {TOTP,Secret} from 'otpauth';
 import {expect} from './fixtures.mjs';
 import {register,login,submit,pool,csrfRejected} from './helpers.mjs';
+import {enrollMfa} from './staff-rbac-helpers.mjs';
 import {uuid7} from './support/bazaar-game.mjs';
 export {uuid7};
 export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}) {
@@ -15,11 +15,7 @@ export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}
   const db=pool();let id;
   try{id=(await db.query('SELECT id FROM accounts WHERE email=$1',[account.email])).rows[0].id;}finally{await db.end();}
   if(mfa){
-   await page.goto(`/${lang}/mfa`);await submit(page,'main form[action$="/mfa/enroll"]',{password:account.password});
-   const secret=(await page.locator('main p.op-prose').innerText()).trim();
-   const totp=new TOTP({secret:Secret.fromBase32(secret),algorithm:'SHA1',digits:6,period:30});
-   await submit(page,'main form[action$="/mfa/confirm"]',{password:account.password,code:totp.generate()});
-   const recovery=(await page.locator('textarea[readonly]').allTextContents())[0];
+   const [recovery]=await enrollMfa(page,lang,account);
    await login(page,lang,account);await expect(page,'seller must complete MFA').toHaveURL(/mfa\/challenge/);
    await submit(page,'main form[action$="/mfa/challenge"]',{code:recovery});
    await page.goto(`/${lang}/account/sudo`);await submit(page,'main form',{current_password:account.password});

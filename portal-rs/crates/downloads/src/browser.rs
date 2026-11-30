@@ -54,7 +54,8 @@ pub(crate) async fn download(
     }
     let release = match downloads.active_release(channel).await {
         Ok(release) => Some(release),
-        Err(Error::NotFound | Error::Disabled) => None,
+        Err(Error::NotFound) => None,
+        Err(Error::Disabled) => return refusal(&chrome, StatusCode::NOT_FOUND),
         Err(_) => return refusal(&chrome, StatusCode::SERVICE_UNAVAILABLE),
     };
     let page = DownloadPage {

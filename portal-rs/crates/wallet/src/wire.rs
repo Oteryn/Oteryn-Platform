@@ -11,7 +11,8 @@ use axum::{
 };
 use oteryn_internal_api::{
     canonical::{self, Value},
-    guard::{self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy},
+    coins_v2::{Call, Mutation, Route},
+    guard::{self, Binding, Identity, IdentityMap, JsonRule, PublisherKey, RoutePolicy},
 };
 use std::sync::Arc;
 
@@ -177,7 +178,12 @@ fn error(err: Error) -> Response {
         ) => "transfer_blocked",
         Error::Refused(Refusal::IdempotencyConflict) => "idempotency_conflict",
         Error::Refused(
-            Refusal::Disabled | Refusal::TransferStateUnknown | Refusal::AuditDenied,
+            Refusal::Disabled
+            | Refusal::TransferStateUnknown
+            | Refusal::AuditDenied
+            | Refusal::MarketRestoreFenced
+            | Refusal::MarketNoSettlement
+            | Refusal::MarketEvidenceIncomplete,
         )
         | Error::Storage(_) => "unavailable",
         _ => "invalid",
@@ -211,30 +217,27 @@ fn amount(v: &Value, k: &str) -> Result<i64, Error> {
     }
     Ok(n)
 }
-fn receipt(r: Receipt) -> Response {
-    response(
-        StatusCode::OK,
-        obj(vec![
-            ("result", text(if r.replayed { "replay" } else { "ok" })),
-            (
-                "receipt",
-                obj(vec![
-                    ("operation_id", text(r.operation_id)),
-                    ("kind", text(r.kind)),
-                    ("account_id", text(r.account_id)),
-                    (
-                        "counterparty_account_id",
-                        r.counterparty_account_id.map_or(Value::Null, text),
-                    ),
-                    ("amount", text(r.amount)),
-                    ("transferable_after", text(r.available_after)),
-                    ("non_transferable_after", text(0)),
-                    ("reserved_after", text(r.reserved_after)),
-                    ("occurred_at", text(timestamp(r.occurred_at))),
-                ]),
-            ),
-        ]),
-    )
+fn receipt_value(r: Receipt) -> Value {
+    obj(vec![
+        ("result", text(if r.replayed { "replay" } else { "ok" })),
+        (
+            "receipt",
+            obj(vec![
+                ("operation_id", text(r.operation_id)),
+                ("kind", text(r.kind)),
+                ("account_id", text(r.account_id)),
+                (
+                    "counterparty_account_id",
+                    r.counterparty_account_id.map_or(Value::Null, text),
+                ),
+                ("amount", text(r.amount)),
+                ("transferable_after", text(r.available_after)),
+                ("non_transferable_after", text(0)),
+                ("reserved_after", text(r.reserved_after)),
+                ("occurred_at", text(timestamp(r.occurred_at))),
+            ]),
+        ),
+    ])
 }
 async fn handle<A, B, H>(State(s): State<HttpState<A, B, H>>, req: Request) -> Response
 where
@@ -372,23 +375,40 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     if req.uri().query().is_some() {
         return Err(Refusal::InvalidIdentifier.into());
     }
-    let fields: &[&str] = match path.as_str() {
-        "transfers" => &[
-            "operation_id",
-            "sender_account_id",
-            "recipient_account_id",
-            "amount",
-        ],
-        "market/offers" => &["operation_id", "seller_account_id", "amount", "gold_price"],
-        "market/settlements" => &[
-            "operation_id",
-            "reservation_id",
-            "buyer_account_id",
-            "amount",
-        ],
-        "market/cancellations" => &["operation_id", "seller_account_id", "reservation_id"],
+    let (mutation, fields): (_, &[&str]) = match path.as_str() {
+        "transfers" => (
+            Mutation::Transfer,
+            &[
+                "operation_id",
+                "sender_account_id",
+                "recipient_account_id",
+                "amount",
+            ],
+        ),
+        "market/offers" => (
+            Mutation::Offer,
+            &["operation_id", "seller_account_id", "amount", "gold_price"],
+        ),
+        "market/settlements" => (
+            Mutation::Settlement,
+            &[
+                "operation_id",
+                "reservation_id",
+                "buyer_account_id",
+                "amount",
+            ],
+        ),
+        "market/cancellations" => (
+            Mutation::Cancel,
+            &["operation_id", "seller_account_id", "reservation_id"],
+        ),
         _ => return Err(Refusal::InvalidIdentifier.into()),
     };
+    let publisher = req
+        .extensions()
+        .get::<PublisherKey>()
+        .cloned()
+        .ok_or(Refusal::AuditDenied)?;
     let value = req
         .extensions()
         .get::<Value>()
@@ -425,6 +445,14 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             return Err(Refusal::ReservationMissing.into());
         }
     }
+    let call = Call {
+        route: Route::Mutation(mutation),
+        suffix: path.clone(),
+        query: None,
+        publisher,
+        bytes: raw.to_vec(),
+        value: value.clone(),
+    };
     let r = match path.as_str() {
         "transfers" => {
             let a = id(&value, "sender_account_id", false)?;
@@ -435,7 +463,7 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             ledger.coin_account(a).await?;
             ledger.coin_account(b).await?;
             ledger
-                .transfer(key, a, b, amount(&value, "amount")?)
+                .transfer_legacy(key, a, b, amount(&value, "amount")?, &call)
                 .await?
         }
         "market/offers" => {
@@ -447,11 +475,12 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
             ledger
-                .reserve_offer(
+                .reserve_offer_wire(
                     key,
                     a,
                     amount(&value, "amount")?,
                     amount(&value, "gold_price")?,
+                    Some(&call),
                 )
                 .await?
         }
@@ -459,11 +488,12 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             let b = id(&value, "buyer_account_id", false)?;
             ledger.coin_account(b).await?;
             ledger
-                .settle(
+                .settle_wire(
                     key,
                     id(&value, "reservation_id", true)?,
                     b,
                     amount(&value, "amount")?,
+                    Some(&call),
                 )
                 .await?
         }
@@ -471,7 +501,7 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_return_account(a).await?;
             ledger
-                .release(key, a, id(&value, "reservation_id", true)?)
+                .release_wire(key, a, id(&value, "reservation_id", true)?, Some(&call))
                 .await?
         }
     };
@@ -480,21 +510,52 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
 
 async fn legacy_receipt<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     ledger: &Ledger<A, B, H>,
-    mut r: Receipt,
+    r: Receipt,
 ) -> Result<Response, Error> {
     let mut db = ledger.pool.acquire().await?;
+    if crate::ledger::legacy_wire_record_schema_exists(&mut db).await?
+        && let Some(bytes) = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT receipt FROM wallet_coin_wire_v1_operations WHERE operation_id=$1",
+        )
+        .bind(r.operation_id)
+        .fetch_optional(&mut *db)
+        .await?
+    {
+        let mut value =
+            canonical::decode(&bytes, 2018, 4).map_err(|_| Refusal::TransferStateUnknown)?;
+        if value.get("result") == Some(&text("unavailable")) {
+            return Ok(failure("unavailable"));
+        }
+        if r.replayed
+            && let Value::Object(fields) = &mut value
+        {
+            fields[0].1 = text("replay");
+        }
+        return Ok(response(StatusCode::OK, value));
+    }
+    let (status, value) = legacy_receipt_value(&mut db, r).await?;
+    Ok(response(status, value))
+}
+
+pub(crate) async fn legacy_receipt_value(
+    db: &mut sqlx::PgConnection,
+    mut r: Receipt,
+) -> Result<(StatusCode, Value), Error> {
     if let Some(snapshot) =
-        crate::purchase_maturity_receipt_in(&mut db, r.operation_id, r.account_id).await?
+        crate::purchase_maturity_receipt_in(db, r.operation_id, r.account_id).await?
     {
         if snapshot.pending > 0 && !matches!(r.kind.as_str(), "settlement" | "release") {
-            return Ok(failure("unavailable"));
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                obj(vec![("result", text("unavailable"))]),
+            ));
         }
         // Outstanding v1 obligations must reconcile. Keep the deprecated
         // class at zero and report the operation-time transferable amount.
         r.available_after = snapshot.transferable;
         r.reserved_after = snapshot.reserved;
     }
-    Ok(receipt(r))
+    Ok((StatusCode::OK, receipt_value(r)))
 }
 
 // The original reserve records SELL provenance even after the hold closes.

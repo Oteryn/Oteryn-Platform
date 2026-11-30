@@ -10,6 +10,7 @@
 {% if let Some(label) = registration_policy_label %}<a href="/admin/registration-policy?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = errors_label %}<a href="/admin/errors">{{ label }}</a>{% endif %}
 {% if let Some(label) = system_label %}<a href="/admin/system">{{ label }}</a>{% endif %}
+{% if let Some((href, label)) = db_console_link %}<a href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ label }}</a>{% endif %}
 {% if let Some(label) = status_label %}<a href="/admin/status?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if can_view_charts %}<a href="/admin/charts?lang={{ lang }}">{{ charts_label }}</a>{% endif %}
 {% if let Some(label) = newsletter_label %}<a href="/admin/newsletter">{{ label }}</a>{% endif %}

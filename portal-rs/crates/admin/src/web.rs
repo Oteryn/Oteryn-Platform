@@ -732,6 +732,7 @@ struct Page {
     registration_policy_label: Option<String>,
     errors_label: Option<String>,
     system_label: Option<String>,
+    db_console_link: Option<(String, String)>,
     status_label: Option<String>,
     charts_label: String,
     can_view_charts: bool,
@@ -904,6 +905,10 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         .await
         .ok()
         .map(|()| text(lang, "system-title"));
+    let db_console_link = system_label
+        .as_ref()
+        .and_then(|_| db_console_url(std::env::var("OTERYN_ADMIN_DB_CONSOLE_URL").ok()))
+        .map(|url| (url, text(lang, "db-console-link")));
     let mut editorial_links = Vec::new();
     for (permission, href, label) in [
         (Permission::ManageNews, "/admin/news", "cms-news"),
@@ -944,8 +949,15 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         Err(Error::Denied) => None,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let world_daily_link = if navigation.is_some() {
-        match s.auth.check(context, Permission::GameWorldRead).await {
+    let world_daily_link = if navigation
+        .as_ref()
+        .is_some_and(|Extension(nav)| nav.console_enabled)
+    {
+        match s
+            .auth
+            .check_console_section(context, crate::console::Operation::Worlds)
+            .await
+        {
             Ok(()) => Some(text(lang, "world-daily")),
             Err(Error::Denied) => None,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1100,6 +1112,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         optional_consents: oteryn_identity::consents::OptionalConfig::configured().enabled,
         closure_link,
         system_label,
+        db_console_link,
         status_label,
         charts_label: crate::charts::nav_label(lang),
         can_view_charts,
@@ -1124,6 +1137,17 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         translations,
     })
 }
+/// External database console offered to staff who may view the system page.
+/// Only an absolute https URL is accepted; anything else hides the link.
+fn db_console_url(raw: Option<String>) -> Option<String> {
+    let url = raw?.trim().to_owned();
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split('/').next().unwrap_or_default();
+    (!host.is_empty()
+        && !url.contains(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>'))
+    .then_some(url)
+}
+
 async fn section_links<A: AccountStateReader>(
     auth: &Authorizer<A>,
     context: CheckContext,

@@ -23,9 +23,9 @@ export async function expectUnpublishedCatalog() {
       const { rows } = await db.query(
         `SELECT candidate.status, publication.snapshot_id
          FROM world_catalog_candidates candidate
-         JOIN world_catalog_publication publication
-           ON publication.configured_snapshot_id = candidate.snapshot_id
-         WHERE candidate.artifact_sha256 = $1 AND publication.singleton`,
+         CROSS JOIN world_catalog_publication publication
+         WHERE candidate.artifact_sha256 = $1 AND publication.singleton
+           AND publication.configured_snapshot_id IS NULL`,
         [unsupportedArtifact],
       );
       return rows;
