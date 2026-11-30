@@ -357,8 +357,7 @@ impl Runtime {
             let payment_expired = awaiting_payment && candidate.payment_deadline <= Some(now);
             let payment = if payment_buyer && !candidate.annulled && !candidate.payment_failed {
                 let due = candidate.payment_due.ok_or(Error::Conflict)?;
-                let scoped_enabled = oteryn_wallet::op_auth::enabled();
-                let scoped = scoped_enabled
+                let scoped = oteryn_wallet::op_auth::enabled()
                     || super::funding::scoped_payment_required(
                         &mut tx,
                         &row,
@@ -372,8 +371,7 @@ impl Runtime {
                         && !payment_expired
                         && eligible
                         && due > 0
-                        && row.price <= oteryn_wallet::MAX_BALANCE
-                        && (!scoped || scoped_enabled),
+                        && row.price <= oteryn_wallet::MAX_BALANCE,
                     scoped,
                     due,
                     deadline: candidate
@@ -789,11 +787,11 @@ struct DiscoveryQuery {
     sort: SearchSort,
     page: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    after: Option<Uuid>,
+    after: Option<String>,
 }
 
 impl DiscoveryQuery {
-    fn criteria(&self) -> Result<SearchQuery, Error> {
+    fn criteria(&self) -> Result<(SearchQuery, Option<DiscoveryCursor>), Error> {
         fn optional(value: &str) -> Option<String> {
             (!value.is_empty()).then(|| value.to_owned())
         }
@@ -804,7 +802,7 @@ impl DiscoveryQuery {
         }
         if !matches!(self.tab, SearchTab::Current | SearchTab::Watched)
             || matches!(self.sort, SearchSort::SkillAsc | SearchSort::SkillDesc)
-            || self.after.is_some_and(|id| id.is_nil() || self.page == 0)
+            || (self.after.is_some() && self.page == 0)
         {
             return Err(Error::Invalid);
         }
@@ -833,7 +831,13 @@ impl DiscoveryQuery {
             ..SearchQuery::default()
         };
         query.validate().map_err(core_error)?;
-        Ok(query)
+        let after = self
+            .after
+            .as_deref()
+            .map(|value| DiscoveryCursor::decode(value, self.sort))
+            .transpose()?
+            .flatten();
+        Ok((query, after))
     }
 
     fn url(&self, lang: &str) -> Result<String, Error> {
@@ -866,7 +870,7 @@ impl DiscoveryQuery {
         if normalized.form.is_none() {
             normalized.form = Some("auction".into());
         }
-        (input.criteria().ok()? == normalized).then_some(input)
+        (input.criteria().ok()?.0 == normalized).then_some(input)
     }
 }
 
@@ -917,7 +921,7 @@ const DISCOVERY_BATCH: usize = PAGE_SIZE + 1;
 
 struct DiscoveryPageRows {
     listings: Vec<SearchListing>,
-    has_more: bool,
+    next: Option<DiscoveryCursor>,
 }
 
 impl BazaarSearch<PlatformAccounts, DiscoveryProjection<'_>> {
@@ -925,7 +929,7 @@ impl BazaarSearch<PlatformAccounts, DiscoveryProjection<'_>> {
         &self,
         actor: Option<Uuid>,
         query: &SearchQuery,
-        after: Option<Uuid>,
+        after: Option<DiscoveryCursor>,
     ) -> Result<DiscoveryPageRows, crate::Error> {
         let mut tx = self.begin_search(actor, query).await?;
         let result = self
@@ -943,6 +947,87 @@ struct DiscoveryRow {
     #[sqlx(flatten)]
     candidate: Candidate,
     search_level: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum DiscoveryKey {
+    Timestamp(OffsetDateTime),
+    Number(i64),
+}
+
+#[derive(Clone, Copy)]
+struct DiscoveryCursor {
+    id: Uuid,
+    ends_at: OffsetDateTime,
+    key: DiscoveryKey,
+}
+
+impl DiscoveryCursor {
+    fn from_row(row: &DiscoveryRow, sort: SearchSort) -> Result<Self, Error> {
+        let candidate = &row.candidate;
+        let key = match sort {
+            SearchSort::Ending | SearchSort::EndingDesc => {
+                DiscoveryKey::Timestamp(candidate.ends_at)
+            }
+            SearchSort::Newest | SearchSort::Oldest => {
+                DiscoveryKey::Timestamp(candidate.created_at)
+            }
+            SearchSort::PriceAsc | SearchSort::PriceDesc => DiscoveryKey::Number(candidate.price),
+            SearchSort::LevelAsc | SearchSort::LevelDesc => {
+                DiscoveryKey::Number(row.search_level.ok_or(Error::Invalid)?)
+            }
+            SearchSort::SkillAsc | SearchSort::SkillDesc => return Err(Error::Invalid),
+        };
+        Ok(Self {
+            id: candidate.id,
+            ends_at: candidate.ends_at,
+            key,
+        })
+    }
+
+    fn encode(self) -> String {
+        let key = match self.key {
+            DiscoveryKey::Timestamp(timestamp) => timestamp.unix_timestamp_nanos(),
+            DiscoveryKey::Number(number) => i128::from(number),
+        };
+        format!("{},{},{key}", self.id, self.ends_at.unix_timestamp_nanos())
+    }
+
+    fn decode(value: &str, sort: SearchSort) -> Result<Option<Self>, Error> {
+        fn timestamp(value: &str) -> Result<OffsetDateTime, Error> {
+            OffsetDateTime::from_unix_timestamp_nanos(value.parse().map_err(|_| Error::Invalid)?)
+                .map_err(|_| Error::Invalid)
+        }
+        let mut fields = value.splitn(3, ',');
+        let id: Uuid = fields
+            .next()
+            .ok_or(Error::Invalid)?
+            .parse()
+            .map_err(|_| Error::Invalid)?;
+        if id.is_nil() {
+            return Err(Error::Invalid);
+        }
+        let Some(ends_at) = fields.next() else {
+            // Old links contain just the listing ID and can use their page number.
+            return Ok(None);
+        };
+        let ends_at = timestamp(ends_at)?;
+        let value = fields.next().ok_or(Error::Invalid)?;
+        let key = match sort {
+            SearchSort::Ending | SearchSort::EndingDesc if timestamp(value)? == ends_at => {
+                DiscoveryKey::Timestamp(ends_at)
+            }
+            SearchSort::Newest | SearchSort::Oldest => DiscoveryKey::Timestamp(timestamp(value)?),
+            SearchSort::PriceAsc
+            | SearchSort::PriceDesc
+            | SearchSort::LevelAsc
+            | SearchSort::LevelDesc => {
+                DiscoveryKey::Number(value.parse().map_err(|_| Error::Invalid)?)
+            }
+            _ => return Err(Error::Invalid),
+        };
+        Ok(Some(Self { id, ends_at, key }))
+    }
 }
 
 impl DiscoveryProjection<'_> {
@@ -971,11 +1056,11 @@ impl DiscoveryProjection<'_> {
         db: &mut PgConnection,
         actor: Option<Uuid>,
         query: &SearchQuery,
-        anchor: Option<Uuid>,
+        mut after: Option<DiscoveryCursor>,
     ) -> Result<DiscoveryPageRows, Error> {
         let mut page = DiscoveryPageRows {
             listings: Vec::with_capacity(PAGE_SIZE),
-            has_more: false,
+            next: None,
         };
         let Some(watermark) = self.watermark(db).await? else {
             return Ok(page);
@@ -988,31 +1073,21 @@ impl DiscoveryProjection<'_> {
         } else {
             None
         };
-        let mut after = None;
-        if let Some(anchor) = anchor
-            && let Some(row) = self
-                .rows(db, query, watched_by, Some(anchor), None, as_of)
-                .await?
-                .pop()
-            && let Some(approved) = self.approved(db, &row.candidate, watermark).await?
-            && approved.visible(as_of)
-            && matches_query(&approved.listing, query)
-        {
-            after = Some(row);
-        }
-        // An anchor can disappear when an auction expires or is withdrawn.
-        // Fall back to the numeric page in that case.
+        let boundary_listing = after.map(|cursor| cursor.id);
+        let mut last = None;
         let mut skip = if after.is_some() {
             0
         } else {
             query.page as usize * PAGE_SIZE
         };
         loop {
-            let rows = self
-                .rows(db, query, watched_by, None, after.as_ref(), as_of)
-                .await?;
+            let rows = self.rows(db, query, watched_by, None, after, as_of).await?;
             let exhausted = rows.len() < DISCOVERY_BATCH;
             for row in &rows {
+                // A bid can move the previous page's last listing past its own cursor.
+                if Some(row.candidate.id) == boundary_listing {
+                    continue;
+                }
                 // SQL provides an ordered shortlist. Only current publication
                 // proof can make a row count toward the page or the lookahead.
                 let Some(candidate) = self.approved(db, &row.candidate, watermark).await? else {
@@ -1024,16 +1099,22 @@ impl DiscoveryProjection<'_> {
                 if skip > 0 {
                     skip -= 1;
                 } else if page.listings.len() == PAGE_SIZE {
-                    page.has_more = true;
+                    page.next = last;
                     return Ok(page);
                 } else {
                     page.listings.push(candidate.listing);
+                    if page.listings.len() == PAGE_SIZE {
+                        last = Some(DiscoveryCursor::from_row(row, query.sort)?);
+                    }
                 }
             }
             if exhausted {
                 return Ok(page);
             }
-            after = rows.into_iter().last();
+            after = rows
+                .last()
+                .map(|row| DiscoveryCursor::from_row(row, query.sort))
+                .transpose()?;
         }
     }
 
@@ -1043,7 +1124,7 @@ impl DiscoveryProjection<'_> {
         query: &SearchQuery,
         watched_by: Option<Uuid>,
         listing: Option<Uuid>,
-        after: Option<&DiscoveryRow>,
+        after: Option<DiscoveryCursor>,
         as_of: OffsetDateTime,
     ) -> Result<Vec<DiscoveryRow>, Error> {
         let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT l.*, ");
@@ -1168,32 +1249,32 @@ impl DiscoveryProjection<'_> {
             SearchSort::LevelDesc => ("snapshot.level", true),
             SearchSort::SkillAsc | SearchSort::SkillDesc => return Err(Error::Invalid),
         };
-        if let Some(row) = after {
+        if let Some(cursor) = after {
             // In ascending order use a row comparison so PostgreSQL can seek
             // through the matching btree. Reverse only the primary sort key.
             if descending {
                 sql.push(" AND (").push(key).push("<");
-                bind_discovery_key(&mut sql, query.sort, row);
+                bind_discovery_key(&mut sql, cursor.key);
                 sql.push(" OR (").push(key).push("=");
-                bind_discovery_key(&mut sql, query.sort, row);
+                bind_discovery_key(&mut sql, cursor.key);
                 sql.push(" AND (l.ends_at,l.id)>(")
-                    .push_bind(row.candidate.ends_at)
+                    .push_bind(cursor.ends_at)
                     .push(",")
-                    .push_bind(row.candidate.id)
+                    .push_bind(cursor.id)
                     .push(")))");
             } else if key == "l.ends_at" {
                 sql.push(" AND (l.ends_at,l.id)>(")
-                    .push_bind(row.candidate.ends_at)
+                    .push_bind(cursor.ends_at)
                     .push(",")
-                    .push_bind(row.candidate.id)
+                    .push_bind(cursor.id)
                     .push(")");
             } else {
                 sql.push(" AND (").push(key).push(",l.ends_at,l.id)>(");
-                bind_discovery_key(&mut sql, query.sort, row);
+                bind_discovery_key(&mut sql, cursor.key);
                 sql.push(",")
-                    .push_bind(row.candidate.ends_at)
+                    .push_bind(cursor.ends_at)
                     .push(",")
-                    .push_bind(row.candidate.id)
+                    .push_bind(cursor.id)
                     .push(")");
             }
         }
@@ -1277,17 +1358,10 @@ impl DiscoveryProjection<'_> {
     }
 }
 
-fn bind_discovery_key(
-    sql: &mut sqlx::QueryBuilder<sqlx::Postgres>,
-    sort: SearchSort,
-    row: &DiscoveryRow,
-) {
-    match sort {
-        SearchSort::Ending | SearchSort::EndingDesc => sql.push_bind(row.candidate.ends_at),
-        SearchSort::Newest | SearchSort::Oldest => sql.push_bind(row.candidate.created_at),
-        SearchSort::PriceAsc | SearchSort::PriceDesc => sql.push_bind(row.candidate.price),
-        SearchSort::LevelAsc | SearchSort::LevelDesc => sql.push_bind(row.search_level),
-        SearchSort::SkillAsc | SearchSort::SkillDesc => unreachable!("browser validates sort"),
+fn bind_discovery_key(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, key: DiscoveryKey) {
+    match key {
+        DiscoveryKey::Timestamp(timestamp) => sql.push_bind(timestamp),
+        DiscoveryKey::Number(number) => sql.push_bind(number),
     };
 }
 
@@ -1353,7 +1427,7 @@ async fn render_discovery(
     lang: &str,
     input: DiscoveryQuery,
 ) -> Result<String, Error> {
-    let query = input.criteria()?;
+    let (query, after) = input.criteria()?;
     let actor = session.account_id().await;
     let search = runtime.discovery()?;
     let mut saved = Vec::new();
@@ -1371,7 +1445,7 @@ async fn render_discovery(
     // Bound total scan time while the authority issuer lock is held.
     let results = tokio::time::timeout(
         Duration::seconds(2).unsigned_abs(),
-        search.discovery_page(actor, &query, input.after),
+        search.discovery_page(actor, &query, after),
     )
     .await
     .map_err(|_| Error::Unavailable)?
@@ -1401,8 +1475,10 @@ async fn render_discovery(
         .checked_sub(1)
         .map(|page| page_url(page, None))
         .transpose()?;
-    let next = (results.has_more && input.page < 10_000)
-        .then(|| page_url(input.page + 1, results.listings.last().map(|row| row.id)))
+    let next = results
+        .next
+        .filter(|_| input.page < 10_000)
+        .map(|cursor| page_url(input.page + 1, Some(cursor.encode())))
         .transpose()?;
     DiscoveryPage {
         lang,
@@ -1468,7 +1544,7 @@ async fn apply_preference(
     input: DiscoveryQuery,
     preference: Preference,
 ) -> Result<String, Error> {
-    let mut query = input.criteria()?;
+    let (mut query, _) = input.criteria()?;
     let url = input.url(lang)?;
     let search = runtime.discovery()?;
     match (preference.action, preference.listing, preference.name) {
@@ -2197,7 +2273,7 @@ mod catalogue_tests {
         staff.commit().await?;
         let result = request.await??;
         assert!(result.listings.is_empty());
-        assert!(!result.has_more);
+        assert!(result.next.is_none());
         db.end().await;
         Ok(())
     }
@@ -2309,6 +2385,114 @@ mod catalogue_tests {
             for id in &expected[..PAGE_SIZE] {
                 assert!(!body.contains(&id.to_string()));
             }
+        }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_next_survives_a_bid_moving_the_anchor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listings = db.publish_items(PAGE_SIZE + 2).await?;
+        let anchor = listings[PAGE_SIZE - 1];
+        let buyer = uid("13");
+        let challenger = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+             VALUES($1,'challenger@example.test','fixture','active','en',now())",
+        )
+        .bind(challenger)
+        .execute(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        for actor in [buyer, challenger] {
+            sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "WITH credit AS (
+                     INSERT INTO wallet_operations(id,kind,account_id,amount)
+                     VALUES(uuidv7(),'adjustment',$1,20000) RETURNING id,account_id,amount
+                 )
+                 INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+                 SELECT uuidv7(),id,account_id,amount,0 FROM credit",
+            ).bind(actor).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        let core = db.runtime.core(None);
+        core.bid(anchor, buyer, 11000, &Uuid::now_v7().to_string())
+            .await?;
+        let deadline: OffsetDateTime =
+            sqlx::query_scalar("SELECT clock_timestamp()+interval '1 minute'")
+                .fetch_one(&db.pool)
+                .await?;
+        sqlx::query(
+            "UPDATE bazaar_listings SET ends_at=$2,created_at=$2-interval '1 day' WHERE id=ANY($1)",
+        )
+        .bind(&listings)
+        .bind(deadline)
+        .execute(&db.pool)
+        .await?;
+
+        let mut next_queries = Vec::new();
+        for sort in [
+            "price_asc",
+            "ending",
+            "price_desc",
+            "ending_desc",
+            "newest",
+            "oldest",
+        ] {
+            let (status, html) =
+                discovery_request(&db, &format!("?sort={sort}&price_min=10001"), None, None)
+                    .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(html.matches("fixture-sword").count(), PAGE_SIZE);
+            assert!(html.contains(&anchor.to_string()));
+            let next = html
+                .split_once("rel=\"next\" href=\"/en/bazaar/discovery")
+                .and_then(|(_, href)| href.split_once('"'))
+                .ok_or("missing Next link")?
+                .0
+                .replace("&#38;", "&");
+            assert!(next.contains(&format!("&page=1&after={anchor}")), "{sort}");
+            next_queries.push((sort, next));
+        }
+        let bid = core
+            .bid(anchor, challenger, 12000, &Uuid::now_v7().to_string())
+            .await?;
+        assert!(bid.price > 10002);
+        assert!(bid.ends_at > deadline + Duration::minutes(1));
+
+        let mut wrong_results = Vec::new();
+        for (sort, next) in &next_queries {
+            let (status, html) = discovery_request(&db, next, None, None).await?;
+            assert_eq!(status, StatusCode::OK, "{sort}");
+            if html.matches("<article>").count() != 2
+                || !listings[PAGE_SIZE..]
+                    .iter()
+                    .all(|id| html.contains(&format!("href=\"/en/bazaar/{id}\"")))
+            {
+                wrong_results.push(*sort);
+            }
+        }
+        assert!(
+            wrong_results.is_empty(),
+            "Next returned the wrong listings for {wrong_results:?}"
+        );
+
+        sqlx::query("UPDATE bazaar_authority_assets SET cancel_requested=true WHERE listing_id=$1")
+            .bind(anchor)
+            .execute(&db.pool)
+            .await?;
+        let (status, html) = discovery_request(&db, &next_queries[0].1, None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(html.matches("<article>").count(), 2);
+        for id in &listings[PAGE_SIZE..] {
+            assert!(html.contains(&format!("href=\"/en/bazaar/{id}\"")));
         }
         db.end().await;
         Ok(())

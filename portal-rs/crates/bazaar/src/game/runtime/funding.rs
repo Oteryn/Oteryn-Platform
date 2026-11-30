@@ -447,9 +447,8 @@ impl Runtime {
                         .await
                         .map_err(core_error)?;
                 } else if elapsed {
-                    let proof_unavailable = !op_auth::enabled()
-                        && scoped_payment_required(tx, listing, window.buyer).await?;
-                    if fully_reserved || proof_unavailable {
+                    // Store can authorize existing scoped windows during rollback.
+                    if fully_reserved {
                         self.fail_funding(tx, listing, window.deadline, "window_unavailable")
                             .await
                             .map_err(core_error)?;

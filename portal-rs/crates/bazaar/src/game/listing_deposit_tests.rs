@@ -1946,6 +1946,8 @@ async fn review_rollback_honors_stored_winning_bid_and_payment_proof() {
     close(&db, listing, 1).await;
     assert!(awaiting_payment(&db, listing).await);
     assert_eq!(portfolio(&db, buyer).await, (137, 13));
+    let html = buyer_auction_html(&db, listing).await;
+    assert!(html.contains(&format!("/en/shop/authorize-auction/{listing}\"")));
     let request = Uuid::now_v7();
     assert!(
         db.runtime
@@ -1958,6 +1960,39 @@ async fn review_rollback_honors_stored_winning_bid_and_payment_proof() {
         .bid(buyer, listing, 121, character, bid)
         .await
         .unwrap();
+    // The Store route issues the same binding tested in its PostgreSQL browser test.
+    sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+        .bind(buyer)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (reservation, price, remaining): (Uuid, i64, i64) = sqlx::query_as(
+        "SELECT reservation,price,price-original_reserve FROM bazaar_auction_payment_windows WHERE listing_id=$1",
+    ).bind(listing).fetch_one(&db.pool).await.unwrap();
+    confirm(
+        &db.pool,
+        &oteryn_wallet::op_auth::Binding {
+            operation: request,
+            effect: oteryn_wallet::op_auth::Effect::BazaarPayment,
+            sender: buyer,
+            recipient: seller,
+            amount: remaining,
+            context: &format!("{listing}:{reservation}:{price}"),
+        },
+        &hash,
+    )
+    .await
+    .unwrap();
+    db.runtime
+        .control(buyer, hash, listing, request, "pay")
+        .await
+        .unwrap();
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, buyer).await, (137 - remaining, price));
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
     db.end().await;
 }
 
