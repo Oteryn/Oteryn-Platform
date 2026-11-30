@@ -1,0 +1,283 @@
+//! Host operator workflow for the local Platform restore queue.
+use crate::services::operator::allowed;
+use serde::Serialize;
+use serde_json::json;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+pub const MAX_PAGE_SIZE: i64 = 100;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("restore queue operator workflow is disabled")]
+    Disabled,
+    #[error("restore queue access denied")]
+    Denied,
+    #[error("invalid restore queue request")]
+    BadInput,
+    #[error("restore queue review is stale or unavailable")]
+    StaleReview,
+    #[error("no authoritative evidence to release this hold")]
+    MissingEvidence,
+    #[error("release evidence is available for this review")]
+    ReleaseEvidenceAvailable,
+    #[error("restore queue unavailable")]
+    Unavailable,
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Retain,
+    Resolve,
+}
+
+impl Decision {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Retain => "retain",
+            Self::Resolve => "resolve",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    Applied,
+    Replay,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Review {
+    pub id: i64,
+    pub event_id: Option<Uuid>,
+    pub operation_id: Option<Uuid>,
+    pub reason: String,
+    pub version: String,
+    pub releasable: bool,
+    pub retained: bool,
+    pub evidence_receipt_id: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct Operator {
+    pool: PgPool,
+    enabled: bool,
+}
+
+impl Operator {
+    pub fn new(pool: PgPool, enabled: bool) -> Self {
+        Self { pool, enabled }
+    }
+
+    pub async fn inspect(&self, actor: Uuid, after: i64, limit: i64) -> Result<Vec<Review>, Error> {
+        self.enabled()?;
+        if after < 0 || !(1..=MAX_PAGE_SIZE).contains(&limit) {
+            return Err(Error::BadInput);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        authorize(&mut tx, actor).await?;
+        let rows = reviews(&mut tx, after, i64::MAX, limit).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    pub async fn record(
+        &self,
+        actor: Uuid,
+        id: i64,
+        version: &str,
+        decision: Decision,
+    ) -> Result<Recorded, Error> {
+        self.enabled()?;
+        if id < 1
+            || version.len() != 64
+            || !version
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::BadInput);
+        }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        // Match service receipt order: restore protection, account, then command
+        // publication. Retain shared RBAC protection until the audit commits.
+        super::storage::lock(&mut tx, true)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT id FROM character_restore_queue WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(71010)")
+            .execute(&mut *tx)
+            .await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        authorize(&mut tx, actor).await?;
+
+        let previous: Option<(Option<Uuid>, String)> = sqlx::query_as(
+            "SELECT a.actor,d.decision FROM character_restore_dispositions d
+             JOIN audit_log a ON a.id=d.audit_id WHERE d.queue_id=$1 AND d.review_version=$2",
+        )
+        .bind(id)
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((recorded_actor, recorded_decision)) = previous {
+            return if recorded_actor == Some(actor) && recorded_decision == decision.key() {
+                Ok(Recorded::Replay)
+            } else {
+                Err(Error::StaleReview)
+            };
+        }
+        let review = reviews(&mut tx, id - 1, id, 1)
+            .await?
+            .pop()
+            .filter(|review| review.version == version)
+            .ok_or(Error::StaleReview)?;
+        match (decision, review.releasable) {
+            (Decision::Resolve, false) => return Err(Error::MissingEvidence),
+            (Decision::Retain, true) => return Err(Error::ReleaseEvidenceAvailable),
+            _ => {}
+        }
+        if decision == Decision::Resolve {
+            sqlx::query(
+                "UPDATE character_restore_queue SET resolved_at=clock_timestamp() WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let audit: Uuid = sqlx::query_scalar(
+            "INSERT INTO audit_log (actor,action,target,before,after,request_id)
+             VALUES ($1,'character.restore_queue.disposition',$2,$3,$4,$5) RETURNING id",
+        )
+        .bind(actor)
+        .bind(format!("character_restore_queue:{id}"))
+        .bind(json!({
+            "review_version": version,
+            "reason": review.reason,
+            "restore_event_id": review.event_id,
+            "operation_id": review.operation_id,
+            "release_evidence": review.releasable,
+            "evidence_receipt_id": review.evidence_receipt_id,
+        }))
+        .bind(json!({"decision": decision.key()}))
+        .bind(Uuid::now_v7())
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO character_restore_dispositions (queue_id,review_version,decision,audit_id)
+             VALUES ($1,$2,$3,$4)",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(decision.key())
+        .bind(audit)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Recorded::Applied)
+    }
+
+    fn enabled(&self) -> Result<(), Error> {
+        if self.enabled {
+            Ok(())
+        } else {
+            Err(Error::Disabled)
+        }
+    }
+}
+
+async fn authorize(db: &mut PgConnection, actor: Uuid) -> Result<(), Error> {
+    if allowed(db, actor).await? {
+        Ok(())
+    } else {
+        Err(Error::Denied)
+    }
+}
+
+async fn reviews(
+    db: &mut PgConnection,
+    after: i64,
+    through: i64,
+    limit: i64,
+) -> Result<Vec<Review>, Error> {
+    // A completed restore proves exchange recovery for that event. A service
+    // conflict requires a replacement receipt linked to the recorded conflict.
+    // Only free orders without recovery credits can be released by this path.
+    Ok(sqlx::query_as(
+        "WITH page AS MATERIALIZED (
+             SELECT * FROM character_restore_queue
+             WHERE resolved_at IS NULL AND id>$1 AND id<=$2 ORDER BY id LIMIT $3
+         ), latest AS (
+             SELECT max(new_recovery_generation) AS generation FROM character_restore_notices
+         ), evidence AS (
+             SELECT q.id, q.restore_event_id AS event_id, q.operation_id, q.reason,
+                    q.review_revision, n.acknowledged_at, c.updated_at AS command_updated_at,
+                    r.id AS receipt_id,
+                    CASE WHEN q.operation_id IS NOT NULL THEN latest.generation END AS generation,
+                    CASE
+                        WHEN q.reason='character_authority.restore_notice_exchange_unavailable'
+                          AND q.operation_id IS NULL AND n.acknowledged_at IS NOT NULL THEN true
+                        WHEN q.reason='character_authority.operation_conflict'
+                          AND c.state='TERMINAL' AND c.receipt_json=r.receipt_json
+                          AND r.recovery_generation>=latest.generation
+                          AND o.financial_state='FREE' AND o.reservation_id IS NULL
+                          AND o.credit_from IS NULL AND o.credit_used_by IS NULL
+                          AND CASE WHEN r.receipt_json IS JSON OBJECT
+                              THEN r.receipt_json::jsonb->>'result_code'<>'CHAR_CMD_OPERATION_CONFLICT'
+                                AND r.receipt_json::jsonb->>'outcome' IN ('COMMITTED','REJECTED')
+                                AND r.receipt_json::jsonb->>'operation_id'=q.operation_id::text
+                              ELSE false END
+                          AND EXISTS (
+                              SELECT 1 FROM character_restore_reopens x
+                              JOIN character_restore_receipts prior ON prior.id=x.superseded_receipt_id
+                              WHERE x.operation_id=q.operation_id AND x.new_receipt_id=r.id
+                                AND prior.operation_id=q.operation_id AND prior.superseded_at IS NOT NULL
+                                AND prior.recovery_generation<r.recovery_generation
+                                AND CASE WHEN prior.receipt_json IS JSON OBJECT
+                                    THEN prior.receipt_json::jsonb->>'result_code'='CHAR_CMD_OPERATION_CONFLICT'
+                                      AND prior.receipt_json::jsonb->>'operation_id'=q.operation_id::text
+                                    ELSE false END
+                          ) THEN true
+                        ELSE false
+                    END AS releasable
+             FROM page q CROSS JOIN latest
+             LEFT JOIN character_restore_notices n ON n.restore_event_id=q.restore_event_id
+             LEFT JOIN character_commands c ON c.id=q.operation_id
+             LEFT JOIN character_service_orders o ON o.operation_id=q.operation_id
+             LEFT JOIN character_restore_receipts r ON r.operation_id=q.operation_id AND r.superseded_at IS NULL
+         ), versions AS (
+             SELECT *, encode(sha256(convert_to(jsonb_build_array(
+                 id, event_id, operation_id, reason, review_revision, extract(epoch FROM acknowledged_at),
+                 extract(epoch FROM command_updated_at), receipt_id, generation, releasable
+             )::text, 'UTF8')), 'hex') AS version FROM evidence
+         )
+         SELECT v.id,v.event_id,v.operation_id,v.reason,v.version,v.releasable,
+                coalesce(d.decision='retain',false) AS retained,
+                CASE WHEN v.releasable THEN v.receipt_id END AS evidence_receipt_id
+         FROM versions v LEFT JOIN character_restore_dispositions d
+           ON d.queue_id=v.id AND d.review_version=v.version ORDER BY v.id",
+    )
+    .bind(after)
+    .bind(through)
+    .bind(limit)
+    .fetch_all(db)
+    .await?)
+}

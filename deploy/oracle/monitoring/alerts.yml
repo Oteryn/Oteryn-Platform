@@ -1,0 +1,47 @@
+groups:
+  - name: portal_operations
+    rules:
+      - alert: PortalUnavailable
+        expr: probe_success{job="probe_http",service="portal"} == 0 or absent(probe_success{job="probe_http",service="portal"})
+        for: 2m
+        labels:
+          severity: critical
+          service: portal
+        annotations:
+          summary: Public portal did not answer its external health probe.
+
+      - alert: PortalMetricsUnavailable
+        expr: up{job="portal"} == 0 or absent(up{job="portal"}) or absent(portal_process_uptime_seconds{job="portal"})
+        for: 2m
+        labels:
+          severity: critical
+          service: portal
+        annotations:
+          summary: The private portal metrics scrape is failing or missing.
+
+      - alert: PortalDatabaseUnavailable
+        expr: portal_metrics_db_up{job="portal"} == 0 or (up{job="portal"} == 1 unless on (job, instance) portal_metrics_db_up{job="portal"})
+        for: 2m
+        labels:
+          severity: critical
+          service: database
+        annotations:
+          summary: Portal could not read its database signal.
+
+      - alert: PortalWorkerStalled
+        expr: probe_success{job="probe_http",service="worker"} == 0 or absent(probe_success{job="probe_http",service="worker"})
+        for: 2m
+        labels:
+          severity: critical
+          service: worker
+        annotations:
+          summary: Portal worker has no fresh completed cycle.
+
+      - alert: PortalSmtpUnavailable
+        expr: probe_success{job="probe_smtp"} == 0 or absent(probe_success{job="probe_smtp"})
+        for: 5m
+        labels:
+          severity: warning
+          service: smtp
+        annotations:
+          summary: No successful TLS probe for the configured SMTP submission service.

@@ -28,26 +28,31 @@ Payments already depends on store. To avoid a dependency cycle, the binary
 registers `web_payments.rs` as its composition module; the store library itself
 knows only `TopUps`. Test payment creation additionally requires:
 
-- `OTERYN_ENV=testing`;
-- `OTERYN_SHOP_TEST_PAYMENTS_ENABLED=true`;
-- `OTERYN_SHOP_TOP_UPS_ENABLED=true`;
-- `OTERYN_SHOP_TOP_UP_PACKAGES`, a nonempty JSON array of objects with `key`,
-  `coins`, `minor_units` and uppercase three-letter `currency`.
+- `OTERYN_ENV=testing`
+- `OTERYN_SHOP_TEST_PAYMENTS_ENABLED=true`
+- `OTERYN_SHOP_TOP_UPS_ENABLED=true`
+- `OTERYN_PAYMENTS_ENABLED=true`
+- For new operations, `OTERYN_SHOP_TOP_UP_PACKAGES`, a nonempty JSON array of
+  objects with `key`, `coins`, `minor_units` and uppercase three-letter `currency`
 
-Package rates are supplied by configuration, never inferred from browser input.
-The adapter uses T31's local test provider only. It does not register a real
-provider, process real payments or credit a wallet. The stored package binding
-preserves the chosen conversion policy for a future verified-settlement consumer.
-T31's settlement outbox remains the authority for eventual coin credit; a browser
-response, redirect or pending intent never grants coins.
+Package rates come from server configuration. The sandbox uses T31's local
+TestProvider exclusively. Verified success queues a `wallet.top_up` job. With
+payments and Wallet enabled, the worker checks the linked checkout and credits
+the stored package's coin amount once per payment intent.
 
-`store_web_topups` claims the UUIDv7 operation before invoking T31. Exact replay
-returns the original payment intent, and changed bindings return a conflict. An
-interrupted creation leaves a claim with no intent ID and returns unavailable on
-retry; reconciliation must resolve it before any further attempt. Do not clear
-such claims automatically, because provider state may be unknown. The migration
-adds only this table and index and preserves existing financial records. Rollback
-means disabling the feature and retaining its history.
+`store_web_topups` saves the UUIDv7 operation, package terms and intended payment
+intent ID before invoking T31. Retrying with the same operation ID, account and
+package key returns the linked intent or resumes creation under the saved ID.
+The retry uses the stored terms even if the package configuration changed or
+the package was removed. A different account or package key returns a conflict.
+
+A legacy claim with neither intent ID can reserve a key if the local ledger
+contains no plausible orphan. A TestProvider intent is a plausible orphan if it
+matches the stored account, price and currency, was created on or after the
+claim, and lacks a checkout or native order binding. A plausible orphan leaves
+the retry unavailable and the records intact for reconciliation. Recovery relies
+on retained local payment records and checkout writers that save the key before
+creating an intent. Rollback means disabling the feature and retaining its history.
 
 Run PostgreSQL checks with `PORTAL_TEST_DATABASE_URL` set. Unset database URLs
 print a skip notice. The optional ignored browser test also needs Chromium,

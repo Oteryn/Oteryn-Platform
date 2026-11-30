@@ -170,6 +170,17 @@ impl Sessions {
         tx.commit().await?;
         Ok((sessions, history))
     }
+    pub async fn game_revocations(
+        &self,
+        actor: &Actor,
+    ) -> Result<Vec<crate::security_revocations::RecentRevocation>> {
+        let mut tx = self.pool.begin().await?;
+        self.authorize(&mut tx, actor).await?;
+        let records =
+            crate::security_revocations::recent_for_account(&mut tx, actor.account).await?;
+        tx.commit().await?;
+        Ok(records)
+    }
     pub async fn revoke(&self, actor: &Actor, selection: Revocation) -> Result<Outcome> {
         let mut tx = self.pool.begin().await?;
         let current = self.authorize(&mut tx, actor).await?;
@@ -289,6 +300,14 @@ pub async fn staff_revoke_all(
     if found != 1 {
         return Err(sqlx::Error::RowNotFound);
     }
+    revoke_staff_credentials(connection, account).await
+}
+
+/// Clear credentials after the caller advanced the account generation.
+pub(crate) async fn revoke_staff_credentials(
+    connection: &mut sqlx::PgConnection,
+    account: AccountId,
+) -> std::result::Result<(), sqlx::Error> {
     crate::recovery_key::revoke_authorizations(connection, account).await?;
     sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
         .bind(account)

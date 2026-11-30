@@ -104,8 +104,20 @@ impl Outbox {
         if revision <= previous {
             return Err(Error::Conflict);
         }
-        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM ((SELECT operation_id FROM bazaar_command_receipt_heads WHERE receipt_generation<$1::text::numeric LIMIT 24) UNION ALL (SELECT operation_id FROM bazaar_command_receipt_heads WHERE receipt_generation>$1::text::numeric LIMIT 24)) pending")
-            .bind(generation.to_string()).fetch_one(&mut **db).await?;
+        // Only a non-quarantined audit at this generation frees a slot.
+        // Order each range by the indexed generation before applying its limit.
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                (SELECT 1 FROM bazaar_command_receipt_heads WHERE audited_generation<$1::text::numeric
+                 ORDER BY audited_generation LIMIT 24)
+                UNION ALL
+                (SELECT 1 FROM bazaar_command_receipt_heads WHERE audited_generation>$1::text::numeric
+                 ORDER BY audited_generation LIMIT 24)
+            ) pending",
+        )
+        .bind(generation.to_string())
+        .fetch_one(&mut **db)
+        .await?;
         if pending >= 24 {
             return Err(Error::Backlog);
         }

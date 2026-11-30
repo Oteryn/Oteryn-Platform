@@ -74,6 +74,10 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
             include_str!("../../../migrations/20261115120019_fix_a2-l8_projection_conflicts.sql")
         ),
         include_str!("../../../migrations/20261115110016_fix_w2a_ingest_budget.sql"),
+        include_str!("../../../migrations/20261129200000_integration_bl_community.sql")
+            .split("-- Delivered or queued submissions")
+            .next()
+            .ok_or("missing name evidence migration")?,
     ] {
         sqlx::raw_sql(sql).execute(&db).await?;
     }
@@ -135,7 +139,7 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
     push(ingest.clone(),"character-profile",format!(r#"{{"contract_version":1,"operation":"PublishCharacterProfileV1","source_authority":"privacy-test","character_id":"{character}","projection_epoch":"1","projection_revision":"1","source_observed_at":"{now}","profile":[{{"world_id":"{world}","name":"Aldric","vocation":4,"level":"412","guild":[],"guild_visible":false}}]}}"#)).await?;
     push(ingest.clone(),"watermark",format!(r#"{{"contract_version":1,"operation":"PublishPublicProjectionWatermarkV1","source_authority":"privacy-test","family":"character_profile","projection_epoch":"1","complete_through":"{now}","observed_at":"{now}"}}"#)).await?;
     push(ingest.clone(),"world-online",format!(r#"{{"contract_version":1,"operation":"PublishWorldOnlineV1","source_authority":"privacy-test","world_id":"{world}","projection_epoch":"1","projection_revision":"1","source_observed_at":"{now}","characters":[{{"name":"Aldric","vocation":4,"level":"412"}},{{"name":"Unknown","vocation":4,"level":"500"}}]}}"#)).await?;
-    push(ingest,"watermark",format!(r#"{{"contract_version":1,"operation":"PublishPublicProjectionWatermarkV1","source_authority":"privacy-test","family":"world_online","projection_epoch":"1","complete_through":"{now}","observed_at":"{now}"}}"#)).await?;
+    push(ingest.clone(),"watermark",format!(r#"{{"contract_version":1,"operation":"PublishPublicProjectionWatermarkV1","source_authority":"privacy-test","family":"world_online","projection_epoch":"1","complete_through":"{now}","observed_at":"{now}"}}"#)).await?;
     assert!(!page(app.clone()).await?.contains("Aldric")); // no saved privacy state
     let mut p = Preferences {
         hidden: false,
@@ -154,6 +158,21 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
     assert!(html.contains("Aldric"));
     assert!(!html.contains("Unknown"));
     assert!(!html.contains(&owner.to_string()));
+    let updated_profile = |revision: u8, name: &str| {
+        let observed_at = now + 1;
+        format!(
+            r#"{{"contract_version":1,"operation":"PublishCharacterProfileV1","source_authority":"privacy-test","character_id":"{character}","projection_epoch":"1","projection_revision":"{revision}","source_observed_at":"{observed_at}","profile":[{{"world_id":"{world}","name":"{name}","vocation":4,"level":"413","guild":[],"guild_visible":false}}]}}"#
+        )
+    };
+    for revision in [2, 3] {
+        push(
+            ingest.clone(),
+            "character-profile",
+            updated_profile(revision, "Aldric"),
+        )
+        .await?;
+        assert!(page(app.clone()).await?.contains("Aldric"));
+    }
     p.show_status = false;
     service
         .update(owner, "Aldric", p.clone(), now)
@@ -187,6 +206,15 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
         .bind(foreign)
         .execute(&db)
         .await?;
+    // A later reassignment cannot use the earlier roster's evidence.
+    push(
+        ingest.clone(),
+        "character-profile",
+        updated_profile(4, "Renamed"),
+    )
+    .await?;
+    push(ingest, "character-profile", updated_profile(5, "Aldric")).await?;
+    assert!(!page(app.clone()).await?.contains("Aldric"));
     sqlx::query("DROP TABLE character_profiles")
         .execute(&db)
         .await?;
@@ -210,13 +238,42 @@ async fn audit06_configured_rankings_uses_authority() -> Result {
                 .options([("search_path", schema.as_str())]),
         )
         .await?;
-        let response = oteryn_community::rankings::configured_router(db.clone())
-            .oneshot(Request::get("/en/rankings/level").body(Body::empty())?)
-            .await?;
+        use axum::{extract::ConnectInfo, http::header};
+        use oteryn_web::ratelimit::NamedPolicy;
+        use std::net::SocketAddr;
+
+        let app = oteryn_community::rankings::configured_router(db.clone());
+        let peer: SocketAddr = "192.0.2.10:443".parse()?;
+        let request = || {
+            Request::get("/en/rankings/level")
+                .extension(ConnectInfo(peer))
+                .body(Body::empty())
+        };
+        let response = app.clone().oneshot(request()?).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
         assert!(html.contains("Aldric"));
         assert!(!html.contains("HiddenSecret"));
+
+        let policy = NamedPolicy::PublicGameData;
+        let charged = sqlx::query(
+            "INSERT INTO web_rate_limits (limiter_name, key_hash, window_start, count)
+             SELECT limiter_name, key_hash, window_start + make_interval(secs => $3 * n), $2
+             FROM web_rate_limits CROSS JOIN generate_series(0, 1) AS n
+             WHERE limiter_name = $1
+             ON CONFLICT (limiter_name, key_hash, window_start) DO UPDATE
+             SET count = excluded.count",
+        )
+        .bind(policy.name())
+        .bind(policy.limit())
+        .bind(policy.window_seconds() as f64)
+        .execute(&db)
+        .await?;
+        assert_eq!(charged.rows_affected(), 2);
+        let response = app.oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
         db.close().await;
         return Ok(());
     }
@@ -278,6 +335,10 @@ impl RankingFixture {
         sqlx::query("UPDATE public_projection_state SET highest_epoch=1")
             .execute(&db)
             .await?;
+        sqlx::query("INSERT INTO world_status(id,name) VALUES($1,'Ranked World')")
+            .bind(world)
+            .execute(&db)
+            .await?;
         let service = Service::new(
             db.clone(),
             Settings {
@@ -309,8 +370,8 @@ impl RankingFixture {
             sqlx::query("INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload) VALUES('character_profile',$1,1,1,$2,$3)").bind(id.to_string()).bind(now).bind(serde_json::json!({"profile":[{"world_id":world,"name":name}]})).execute(&db).await?;
             rows.push(serde_json::json!({"rank":i.to_string(),"character_id":id,"name":name,"vocation":1,"level":"100","value":"1000"}));
         }
-        sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload) VALUES('character_profile','',true,1,1,$1,'null')").bind(now).execute(&db).await?;
-        sqlx::query("INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload) VALUES('highscores',$1,1,1,$2,$3)").bind(format!("{world}:1:0")).bind(now).bind(serde_json::json!({"world_id":world,"category":1,"filter":0,"rows":rows})).execute(&db).await?;
+        sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload) VALUES('character_profile','',true,1,1,$1,'null'),('highscores','',true,1,1,$1,'null')").bind(now).execute(&db).await?;
+        sqlx::query("INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload) VALUES('highscores',$1,1,1,$2,$3)").bind(format!("{world}:1:0")).bind(now).bind(serde_json::json!({"world_id":world,"category":1,"filter":0,"computed_at":now.to_string(),"rows":rows})).execute(&db).await?;
 
         Ok(Self {
             admin,
@@ -521,7 +582,7 @@ async fn w3_c06_006_ranking_name_handoff() -> Result {
 }
 
 async fn seed_online(db: &PgPool) -> Result {
-    sqlx::query("INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload) SELECT 'world_online',payload->>'world_id',1,1,watermark,jsonb_build_object('world_id',payload->>'world_id','characters',jsonb_build_array(jsonb_build_object('name','Aldric','level','100','vocation',1))) FROM public_snapshots WHERE family='highscores'")
+    sqlx::query("INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload) SELECT 'world_online',payload->>'world_id',1,1,watermark,jsonb_build_object('world_id',payload->>'world_id','characters',jsonb_build_array(jsonb_build_object('name','Aldric','level','100','vocation',1))) FROM public_snapshots WHERE family='highscores' AND NOT is_watermark")
         .execute(db).await?;
     sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload) VALUES('world_online','',true,1,1,floor(extract(epoch FROM clock_timestamp()))::bigint,'null')")
         .execute(db).await?;
@@ -581,7 +642,11 @@ async fn stale_online_watermark_withholds_presence_with_fresh_profiles() -> Resu
         assert!(!html.contains("Aldric"), "watermark age: {age:?}");
         assert!(!html.contains(&world));
         assert!(!html.contains("Visible characters online:"));
-        assert!(html.contains("Data is stale"));
+        assert!(html.contains(if age.is_some() {
+            "Data is stale"
+        } else {
+            "Temporarily unavailable"
+        }));
     }
     fixture.finish().await
 }

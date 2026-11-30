@@ -1,6 +1,7 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
 use crate::web::{self, PanelConfig, StaffSession};
+use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{Path, Query, State},
@@ -15,8 +16,35 @@ struct Panel<A, B> {
     pool: PgPool,
     auth: Authorizer<A>,
     backend: B,
+    game_enforcement: bool,
+}
+impl<A, B: Backend> Panel<A, B> {
+    fn game_profiles(&self) -> &[GameSanctionProfile] {
+        if self.game_enforcement
+            && let Some(issuer) = self.backend.game_sanction_issuer()
+        {
+            return issuer.profiles();
+        }
+        &[]
+    }
 }
 const MAX_PAGE: u32 = 10000;
+const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
+const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
+
+#[derive(Clone, Copy)]
+struct AreaConfig {
+    area: Area,
+    character_enabled: bool,
+}
+
+#[derive(Default)]
+struct RecordView {
+    create: bool,
+    character_cases: bool,
+    character_enabled: bool,
+    character: Option<CharacterEnforcement>,
+}
 
 #[derive(Deserialize, Default)]
 struct Paging {
@@ -48,12 +76,12 @@ pub fn configured_router_from<B: Backend>(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut routes = Router::new();
+    let character_enabled = lookup(CHARACTER_ENFORCEMENT_FLAG).as_deref() == Some("true");
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         // Fence disabled surfaces before staff authorization and form extraction.
         let flag = match area {
             Area::Tickets => Some("OTERYN_SUPPORT_TICKETS"),
-            Area::Reports => Some("OTERYN_REPORTS_ENABLED"),
-            Area::Enforcement => None,
+            Area::Reports | Area::Enforcement => None,
         };
         if flag.is_some_and(|flag| lookup(flag).as_deref() != Some("true")) {
             continue;
@@ -65,9 +93,10 @@ pub fn configured_router_from<B: Backend>(
                 web::PortalIdentity::configured_from(pool.clone(), lookup),
             ),
             backend: backend.clone(),
+            game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
         });
         routes = routes.merge(web::configured_guard_from(
-            area_routes(area, state),
+            area_routes(area, state, character_enabled),
             pool.clone(),
             area.permission(),
             lookup,
@@ -89,9 +118,11 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
             pool: pool.clone(),
             auth: Authorizer::new(pool.clone(), accounts.clone()),
             backend: backend.clone(),
+            // The injected issuer supplies the configured profiles for this constructor.
+            game_enforcement: true,
         });
         routes = routes.merge(web::guarded(
-            area_routes(area, state),
+            area_routes(area, state, false),
             pool.clone(),
             config.clone(),
             identity.clone(),
@@ -111,10 +142,16 @@ fn base(area: Area) -> &'static str {
 fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     area: Area,
     state: Arc<Panel<A, B>>,
+    character_enabled: bool,
 ) -> Router {
     let routes = Router::new();
     let routes = if area == Area::Enforcement {
-        routes.route("/admin/moderation/enforcement/create", get(create_page))
+        routes
+            .route(
+                "/admin/moderation/enforcement/create",
+                get(create_page::<A, B>),
+            )
+            .route(APPEALS_PATH, get(appeal_queue::<A, B>))
     } else {
         routes
     };
@@ -125,18 +162,29 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
             get(show::<A, B>).post(change::<A, B>),
         )
         .layer(Extension(area))
+        .layer(Extension(AreaConfig {
+            area,
+            character_enabled,
+        }))
         .with_state(state)
 }
 fn valid_record(area: Area, record: &Record) -> bool {
     !record.id.is_nil()
         && record.version > 0
+        && record.appeal_status.as_deref().is_none_or(|status| {
+            area == Area::Enforcement
+                && matches!(status, "requested" | "reviewing" | "accepted" | "rejected")
+        })
         && match area {
             Area::Tickets => ticket_status(&record.status),
             Area::Reports => matches!(
                 record.status.as_str(),
                 "submitted" | "reviewing" | "actioned" | "rejected" | "closed"
             ),
-            Area::Enforcement => matches!(record.status.as_str(), "active" | "expired" | "revoked"),
+            Area::Enforcement => matches!(
+                record.status.as_str(),
+                "pending" | "active" | "expired" | "revoked"
+            ),
         }
 }
 fn status(error: Error) -> Response {
@@ -160,7 +208,7 @@ fn language(headers: &HeaderMap) -> &'static str {
         "pl"
     }
 }
-fn text(lang: &str, key: &str) -> String {
+pub(crate) fn text(lang: &str, key: &str) -> String {
     let Ok(locale) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
     };
@@ -219,20 +267,32 @@ async fn list<A: AccountStateReader, B: Backend>(
     } else {
         false
     };
-    let mut body = String::from("<ul>");
+    let mut body = format!(
+        "<p><a href=\"/admin\">{}</a></p><h2>{}</h2><ul>",
+        text(lang, "administration"),
+        text(lang, area_key(area))
+    );
     if area == Area::Enforcement {
         body.push_str(&format!(
-            "<li><a href=\"/admin/moderation/enforcement/create\">{}</a></li>",
-            text(lang, "create")
+            "<li><a href=\"/admin/moderation/enforcement/create\">{}</a></li><li><a href=\"{APPEALS_PATH}\">{}</a></li>",
+            text(lang, "create"),
+            text(lang, "appeal_queue"),
         ));
     }
     for record in records {
         body.push_str(&format!(
-            "<li><a href=\"{}/{}\">{}</a></li>",
+            "<li><a href=\"{}/{}\">{}</a>",
             base(area),
             record.id,
             escape(&record.title)
         ));
+        if let Some(status) = record.appeal_status {
+            body.push_str(&format!(" · {}", text(lang, &format!("appeal-{status}"))));
+        }
+        if area == Area::Enforcement {
+            body.push_str(&format!(" <span>({})</span>", text(lang, &record.status)));
+        }
+        body.push_str("</li>");
     }
     body.push_str("</ul>");
     if has_next {
@@ -245,10 +305,99 @@ async fn list<A: AccountStateReader, B: Backend>(
     }
     shell(lang, body)
 }
+
+#[derive(sqlx::FromRow)]
+struct QueueAppeal {
+    id: Uuid,
+    title: String,
+    status: String,
+}
+
+#[derive(Template)]
+#[template(
+    ext = "html",
+    source = r#"
+<nav><a href="{{ enforcement_path }}">{{ self.t("enforcement") }}</a></nav>
+<h2>{{ self.t("appeal_queue") }}</h2>
+{% if rows.is_empty() %}
+<p>{{ self.t("appeal_queue_empty") }}</p>
+{% else %}
+<ul>
+{% for row in rows %}
+    <li><a href="{{ enforcement_path }}/{{ row.id }}">{{ row.title }}</a> · {{ self.status(row.status.as_str()) }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if let Some(next) = next %}
+<a href="{{ path }}?page={{ next }}">{{ self.t("next") }}</a>
+{% endif %}
+"#
+)]
+struct AppealsPage<'a> {
+    lang: &'a str,
+    path: &'static str,
+    enforcement_path: &'static str,
+    rows: &'a [QueueAppeal],
+    next: Option<u32>,
+}
+
+impl AppealsPage<'_> {
+    fn t(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+
+    fn status(&self, appeal: &str) -> String {
+        self.t(&format!("appeal-{appeal}"))
+    }
+}
+
+async fn appeal_queue<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
+    Query(paging): Query<Paging>,
+    headers: HeaderMap,
+) -> Response {
+    const PAGE_SIZE: usize = 30;
+    let page = paging.page.unwrap_or(1);
+    if !(1..=MAX_PAGE).contains(&page) {
+        return status(Error::Invalid);
+    }
+    let rows = sqlx::query_as::<_, QueueAppeal>(
+        "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
+         FROM support_appeal_workflows a
+         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
+         WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
+         ORDER BY a.created_at DESC, a.sanction_id DESC
+         LIMIT $1 OFFSET $2",
+    )
+    .bind((PAGE_SIZE + 1) as i64)
+    .bind(i64::from(page - 1) * PAGE_SIZE as i64)
+    .fetch_all(&s.pool)
+    .await;
+    let Ok(rows) = rows else {
+        return status(Error::Unavailable);
+    };
+    let lang = language(&headers);
+    let page = AppealsPage {
+        lang,
+        path: APPEALS_PATH,
+        enforcement_path: base(Area::Enforcement),
+        rows: &rows[..rows.len().min(PAGE_SIZE)],
+        next: (rows.len() > PAGE_SIZE && page < MAX_PAGE).then_some(page + 1),
+    };
+    match page.render() {
+        Ok(body) => shell(lang, body),
+        Err(_) => status(Error::Unavailable),
+    }
+}
+
 async fn show<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
-    Extension(area): Extension<Area>,
     Extension(session): Extension<BrowserSession>,
+    Extension(context): Extension<CheckContext>,
+    Extension(AreaConfig {
+        area,
+        character_enabled,
+    }): Extension<AreaConfig>,
     Path(id): Path<Uuid>,
     Query(paging): Query<MessagePaging>,
     headers: HeaderMap,
@@ -256,17 +405,63 @@ async fn show<A: AccountStateReader, B: Backend>(
     if id.is_nil() {
         return status(Error::Invalid);
     }
-    let record = match s.backend.load(area, id, paging.after).await {
+    let loaded = if area == Area::Enforcement {
+        s.backend.load_enforcement(id, paging.after).await
+    } else {
+        s.backend
+            .load(area, id, paging.after)
+            .await
+            .map(|record| (record, None))
+    };
+    let (mut record, character) = match loaded {
         Ok(v) => v,
         Err(e) => return status(e),
     };
-    if record.id != id || !valid_record(area, &record) {
+    if record.id != id
+        || !valid_record(area, &record)
+        || character
+            .as_ref()
+            .is_some_and(|details| !uuid_v7(details.character_id) || record.enforcement.is_none())
+    {
         return status(Error::Unavailable);
     }
-    render_record(area, record, session, headers, false).await
+    if record.forum_post.is_some()
+        && s.auth
+            .check(context, Permission::ForumModerator)
+            .await
+            .is_err()
+    {
+        record.forum_post = None;
+    }
+    let character_cases = area == Area::Tickets
+        && matches!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM tickets WHERE id=$1 AND category='character')",
+            )
+            .bind(id)
+            .fetch_one(&s.pool)
+            .await,
+            Ok(true)
+        );
+    render_record(
+        area,
+        record,
+        session,
+        headers,
+        RecordView {
+            character_cases,
+            character_enabled,
+            character,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await
 }
-async fn create_page(
+async fn create_page<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
     Extension(session): Extension<BrowserSession>,
+    Extension(config): Extension<AreaConfig>,
     headers: HeaderMap,
 ) -> Response {
     let record = Record {
@@ -274,29 +469,114 @@ async fn create_page(
         version: 1,
         title: text(language(&headers), "create"),
         status: "active".into(),
+        appeal_status: None,
         messages: vec![],
         next_message: None,
+        forum_post: None,
+        enforcement: None,
     };
-    render_record(Area::Enforcement, record, session, headers, true).await
+    render_record(
+        Area::Enforcement,
+        record,
+        session,
+        headers,
+        RecordView {
+            create: true,
+            character_enabled: config.character_enabled,
+            ..Default::default()
+        },
+        s.game_profiles(),
+    )
+    .await
 }
 async fn render_record(
     area: Area,
     record: Record,
     session: BrowserSession,
     headers: HeaderMap,
-    create: bool,
+    view: RecordView,
+    game_profiles: &[GameSanctionProfile],
 ) -> Response {
+    let RecordView {
+        create,
+        character_cases,
+        character_enabled,
+        character,
+    } = view;
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
         Err(_) => return status(Error::Unavailable),
     };
     let lang = language(&headers);
-    let mut body = format!(
-        "<h2>{}</h2><p>{}</p>",
-        escape(&record.title),
-        escape(&text(lang, &record.status))
-    );
-    for message in record.messages {
+    let mut body = format!("<h2>{}</h2>", escape(&record.title));
+    body.push_str(&format!(
+        "<nav class=\"op-row\" aria-label=\"{}\"><a href=\"/admin\">{}</a><a href=\"{}\">{}</a></nav>",
+        text(lang, "title"), text(lang, "administration"), base(area), text(lang, area_key(area)),
+    ));
+    if let Some(character) = &character {
+        body.push_str(&format!(
+            "<p>{} · <code>{}</code></p><p>{}</p>",
+            text(lang, "character_id"),
+            character.character_id,
+            text(lang, enforcement_outcome_key(&character.outcome)),
+        ));
+    }
+    if !create {
+        let platform_status = escape(&text(lang, &record.status));
+        if character.is_some() {
+            body.push_str(&format!(
+                "<p>{} · {platform_status}</p>",
+                text(lang, "platform-decision")
+            ));
+        } else {
+            body.push_str(&format!("<p>{platform_status}</p>"));
+        }
+    }
+    if let Some(details) = &record.enforcement {
+        let category = character
+            .as_ref()
+            .map_or(details.category.as_str(), |decision| {
+                decision.profile.as_str()
+            });
+        let expiry = details
+            .expires_at
+            .map_or_else(|| text(lang, "permanent"), |value| value.to_string());
+        body.push_str(&format!(
+            "<dl><dt>{}</dt><dd><code>{}</code></dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>",
+            text(lang, "target"), details.target, text(lang, "category"), text(lang, category),
+            text(lang, "effective_at"), details.effective_at, text(lang, "expires_at"), expiry,
+        ));
+    }
+    if area == Area::Tickets {
+        body.push_str(&format!(
+            "<p><a href=\"/{lang}/admin/support/tickets/{}#screenshots\">{}</a></p>",
+            record.id,
+            escape(&text(lang, "screenshots")),
+        ));
+    }
+    if character_cases {
+        body.push_str(&format!(
+            "<p><a href=\"/admin/character-cases?ticket={}\">{}</a></p>",
+            record.id,
+            escape(&web::text(lang, "character-case-title")),
+        ));
+    }
+    if let Some(status) = &record.appeal_status {
+        body.push_str(&format!(
+            "<p>{}: {}</p>",
+            text(lang, "appeal_status"),
+            text(lang, &format!("appeal-{status}"))
+        ));
+    }
+    if area == Area::Reports
+        && let Some(post) = record.forum_post
+    {
+        body.push_str(&format!(
+            "<p><a href=\"/admin/forum/posts/{post}?lang={lang}\">{}</a></p>",
+            text(lang, "forum-post")
+        ));
+    }
+    for message in &record.messages {
         body.push_str(&format!(
             "<article{}><h3>{}</h3><p>{}</p></article>",
             message
@@ -322,31 +602,43 @@ async fn render_record(
             text(lang, "next")
         ));
     }
-    let actions: &[(&str, &[&str])] = match area {
-        Area::Tickets => &[("reply", &["body"]), ("ticket_status", &["status"])],
-        Area::Reports => &[("moderate", &["status", "public_outcome", "moderator_notes"])],
-        Area::Enforcement => &[
-            (
-                "sanction",
-                &[
-                    "target",
-                    "category",
-                    "status",
-                    "public_reason",
-                    "moderator_notes",
-                    "effective_at",
-                    "expires_at",
-                ],
-            ),
-            ("appeal", &["appeal_status", "appeal_outcome"]),
-        ],
+    let actions: Vec<(&str, &[&str])> = match area {
+        Area::Tickets => vec![("reply", &["body"]), ("ticket_status", &["status"])],
+        Area::Reports if report_status_choices(&record.status).is_empty() => vec![],
+        Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
+        Area::Enforcement => {
+            let mut actions = Vec::new();
+            if character.is_none() {
+                if record.status == "pending" {
+                    actions.push(("approve_sanction", &[][..]));
+                } else {
+                    actions.push(("sanction", SANCTION_FIELDS));
+                }
+            }
+            if character_enabled && (create || character.is_some()) {
+                actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
+            }
+            if record.status != "pending"
+                && record
+                    .appeal_status
+                    .as_deref()
+                    .is_some_and(|status| matches!(status, "requested" | "reviewing"))
+            {
+                actions.push(("appeal", &["appeal_status", "appeal_outcome"]));
+            }
+            actions
+        }
     };
-    for (action, fields) in actions {
-        if create && *action != "sanction" {
-            continue;
+    for (action, fields) in &actions {
+        if *action == "character_sanction" && create {
+            body.push_str(&format!(
+                "<h3>{}</h3>",
+                text(lang, "character-sanction-title")
+            ));
         }
         body.push_str(&format!("<form method=\"post\" action=\"{}/{}\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"lock_version\" value=\"{}\"><input type=\"hidden\" name=\"action\" value=\"{action}\">",base(area),record.id,escape(&csrf),record.version));
-        if *action == "sanction" {
+        let character_form = *action == "character_sanction";
+        if *action == "sanction" || character_form {
             body.push_str(&format!(
                 "<input type=\"hidden\" name=\"create\" value=\"{create}\">"
             ));
@@ -360,24 +652,70 @@ async fn render_record(
                     "resolved",
                     "closed",
                 ],
-                ("status", Area::Reports) => {
-                    &["submitted", "reviewing", "actioned", "rejected", "closed"]
-                }
-                ("status", Area::Enforcement) => &["active", "expired", "revoked"],
+                ("status", Area::Reports) => report_status_choices(&record.status),
+                ("status", Area::Enforcement) if create => &["active"],
+                ("status", Area::Enforcement) => match record.status.as_str() {
+                    "expired" => &["expired"],
+                    "revoked" => &["revoked"],
+                    _ => &["active", "expired", "revoked"],
+                },
                 ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
+                ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
             };
-            if choices.is_empty() {
-                body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\"></textarea></label></p>",text(lang,field)));
+            let details = record.enforcement.as_ref();
+            let value = match (*field, details) {
+                ("target", Some(details)) => details.target.to_string(),
+                ("category", Some(details)) => details.category.clone(),
+                ("character_id", _) => character
+                    .as_ref()
+                    .map_or_else(String::new, |details| details.character_id.to_string()),
+                ("profile", _) => character
+                    .as_ref()
+                    .map_or_else(String::new, |details| details.profile.as_str().into()),
+                ("effective_at", Some(details)) => details.effective_at.to_string(),
+                ("expires_at", Some(details)) => details
+                    .expires_at
+                    .map(|time| time.to_string())
+                    .unwrap_or_default(),
+                ("public_reason", Some(_)) => record.title.clone(),
+                ("moderator_notes", Some(_)) => record
+                    .messages
+                    .iter()
+                    .find(|message| message.internal)
+                    .map(|message| message.body.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            if *field == "expires_at" && create && !character_form {
+                body.push_str(&format!("<p>{}</p>", text(lang, "expiry_hint")));
+            }
+            if character_form && matches!(*field, "target" | "character_id") {
+                let readonly = if create { "" } else { " readonly" };
+                body.push_str(&format!(
+                    "<p><label>{}<br><input class=\"op-input\" name=\"{field}\" value=\"{}\" maxlength=\"36\" required{readonly}></label></p>",
+                    text(lang, field), escape(&value)
+                ));
+            } else if character_form && matches!(*field, "effective_at" | "expires_at") {
+                body.push_str(&format!(
+                    "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"{field}\" value=\"{}\" min=\"1\" required></label></p>",
+                    text(lang, field), escape(&value)
+                ));
+            } else if choices.is_empty() {
+                body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
                 body.push_str(&format!(
                     "<p><label>{}<select class=\"op-input\" name=\"{field}\">",
                     text(lang, field)
                 ));
                 for choice in choices {
+                    if *field == "profile" && !create && *choice != value {
+                        continue;
+                    }
                     body.push_str(&format!(
-                        "<option value=\"{choice}\">{}</option>",
+                        "<option value=\"{choice}\"{}>{}</option>",
+                        if value == *choice { " selected" } else { "" },
                         text(lang, choice)
                     ));
                 }
@@ -392,18 +730,133 @@ async fn render_record(
             text(lang, action)
         ));
     }
+    if !game_profiles.is_empty() {
+        let form = GameSanctionForm {
+            lang,
+            path: base(Area::Enforcement),
+            request_key: Uuid::now_v7(),
+            version: record.version,
+            profiles: game_profiles,
+            csrf: &csrf,
+        };
+        let Ok(form) = form.render() else {
+            return status(Error::Unavailable);
+        };
+        body.push_str(&form);
+    }
     shell(lang, body)
 }
+
+#[derive(Template)]
+#[template(
+    ext = "html",
+    source = r#"
+<h3>{{ self.t("issue_game_sanction") }}</h3>
+<form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="lock_version" value="{{ version }}">
+  <input type="hidden" name="action" value="issue_game_sanction">
+  <label class="op-field">{{ self.t("game_profile") }}
+    <select class="op-input" name="profile" required>
+      {% for profile in profiles %}
+      <option value="{{ profile.as_str() }}">{{ self.t(profile.as_str()) }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="op-field">{{ self.t("target") }} <input class="op-input" name="target" maxlength="36" required></label>
+  <label class="op-field">{{ self.t("character") }} <input class="op-input" name="character" maxlength="36" required></label>
+  <label class="op-field">{{ self.t("effective_at") }} <input class="op-input" type="number" name="effective_at" min="1" required></label>
+  <label class="op-field">{{ self.t("expires_at") }} <input class="op-input" type="number" name="expires_at" min="1" required></label>
+  <label class="op-field">{{ self.t("reason_code") }} <input class="op-input" type="number" name="reason_code" min="1" max="65535" required></label>
+  <label class="op-field">{{ self.t("game_public_reason") }} <textarea class="op-input" name="public_reason" maxlength="120" required></textarea></label>
+  <label class="op-field">{{ self.t("moderator_notes") }} <textarea class="op-input" name="moderator_notes" maxlength="8000"></textarea></label>
+  <button class="op-button" type="submit">{{ self.t("issue_game_sanction") }}</button>
+</form>
+"#
+)]
+struct GameSanctionForm<'a> {
+    lang: &'a str,
+    path: &'static str,
+    request_key: Uuid,
+    version: i64,
+    profiles: &'a [GameSanctionProfile],
+    csrf: &'a str,
+}
+
+impl GameSanctionForm<'_> {
+    fn t(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+}
+
+const SANCTION_FIELDS: &[&str] = &[
+    "target",
+    "category",
+    "status",
+    "public_reason",
+    "moderator_notes",
+    "effective_at",
+    "expires_at",
+];
+
+const CHARACTER_SANCTION_FIELDS: &[&str] = &[
+    "target",
+    "character_id",
+    "profile",
+    "status",
+    "public_reason",
+    "moderator_notes",
+    "effective_at",
+    "expires_at",
+];
+
+fn enforcement_outcome_key(outcome: &EnforcementOutcome) -> &'static str {
+    match outcome {
+        EnforcementOutcome::PlatformLocal => "platform-local",
+        EnforcementOutcome::Pending => "game-pending",
+        EnforcementOutcome::StoredResult(receipt) => match receipt.state {
+            EnforcementResultState::AcceptedPending => "game-pending",
+            EnforcementResultState::Rejected => "game-rejected",
+            EnforcementResultState::Applied
+            | EnforcementResultState::Replaced
+            | EnforcementResultState::Revoked
+            | EnforcementResultState::Expired => "game-confirmed",
+        },
+    }
+}
+
+fn area_key(area: Area) -> &'static str {
+    match area {
+        Area::Tickets => "tickets",
+        Area::Reports => "reports",
+        Area::Enforcement => "enforcement",
+    }
+}
+
 async fn change<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
-    Extension(area): Extension<Area>,
     Extension(context): Extension<CheckContext>,
+    Extension(AreaConfig {
+        area,
+        character_enabled,
+    }): Extension<AreaConfig>,
     Path(id): Path<Uuid>,
     Form(input): Form<Input>,
 ) -> Response {
     if input.command.area() != area {
         return status(Error::Invalid);
     }
+    if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
+        return status(Error::NotFound);
+    }
+    let destination = if let Command::IssueGameSanction(sanction) = &input.command {
+        if !s.game_profiles().contains(&sanction.profile) {
+            return status(Error::NotFound);
+        }
+        base(area).to_owned()
+    } else {
+        format!("{}/{id}", base(area))
+    };
     match execute(
         &s.pool,
         &s.auth,
@@ -415,7 +868,7 @@ async fn change<A: AccountStateReader, B: Backend>(
     )
     .await
     {
-        Ok(()) => Redirect::to(&format!("{}/{id}", base(area))).into_response(),
+        Ok(()) => Redirect::to(&destination).into_response(),
         Err(e) => status(e),
     }
 }
@@ -443,6 +896,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn game_sanction_form_requires_a_timed_character_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fields = format!(
+            "lock_version=1&action=issue_game_sanction&target={}&character={}&reason_code=42&public_reason=Reason&moderator_notes=&effective_at=100",
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        for profile in ["MUTE", "JAIL"] {
+            let form = format!("{fields}&profile={profile}&expires_at=200");
+            let input = serde_urlencoded::from_str::<Input>(&form)?;
+            assert_eq!(input.command.area(), Area::Enforcement);
+            assert_eq!(input.command.validate(), Ok(()));
+            assert!(
+                serde_urlencoded::from_str::<Input>(&format!("{form}&decision_revision=1"))
+                    .is_err()
+            );
+        }
+        for invalid in [
+            format!("{fields}&profile=BAN&expires_at=200"),
+            format!("{fields}&profile=MUTE&expires_at="),
+            format!("{fields}&profile=JAIL&expires_at=100"),
+            format!("{fields}&profile=JAIL&expires_at=9223372036854775807"),
+            format!(
+                "{}&profile=MUTE&expires_at=200",
+                fields.replace("reason_code=42", "reason_code=0")
+            ),
+        ] {
+            if let Ok(input) = serde_urlencoded::from_str::<Input>(&invalid) {
+                assert_eq!(input.command.validate(), Err(Error::Invalid));
+            }
+        }
+        Ok(())
     }
     #[test]
     fn localized_labels_and_escaping() {

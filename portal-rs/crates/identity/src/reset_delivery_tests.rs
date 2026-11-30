@@ -1,5 +1,9 @@
 use super::*;
-use crate::reset_http::tests::db;
+use crate::reset_http::tests::{
+    ForgotBrowser, RESET_PRIMARY, assert_replacement_is_single_use, db, queued_reset_tokens,
+    resend_account,
+};
+use tokio::io::AsyncWriteExt;
 #[tokio::test]
 async fn encrypted_delivery_renders_and_refuses_tampering_and_consumed_tokens()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -41,5 +45,93 @@ async fn encrypted_delivery_renders_and_refuses_tampering_and_consumed_tokens()
     .execute(&db.pool)
     .await?;
     assert!(mailer.prepare(&payload).await?.is_none());
+    db.close().await
+}
+
+#[tokio::test]
+async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    resend_account(&db.pool).await?;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    let browser = ForgotBrowser::open(&db.pool, key.clone()).await?;
+    browser.request(RESET_PRIMARY).await?;
+    let original = queued_reset_tokens(&db.pool, &key)
+        .await?
+        .pop()
+        .ok_or("missing reset")?;
+    let (job, max_attempts): (uuid::Uuid, i32) =
+        sqlx::query_as("SELECT id,max_attempts FROM outbox WHERE kind='email.password-reset'")
+            .fetch_one(&db.pool)
+            .await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mailer = Arc::new(Mailer {
+        pool: db.pool.clone(),
+        key: key.clone(),
+        smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(listener.local_addr()?.port())
+            .build(),
+        from: "portal@example.test".parse()?,
+        origin: "https://portal.example.test".into(),
+    });
+    let mut registry = Registry::default();
+    registry.register("email.password-reset", mailer.clone())?;
+    assert!(max_attempts > 1);
+    for attempt in 1..=max_attempts {
+        sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+            .bind(job)
+            .execute(&db.pool)
+            .await?;
+        let smtp = async {
+            let (mut socket, _) = listener.accept().await?;
+            socket.write_all(b"421 Service unavailable\r\n").await
+        };
+        let (batch, smtp) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(registry.batch(&db.pool), smtp)
+        })
+        .await?;
+        smtp?;
+        assert_eq!(batch?, 1);
+        let (state, attempts): (String, i32) =
+            sqlx::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                .bind(job)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(attempts, attempt);
+        assert_eq!(
+            state,
+            if attempt == max_attempts {
+                "dead"
+            } else {
+                "pending"
+            }
+        );
+        if attempt == 1 {
+            browser.request(RESET_PRIMARY).await?;
+            assert_eq!(
+                queued_reset_tokens(&db.pool, &key).await?,
+                std::slice::from_ref(&original)
+            );
+        }
+    }
+    let inside_cooldown: bool = sqlx::query_scalar(
+        "SELECT created_at>clock_timestamp()-interval '60 seconds' FROM account_password_resets",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(inside_cooldown);
+    browser.request(RESET_PRIMARY).await?;
+    assert_replacement_is_single_use(&db.pool, &key, &original, RESET_PRIMARY).await?;
+    let old_payload: String = sqlx::query_scalar("SELECT payload::text FROM outbox WHERE id=$1")
+        .bind(job)
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(
+        mailer
+            .prepare(&serde_json::from_str(&old_payload)?)
+            .await?
+            .is_none()
+    );
     db.close().await
 }

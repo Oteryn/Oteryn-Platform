@@ -4,6 +4,7 @@ invalid = Sprawdź przedmiot, liczbę sztuk i cenę.
 missing = Nie znaleziono ogłoszenia.
 denied = Ta czynność jest niedostępna dla tego konta lub przedmiotu.
 conflict = Ogłoszenie uległo zmianie. Odśwież stronę przed ponowną próbą.
+coins-pending-maturity = Do zakupu tego przedmiotu potrzebujesz monet, które można już przenosić. Poczekaj, aż Twoje monety staną się zbywalne, lub użyj monet już dostępnych do przeniesienia.
 quantity = Liczba sztuk
 price = Coiny za sztukę
 negotiable = Przyjmuję oferty

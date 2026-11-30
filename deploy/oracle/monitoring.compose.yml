@@ -1,0 +1,91 @@
+# Run on an observer host independent of the Oracle origin.
+name: oteryn-observer
+services:
+  prometheus:
+    image: quay.io/prometheus/prometheus:v3.11.0
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/monitoring/prometheus.yml
+      - --web.listen-address=127.0.0.1:19090
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring:/etc/monitoring:ro
+      - prometheus:/prometheus
+      - type: bind
+        source: ${OTERYN_MONITOR_METRICS_FILE:-/etc/oteryn/monitoring/metrics-token}
+        target: /run/monitoring/metrics-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OTERYN_MONITOR_TARGETS_DIR:-/etc/oteryn/monitoring/targets}
+        target: /run/monitoring/targets
+        read_only: true
+        bind:
+          create_host_path: false
+
+  blackbox:
+    image: quay.io/prometheus/blackbox-exporter:v0.28.0
+    network_mode: host
+    restart: unless-stopped
+    command: [--config.file=/etc/blackbox.yml, --web.listen-address=127.0.0.1:19115]
+    volumes:
+      - ./monitoring/blackbox.yml:/etc/blackbox.yml:ro
+
+  alertmanager:
+    image: quay.io/prometheus/alertmanager:v0.31.1
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager.yml
+      - --web.listen-address=127.0.0.1:19093
+      - --cluster.listen-address=
+      - --storage.path=/alertmanager
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager.yml:ro
+      - alertmanager:/alertmanager
+
+  discord:
+    image: python:3.13.11-slim-trixie
+    user: '65534:65534'
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    command: [python3, /opt/discord-forward.py]
+    volumes:
+      - ./monitoring/discord-forward.py:/opt/discord-forward.py:ro
+      - type: bind
+        source: ${OTERYN_DISCORD_WEBHOOK_FILE:-/etc/oteryn/alerts/discord-webhook-url}
+        target: /etc/oteryn/alerts/discord-webhook-url
+        read_only: true
+        bind:
+          create_host_path: false
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: '13000'
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/monitoring/grafana-admin-password
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+    volumes:
+      - ./monitoring/grafana-provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/dashboard.json:/var/lib/oteryn/dashboards/portal.json:ro
+      - grafana:/var/lib/grafana
+      - type: bind
+        source: ${OTERYN_GRAFANA_PASSWORD_FILE:-/etc/oteryn/monitoring/grafana-admin-password}
+        target: /run/monitoring/grafana-admin-password
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  prometheus:
+  alertmanager:
+  grafana:

@@ -165,7 +165,10 @@ struct Form {
 }
 
 fn parse(body: &[u8]) -> Result<Form, Error> {
-    if body.len() > 4096 {
+    // A 500-character comment can use four UTF-8 bytes per character and
+    // three URL-encoded bytes per UTF-8 byte. Allow room for the other fields.
+    const MAX_FORM_BYTES: usize = 6400;
+    if body.len() > MAX_FORM_BYTES {
         return Err(Error::BadInput);
     }
     let fields: Vec<(String, String)> =
@@ -351,6 +354,39 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn form_accepts_maximum_utf8_comment_with_encoded_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for length in [500, 501] {
+            let comment = "🌍".repeat(length);
+            let raw = serde_urlencoded::to_string([
+                ("_csrf", "a".repeat(64)),
+                ("show_guild", "true".into()),
+                ("is_main_character", "false".into()),
+                ("hidden", "false".into()),
+                ("hide_all_characters", "false".into()),
+                ("rendered_hide_all_characters", "false".into()),
+                ("show_account", "true".into()),
+                ("show_status", "true".into()),
+                ("show_house", "true".into()),
+                ("show_skills", "true".into()),
+                ("show_deaths", "true".into()),
+                ("show_kills", "true".into()),
+                ("show_online_time", "true".into()),
+                ("comment", comment.clone()),
+            ])?;
+            if length == 500 {
+                assert_eq!(
+                    parse(raw.as_bytes()).map(|form| form.preferences.comment),
+                    Ok(comment)
+                );
+            } else {
+                assert!(matches!(parse(raw.as_bytes()), Err(Error::BadInput)));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rolling_cap_refusal_renders_a_localized_retry_page()
     -> Result<(), Box<dyn std::error::Error>> {

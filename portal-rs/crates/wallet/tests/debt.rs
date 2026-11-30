@@ -35,6 +35,10 @@ struct Database {
 }
 impl Database {
     async fn open() -> Option<Self> {
+        Self::open_at(None).await
+    }
+
+    async fn open_at(version: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL wallet debt test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -49,7 +53,14 @@ impl Database {
         // Migrations run without the statement timeout: they wait on the
         // migrator's database-wide lock while other schemas migrate.
         let migrator = Self::pool(&url, &schema, 1, false).await;
-        oteryn_db::migrate(&migrator).await.unwrap();
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR
+                .run_to(version, &migrator)
+                .await
+                .unwrap();
+        } else {
+            oteryn_db::migrate(&migrator).await.unwrap();
+        }
         migrator.close().await;
         let pool = Self::pool(&url, &schema, 25, true).await;
         Some(Self {
@@ -59,7 +70,8 @@ impl Database {
         })
     }
     async fn pool(url: &str, schema: &str, size: u32, timeout: bool) -> PgPool {
-        let search_path = format!("SET search_path TO {schema}");
+        let search_path = format!("SET search_path TO {schema}, pg_catalog");
+        let configured = oteryn_db::lazy_pool(url).expect("test pool options");
         PgPoolOptions::new()
             .max_connections(size)
             .after_connect(move |conn, _| {
@@ -76,7 +88,7 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(url)
+            .connect_with((*configured.connect_options()).clone())
             .await
             .unwrap()
     }
@@ -88,6 +100,7 @@ impl Database {
             Open,
             Open,
         )
+        .with_coin_wire_v2_required(false)
     }
     /// A held reversal of `coins`, `age` seconds old: the debt payments records
     /// when the balance no longer covers a refund or chargeback.
@@ -400,7 +413,15 @@ async fn both_reservation_apis_refuse_new_debits_and_replay_existing_ones() {
         tx.commit().await.unwrap();
         ledger.capture(id(), account, standalone).await.unwrap();
         ledger.release(id(), account, composed).await.unwrap();
-        assert_eq!(db.available(account).await, 90);
+        let repaid_on_release = !held && oteryn_wallet::coin_maturity_enabled();
+        assert_eq!(
+            db.available(account).await,
+            if repaid_on_release { 80 } else { 90 }
+        );
+        assert_eq!(
+            db.owed(account).await,
+            if held || repaid_on_release { 0 } else { 10 }
+        );
     }
     db.close().await;
 }
@@ -704,4 +725,633 @@ async fn reserved_offer_fill_waits_for_seller_debt() {
     ledger.settle(trade, offer, buyer, 20).await.unwrap();
     assert_eq!(db.available(buyer).await, 20);
     db.close().await;
+}
+
+async fn create_account(db: &Database) -> Result<Uuid, sqlx::Error> {
+    let account = id();
+    sqlx::query(
+        "INSERT INTO accounts (id,email,password_hash,locale) VALUES ($1,$2,'unused','en')",
+    )
+    .bind(account)
+    .bind(format!("{account}@example.test"))
+    .execute(&db.pool)
+    .await?;
+    Ok(account)
+}
+
+async fn install_outgoing_clock(pool: &PgPool) -> Result<time::OffsetDateTime, sqlx::Error> {
+    use time::OffsetDateTime;
+
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp()")
+        .fetch_one(pool)
+        .await?;
+    sqlx::raw_sql(
+        "CREATE TABLE wallet_fixture_clock (instant timestamptz NOT NULL);
+         CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
+         AS 'SELECT instant FROM wallet_fixture_clock';",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO wallet_fixture_clock VALUES ($1)")
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(now)
+}
+
+#[tokio::test]
+async fn outgoing_guard_holds_after_credential_changes() -> Result<(), Box<dyn std::error::Error>> {
+    use time::Duration;
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let now = install_outgoing_clock(&db.pool).await?;
+    let events = [
+        "INSERT INTO audit_log (actor,action,target,before,after,request_id,created_at)
+            VALUES ($1,'identity.password_reset_completed','password-reset','{}','{}',uuidv7(),$2)",
+        "INSERT INTO audit_log (action,target,before,after,request_id,created_at)
+            VALUES ('players.account.edited',$1::uuid::text,'null',jsonb_build_object('field','email'),uuidv7(),$2)",
+        "INSERT INTO account_email_changes (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,applied_at)
+            VALUES ($1,'primary','old@example.test','new@example.test',sha256(uuid_send($1)),sha256(uuid_send(uuidv7())),true,$2,$2,$2,$2)",
+        "INSERT INTO audit_log (actor,action,target,before,after,request_id,created_at)
+            VALUES ($1,'mfa.disabled_by_recovery','mfa','{}','{}',uuidv7(),$2)",
+        "INSERT INTO account_recovery_key_events (account_id,kind,created_at) VALUES ($1,'used',$2)",
+    ];
+    let recipient = create_account(&db).await?;
+    let actor = create_account(&db).await?;
+    let mut accounts = Vec::new();
+    for event in events {
+        let account = create_account(&db).await?;
+        accounts.push(account);
+        ledger.adjust(id(), account, 50, actor, "Funds").await?;
+        sqlx::query(sqlx::AssertSqlSafe(event))
+            .bind(account)
+            .bind(now)
+            .execute(&db.pool)
+            .await?;
+        let expected = Refusal::SensitiveHold {
+            until: now + Duration::hours(24),
+        };
+        refused(
+            ledger.transfer(id(), account, recipient, 10).await,
+            expected,
+        );
+        refused(ledger.reserve_offer(id(), account, 10, 100).await, expected);
+        assert_eq!(db.available(account).await, 50);
+    }
+    let normal = create_account(&db).await?;
+    ledger.adjust(id(), normal, 50, actor, "Funds").await?;
+    for event in [
+        "INSERT INTO credential_security_events(account_id,kind) VALUES ($1,'password_changed')",
+        "INSERT INTO audit_log (actor,action,target,before,after,request_id)
+            VALUES ($1,'mfa.enrolled','mfa','{}','{}',uuidv7())",
+        "INSERT INTO account_recovery_key_events (account_id,kind) VALUES ($1,'generated')",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(event))
+            .bind(normal)
+            .execute(&db.pool)
+            .await?;
+        ledger.transfer(id(), normal, recipient, 10).await?;
+    }
+    let account = accounts[0];
+    let mut tx = db.pool.begin().await?;
+    let reviewed = recovery_events_in(&mut tx, account).await?;
+    lift_recovery_hold_in(
+        &mut tx,
+        id(),
+        account,
+        actor,
+        "Reviewed account change",
+        &reviewed,
+    )
+    .await?;
+    tx.commit().await?;
+    ledger.transfer(id(), account, recipient, 10).await?;
+    // A later commit starts a fresh hold even if its transaction began before
+    // staff lifted the preceding hold.
+    sqlx::query(sqlx::AssertSqlSafe(events[0]))
+        .bind(account)
+        .bind(now - Duration::seconds(1))
+        .execute(&db.pool)
+        .await?;
+    refused(
+        ledger.transfer(id(), account, recipient, 10).await,
+        Refusal::SensitiveHold {
+            until: now + Duration::hours(24) - Duration::seconds(1),
+        },
+    );
+    sqlx::query("UPDATE wallet_fixture_clock SET instant=$1")
+        .bind(now + Duration::hours(24) + Duration::seconds(1))
+        .execute(&db.pool)
+        .await?;
+    for account in accounts {
+        ledger.transfer(id(), account, recipient, 10).await?;
+        ledger.reserve_offer(id(), account, 10, 100).await?;
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_transfer_combines_maturity_and_recovery_under_the_wallet_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    use time::Duration;
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger().with_coin_maturity(true);
+    let sender = create_account(&db).await?;
+    let recipient = create_account(&db).await?;
+    let now = install_outgoing_clock(&db.pool).await?;
+    let recovery_until = now + Duration::hours(24);
+    let near = now + Duration::hours(3);
+    let far = now + Duration::hours(25);
+    ledger.adjust(id(), sender, 10, recipient, "Funds").await?;
+    for (amount, matures_at) in [(20, near), (30, far)] {
+        let credit = id();
+        ledger
+            .adjust(credit, sender, amount, recipient, "Test lot")
+            .await?;
+        sqlx::query(
+            "INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,
+                    capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+             VALUES($1,$2,$1,'test',$1::uuid::text,'test:sandbox',true,
+                    $3::timestamptz-interval '30 days',$3,30,'test',$4,$4)",
+        )
+        .bind(credit)
+        .bind(sender)
+        .bind(matures_at)
+        .bind(amount)
+        .execute(&db.pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         VALUES ($1,'identity.password_reset_completed','password-reset','null','null',uuidv7(),$2)",
+    )
+    .bind(sender)
+    .bind(now)
+    .execute(&db.pool)
+    .await?;
+
+    for (amount, refusal) in [
+        (0, Refusal::InvalidAmount),
+        (
+            10,
+            Refusal::SensitiveHold {
+                until: recovery_until,
+            },
+        ),
+        (
+            30,
+            Refusal::CoinsPendingMaturity {
+                transferable: 10,
+                eligible_at: recovery_until,
+            },
+        ),
+        (
+            31,
+            Refusal::CoinsPendingMaturity {
+                transferable: 10,
+                eligible_at: far,
+            },
+        ),
+        (61, Refusal::InsufficientFunds),
+    ] {
+        refused(
+            ledger
+                .browser_transfer(id(), sender, recipient, amount)
+                .await,
+            refusal,
+        );
+    }
+    let operation = id();
+    sqlx::query("UPDATE wallet_fixture_clock SET instant=$1")
+        .bind(recovery_until)
+        .execute(&db.pool)
+        .await?;
+    refused(
+        ledger
+            .browser_transfer(operation, sender, recipient, 31)
+            .await,
+        Refusal::CoinsPendingMaturity {
+            transferable: 30,
+            eligible_at: far,
+        },
+    );
+    assert_eq!(db.available(sender).await, 60);
+    assert_eq!(db.available(recipient).await, 0);
+
+    sqlx::query("UPDATE wallet_fixture_clock SET instant=$1")
+        .bind(far)
+        .execute(&db.pool)
+        .await?;
+    let first = ledger
+        .browser_transfer(operation, sender, recipient, 31)
+        .await?;
+    db.debt(sender, 5, 0).await;
+    refused(
+        ledger.browser_transfer(id(), sender, recipient, 1).await,
+        Refusal::DebtOutstanding,
+    );
+    let replay = ledger
+        .browser_transfer(operation, sender, recipient, 31)
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.available_after, first.available_after);
+    assert_eq!(replay.occurred_at, first.occurred_at);
+    assert_eq!(db.available(recipient).await, 31);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_credential_holds_keep_their_write_time_deadlines()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PORTAL_TEST_CREDENTIAL_HOLD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "postgres_credential_holds_keep_their_write_time_deadlines",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_WALLET_SENSITIVE_HOLD_HOURS", "1")
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let sender = create_account(&db).await?;
+    let recipient = create_account(&db).await?;
+    ledger.adjust(id(), sender, 50, recipient, "Funds").await?;
+
+    let mut write = db.pool.begin().await?;
+    sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','24',true)")
+        .execute(&mut *write)
+        .await?;
+    sqlx::query("UPDATE accounts SET native_security_generation=2 WHERE id=$1")
+        .bind(sender)
+        .execute(&mut *write)
+        .await?;
+    let changed_at: time::OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         VALUES ($1,'identity.password_reset_completed','password-reset','{}','{}',
+                 uuidv7(),now()-interval '2 hours') RETURNING created_at",
+    )
+    .bind(sender)
+    .fetch_one(&mut *write)
+    .await?;
+    write.commit().await?;
+
+    let until = changed_at + time::Duration::hours(24);
+    refused(
+        ledger.browser_transfer(id(), sender, recipient, 10).await,
+        Refusal::SensitiveHold { until },
+    );
+    let mut view = db.pool.begin().await?;
+    let snapshot = admin_view::read_in(&mut view, sender, None)
+        .await?
+        .ok_or("Wallet snapshot")?;
+    assert!(snapshot.recovery_hold_active);
+    assert_eq!(snapshot.recovery_hold_until, Some(until));
+    let reviewed = recovery_events_in(&mut view, sender).await?;
+    assert_eq!(reviewed.len(), 1);
+    view.commit().await?;
+
+    let mut write = db.pool.begin().await?;
+    sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','0',true)")
+        .execute(&mut *write)
+        .await?;
+    sqlx::query("UPDATE accounts SET native_security_generation=3 WHERE id=$1")
+        .bind(sender)
+        .execute(&mut *write)
+        .await?;
+    sqlx::query("INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')")
+        .bind(sender)
+        .execute(&mut *write)
+        .await?;
+    write.commit().await?;
+    let generations: Vec<(i64, Option<time::OffsetDateTime>)> = sqlx::query_as(
+        "SELECT security_generation,hold_until FROM wallet_credential_changes
+         WHERE account_id=$1 ORDER BY security_generation",
+    )
+    .bind(sender)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(generations, [(2, Some(until)), (3, None)]);
+    refused(
+        ledger.browser_transfer(id(), sender, recipient, 10).await,
+        Refusal::SensitiveHold { until },
+    );
+    let lift_request = id();
+    for _ in 0..2 {
+        let mut lift = db.pool.begin().await?;
+        lift_recovery_hold_in(
+            &mut lift,
+            lift_request,
+            sender,
+            recipient,
+            "Reviewed reset",
+            &reviewed,
+        )
+        .await?;
+        lift.commit().await?;
+    }
+    ledger.browser_transfer(id(), sender, recipient, 10).await?;
+    assert_eq!(db.available(sender).await, 40);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='wallet.recovery_hold_lifted'",
+    )
+    .bind(lift_request)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(audits, 1);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_at(Some(20261201060000))
+        .await
+        .ok_or("PostgreSQL required")?;
+    let account = create_account(&db).await?;
+    let prior_lift: String = sqlx::query_scalar(
+        "INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')
+         RETURNING 'recovery-key:' || id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO wallet_lifted_credential_events VALUES ($1,$2)")
+        .bind(account)
+        .bind(&prior_lift)
+        .execute(&db.pool)
+        .await?;
+    let changed: time::OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_recovery_key_events(account_id,kind,created_at)
+         VALUES ($1,'used',now()-interval '1 hour') RETURNING created_at",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+
+    let mut migrator = db.pool.acquire().await?;
+    sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','12',false)")
+        .execute(&mut *migrator)
+        .await?;
+    oteryn_db::MIGRATOR.run(&mut *migrator).await?;
+    drop(migrator);
+
+    let mut view = db.pool.begin().await?;
+    let snapshot = admin_view::read_in(&mut view, account, None)
+        .await?
+        .ok_or("Wallet snapshot")?;
+    assert_eq!(
+        snapshot.recovery_hold_until,
+        Some(changed + time::Duration::hours(12))
+    );
+    let review = recovery_events_in(&mut view, account).await?;
+    assert_eq!(review.len(), 1);
+    assert_ne!(review[0], prior_lift);
+    let generation: Option<i64> =
+        sqlx::query_scalar("SELECT security_generation FROM wallet_credential_changes WHERE event_key=$1 AND account_id=$2")
+            .bind(&review[0])
+            .bind(account)
+            .fetch_one(&mut *view)
+            .await?;
+    assert_eq!(generation, None);
+    view.commit().await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outgoing_guard_with_zero_hours_keeps_freeze() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("OTERYN_WALLET_SENSITIVE_HOLD_HOURS").as_deref() != Ok("0") {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "outgoing_guard_with_zero_hours_keeps_freeze"])
+            .env("OTERYN_WALLET_SENSITIVE_HOLD_HOURS", "0")
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let (payer, recipient, actor) = (
+        create_account(&db).await?,
+        create_account(&db).await?,
+        create_account(&db).await?,
+    );
+    ledger.adjust(id(), payer, 50, actor, "Funds").await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+        VALUES ($1,'identity.password_reset_completed','password-reset','{}','{}',uuidv7())",
+    )
+    .bind(payer)
+    .execute(&db.pool)
+    .await?;
+    ledger.transfer(id(), payer, recipient, 10).await?;
+    let mut tx = db.pool.begin().await?;
+    freeze_outgoing_in(
+        &mut tx,
+        id(),
+        payer,
+        actor,
+        "review",
+        "Reviewed account change",
+    )
+    .await?;
+    tx.commit().await?;
+    refused(
+        ledger.transfer(id(), payer, recipient, 10).await,
+        Refusal::OutgoingFrozen,
+    );
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outgoing_freeze_blocks_transfers_and_market_until_unfrozen()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let (payer, other, actor) = (
+        create_account(&db).await?,
+        create_account(&db).await?,
+        create_account(&db).await?,
+    );
+    ledger.adjust(id(), payer, 50, actor, "Funds").await?;
+    ledger.adjust(id(), other, 50, actor, "Funds").await?;
+    let offer = id();
+    ledger.reserve_offer(offer, payer, 5, 100).await?;
+    let mut tx = db.pool.begin().await?;
+    freeze_outgoing_in(
+        &mut tx,
+        id(),
+        payer,
+        actor,
+        "review",
+        "Reviewed account change",
+    )
+    .await?;
+    tx.commit().await?;
+    refused(
+        ledger.transfer(id(), payer, other, 10).await,
+        Refusal::OutgoingFrozen,
+    );
+    refused(
+        ledger.reserve_offer(id(), payer, 5, 100).await,
+        Refusal::OutgoingFrozen,
+    );
+    refused(
+        ledger.settle(id(), offer, other, 5).await,
+        Refusal::OutgoingFrozen,
+    );
+    ledger.transfer(id(), other, payer, 10).await?;
+    assert_eq!(db.available(payer).await, 55);
+    let mut tx = db.pool.begin().await?;
+    unfreeze_outgoing_in(&mut tx, id(), payer, actor, "Account review completed").await?;
+    tx.commit().await?;
+    ledger.transfer(id(), payer, other, 10).await?;
+    ledger.reserve_offer(id(), payer, 5, 100).await?;
+    ledger.settle(id(), offer, other, 5).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_reversal_replays_and_settles_shortfall() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let actor = create_account(&db).await?;
+    for spent in [0, 30, 50] {
+        let (sender, recipient, other) = (id(), id(), id());
+        ledger.adjust(id(), sender, 50, actor, "Funds").await?;
+        let transfer = id();
+        ledger.transfer(transfer, sender, recipient, 50).await?;
+        if spent > 0 {
+            ledger.transfer(id(), recipient, other, spent).await?;
+        }
+        let reversal = id();
+        for expected_replay in [false, true] {
+            let mut tx = db.pool.begin().await?;
+            let receipt =
+                reverse_transfer_in(&mut tx, reversal, transfer, actor, "Transfer review").await?;
+            assert_eq!(receipt.replayed, expected_replay);
+            assert_eq!(receipt.available_after, 50);
+            tx.commit().await?;
+        }
+        let mut tx = db.pool.begin().await?;
+        refused(
+            reverse_transfer_in(&mut tx, id(), transfer, actor, "Transfer review").await,
+            Refusal::IdempotencyConflict,
+        );
+        tx.rollback().await?;
+        assert_eq!(db.available(sender).await, 50);
+        assert_eq!(db.available(recipient).await, 0);
+        assert_eq!(db.owed(recipient).await, spent);
+        if spent > 0 {
+            refused(
+                ledger.transfer(id(), recipient, other, 1).await,
+                Refusal::DebtOutstanding,
+            );
+            ledger.transfer(id(), sender, recipient, spent).await?;
+            assert_eq!(db.owed(recipient).await, 0);
+            assert_eq!(db.available(recipient).await, 0);
+        }
+        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND request_id=$2 AND action='wallet.transfer_reversed' AND after->>'reason'='Transfer review'")
+            .bind(actor).bind(reversal).fetch_one(&db.pool).await?;
+        assert_eq!(audits, 1);
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outgoing_actions_preserve_the_other_guard() -> Result<(), Box<dyn std::error::Error>> {
+    use time::Duration;
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let now = install_outgoing_clock(&db.pool).await?;
+    let until = now + Duration::hours(24);
+    let ledger = db.ledger();
+    let recipient = create_account(&db).await?;
+    let actor = create_account(&db).await?;
+    let lift_first = create_account(&db).await?;
+    let unfreeze_first = create_account(&db).await?;
+    for account in [lift_first, unfreeze_first] {
+        ledger.adjust(id(), account, 50, actor, "Funds").await?;
+        sqlx::query(
+            "INSERT INTO account_recovery_key_events(account_id,kind,created_at)
+             VALUES ($1,'used',$2)",
+        )
+        .bind(account)
+        .bind(now)
+        .execute(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        freeze_outgoing_in(&mut tx, id(), account, actor, "review", "Account review").await?;
+        tx.commit().await?;
+    }
+
+    let mut tx = db.pool.begin().await?;
+    let reviewed = recovery_events_in(&mut tx, lift_first).await?;
+    lift_recovery_hold_in(
+        &mut tx,
+        id(),
+        lift_first,
+        actor,
+        "Recovery review complete",
+        &reviewed,
+    )
+    .await?;
+    tx.commit().await?;
+    let after_lift = ledger.transfer(id(), lift_first, recipient, 10).await;
+
+    let mut tx = db.pool.begin().await?;
+    unfreeze_outgoing_in(
+        &mut tx,
+        id(),
+        unfreeze_first,
+        actor,
+        "Wallet review complete",
+    )
+    .await?;
+    tx.commit().await?;
+    let after_unfreeze = ledger.transfer(id(), unfreeze_first, recipient, 10).await;
+
+    assert!(
+        matches!(after_lift, Err(Error::Refused(Refusal::OutgoingFrozen)))
+            && matches!(after_unfreeze, Err(Error::Refused(Refusal::SensitiveHold { until: end })) if end == until),
+        "after lift: {after_lift:?}, after unfreeze: {after_unfreeze:?}",
+    );
+
+    let mut tx = db.pool.begin().await?;
+    unfreeze_outgoing_in(&mut tx, id(), lift_first, actor, "Wallet review complete").await?;
+    tx.commit().await?;
+    ledger.transfer(id(), lift_first, recipient, 10).await?;
+
+    sqlx::query("UPDATE wallet_fixture_clock SET instant=$1")
+        .bind(until)
+        .execute(&db.pool)
+        .await?;
+    ledger.transfer(id(), unfreeze_first, recipient, 10).await?;
+    db.close().await;
+    Ok(())
 }

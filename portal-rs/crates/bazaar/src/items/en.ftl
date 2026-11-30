@@ -4,6 +4,7 @@ invalid = Check the item, quantity and price.
 missing = Listing not found.
 denied = This action is not available for this account or item.
 conflict = The listing changed. Refresh before trying again.
+coins-pending-maturity = This item purchase requires mature coins. Wait for your coins to become transferable or use coins that are already transferable.
 quantity = Quantity
 price = Coins per item
 negotiable = Offers welcome

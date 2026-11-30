@@ -78,8 +78,10 @@ pub trait Accounts: Send + Sync {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Reservation {
-    /// Stable reservation identity: listing for an auction, offer for an advertisement.
+    /// Stable funding key: listing for an auction, offer for an advertisement.
     pub id: Uuid,
+    /// Listing whose terms apply, even when the hold is keyed by an offer.
+    pub listing_id: Uuid,
     pub account: Uuid,
     pub currency: Currency,
     pub amount: i64,

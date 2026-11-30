@@ -7,6 +7,8 @@ use std::{net::SocketAddr, path::PathBuf};
 use uuid::Uuid;
 
 pub const ENABLED: &str = "OTERYN_BAZAAR_ENABLED";
+const DEFAULT_LISTING_DEPOSIT_TC: i64 = 50;
+const DEFAULT_FREE_FIRST_LISTING: bool = true;
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Fence {
@@ -39,6 +41,12 @@ pub struct Config {
     pub public_origin: String,
     pub cooldown_seconds: u64,
     pub financial_retention_days: u64,
+    /// Zero disables the character listing deposit.
+    pub listing_deposit_tc: i64,
+    pub free_first_listing: bool,
+    pub tibia_funding: bool,
+    pub coin_maturity: bool,
+    pub payment_window_hours: u32,
 }
 fn env(key: &str) -> Result<String, Error> {
     std::env::var(key)
@@ -213,6 +221,20 @@ impl Config {
             public_origin: env("OTERYN_PUBLIC_ORIGIN")?,
             cooldown_seconds: std::env::var("OTERYN_BAZAAR_COOLDOWN_SECONDS")
                 .map_or(Ok(30 * 86400), |v| decimal(&v, false, u64::MAX))?,
+            listing_deposit_tc: std::env::var("OTERYN_BAZAAR_LISTING_DEPOSIT_TC")
+                .map_or(Ok(DEFAULT_LISTING_DEPOSIT_TC), |v| {
+                    decimal(&v, true, oteryn_wallet::MAX_BALANCE as u64).map(|n| n as i64)
+                })?,
+            free_first_listing: std::env::var("OTERYN_BAZAAR_FREE_FIRST_LISTING")
+                .map_or(Ok(DEFAULT_FREE_FIRST_LISTING), |v| {
+                    v.parse().map_err(|_| Error::Invalid)
+                })?,
+            tibia_funding: std::env::var("OTERYN_BAZAAR_TIBIA_FUNDING").as_deref() == Ok("true"),
+            coin_maturity: oteryn_wallet::coin_maturity_enabled(),
+            payment_window_hours: std::env::var("OTERYN_BAZAAR_PAYMENT_WINDOW_HOURS")
+                .map_or(Ok(72), |v| {
+                    decimal(&v, false, u32::MAX.into()).map(|n| n as u32)
+                })?,
             financial_retention_days: std::env::var("OTERYN_BAZAAR_FINANCIAL_RETENTION_DAYS")
                 .map_or(Ok(3650), |v| decimal(&v, false, 36500))?,
         }))
@@ -281,6 +303,11 @@ impl Config {
             public_origin: "https://portal.test".into(),
             cooldown_seconds: 86400,
             financial_retention_days: 3650,
+            listing_deposit_tc: DEFAULT_LISTING_DEPOSIT_TC,
+            free_first_listing: DEFAULT_FREE_FIRST_LISTING,
+            tibia_funding: false,
+            coin_maturity: false,
+            payment_window_hours: 72,
         }
     }
 }

@@ -11,12 +11,10 @@
 //!
 //! Callers run the check before opening a transaction: no database transaction or
 //! connection is held across the HTTP request.
-use http_body_util::{BodyExt, Empty};
-use hyper_util::rt::TokioIo;
+use http_body_util::Full;
 use sha1::{Digest, Sha1};
 use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::time::Duration;
 
 /// Default range endpoint; the five-character prefix is appended.
 pub const DEFAULT_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -131,7 +129,11 @@ async fn cached(pool: &PgPool, prefix: &str) -> Option<Vec<String>> {
 
 async fn store(pool: &PgPool, prefix: &str, suffixes: &[String]) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,$2,now()+interval '30 days',true,pg_current_xact_id())
+        "WITH cache_write AS MATERIALIZED (
+             SELECT set_config('oteryn.registration_range_source','cache',true)
+         )
+         INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact)
+         SELECT $1,$2,now()+interval '30 days',true,pg_current_xact_id() FROM cache_write
          ON CONFLICT(prefix) DO UPDATE SET suffixes=EXCLUDED.suffixes,expires_at=EXCLUDED.expires_at,complete=true,complete_xact=pg_current_xact_id(),updated_at=now()",
     )
     .bind(prefix)
@@ -178,64 +180,7 @@ async fn fetch(checker: &Checker, prefix: &str) -> Result<Vec<String>, BreachErr
     {
         return Err(BreachError::Unavailable);
     }
-    let body = tokio::time::timeout(checker.timeout, exchange(&url))
-        .await
-        .map_err(|_| BreachError::Unavailable)??;
-    parse(&body)
-}
-
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-
-/// One GET without redirects, proxies, cookies or ambient credentials.
-async fn exchange(url: &url::Url) -> Result<Vec<u8>, BreachError> {
-    let unavailable = |_| BreachError::Unavailable;
-    let host = url
-        .host_str()
-        .ok_or(BreachError::Unavailable)?
-        .trim_matches(['[', ']']);
-    let port = url
-        .port_or_known_default()
-        .ok_or(BreachError::Unavailable)?;
-    let tcp = tokio::net::TcpStream::connect((host, port))
-        .await
-        .map_err(|_| BreachError::Unavailable)?;
-    let io: Box<dyn Io> = if url.scheme() == "https" {
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| BreachError::Unavailable)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-            .map_err(|_| BreachError::Unavailable)?;
-        Box::new(
-            tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect(name, tcp)
-                .await
-                .map_err(|_| BreachError::Unavailable)?,
-        )
-    } else {
-        Box::new(tcp)
-    };
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-        .await
-        .map_err(unavailable)?;
-    // Abort the connection task on success, refusal or cancellation/timeout.
-    struct Connection(tokio::task::JoinHandle<()>);
-    impl Drop for Connection {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _connection = Connection(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
     let request = hyper::Request::builder()
-        .method("GET")
         .uri(url.path())
         .header(
             "host",
@@ -245,35 +190,16 @@ async fn exchange(url: &url::Url) -> Result<Vec<u8>, BreachError> {
         .header("add-padding", "true")
         .header("accept", "text/plain")
         .header("accept-encoding", "identity")
-        .body(Empty::<axum::body::Bytes>::new())
+        .body(Full::default())
         .map_err(|_| BreachError::Unavailable)?;
-    let response = sender.send_request(request).await.map_err(unavailable)?;
-    if response.status() != 200
-        || response
-            .headers()
-            .get("content-encoding")
-            .is_some_and(|v| v != "identity")
-        || response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|n| n > MAX_BODY as u64)
-    {
-        return Err(BreachError::Unavailable);
-    }
-    let mut body = response.into_body();
-    let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(unavailable)?;
-        if let Some(data) = frame.data_ref() {
-            if data.len() > MAX_BODY.saturating_sub(bytes.len()) {
-                return Err(BreachError::Unavailable);
-            }
-            bytes.extend_from_slice(data);
-        }
-    }
-    Ok(bytes)
+    let body = tokio::time::timeout(
+        checker.timeout,
+        crate::http_client::exchange(&url, request, MAX_BODY),
+    )
+    .await
+    .map_err(|_| BreachError::Unavailable)?
+    .map_err(|_| BreachError::Unavailable)?;
+    parse(&body)
 }
 
 #[cfg(test)]

@@ -519,6 +519,7 @@ async fn postgres_core_legacy_offer_cleanup_keeps_every_reservation_accounted_fo
                 .insert(MemoryLedger::key(account, Currency::Coins), 1000);
             ledger.reserve(Reservation {
                 id: selected,
+                listing_id: listing,
                 account,
                 currency: Currency::Coins,
                 amount: 100,

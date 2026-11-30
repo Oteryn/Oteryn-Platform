@@ -1,0 +1,13 @@
+[Unit]
+Description=Oteryn PostgreSQL off-site backups to R2
+Wants=network-online.target
+Requires=docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/oteryn-oracle/offsite-backup.py
+TimeoutStartSec=12h
+KillMode=mixed

@@ -345,21 +345,22 @@ impl Authority {
         {
             return Err(Error::Denied);
         }
-        if r.generation != self.fence.recovery_generation {
-            let (_, current) = self
-                .retained(db, r.operation)
-                .await?
-                .ok_or(Error::Unavailable)?;
-            if !r.committed
-                || !current.committed
-                || current.command != r.command
-                || current.value.get("result_data") != r.value.get("result_data")
-            {
+        let (_, current) = self
+            .retained(db, r.operation)
+            .await?
+            .ok_or(Error::Unavailable)?;
+        if r.generation == self.fence.recovery_generation {
+            if current.digest() != hash {
                 return Err(Error::Denied);
             }
-            return Ok(current);
+        } else if !r.committed
+            || !current.committed
+            || current.command != r.command
+            || current.value.get("result_data") != r.value.get("result_data")
+        {
+            return Err(Error::Denied);
         }
-        Ok(r)
+        Ok(current)
     }
 }
 

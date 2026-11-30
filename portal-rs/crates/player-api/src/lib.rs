@@ -7,13 +7,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use oteryn_characters::lcfa::{AccountId, AccountStateLookup, Availability, Projection, ReadState};
-use oteryn_gameauth::tickets::{Error, OAuthAuthority, Settings, Tickets};
+use oteryn_characters::lcfa::{
+    AccountId, AccountStateLookup, Availability, CharacterSummary, Projection, ReadState,
+};
+use oteryn_gameauth::tickets::{Error, OAuthAuthority, Principal, Settings, Tickets};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod directory;
 
 #[derive(Debug, Clone)]
 pub struct Api {
@@ -21,7 +25,7 @@ pub struct Api {
     pub projection: Option<Projection>,
 }
 /// Production composition. `PORTAL_GAME_TICKETS_ENABLED=true` with `OTERYN_ENV`
-/// `testing` or `preprod` enables both routes (contract §17); otherwise they
+/// `testing` or `preprod` enables the native bootstrap routes; otherwise they
 /// deny. The caller supplies the OAuth authority (suspension-guarded in the
 /// binary) and the LCFA account lookup; the projection keeps its own flags.
 pub fn configured_router(
@@ -29,14 +33,15 @@ pub fn configured_router(
     oauth: Arc<dyn OAuthAuthority>,
     accounts: Arc<dyn AccountStateLookup>,
 ) -> Router {
-    router(Api {
+    let api = Api {
         tickets: Tickets::new(pool.clone(), settings(|key| std::env::var(key).ok()), oauth),
         projection: Some(Projection::new(
-            pool,
+            pool.clone(),
             oteryn_characters::overview::configured_projection(),
             accounts,
         )),
-    })
+    };
+    router(api.clone()).merge(directory::router(api, pool))
 }
 fn settings(lookup: impl Fn(&str) -> Option<String>) -> Settings {
     Settings {
@@ -139,43 +144,20 @@ async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
         Ok(token) => token,
         Err(error) => return failure(error, false),
     };
-    let principal = match api.tickets.account(token).await {
-        Ok(principal) => principal,
+    let result = async {
+        let principal = owner_principal(&api, token).await?;
+        let characters = projected_characters(&api, principal).await?;
+        recheck_owner(&api, token, principal).await?;
+        Ok(characters)
+    }
+    .await;
+    let characters = match result {
+        Ok(characters) => characters,
         Err(error) => return failure(error, false),
     };
-    if let Err(error) = api.tickets.budget(token, false).await {
-        return failure(error, false);
-    }
-    let Some(projection) = api.projection else {
-        return failure(Error::Unavailable, false);
-    };
-    let Ok(account) = AccountId::parse(&principal.account_id.to_string()) else {
-        return failure(Error::Unauthorized, false);
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|time| i64::try_from(time.as_secs()).ok());
-    let Some(now) = now else {
-        return failure(Error::Unavailable, false);
-    };
-    let view = match projection.list_characters(account, now).await {
-        Ok(view) => view,
-        Err(_) => return failure(Error::Unavailable, false),
-    };
-    if view.characters.len() > 64 || !matches!(view.state, ReadState::Ready | ReadState::Missing) {
-        return failure(Error::Unavailable, false);
-    }
-    // Recheck authorization after waiting on projection locks; reads never consume access.
-    match api.tickets.account(token).await {
-        Ok(current) if current == principal => {}
-        Ok(_) => return failure(Error::Unauthorized, false),
-        Err(error) => return failure(error, false),
-    }
     let payload = CharacterList {
         protocol_version: 2,
-        characters: view
-            .characters
+        characters: characters
             .into_iter()
             .map(|item| Character {
                 character_id: item.character_id.to_string(),
@@ -194,6 +176,42 @@ async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
         }
         _ => failure(Error::Unavailable, false),
     }
+}
+
+async fn owner_principal(api: &Api, token: &str) -> Result<Principal, Error> {
+    let principal = api.tickets.account(token).await?;
+    api.tickets.budget(token, false).await?;
+    Ok(principal)
+}
+
+async fn projected_characters(
+    api: &Api,
+    principal: Principal,
+) -> Result<Vec<CharacterSummary>, Error> {
+    let projection = api.projection.as_ref().ok_or(Error::Unavailable)?;
+    let account =
+        AccountId::parse(&principal.account_id.to_string()).map_err(|_| Error::Unauthorized)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_secs()).ok())
+        .ok_or(Error::Unavailable)?;
+    let view = projection
+        .list_characters(account, now)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    if view.characters.len() > 64 || !matches!(view.state, ReadState::Ready | ReadState::Missing) {
+        return Err(Error::Unavailable);
+    }
+    Ok(view.characters)
+}
+
+async fn recheck_owner(api: &Api, token: &str, principal: Principal) -> Result<(), Error> {
+    // Recheck authorization after waiting on projection locks; reads never consume access.
+    if api.tickets.account(token).await? != principal {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
 }
 
 pub mod account_feed;

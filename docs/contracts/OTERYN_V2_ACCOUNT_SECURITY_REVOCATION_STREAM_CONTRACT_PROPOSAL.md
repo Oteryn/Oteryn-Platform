@@ -1,6 +1,7 @@
 # Account security revocation stream V1 (proposal)
 
-- Status: **PROPOSED**, with owner decisions 1 and 2 accepted (2026-11-11, relayed by the programme coordinator; see *Owner decisions*). Platform implementation authority for the producer and the staff kick was granted by the owner on 2026-11-11; the route stays behind a default-off flag. It authorizes no Game implementation and no production use.
+- Status: accepted for testing, pre-production and staging (owner 2026-11-28, "1 tak"); production acceptance requires a separate owner decision.
+- Prior status (superseded 2026-11-28): with owner decisions 1 and 2 accepted (2026-11-11, relayed by the programme coordinator; see *Owner decisions*). Platform implementation authority for the producer and the staff kick was granted by the owner on 2026-11-11; the route stays behind a default-off flag. It authorizes no Game implementation and no production use.
 - `IMPLEMENTATION_AUTHORITY: Platform producer and staff kick (owner, 2026-11-11); Game consumer NONE`
 - `PRODUCTION_AUTHORITY: NONE`
 - Owner: Platform (producer) with the Game session owner (consumer).

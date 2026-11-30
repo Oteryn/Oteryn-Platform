@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ self.label("review") }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
+<body class="op-theme"><main class="op-panel op-stack">
+<nav aria-label="{{ self.label("title") }}"><a href="/admin/world">{{ self.label("candidates") }}</a></nav>
+<h1>{{ self.label("review") }}</h1>
+<dl>
+<dt>{{ self.label("snapshot") }}</dt><dd><code>{{ review.candidate.pin.snapshot_id }}</code></dd>
+<dt>{{ self.label("native_digest") }}</dt><dd><code>{{ review.candidate.pin.artifact_sha256 }}</code></dd>
+<dt>{{ self.label("native_revision") }}</dt><dd><code>{{ review.candidate.pin.source_revision }}</code></dd>
+<dt>{{ self.label("native_scope") }}</dt><dd><code>{{ review.candidate.pin.authority_epoch }} / {{ review.candidate.pin.ruleset_id }} / {{ review.candidate.pin.content_profile_id }}</code></dd>
+<dt>{{ self.label("active_snapshot") }}</dt><dd>{% if let Some(active) = review.cut.active %}<code>{{ active }}</code>{% else %}{{ self.label("no_active_snapshot") }}{% endif %}</dd>
+</dl>
+
+<div class="op-table-wrap" role="region" aria-label="{{ self.label("capability_review") }}" tabindex="0">
+<table class="op-table"><caption>{{ self.label("capability_review") }}</caption>
+<thead><tr><th scope="col">{{ self.label("capability") }}</th><th scope="col">{{ self.label("before") }}</th><th scope="col">{{ self.label("after") }}</th></tr></thead>
+<tbody>{% for row in review.capabilities %}<tr>
+<th scope="row">{{ row.capability_id }}</th>
+<td>{% if row.active_coverage.is_empty() %}—{% else %}{{ row.active_coverage }}{% endif %}<br>{{ row.active_entities }} / {{ row.active_relations }} / {{ row.active_tombstones }}</td>
+<td>{% if row.candidate_coverage.is_empty() %}—{% else %}{{ row.candidate_coverage }}{% endif %}<br>{{ row.candidate_entities }} / {{ row.candidate_relations }} / {{ row.candidate_tombstones }}</td>
+</tr>{% endfor %}</tbody></table></div>
+
+<h2>{{ self.label("record_changes") }}</h2>
+{% if review.changes.is_empty() %}<p>{{ self.label("no_record_changes") }}</p>{% else %}
+<div class="op-table-wrap" role="region" aria-label="{{ self.label("record_changes") }}" tabindex="0">
+<table class="op-table">
+<thead><tr><th scope="col">{{ self.label("record") }}</th><th scope="col">{{ self.label("before") }}</th><th scope="col">{{ self.label("after") }}</th></tr></thead>
+<tbody>{% for row in review.changes %}<tr>
+<th scope="row">{{ row.record_class }} / <code>{{ row.record_key }}</code></th>
+<td>{% if let Some(capability) = row.active_capability %}{{ capability }}{% else %}—{% endif %}</td>
+<td>{% if let Some(capability) = row.candidate_capability %}{{ capability }}{% else %}—{% endif %}</td>
+</tr>{% endfor %}</tbody></table></div>
+{% endif %}
+{% if review.truncated %}<p>{{ self.label("record_change_limit") }}</p>{% endif %}
+{% if review.candidate.retired %}<p>{{ self.label("candidate_retired") }}</p>
+{% else if review.authorized %}<p>{{ self.label("candidate_authorized") }}</p>
+{% else if !csrf.is_empty() %}
+<form method="post" action="/admin/world/catalog/authorize">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="snapshot_id" value="{{ review.candidate.pin.snapshot_id }}">
+<input type="hidden" name="artifact_sha256" value="{{ review.candidate.pin.artifact_sha256 }}">
+<input type="hidden" name="source_revision" value="{{ review.candidate.pin.source_revision }}">
+<input type="hidden" name="authority_epoch" value="{{ review.candidate.pin.authority_epoch }}">
+<input type="hidden" name="ruleset_id" value="{{ review.candidate.pin.ruleset_id }}">
+<input type="hidden" name="content_profile_id" value="{{ review.candidate.pin.content_profile_id }}">
+<input type="hidden" name="active" value="{% if let Some(active) = review.cut.active %}{{ active }}{% endif %}">
+<input type="hidden" name="configured" value="{% if let Some(configured) = review.cut.configured %}{{ configured }}{% endif %}">
+<button class="op-button" type="submit">{{ self.label("authorize_candidate") }}</button>
+</form>
+{% endif %}
+</main></body></html>

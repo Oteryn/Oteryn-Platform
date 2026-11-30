@@ -152,7 +152,7 @@ impl<A: Accounts + Clone, R: Reservations + Clone, G: CharacterEvidence> Charact
         };
         listing.validate(now)?;
         let id = oteryn_core::new_id();
-        crate::lifecycle::create_listing(&mut tx, id, &listing).await?;
+        crate::lifecycle::create_listing(&mut tx, id, &listing, None).await?;
         sqlx::query("INSERT INTO bazaar_character_intents(listing_id,owner,character_id,request_id,currency,starting_bid,duration_days,publication_consent) VALUES($1,$2,$3,$4,$5,$6,$7,true)")
             .bind(id).bind(actor).bind(character).bind(key).bind(&input.currency).bind(price).bind(i16::from(input.duration_days)).execute(&mut *tx).await?;
         tx.commit().await?;

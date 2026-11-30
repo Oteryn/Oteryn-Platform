@@ -7,14 +7,37 @@ mod domain;
 mod eligibility;
 pub use eligibility::{safe_return_in, value_eligible_in, value_eligible_snapshot_in};
 mod ledger;
-pub use debt::{check_payer_in, credit_in, outstanding_debt, unlocked_in};
+mod outgoing;
+pub use debt::{check_payer_in, credit_in, debit_in, outstanding_debt, unlocked_in};
 pub use domain::*;
-pub use ledger::{Ledger, read_snapshot_in};
+pub use ledger::{Ledger, read_snapshot_in, reverse_transfer_in, transfer_parties_in};
+pub use outgoing::{
+    freeze_outgoing_in, lift_recovery_hold_in, recovery_events_in, unfreeze_outgoing_in,
+};
 pub mod wire;
 
-pub use ledger::{incoming_capacity_in, incoming_capacity_with_topup_in, reserve_incoming_in};
+pub use ledger::{
+    forfeit_reservation_to_house_in, incoming_capacity_in, incoming_capacity_with_topup_in,
+    refund_listing_deposit_in, reserve_incoming_in, unwind_purchase_reservations_in,
+};
 
 #[cfg(test)]
 mod payer_guard_tests;
 #[cfg(test)]
 mod property_tests;
+
+mod maturity;
+pub use maturity::{
+    MaturityBalance, PurchaseCapture, PurchaseLot, PurchasePolicy, coin_maturity_enabled,
+    debit_purchase_refund_in, finish_purchase_refund_in, purchase_maturity_receipt_in,
+    purchase_trust_in, unspent_purchase_coins_in,
+};
+pub mod own_use;
+pub mod store_sinks;
+
+pub mod admin_view;
+
+pub mod bazaar_funding;
+pub mod view;
+
+pub mod op_auth;

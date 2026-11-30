@@ -118,7 +118,7 @@ async fn handle(
     )
     .await
     {
-        return response;
+        return *response;
     }
     match apply(&state.db, &publication).await {
         Ok(result) => {
@@ -239,14 +239,14 @@ fn configured_with(db: PgPool, part: Part, get: impl Fn(&str) -> Option<String>)
     if part == Part::Watermark {
         return ingest;
     }
-    pages::router_with_contract(
+    pages::router_with_qualification(
         db.clone(),
         Arc::new(crate::privacy::Authority::configured(db)),
         Config {
             source_authority,
-            enabled: environment && get("PORTAL_GUILDS_ENABLED").as_deref() == Some("true"),
+            enabled: crate::world_directories::guilds_enabled(&get),
         },
-        false, // G-4 rev 1 is CANDIDATE, without a Game producer.
+        crate::deaths::g4_public_serving_qualified(&get),
     )
     .merge(ingest)
 }

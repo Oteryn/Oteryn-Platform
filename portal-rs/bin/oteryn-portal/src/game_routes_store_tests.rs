@@ -925,6 +925,14 @@ async fn db_l8_g9_tombstones_expire_without_replay() {
 async fn db_l8_g9_mixed_retention_closes_generation() {
     g9_goldens_case("retention_mixed").await;
 }
+#[tokio::test]
+async fn db_g9_replay_issues_and_reconciles_one_intent() {
+    g9_goldens_case("replay_lifecycle").await;
+}
+#[tokio::test]
+async fn db_g9_replay_fences_pending_and_read_but_preserves_receipt_retries() {
+    g9_goldens_case("replay_fences").await;
+}
 async fn g9_goldens_case(regression: &str) {
     let started = std::time::Instant::now();
     let db = Database::new().await.expect("real PostgreSQL is required");
@@ -972,6 +980,19 @@ async fn g9_goldens_case(regression: &str) {
     .collect();
     let app = db.app(&settings).await;
     let accepted = br#"{"contract_version":1,"result":"accepted"}"#.to_vec();
+    if regression == "replay_lifecycle" {
+        g9_replay_lifecycle(&db, &app, &settings, san, &segment, &drop, &intent).await;
+        db.finish().await;
+        return;
+    }
+    if regression == "replay_fences" {
+        g9_replay_fences(&db, &app, san, account, &intent).await;
+        db.finish().await;
+        return;
+    }
+    let mut ingest_settings = settings.clone();
+    ingest_settings.remove("PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED");
+    let ingest_only = db.app(&ingest_settings).await;
     if matches!(regression, "all" | "orphan") {
         // L8-001: a sealed unrelated segment cannot resolve an orphan drop.
         let orphan = String::from_utf8(drop.clone()).unwrap().replace(
@@ -984,15 +1005,20 @@ async fn g9_goldens_case(regression: &str) {
         assert_ne!(orphan.as_bytes(), drop);
         assert_ne!(empty_segment.as_bytes(), segment);
         assert_eq!(
-            call(&app, san, sessions::RECORDS, orphan.as_bytes())
+            call(&ingest_only, san, sessions::RECORDS, orphan.as_bytes())
                 .await
                 .0,
             StatusCode::OK
         );
         assert_eq!(
-            call(&app, san, sessions::RECORDS, empty_segment.as_bytes())
-                .await
-                .0,
+            call(
+                &ingest_only,
+                san,
+                sessions::RECORDS,
+                empty_segment.as_bytes()
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         assert_eq!(
@@ -1045,7 +1071,7 @@ async fn g9_goldens_case(regression: &str) {
             "\"character_revision\":\"2\"",
         );
         assert_eq!(
-            call(&app, san, sessions::RECORDS, straddling.as_bytes())
+            call(&ingest_only, san, sessions::RECORDS, straddling.as_bytes())
                 .await
                 .0,
             StatusCode::CONFLICT
@@ -1066,7 +1092,7 @@ async fn g9_goldens_case(regression: &str) {
     }
     // Out-of-order delivery stores evidence but cannot claim a contiguous prefix.
     assert_eq!(
-        call(&app, san, sessions::RECORDS, &drop).await,
+        call(&ingest_only, san, sessions::RECORDS, &drop).await,
         (StatusCode::OK, accepted.clone())
     );
     let stored: String = sqlx::query_scalar("SELECT stored_through::text FROM pd_g9_streams")
@@ -1076,7 +1102,7 @@ async fn g9_goldens_case(regression: &str) {
     assert_eq!(stored, "0");
     for bytes in [&segment, &drop, &segment] {
         assert_eq!(
-            call(&app, san, sessions::RECORDS, bytes).await,
+            call(&ingest_only, san, sessions::RECORDS, bytes).await,
             (StatusCode::OK, accepted.clone())
         );
     }
@@ -1095,14 +1121,16 @@ async fn g9_goldens_case(regression: &str) {
         .await
         .unwrap();
     assert_eq!(
-        call(&app, san, sessions::RECORDS, &segment).await.0,
+        call(&ingest_only, san, sessions::RECORDS, &segment).await.0,
         StatusCode::OK
     );
     let late = String::from_utf8(segment.clone())
         .unwrap()
         .replace("\"source_revision\":\"1\"", "\"source_revision\":\"3\"");
     assert_eq!(
-        call(&app, san, sessions::RECORDS, late.as_bytes()).await.0,
+        call(&ingest_only, san, sessions::RECORDS, late.as_bytes())
+            .await
+            .0,
         StatusCode::CONFLICT
     );
     sqlx::query("UPDATE pd_g9_streams SET admitted=true")
@@ -1301,6 +1329,273 @@ async fn g9_goldens_case(regression: &str) {
     eprintln!(
         "PG g9_goldens_case/{regression} {:.3}s",
         started.elapsed().as_secs_f64()
+    );
+}
+
+const G9_PENDING: &[u8] = br#"{"contract_version":1,"operation":"ListPendingGameJournalCommandsV1","source_authority":"game.test","after_source_revision":"0","after_operation_id":"00000000-0000-0000-0000-000000000000","max_entries":32}"#;
+const G9_EMPTY: &[u8] = br#"{"contract_version":1,"entries":[]}"#;
+
+fn g9_read(operation: &str) -> String {
+    format!(
+        r#"{{"contract_version":1,"operation":"ReadGameJournalCommandIntentV1","source_authority":"game.test","issuer_authority":"OTERYN_PLATFORM_GAME_JOURNAL","operation_id":"{operation}"}}"#
+    )
+}
+
+fn g9_receipt(operation: &str, intent: &[u8], decided_at: &str) -> String {
+    let digest: String = Sha256::digest(intent)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        r#"{{"contract_version":1,"operation":"PublishGameJournalCommandReceiptV1","source_authority":"game.test","issuer_authority":"OTERYN_PLATFORM_GAME_JOURNAL","operation_id":"{operation}","binding_digest":"{digest}","outcome":"COMMITTED","result_code":"JOURNAL_REPLAY_QUEUED","decided_at":"{decided_at}"}}"#
+    )
+}
+
+async fn g9_replay_lifecycle(
+    db: &Database,
+    app: &Router,
+    settings: &Values,
+    san: &str,
+    segment: &[u8],
+    drop: &[u8],
+    golden_intent: &[u8],
+) {
+    let mut disabled = settings.clone();
+    disabled.remove("PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED");
+    let ingest_only = db.app(&disabled).await;
+    assert_eq!(
+        call(&ingest_only, san, sessions::RECORDS, drop).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 0);
+    assert_eq!(
+        call(&ingest_only, san, sessions::COMMANDS[0], G9_PENDING)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let (first, second) = tokio::join!(
+        call(app, san, sessions::RECORDS, drop),
+        call(app, san, sessions::RECORDS, drop)
+    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(second.0, StatusCode::OK);
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 1);
+    let (status, page) = call(app, san, sessions::COMMANDS[0], G9_PENDING).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
+    let operation = page["entries"][0]["operation_id"].as_str().unwrap();
+    let read = g9_read(operation);
+    let (status, intent) = call(app, san, sessions::COMMANDS[1], read.as_bytes()).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&intent).unwrap();
+    let issued = parsed["issued_at"].as_str().unwrap();
+    let expiry = (issued.parse::<u64>().unwrap() + 300).to_string();
+    let expected = String::from_utf8(golden_intent.to_vec())
+        .unwrap()
+        .replace("019a5000-0000-7000-8000-000000000009", operation)
+        .replace(r#""through_revision":"2""#, r#""through_revision":"1""#)
+        .replace("1793836900", issued)
+        .replace("1793837200", &expiry);
+    assert_eq!(intent, expected.as_bytes());
+    assert_eq!(
+        call(app, san, sessions::RECORDS, drop).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[1], read.as_bytes())
+            .await
+            .1,
+        intent
+    );
+
+    let receipt = g9_receipt(operation, &intent, issued);
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[2], receipt.as_bytes())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[0], G9_PENDING).await.1,
+        G9_EMPTY
+    );
+    assert_eq!(
+        db.count("SELECT applied_through::bigint FROM pd_g9_streams")
+            .await,
+        0
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_g9_commands WHERE reconciled_at IS NOT NULL")
+            .await,
+        0
+    );
+    assert_eq!(
+        call(app, san, sessions::RECORDS, segment).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        db.count("SELECT applied_through::bigint FROM pd_g9_streams")
+            .await,
+        2
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_g9_commands WHERE reconciled_at IS NOT NULL")
+            .await,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 1);
+    // A second gap starts at the new prefix and requests at most 10,000 records.
+    let far_drop = String::from_utf8(drop.to_vec())
+        .unwrap()
+        .replace(r#""source_revision":"2""#, r#""source_revision":"10004""#)
+        .replace(
+            "019a5000-0000-7000-8000-000000000003",
+            "019a5000-0000-7000-8000-000000000033",
+        )
+        .replace(
+            "019a5000-0000-7000-8000-000000000004",
+            "019a5000-0000-7000-8000-000000000034",
+        )
+        .replace(
+            "019a5000-0000-7000-8000-000000000008",
+            "019a5000-0000-7000-8000-000000000038",
+        );
+    assert_eq!(
+        call(app, san, sessions::RECORDS, far_drop.as_bytes())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (next_operation, next_intent): (Uuid, Vec<u8>) =
+        sqlx::query_as("SELECT operation_id,intent FROM pd_g9_commands WHERE source_revision=2")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let next: serde_json::Value = serde_json::from_slice(&next_intent).unwrap();
+    assert_eq!(next["from_revision"], "3");
+    assert_eq!(next["through_revision"], "10002");
+    let rejected = g9_receipt(
+        &next_operation.to_string(),
+        &next_intent,
+        next["issued_at"].as_str().unwrap(),
+    )
+    .replace("COMMITTED", "REJECTED")
+    .replace("JOURNAL_REPLAY_QUEUED", "JOURNAL_RANGE_UNAVAILABLE");
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[2], rejected.as_bytes())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(app, san, sessions::RECORDS, far_drop.as_bytes())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_commands").await, 2);
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_g9_commands WHERE reconciled_at IS NOT NULL")
+            .await,
+        1
+    );
+}
+
+async fn g9_replay_fences(db: &Database, app: &Router, san: &str, account: &str, intent: &[u8]) {
+    let committed = "019a5000-0000-7000-8000-000000000009";
+    let pending = "019a5000-0000-7000-8000-000000000019";
+    sessions::enqueue(&db.pool, "game.test", intent)
+        .await
+        .unwrap();
+    let other = String::from_utf8(intent.to_vec())
+        .unwrap()
+        .replace(committed, pending)
+        .replace(r#""source_revision":"1""#, r#""source_revision":"2""#);
+    sessions::enqueue(&db.pool, "game.test", other.as_bytes())
+        .await
+        .unwrap();
+    let read = g9_read(pending);
+    let receipt = g9_receipt(committed, intent, "1793836950");
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[1], read.as_bytes())
+            .await
+            .1,
+        other.as_bytes()
+    );
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[2], receipt.as_bytes())
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    for (fence, clear) in [
+        (
+            "UPDATE pd_g9_streams SET admitted=false",
+            "UPDATE pd_g9_streams SET admitted=true",
+        ),
+        (
+            "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation) VALUES(uuidv7(),'{}','00000000000000000002')",
+            "UPDATE character_restore_notices SET acknowledged_at=now()",
+        ),
+        ("SELECT 1", "DELETE FROM character_restore_notices"),
+        (
+            "INSERT INTO pd_erasure_jobs(account_id) SELECT account_id::text FROM pd_g9_streams",
+            "DELETE FROM pd_erasure_jobs",
+        ),
+        (
+            "INSERT INTO pd_deleted_scopes(scope_digest,deleted_ms,expires_ms) SELECT sha256(convert_to('13:deleted-scope|36:'||account_id||'|-','UTF8')),0,9223372036854775807 FROM pd_g9_streams",
+            "DELETE FROM pd_deleted_scopes",
+        ),
+        (
+            "UPDATE pd_g9_streams SET conflicted=true",
+            "UPDATE pd_g9_streams SET conflicted=false",
+        ),
+        (
+            "UPDATE pd_g9_streams SET blocked=true",
+            "UPDATE pd_g9_streams SET blocked=false",
+        ),
+    ] {
+        sqlx::query(fence).execute(&db.pool).await.unwrap();
+        assert_eq!(
+            call(app, san, sessions::COMMANDS[0], G9_PENDING).await,
+            (StatusCode::OK, G9_EMPTY.to_vec()),
+            "{fence}"
+        );
+        assert_eq!(
+            call(app, san, sessions::COMMANDS[1], read.as_bytes())
+                .await
+                .0,
+            StatusCode::NOT_FOUND,
+            "{fence}"
+        );
+        assert_eq!(
+            call(app, san, sessions::COMMANDS[2], receipt.as_bytes())
+                .await
+                .0,
+            StatusCode::OK,
+            "{fence}"
+        );
+        sqlx::query(clear).execute(&db.pool).await.unwrap();
+    }
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[1], read.as_bytes())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1::uuid")
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(app, san, sessions::COMMANDS[1], read.as_bytes())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
     );
 }
 

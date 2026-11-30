@@ -1,11 +1,11 @@
-//! Composition of native coin purchases (sandbox, OTERYN_COIN_PURCHASE_V1):
+//! Composition of native coin purchases (OTERYN_COIN_PURCHASE_V1):
 //! `game:account-services` OAuth tokens name the payer, the LCFA projection
 //! checks character ownership (as `GET /api/v1/game-auth/native-characters`
 //! does) and the wallet ledger credits the one coin balance through the top-up
 //! adjustment; a refund or chargeback debits it back through a keyed reversal
 //! adjustment that never goes below zero. Off unless
 //! `PORTAL_COIN_PURCHASES_ENABLED=true` with `OTERYN_ENV` testing or preprod;
-//! the sandbox HMAC key is generated per process.
+//! the sandbox HMAC key is generated per process. Stripe has its own opt-in.
 use axum::Router;
 use oteryn_characters::{lcfa, overview};
 use oteryn_gameauth::oauth;
@@ -17,6 +17,7 @@ use oteryn_payments::{
         CoinError, CoinHost, CoinPurchases, Debit, HostFuture, Ownership, WalletSnapshot,
     },
     provider_webhook,
+    stripe::StripeProvider,
 };
 use oteryn_wallet::{self as wallet, AdjustmentKind, Ledger, Refusal, WalletFlags};
 use serde_json::json;
@@ -31,11 +32,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     let host = Host {
         pool: pool.clone(),
         oauth: oauth::Config::from_env(),
-        projection: lcfa::Projection::new(
-            pool.clone(),
-            overview::configured_projection(),
-            Arc::new(overview::Accounts(pool.clone())),
-        ),
+        projection: FencedProjection::new(pool.clone(), overview::configured_projection()),
     };
     let service = if settings.enabled {
         sandbox_provider().map(|provider| {
@@ -47,6 +44,17 @@ pub fn configured_router(pool: PgPool) -> Router {
             ));
             (coins, provider)
         })
+    } else if let Some((settings, provider)) =
+        StripeProvider::configured(pool.clone(), |key| std::env::var(key).ok())
+    {
+        let coins = Arc::new(CoinPurchases::with_stripe(
+            pool.clone(),
+            settings,
+            provider.clone(),
+            Arc::new(host),
+        ));
+        let webhook = provider_webhook::stripe_router(coins.clone(), provider);
+        return coin_http::router(pool, Some(coins)).merge(webhook);
     } else {
         None
     };
@@ -65,12 +73,12 @@ fn sandbox_provider() -> Option<TestProvider> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Host {
+pub(crate) struct Host<P> {
     pub(crate) pool: PgPool,
     pub(crate) oauth: oauth::Config,
-    pub(crate) projection: lcfa::Projection,
+    pub(crate) projection: P,
 }
-impl Host {
+impl<P> Host<P> {
     fn ledger(&self) -> Ledger<Policy, Policy, Policy> {
         Ledger::new(
             self.pool.clone(),
@@ -81,7 +89,7 @@ impl Host {
         )
     }
 }
-impl CoinHost for Host {
+impl<P: PurchaseProjection> CoinHost for Host<P> {
     fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
         Box::pin(async move {
             match oauth::verify_account_services(&self.pool, &self.oauth, bearer).await {
@@ -99,7 +107,7 @@ impl CoinHost for Host {
                 return Ownership::Unavailable;
             };
             let now = time::OffsetDateTime::now_utc().unix_timestamp();
-            match self.projection.list_characters(account, now).await {
+            match self.projection.reader().list_characters(account, now).await {
                 Ok(view) => match view.state {
                     lcfa::ReadState::Ready
                         if view
@@ -117,6 +125,14 @@ impl CoinHost for Host {
                 Err(_) => Ownership::Unavailable,
             }
         })
+    }
+    fn ownership_in<'a>(
+        &'a self,
+        connection: &'a mut PgConnection,
+        payer: Uuid,
+        character: Uuid,
+    ) -> HostFuture<'a, Ownership> {
+        self.projection.ownership_in(connection, payer, character)
     }
     fn restriction_in<'a>(
         &'a self,
@@ -258,6 +274,110 @@ impl CoinHost for Host {
                 available: balance.available,
             })
         })
+    }
+}
+
+// Keep the configured LCFA policy alongside its reader. The crate exposes a
+// pool-backed read, so the purchase adapter rechecks the same evidence locally
+// on the order connection while retaining the feed row through commit.
+trait PurchaseProjection: Send + Sync {
+    fn reader(&self) -> &lcfa::Projection;
+    fn ownership_in<'a>(
+        &'a self,
+        connection: &'a mut PgConnection,
+        payer: Uuid,
+        character: Uuid,
+    ) -> HostFuture<'a, Ownership>;
+}
+
+#[derive(Debug, Clone)]
+struct FencedProjection {
+    reader: lcfa::Projection,
+    settings: lcfa::Settings,
+}
+
+impl FencedProjection {
+    fn new(pool: PgPool, settings: lcfa::Settings) -> Self {
+        Self {
+            reader: lcfa::Projection::new(
+                pool.clone(),
+                settings.clone(),
+                Arc::new(overview::Accounts(pool)),
+            ),
+            settings,
+        }
+    }
+
+    async fn locked_ownership(
+        &self,
+        connection: &mut PgConnection,
+        payer: Uuid,
+        character: Uuid,
+    ) -> Result<Ownership, sqlx::Error> {
+        // LCFA publication and epoch changes lock this row exclusively. Read
+        // freshness and the snapshot in a new statement after any lock wait.
+        sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
+            .fetch_one(&mut *connection)
+            .await?;
+        let evidence: Option<(bool, Option<bool>, bool)> = sqlx::query_as(
+            "SELECT coalesce(f.highest_epoch=f.watermark_epoch AND f.source_authority=$3
+                       AND f.complete_through<=t.seconds+$4
+                       AND t.seconds-f.complete_through+$4<=$5, false),
+                    NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$3,
+                    EXISTS (SELECT FROM account_characters WHERE account_id=$1 AND character_id=$2)
+             FROM account_character_feed f
+             LEFT JOIN account_character_snapshots s ON s.account_id=$1
+             CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS seconds) t
+             WHERE f.id=1",
+        )
+        .bind(payer)
+        .bind(character)
+        .bind(&self.settings.source_authority)
+        .bind(i64::from(self.settings.clock_uncertainty_seconds))
+        .bind(i64::from(self.settings.freshness_seconds))
+        .fetch_optional(connection)
+        .await?;
+        Ok(match evidence {
+            Some((true, Some(true), true)) => Ownership::Owned,
+            Some((true, Some(true), false) | (true, None, _)) => Ownership::NotOwned,
+            _ => Ownership::Unavailable,
+        })
+    }
+}
+
+impl PurchaseProjection for FencedProjection {
+    fn reader(&self) -> &lcfa::Projection {
+        &self.reader
+    }
+
+    fn ownership_in<'a>(
+        &'a self,
+        connection: &'a mut PgConnection,
+        payer: Uuid,
+        character: Uuid,
+    ) -> HostFuture<'a, Ownership> {
+        Box::pin(async move {
+            self.locked_ownership(connection, payer, character)
+                .await
+                .unwrap_or(Ownership::Unavailable)
+        })
+    }
+}
+
+/// Legacy wallet-only fixtures have no configured projection fence.
+#[cfg(test)]
+impl PurchaseProjection for lcfa::Projection {
+    fn reader(&self) -> &lcfa::Projection {
+        self
+    }
+
+    fn ownership_in<'a>(
+        &'a self,
+        _: &'a mut PgConnection,
+        _: Uuid,
+        _: Uuid,
+    ) -> HostFuture<'a, Ownership> {
+        Box::pin(async { Ownership::Unavailable })
     }
 }
 

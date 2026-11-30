@@ -295,11 +295,17 @@ async fn dashboard_http_success_disabled_anonymous_staff_and_bad_language() -> R
         .oneshot(Request::get("/xx/account/dashboard").body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let response = dashboard::configured_router()
-        .oneshot(Request::get("/en/account/dashboard").body(Body::empty())?)
-        .await?;
+    let response = dashboard::router(
+        Flags::default(),
+        std::sync::Arc::new(dashboard::Unavailable),
+    )
+    .layer(Extension(actor(owner)))
+    .oneshot(Request::get("/en/account/dashboard").body(Body::empty())?)
+    .await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(to_bytes(response.into_body(), 65536).await?.len(), 0);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("Journal data is unavailable"));
+    assert!(!html.contains(&owner.to_string()));
     Ok(())
 }
 
@@ -441,5 +447,213 @@ async fn postgres_reminder_identity_includes_character_and_cut() -> Result<()> {
         "PG postgres_reminder_identity_includes_character_and_cut {:?}",
         started.elapsed()
     );
+    Ok(())
+}
+
+async fn auction(pool: &PgPool, owner: Uuid, end_in_seconds: f64) -> Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES(uuidv7(),$1,'item','auction','coins',100,false,'active',
+                clock_timestamp()+make_interval(secs=>$2)) RETURNING id",
+    )
+    .bind(owner)
+    .bind(end_in_seconds)
+    .fetch_one(pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn postgres_local_reminder_jobs_revalidate_at_dispatch() -> Result<()> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(pool) = database().await? else {
+        return Ok(());
+    };
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&pool)
+        .await?;
+    let result = local_reminder_jobs(&pool).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&pool)
+        .await?;
+    result
+}
+
+async fn local_reminder_jobs(pool: &PgPool) -> Result<()> {
+    use oteryn_db::outbox;
+    use oteryn_notify::CaptureSender;
+
+    let owner: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+         VALUES('reminders@example.invalid',now(),'fixture','active','pl') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let service = Reminders {
+        pool: pool.clone(),
+        flags: flags(),
+    };
+    let disabled = Reminders {
+        pool: pool.clone(),
+        flags: Flags::default(),
+    };
+    let owner_actor = actor(owner);
+    auction(pool, owner, 3600.0).await?;
+    let first = auction(pool, owner, 240.0).await?;
+    assert!(
+        !service
+            .preference(owner_actor, owner, Kind::Bazaar, Channel::Email)
+            .await?
+    );
+    assert_eq!(service.schedule_bazaar_reminders().await?, 0);
+    assert!(
+        service
+            .set_preference(
+                actor(Uuid::now_v7()),
+                owner,
+                Kind::Bazaar,
+                Channel::Email,
+                true
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .set_preference(owner_actor, owner, Kind::Rent, Channel::Email, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        disabled
+            .set_preference(owner_actor, owner, Kind::Bazaar, Channel::Email, true)
+            .await
+            .is_err()
+    );
+    service
+        .set_preference(owner_actor, owner, Kind::Bazaar, Channel::Email, true)
+        .await?;
+    assert!(
+        service
+            .preference(owner_actor, owner, Kind::Bazaar, Channel::Email)
+            .await?
+    );
+    assert_eq!(disabled.schedule_bazaar_reminders().await?, 0);
+    let (left, right) = tokio::join!(
+        service.schedule_bazaar_reminders(),
+        service.schedule_bazaar_reminders()
+    );
+    assert_eq!(left? + right?, 1);
+    assert_eq!(service.schedule_bazaar_reminders().await?, 0);
+
+    let sender = CaptureSender::default();
+    let jobs = outbox::claim(pool, 10, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    assert!(!disabled.dispatch_bazaar_reminder(&jobs[0], &sender).await?);
+    let (left, right) = tokio::join!(
+        service.dispatch_bazaar_reminder(&jobs[0], &sender),
+        service.dispatch_bazaar_reminder(&jobs[0], &sender)
+    );
+    assert_ne!(left?, right?);
+    assert!(!service.dispatch_bazaar_reminder(&jobs[0], &sender).await?);
+    assert!(outbox::finish(pool, &jobs[0], None, false).await?);
+
+    // An active listing past its deadline is stale even if Bazaar expiry has not run.
+    sqlx::query(
+        "UPDATE bazaar_listings SET ends_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(first)
+    .execute(pool)
+    .await?;
+    for change in [
+        "deadline",
+        "expired",
+        "held",
+        "closed",
+        "opt_out",
+        "new_consent",
+    ] {
+        let listing = auction(pool, owner, 240.0).await?;
+        assert_eq!(service.schedule_bazaar_reminders().await?, 1, "{change}");
+        let jobs = outbox::claim(pool, 10, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        match change {
+            "deadline" => {
+                sqlx::query(
+                    "UPDATE bazaar_listings SET ends_at=ends_at+interval '1 hour' WHERE id=$1",
+                )
+                .bind(listing)
+                .execute(pool)
+                .await?;
+            }
+            "expired" => {
+                // Move the entire fixture back in time so the deadline still
+                // matches the queued evidence. Only freshness should fail.
+                sqlx::query(
+                    "WITH source AS (
+                         UPDATE bazaar_listings SET ends_at=date_trunc('second',now())-interval '1 second'
+                         WHERE id=$1 RETURNING id,extract(epoch FROM ends_at)::bigint AS ends_at_s
+                     ), job AS (
+                         UPDATE outbox SET payload=jsonb_set(payload,'{ends_at_us}',to_jsonb(source.ends_at_s*1000000))
+                         FROM source WHERE outbox.id=$2
+                         RETURNING (payload->>'reminder')::uuid AS reminder,source.*
+                     )
+                     UPDATE pd_scoped_reminders r SET entity_key=concat('bazaar/',job.id,'/',job.ends_at_s*1000000),
+                         due_at_ms=(job.ends_at_s-300)*1000
+                     FROM job WHERE r.id=job.reminder",
+                )
+                .bind(listing)
+                .bind(jobs[0].id)
+                .execute(pool)
+                .await?;
+            }
+            "closed" => {
+                sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+                    .bind(owner)
+                    .execute(pool)
+                    .await?;
+            }
+            "held" => {
+                sqlx::query("INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason) VALUES($1,1,$2,'Fixture moderation hold')")
+                    .bind(listing).bind(owner).execute(pool).await?;
+            }
+            _ => {
+                disabled
+                    .set_preference(owner_actor, owner, Kind::Bazaar, Channel::Email, false)
+                    .await?;
+                if change == "new_consent" {
+                    service
+                        .set_preference(owner_actor, owner, Kind::Bazaar, Channel::Email, true)
+                        .await?;
+                }
+            }
+        }
+        assert!(
+            !service.dispatch_bazaar_reminder(&jobs[0], &sender).await?,
+            "{change}"
+        );
+        assert!(outbox::finish(pool, &jobs[0], None, false).await?);
+        sqlx::query("DELETE FROM bazaar_moderation_holds WHERE listing_id=$1")
+            .bind(listing)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE bazaar_listings SET state='cancelled' WHERE id=$1")
+            .bind(listing)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+            .bind(owner)
+            .execute(pool)
+            .await?;
+        service
+            .set_preference(owner_actor, owner, Kind::Bazaar, Channel::Email, true)
+            .await?;
+    }
+    auction(pool, owner, 360.0).await?;
+    assert_eq!(service.schedule_bazaar_reminders().await?, 1);
+    assert!(outbox::claim(pool, 10, 60).await?.is_empty());
+    let emails = sender.emails.lock().map_err(|_| denied())?;
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0].recipient, "reminders@example.invalid");
+    assert_eq!(emails[0].subject, "Licytacja na bazarze wkrótce się kończy");
     Ok(())
 }

@@ -44,7 +44,7 @@ pub(super) async fn handle(
     )
     .await
     {
-        return response;
+        return *response;
     }
     match apply(&state.db, &v, watermark).await {
         Ok(result) => {

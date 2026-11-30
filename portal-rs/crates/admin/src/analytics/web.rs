@@ -10,7 +10,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -30,9 +30,6 @@ struct Attempt {
     context: Arc<tokio::sync::Mutex<AuditContext>>,
     recorded: Arc<AtomicBool>,
 }
-#[derive(Clone, Copy)]
-struct PlatformAnalytics(bool);
-
 struct Context<I, A> {
     pool: PgPool,
     config: Config,
@@ -69,7 +66,8 @@ struct Cell {
 struct Page {
     lang: &'static str,
     title: &'static str,
-    unavailable: &'static str,
+    state: &'static str,
+    empty_message: &'static str,
     cut: &'static str,
     range: &'static str,
     freshness: &'static str,
@@ -105,11 +103,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![panel.csrf_origin()];
     let admin_csrf = session.csrf.clone();
-    let auth =
-        Authorizer::new(pool.clone(), accounts).with_game_flags(crate::rbac::GamePermissionFlags {
-            enabled: config.present,
-            deploy: false,
-        });
+    let auth = Authorizer::new(pool.clone(), accounts);
     let state = Arc::new(Context {
         pool: pool.clone(),
         config,
@@ -137,36 +131,41 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
             oteryn_web::session::middleware,
         ))
         .route_layer(axum::Extension(admin_csrf))
-        .layer(middleware::from_fn_with_state(pool, audit_boundary))
+        .route_layer(middleware::from_fn_with_state(pool, audit_boundary))
         .layer(middleware::from_fn_with_state(
             (host_config, true),
             crate::web::host_guard,
         ))
 }
-async fn audit_boundary(State(pool): State<PgPool>, mut request: Request, next: Next) -> Response {
+async fn audit_boundary(
+    State(pool): State<PgPool>,
+    target: MatchedPath,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let context = AuditContext {
         actor: None,
-        request_id: Uuid::now_v7(),
+        request_id: request
+            .extensions()
+            .get::<oteryn_web::observability::RequestId>()
+            .map_or_else(Uuid::now_v7, |id| id.0),
     };
     let attempt = Attempt {
         context: Arc::new(tokio::sync::Mutex::new(context)),
         recorded: Arc::new(AtomicBool::new(false)),
     };
-    let target = request.uri().path().to_owned();
     request.extensions_mut().insert(attempt.clone());
     let mut response = next.run(request).await;
     if !attempt.recorded.load(Ordering::SeqCst) {
         let context = *attempt.context.lock().await;
-        if let Some(actor) = context.actor
-            && !matches!(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(1),
-                    denial(&pool, actor, context.request_id, &target)
-                )
-                .await,
-                Ok(Ok(()))
+        if !matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                denial(&pool, context, target.as_str())
             )
-        {
+            .await,
+            Ok(Ok(()))
+        ) {
             response = StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     }
@@ -177,18 +176,14 @@ async fn audit_boundary(State(pool): State<PgPool>, mut request: Request, next: 
 }
 async fn denial(
     pool: &PgPool,
-    actor: Uuid,
-    id: Uuid,
+    context: AuditContext,
     target: &str,
 ) -> Result<(), crate::rbac::Error> {
     let mut tx = pool.begin().await?;
     audit::append(
         &mut tx,
         Entry {
-            context: AuditContext {
-                actor: Some(actor),
-                request_id: id,
-            },
+            context,
             action: "admin.analytics.denied",
             target,
             before: Value::Null,
@@ -207,42 +202,33 @@ async fn authorize<I: StaffSession, A: AccountStateReader>(
     let Some(attempt) = request.extensions().get::<Attempt>().cloned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let mut actor = None;
-    let mut allowed = false;
-    let mut platform = false;
-    if let Some(session) = request.extensions().get::<BrowserSession>()
-        && let Some(identity) = s.identity.resolve(session).await
-    {
-        actor = Some(identity.account);
-        let context = CheckContext {
-            account: identity.account,
-            require_staff_mfa: true,
-            mfa_verified: identity.mfa_satisfied,
-            session_proof: None,
-        };
-        if identity.mfa_satisfied && s.auth.check(context, Permission::Access).await.is_ok() {
-            platform = s
-                .auth
-                .check(context, Permission::AdminAnalyticsView)
-                .await
-                .is_ok();
-            allowed = platform
-                || s.auth
-                    .check(context, Permission::GameAnalyticsRead)
-                    .await
-                    .is_ok();
-        }
-    }
+    let Some(session) = request.extensions().get::<BrowserSession>() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(identity) = s.identity.resolve(session).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     let context = {
         let mut context = attempt.context.lock().await;
-        context.actor = actor;
+        context.actor = Some(identity.account);
         *context
     };
-    if !allowed {
+    let check = CheckContext {
+        account: identity.account,
+        require_staff_mfa: true,
+        mfa_verified: identity.mfa_satisfied,
+        session_proof: None,
+    };
+    if !identity.mfa_satisfied
+        || s.auth.check(check, Permission::Access).await.is_err()
+        || s.auth
+            .check(check, Permission::AdminAnalyticsView)
+            .await
+            .is_err()
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     request.extensions_mut().insert(context);
-    request.extensions_mut().insert(PlatformAnalytics(platform));
     next.run(request).await
 }
 async fn read<I: StaffSession, A: AccountStateReader>(
@@ -431,7 +417,8 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
     let page = Page {
         lang: if english { "en" } else { "pl" },
         title,
-        unavailable: if expired {
+        state,
+        empty_message: if expired {
             if english { "Expired" } else { "Wygasłe" }
         } else if available {
             if english {

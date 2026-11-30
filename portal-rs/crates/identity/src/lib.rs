@@ -12,8 +12,11 @@ pub mod verify;
 pub use accounts::AccountId;
 pub mod abuse;
 pub mod breach;
+mod http_client;
 
 pub mod credentials;
+#[cfg(test)]
+mod credentials_test_db;
 pub mod email_change;
 pub mod export;
 pub mod login;
@@ -25,6 +28,7 @@ pub mod termination;
 
 pub mod privacy;
 pub mod sessions;
+pub mod staff_account;
 
 /// Shared portal navigation registration.
 pub mod navigation;
@@ -42,3 +46,7 @@ mod oauth_mfa_web_tests;
 mod native_recovery_test_support;
 
 pub mod mutation_actor;
+pub mod newsletter_mail;
+pub mod notification_preferences;
+
+pub mod native_devices;

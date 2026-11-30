@@ -49,3 +49,48 @@ coin-count = { $count } { $count ->
    *[many] coinów
     [other] coinów
     }
+
+offer-filter = Identyfikator oferty
+offer-filter-hint = Wpisz całość lub część identyfikatora albo zostaw pole puste, aby zobaczyć wszystkie oferty.
+apply-filter = Filtruj oferty
+offer-results = { $count ->
+    [one] { $count } pasująca oferta.
+    [few] { $count } pasujące oferty.
+   *[other] { $count } pasujących ofert.
+}
+history-store-purchase = Zakup w sklepie
+history-transfer = Przelew coinów
+history-reserve = Rezerwacja coinów
+history-settlement = Rozliczenie coinów na rynku
+history-release = Zwolnienie rezerwacji coinów
+delivery-reference = Identyfikator operacji dostawy w grze
+delivery-pending = Oczekuje na dostawę w grze
+delivery-claim-pending = Oczekuje na odbiór w grze
+delivery-reopened = Oczekuje na ponowne uzgodnienie po odtworzeniu gry
+delivery-delivered = Potwierdzono dostawę w grze
+delivery-claimed = Potwierdzono odbiór w grze
+delivery-revoked = Wycofano dostawę
+delivery-reclaimed = Odzyskano przyznane przedmioty
+delivery-review = Dostawa wymaga weryfikacji przez zespół wsparcia
+delivery-partial = Częściowo cofnięto dostawę
+game-gold = Rozliczenie złota w grze
+
+outgoing-frozen = Wysyłanie monet z tego konta jest zablokowane. Skontaktuj się z pomocą.
+outgoing-held = Wysyłanie monet jest wstrzymane do { $until }.
+
+wallet-transferable = Do przekazania
+wallet-pending = Oczekujące
+wallet-next-maturity = Najbliższe odblokowanie
+transferable-immediately = Można przekazać natychmiast
+transferable-on = Można przekazać od { $date }
+insufficient-funds = Niewystarczające środki.
+maturity-refusal = Obecnie możesz przekazać { $transferable }. Jeśli saldo i rezerwacje się nie zmienią, żądaną kwotę będzie można przekazać od { $date }.
+wallet-store-spendable = Dostępne do wydania w sklepie
+checkout-credited-transferable = Można przekazać od { $date }
+
+op-confirm-title = Potwierdź operację na monetach
+op-confirm-detail = { $amount } monet · Odbiorca { $recipient }
+op-email-code = Wpisz kod wysłany na zweryfikowany adres e-mail
+op-totp-code = Wpisz kod z aplikacji uwierzytelniającej
+op-invalid-code = Kod został odrzucony. Sprawdź aktualny kod i spróbuj ponownie.
+op-confirm-submit = Potwierdź

@@ -46,15 +46,8 @@ pub fn router(pool: PgPool, world: WorldStore, flags: Flags, csrf: CsrfConfig) -
         .with_state(state)
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    let flags = Flags {
-        daily_puzzles: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Ok("true"),
-    };
-    let world = WorldStore::new(
-        pool.clone(),
-        WorldOptions {
-            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
-        },
-    );
+    let flags = configured_flags();
+    let world = configured_world(pool.clone());
     let csrf = CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
             .ok()
@@ -63,6 +56,19 @@ pub fn configured_router(pool: PgPool) -> Router {
         ..CsrfConfig::default()
     };
     router(pool, world, flags, csrf)
+}
+pub(super) fn configured_flags() -> Flags {
+    Flags {
+        daily_puzzles: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Ok("true"),
+    }
+}
+pub(super) fn configured_world(pool: PgPool) -> WorldStore {
+    WorldStore::new(
+        pool,
+        WorldOptions {
+            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
+        },
+    )
 }
 async fn protect(
     Extension(session): Extension<BrowserSession>,
@@ -144,7 +150,7 @@ fn text(lang: &str, key: &str) -> String {
         })
         .unwrap_or_default()
 }
-fn status(error: Error) -> StatusCode {
+pub(super) fn status(error: Error) -> StatusCode {
     match error {
         Error::Disabled | Error::NotFound => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::BAD_REQUEST,

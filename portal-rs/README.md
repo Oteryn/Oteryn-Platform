@@ -16,6 +16,18 @@ OTERYN_DATABASE_URL=postgres://... cargo run -p oteryn-portal -- serve
 OTERYN_DATABASE_URL=postgres://... cargo run -p oteryn-portal -- bootstrap-intent issue --actor <staff-uuidv7> --input request.json  # operator issuer, audited, see the producer contract
 ```
 
+After migrating, use an existing active account with a verified email,
+confirmed TOTP MFA, and no pending closure. Run first-administrator bootstrap
+from the operator console with the portal's database configuration.
+
+```sh
+OTERYN_ADMIN_PANEL=true cargo run -p oteryn-portal -- first-admin --email '<account email>'
+```
+
+Bootstrap grants `platform_admin` and records a system audit event in the same
+transaction. An existing staff role assignment or a recorded bootstrap closes
+the command. After a successful grant, sign in again with MFA.
+
 ## Native login protocol 3 and recovery (contract §19, testing only)
 
 Gateway login contract §19 (N4P-4) runs only behind these default-off flags. Protocol 3 needs `OTERYN_ENV` `testing` or `preprod`; recovery handles also need `OTERYN_ENV=testing` (owner decision U21). Production stays refused.
@@ -56,7 +68,19 @@ Ownership comes from the character projection and a receipt chain: the committed
 
 Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` (prints the revision), then `oteryn-portal catalog activate <catalog_revision> --actor <account-uuid>`. The active account needs `store.catalog.import` or `store.catalog.activate`, respectively; the explicit command enables catalog operations and audits changes.
 
-Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`. The test-only `seed` role stays limited to `OTERYN_ENV=testing`.
+Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
+
+`oteryn-portal seed signing-custody` provisions grant signing custody in
+`OTERYN_ENV=testing` or `OTERYN_ENV=preprod`. All other seed entities require
+`OTERYN_ENV=testing`.
+
+`seed <entity> -` reads one JSON object from stdin. The
+`account` entity accepts `@staging.invalid` addresses, an optional `verified`
+boolean (default true), and an optional built-in `role` on a verified staging
+account. The `account-mfa` entity accepts an optional `totpSecret` (20 bytes
+encoded as unpadded Base32) and omits enrollment material from its response
+when the caller supplies the secret. Existing E2E seed commands also accept
+the JSON object on the command line.
 
 Operators can run `oteryn-portal commerce-refunds-reconcile [--dry-run] --actor <account-uuid>` for refunds whose `commerce.refund` outbox job is dead: it returns that same job to pending (same key, so the provider sees the same intent-id refund key) for each unsettled refund whose claim is not live and whose intent the payment ledger does not already show refunded, prints one line per refund and audits each revival as `commerce.refund.reconciled`. `--dry-run` only lists them. The active account needs `admin.access` and `payments.reconcile`.
 
@@ -82,3 +106,13 @@ plaintext production mode. `TRUSTED_PROXIES` is a comma-separated list of exact 
 addresses, validated once per process; absent/empty trusts no forwarding headers.
 Every browser limiter and abuse adapter uses this policy. Invalid entries refuse
 startup. Proxies must append/overwrite `X-Forwarded-For` correctly.
+
+The portal defaults to `OTERYN_TRUSTED_PROXY_MODE=forwarded`.
+Set it to `cloudflare-tunnel` for a directly connected cloudflared origin and
+set `OTERYN_TRUSTED_TUNNEL_PEER` to the connector's exact IP address or source
+socket address. Use an address reserved exclusively for the connector, such as
+an isolated container IP or loopback on a host where all local processes are
+trusted. In this mode a request uses `CF-Connecting-IP` only if its TCP peer
+matches and exactly one header contains a single IP address. All other
+requests use the socket peer's IP. The portal ignores `X-Forwarded-For` in
+tunnel mode.

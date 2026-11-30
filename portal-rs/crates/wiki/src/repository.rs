@@ -5,6 +5,7 @@ use oteryn_admin::{
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
 };
 use serde_json::json;
+use sqlx::types::time::OffsetDateTime;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -16,6 +17,22 @@ pub struct Guide {
     pub revision_version: i64,
     pub entity_key: Option<String>,
 }
+
+impl Guide {
+    pub(crate) fn is_editable(&self) -> bool {
+        matches!(self.status.as_str(), "draft" | "in_review")
+    }
+}
+
+pub(crate) const STAFF_PAGE_SIZE: usize = 100;
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct StaffGuide {
+    #[sqlx(flatten)]
+    pub guide: Guide,
+    pub updated_at: OffsetDateTime,
+}
+
 /// History pages contain whole snapshots (at most two locale rows each).
 pub const HISTORY_PAGE_VERSIONS: i64 = 10;
 
@@ -96,8 +113,29 @@ impl<A: AccountStateReader> Repository<A> {
         Ok(())
     }
     pub async fn list(&self, context: CheckContext) -> Result<Vec<Guide>, Error> {
+        let mut rows = self.list_page(context, None).await?;
+        rows.truncate(STAFF_PAGE_SIZE);
+        Ok(rows.into_iter().map(|row| row.guide).collect())
+    }
+
+    pub(crate) async fn list_page(
+        &self,
+        context: CheckContext,
+        before: Option<(OffsetDateTime, Uuid)>,
+    ) -> Result<Vec<StaffGuide>, Error> {
         self.authorize(context, Permission::WikiAccess).await?;
-        Ok(sqlx::query_as("SELECT id,status,version,revision_version,entity_key FROM wiki_guides ORDER BY updated_at DESC,id LIMIT 100").fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(
+            "SELECT id,status,version,revision_version,
+                    COALESCE(entity_key_extended,entity_key) AS entity_key,updated_at
+             FROM wiki_guides
+             WHERE $1::timestamptz IS NULL OR updated_at < $1 OR (updated_at=$1 AND id>$2)
+             ORDER BY updated_at DESC,id LIMIT $3",
+        )
+        .bind(before.map(|(updated_at, _)| updated_at))
+        .bind(before.map(|(_, id)| id))
+        .bind(STAFF_PAGE_SIZE as i64 + 1)
+        .fetch_all(&self.pool)
+        .await?)
     }
     pub async fn get(
         &self,
@@ -121,6 +159,13 @@ impl<A: AccountStateReader> Repository<A> {
             .await?;
         Ok(sqlx::query_as("SELECT version,locale,title,slug,summary,markdown,editor,change_note,source_version FROM wiki_revisions WHERE guide_id=$1 AND version IN (SELECT DISTINCT version FROM wiki_revisions WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2) ORDER BY version DESC LIMIT $3) ORDER BY version DESC,locale").bind(id).bind(before).bind(HISTORY_PAGE_VERSIONS).fetch_all(&self.pool).await?)
     }
+    pub(crate) async fn has_restore_permission(&self, context: CheckContext) -> bool {
+        // History already checks staff MFA, panel access, wiki access and editorial permission.
+        self.auth
+            .check(context, Permission::PublishWiki)
+            .await
+            .is_ok()
+    }
     pub async fn create(
         &self,
         context: CheckContext,
@@ -131,7 +176,7 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
         domain::translations(values, false)?;
-        if note.chars().count() > 500 || invalid_entity_key(entity) {
+        if note.chars().count() > domain::NOTE_CHARS || invalid_entity_key(entity) {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
@@ -159,9 +204,11 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize_in(&mut tx, context, Permission::ManageWikiArticles)
             .await?;
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO wiki_guides(id,entity_key) VALUES($1,$2)")
+        let (short, extended) = entity_columns(entity);
+        sqlx::query("INSERT INTO wiki_guides(id,entity_key,entity_key_extended) VALUES($1,$2,$3)")
             .bind(id)
-            .bind(entity)
+            .bind(short)
+            .bind(extended)
             .execute(&mut *tx)
             .await?;
         append(&mut tx, id, 1, values, context.account, note, None).await?;
@@ -205,7 +252,7 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
         domain::translations(input, false)?;
-        if note.chars().count() > 500 || invalid_entity_key(entity) {
+        if note.chars().count() > domain::NOTE_CHARS || invalid_entity_key(entity) {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
@@ -389,18 +436,37 @@ impl<A: AccountStateReader> Repository<A> {
         Ok(())
     }
 }
+const LEGACY_BINDING_BYTES: usize = 256;
+
 fn invalid_entity_key(entity: Option<&str>) -> bool {
-    entity.is_some_and(|v| v.is_empty() || v.len() > 256)
+    entity.is_some_and(|value| {
+        value.is_empty()
+            || value.contains('\0')
+            || (value.len() > LEGACY_BINDING_BYTES
+                && !value.split_once(':').is_some_and(|(kind, key)| {
+                    domain::ENTITY_KINDS.contains(&kind)
+                        && !key.is_empty()
+                        && key.len() <= domain::WORLD_KEY_BYTES
+                        && !key.chars().any(char::is_control)
+                }))
+    })
+}
+
+fn entity_columns(entity: Option<&str>) -> (Option<&str>, Option<&str>) {
+    match entity {
+        Some(value) if value.len() > LEGACY_BINDING_BYTES => (None, Some(value)),
+        _ => (entity, None),
+    }
 }
 
 fn editable(guide: &Guide, expected: i64) -> Result<(), Error> {
-    if guide.version != expected || !matches!(guide.status.as_str(), "draft" | "in_review") {
+    if guide.version != expected || !guide.is_editable() {
         return Err(Error::Conflict);
     }
     Ok(())
 }
 async fn lock(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Guide, Error> {
-    sqlx::query_as("SELECT id,status,version,revision_version,entity_key FROM wiki_guides WHERE id=$1 FOR UPDATE").bind(id).fetch_optional(&mut **tx).await?.ok_or(Error::NotFound)
+    sqlx::query_as("SELECT id,status,version,revision_version,COALESCE(entity_key_extended,entity_key) AS entity_key FROM wiki_guides WHERE id=$1 FOR UPDATE").bind(id).fetch_optional(&mut **tx).await?.ok_or(Error::NotFound)
 }
 async fn values(
     tx: &mut Transaction<'_, Postgres>,
@@ -449,7 +515,8 @@ async fn update_revision(
     next: i64,
     entity: Option<&str>,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE wiki_guides SET version=$2,revision_version=$2,status='draft',published_at=NULL,updated_at=now(),entity_key=$3 WHERE id=$1").bind(id).bind(next).bind(entity).execute(&mut **tx).await?;
+    let (short, extended) = entity_columns(entity);
+    sqlx::query("UPDATE wiki_guides SET version=$2,revision_version=$2,status='draft',published_at=NULL,updated_at=now(),entity_key=$3,entity_key_extended=$4 WHERE id=$1").bind(id).bind(next).bind(short).bind(extended).execute(&mut **tx).await?;
     Ok(())
 }
 async fn record(

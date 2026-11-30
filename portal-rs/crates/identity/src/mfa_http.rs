@@ -1,8 +1,11 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
+use crate::login_http::{
+    TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
+};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, OriginalUri, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
@@ -10,11 +13,14 @@ use axum::{
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
+    abuse::turnstile::{Verifier, Widget},
     login::Credentials,
     mfa::{Authenticated, Mfa},
+    recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
     Language,
+    chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
@@ -24,6 +30,10 @@ use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
+const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
+const CHALLENGE_PATH: &str = "/mfa/challenge";
+const DISABLE_PATH: &str = "/mfa/disable";
+const DISABLE_FAILED: SessionKey<bool> = SessionKey::new("mfa_disable_failed");
 pub(crate) const GRANT: SessionKey<String> =
     SessionKey::new(oteryn_identity::mfa::SESSION_GRANT_KEY);
 const TRUSTED: &str = "__Host-oteryn_mfa_device";
@@ -71,6 +81,10 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
                 get(show_challenge).post(challenge),
             )
             .route(&format!("{prefix}/mfa/email"), post(email))
+            .route(
+                &format!("{prefix}{DISABLE_PATH}"),
+                get(show_disable).post(disable),
+            )
             .route(&format!("{prefix}/mfa"), get(settings))
             .route(&format!("{prefix}/mfa/enroll"), post(enroll))
             .route(&format!("{prefix}/mfa/confirm"), post(confirm))
@@ -81,6 +95,10 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
             && host.parse::<axum::http::uri::Authority>().is_ok()
     });
     let routes = routes
+        .route_layer(axum::middleware::from_fn_with_state(
+            context.mfa.pool(),
+            crate::login_http::turnstile_submission,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.clone(),
             audit_account_refusal,
@@ -99,7 +117,7 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
     }
     // The outer fallback dispatches after rewriting, avoiding duplicate /login route ownership.
     Router::new()
-        .fallback_service(app)
+        .fallback_service(oteryn_web::observability::carry_matched_path(app))
         .layer(axum::middleware::from_fn(rewrite_login))
 }
 async fn mfa_session(
@@ -132,6 +150,7 @@ async fn audit_account_refusal(
     let response = next.run(request).await;
     let status = response.status();
     if let Some(account) = account
+        && response.extensions().get::<TurnstileCsp>().is_none()
         && status != StatusCode::TOO_MANY_REQUESTS
         && (status.is_client_error() || status.is_server_error())
     {
@@ -144,24 +163,40 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     let security_request =
         request.uri().path().contains("/mfa") || request.uri().path().ends_with("/login");
     let path = request.uri().path();
+    if request.extensions().get::<Verifier>().is_some()
+        && matches!(path, "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login")
+    {
+        // The MFA password entry is an alias of the protected browser login.
+        return Redirect::temporary(&path.replace("/mfa/login", "/login")).into_response();
+    }
+    let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
+        && !recovery_enabled(request.extensions().get::<FeatureFlags>());
     if ["/login", "/pl/login", "/en/login"].contains(&path) {
         let replacement = path.replace("/login", "/mfa/login");
         if let Ok(uri) = replacement.parse() {
             *request.uri_mut() = uri;
         }
     }
-    let mut response = next.run(request).await;
+    let mut response = if recovery_off {
+        StatusCode::NOT_FOUND.into_response()
+    } else {
+        next.run(request).await
+    };
     if security_request {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, private"),
         );
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-            ),
-        );
+        const CSP: &str =
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+        let policy = response
+            .extensions()
+            .get::<TurnstileCsp>()
+            .and_then(|turnstile| HeaderValue::from_str(&turnstile.extend(CSP)).ok())
+            .unwrap_or_else(|| HeaderValue::from_static(CSP));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
     }
     response
 }
@@ -193,7 +228,7 @@ fn unavailable(_: sqlx::Error) -> StatusCode {
 }
 #[derive(Template)]
 #[template(
-    path = "account/mfa/page.html",
+    path = "identity/mfa.html",
     config = "../../templates/account/mfa/askama.toml"
 )]
 struct Page {
@@ -202,11 +237,19 @@ struct Page {
     csrf: String,
     mode: &'static str,
     failed: bool,
+    recovery_notice: String,
+    passkeys_enabled: bool,
+    recovery_enabled: bool,
     secret: String,
     codes: Vec<String>,
     devices: Vec<String>,
+    turnstile: Widget,
 }
 impl Page {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
     fn text(&self, key: &str) -> String {
         let source = if self.language == Language::En {
             include_str!("../../../templates/account/mfa/en.ftl")
@@ -240,43 +283,86 @@ async fn page(
     codes: Vec<String>,
     devices: Vec<String>,
 ) -> Result<Response, StatusCode> {
-    let failed = failed
-        || session
-            .get(FAILED)
-            .await
-            .map_err(unavailable)?
-            .unwrap_or(false);
-    if failed {
-        session.set(FAILED, &false).await.map_err(unavailable)?;
-    }
-    let csrf = if mode == "codes" {
-        String::new()
-    } else {
-        session.csrf_token().await.map_err(unavailable)?
+    render_page(
+        Page {
+            lang: language.code(),
+            language,
+            csrf: String::new(),
+            mode,
+            failed,
+            recovery_notice: String::new(),
+            passkeys_enabled: false,
+            recovery_enabled: false,
+            secret,
+            codes,
+            devices,
+            turnstile: Widget::default(),
+        },
+        session,
+    )
+    .await
+}
+async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Response, StatusCode> {
+    let failed_key = match page.mode {
+        "challenge" => CHALLENGE_FAILED,
+        "disable" => DISABLE_FAILED,
+        _ => FAILED,
     };
-    Ok(oteryn_web::render(&Page {
-        lang: language.code(),
-        language,
-        csrf,
-        mode,
-        failed,
-        secret,
-        codes,
-        devices,
-    }))
+    if page.turnstile.error.is_empty() {
+        page.failed = page.failed
+            || session
+                .get(failed_key)
+                .await
+                .map_err(unavailable)?
+                .unwrap_or(false);
+        if page.failed {
+            session.set(failed_key, &false).await.map_err(unavailable)?;
+        }
+    }
+    if page.mode != "codes" {
+        page.csrf = session.csrf_token().await.map_err(unavailable)?;
+    }
+    let mut response = oteryn_web::render(&page);
+    TurnstileCsp::mark(&mut response, &page.turnstile);
+    if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
 }
 async fn show_login(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    OriginalUri(uri): OriginalUri,
+    flags: Option<Extension<FeatureFlags>>,
+    headers: HeaderMap,
+    (Extension(nonce), verifier, rejection): TurnstileForm,
 ) -> Result<Response, StatusCode> {
-    page(
-        language,
+    let rejected = rejection.is_some();
+    render_page(
+        Page {
+            lang: language.code(),
+            language,
+            csrf: String::new(),
+            mode: "login",
+            failed: false,
+            recovery_notice: if rejected {
+                String::new()
+            } else {
+                crate::login_http::take_recovery_notice(&session, language).await?
+            },
+            passkeys_enabled: crate::passkeys_http::sign_in_available(&uri, &headers),
+            recovery_enabled: recovery_enabled(flags.as_deref()),
+            secret: String::new(),
+            codes: vec![],
+            devices: vec![],
+            turnstile: Widget::new(
+                verifier.as_deref(),
+                Some(&nonce.0),
+                rejected,
+                language.code(),
+            ),
+        },
         &session,
-        "login",
-        false,
-        String::new(),
-        vec![],
-        vec![],
     )
     .await
 }
@@ -285,9 +371,87 @@ async fn refusal(
     session: &BrowserSession,
     path: &str,
 ) -> Result<Response, StatusCode> {
-    session.set(FAILED, &true).await.map_err(unavailable)?;
+    let failed_key = match path {
+        CHALLENGE_PATH => CHALLENGE_FAILED,
+        DISABLE_PATH => DISABLE_FAILED,
+        _ => FAILED,
+    };
+    session.set(failed_key, &true).await.map_err(unavailable)?;
     Ok(redirect(language, path))
 }
+fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
+    std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
+        || flags.is_some_and(|flags| flags.contains(RECOVERY_FEATURE))
+}
+
+async fn show_disable(
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+) -> Result<Response, StatusCode> {
+    if session.account_id().await.is_some() {
+        return Ok(redirect(language, "/mfa"));
+    }
+    page(
+        language,
+        &session,
+        "disable",
+        false,
+        String::new(),
+        vec![],
+        vec![],
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct DisableInput {
+    email: String,
+    recovery_key: String,
+}
+
+async fn disable(
+    State(context): State<Context>,
+    supplied: Option<Extension<RateLimiter>>,
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    form: Result<Form<DisableInput>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, StatusCode> {
+    if session.account_id().await.is_some() {
+        return Ok(redirect(language, "/mfa"));
+    }
+    let limiter = supplied
+        .map(|v| v.0)
+        .unwrap_or_else(|| context.limiter.clone());
+    // Share the account-recovery source budget, including malformed forms.
+    if let Err(response) = charge(
+        &limiter,
+        peer,
+        &headers,
+        language,
+        (None, None, Some("aggregate-recovery-source".into())),
+        &[NamedPolicy::IdentityRecoveryKeyUse],
+    )
+    .await
+    {
+        return Ok(*response);
+    }
+    let Ok(Form(input)) = form else {
+        return refusal(language, &session, DISABLE_PATH).await;
+    };
+    if context
+        .mfa
+        .disable_with_recovery_key(&input.email, &input.recovery_key)
+        .await
+        .map_err(unavailable)?
+    {
+        Ok(redirect(language, "/login"))
+    } else {
+        refusal(language, &session, DISABLE_PATH).await
+    }
+}
+
 async fn pending(
     context: &Context,
     session: &BrowserSession,
@@ -333,14 +497,14 @@ async fn charge(
     language: Language,
     scopes: (Option<String>, Option<String>, Option<String>),
     policies: &[NamedPolicy],
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(Denial::Unavailable.response(language, false));
+        return Err(Box::new(Denial::Unavailable.response(language, false)));
     };
     let source = limiter
         .trusted_proxies
         .client_ip(peer, headers)
-        .map_err(|e| e.response(language, false))?;
+        .map_err(|e| Box::new(e.response(language, false)))?;
     let (account, pending, email) = scopes;
     let mut keys = Keys::source(source);
     keys.account = account;
@@ -350,7 +514,7 @@ async fn charge(
         limiter
             .check(*policy, &[keys.clone()])
             .await
-            .map_err(|e| e.response(language, false))?;
+            .map_err(|e| Box::new(e.response(language, false)))?;
     }
     Ok(())
 }
@@ -430,56 +594,63 @@ async fn establish(
 }
 async fn login(
     State(context): State<Context>,
-    supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    (supplied, peer): (
+        Option<Extension<RateLimiter>>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+    ),
+    (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
+    (turnstile, admitted): (TurnstileForm, Option<Extension<TurnstileAdmission>>),
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    if turnstile.2.is_some() {
+        return show_login(
+            Extension(language),
+            Extension(session),
+            uri,
+            flags,
+            headers,
+            turnstile,
+        )
+        .await;
+    }
     let limiter = supplied
         .map(|v| v.0)
         .unwrap_or_else(|| context.limiter.clone());
-    if let Err(r) = charge(
-        &limiter,
-        peer,
-        &headers,
-        language,
-        (None, None, None),
-        &[NamedPolicy::IdentityLoginSource],
-    )
-    .await
+    let source = match submission_source(&limiter, peer, &headers) {
+        Ok(ip) => ip,
+        Err(error) => return Ok(error.response(language, false)),
+    };
+    let pool = context.mfa.pool();
+    let mut keys = Keys::source(source);
+    if admitted.is_none()
+        && let Err(error) = limiter
+            .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
+            .await
     {
-        return Ok(r);
+        record_password_submission(&pool, source, None).await?;
+        return Ok(error.response(language, false));
     }
     if session.account_id().await.is_some() {
+        record_password_submission(&pool, source, None).await?;
         return Ok(redirect(language, "/"));
     }
-    let Ok(Form(input)) = form else {
+    let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
+        record_password_submission(&pool, source, None).await?;
         return refusal(language, &session, "/login").await;
     };
-    if !input.valid() {
-        return refusal(language, &session, "/login").await;
+    let email = oteryn_identity::accounts::normalize_email(&input.email);
+    keys.email = Some(email.clone());
+    if let Err(error) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
+        record_password_submission(&pool, source, None).await?;
+        return Ok(error.response(language, false));
     }
-    if let Err(r) = charge(
-        &limiter,
-        peer,
-        &headers,
-        language,
-        (
-            None,
-            None,
-            Some(oteryn_identity::accounts::normalize_email(&input.email)),
-        ),
-        &[NamedPolicy::IdentityLogin],
-    )
-    .await
-    {
-        return Ok(r);
+    let challenge = context.mfa.begin_login(&input).await;
+    if !matches!(challenge, Ok(None)) {
+        record_password_submission(&pool, source, None).await?;
     }
-    let email = input.email.clone();
-    if let Some(challenge) = context.mfa.begin_login(&input).await.map_err(unavailable)? {
-        native_sign_in(&context, &limiter, peer, &headers, &email, false).await?;
+    if let Some(challenge) = challenge.map_err(unavailable)? {
         // The logout rotation drops the session; the challenge session keeps
         // a valid post-login target so `establish` can return to it.
         let target = crate::login_http::pending_return(&session)
@@ -516,15 +687,15 @@ async fn login(
         {
             return establish(&context, language, &session, auth).await;
         }
-        return Ok(redirect(language, "/mfa/challenge"));
+        return Ok(redirect(language, CHALLENGE_PATH));
     }
-    if let Some(authorization) = context
-        .mfa
-        .password_session(input)
-        .await
-        .map_err(unavailable)?
-    {
-        native_sign_in(&context, &limiter, peer, &headers, &email, false).await?;
+    let authorization = context.mfa.password_session(input).await;
+    let refused = matches!(authorization, Ok(None));
+    if refused {
+        crate::login_http::record_failure(&pool).await;
+    }
+    record_password_submission(&pool, source, refused.then_some(email.as_str())).await?;
+    if let Some(authorization) = authorization.map_err(unavailable)? {
         let account = authorization.account;
         session
             .set(GRANT, &String::new())
@@ -544,30 +715,7 @@ async fn login(
         crate::sessions_http::complete_login(&context.mfa.pool(), &session, account).await?;
         return home_or_return(language, &session).await;
     }
-    native_sign_in(&context, &limiter, peer, &headers, &email, true).await?;
     refusal(language, &session, "/login").await
-}
-/// OTERYN_NATIVE_LOGIN_CHALLENGE_V1 counters, as the password adapter feeds
-/// them: every password check counts for the source, a refused one also for
-/// the identity. A no-op while the flag is off.
-async fn native_sign_in(
-    context: &Context,
-    limiter: &RateLimiter,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    email: &str,
-    failed: bool,
-) -> Result<(), StatusCode> {
-    let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let source = limiter
-        .trusted_proxies
-        .client_ip(peer, headers)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    oteryn_gameauth::oauth::challenge::record_sign_in(&context.mfa.pool(), email, source, failed)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -602,7 +750,7 @@ async fn challenge(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
         return Ok(redirect(language, "/login"));
@@ -626,7 +774,7 @@ async fn challenge(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(auth) = context
@@ -641,7 +789,8 @@ async fn challenge(
     {
         return establish(&context, language, &session, auth).await;
     }
-    refusal(language, &session, "/mfa/challenge").await
+    crate::login_http::record_failure(&context.mfa.pool()).await;
+    refusal(language, &session, CHALLENGE_PATH).await
 }
 async fn email(
     State(context): State<Context>,
@@ -667,7 +816,7 @@ async fn email(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
         return Ok(redirect(language, "/login"));
@@ -691,7 +840,7 @@ async fn email(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     // SMTP must be configured before creating a fallback code; no browser response contains it.
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -705,14 +854,23 @@ async fn email(
         csrf: String::new(),
         mode: "",
         failed: false,
+        recovery_notice: String::new(),
+        passkeys_enabled: false,
+        recovery_enabled: false,
         secret: String::new(),
         codes: vec![],
         devices: vec![],
+        turnstile: Widget::default(),
     };
     let subject = text.text("mfa-email-subject");
     let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
     send_email(&host, &from, &to, subject, body).await?;
-    Ok(redirect(language, "/mfa/challenge"))
+    context
+        .mfa
+        .email_delivered(&token, &code)
+        .await
+        .map_err(unavailable)?;
+    Ok(redirect(language, CHALLENGE_PATH))
 }
 
 pub(crate) async fn send_email(
@@ -797,7 +955,7 @@ async fn enroll(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(enrollment) = context
@@ -853,7 +1011,7 @@ async fn confirm(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(codes) = context
@@ -872,19 +1030,29 @@ async fn confirm(
         .await
         .map_err(unavailable)?
     {
-        session::rotate(&session, PrivilegeChange::Logout)
-            .await
-            .map_err(unavailable)?;
-        return page(
+        // Confirmation already revoked the session in the transaction. The
+        // one-time recovery codes must reach the browser without a second write.
+        let mut response = oteryn_web::render(&Page {
+            lang: language.code(),
             language,
-            &session,
-            "codes",
-            false,
-            String::new(),
+            csrf: String::new(),
+            mode: "codes",
+            failed: false,
+            recovery_notice: String::new(),
+            passkeys_enabled: false,
+            recovery_enabled: false,
+            secret: String::new(),
             codes,
-            vec![],
-        )
-        .await;
+            devices: vec![],
+            turnstile: Widget::default(),
+        });
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_static(
+                "__Host-oteryn_session=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+            ),
+        );
+        return Ok(response);
     }
     refusal(language, &session, "/mfa").await
 }
@@ -913,7 +1081,7 @@ async fn remove_device(
     )
     .await
     {
-        return Ok(r);
+        return Ok(*r);
     }
     if !session_satisfied(&context.mfa, &session).await {
         return Err(StatusCode::FORBIDDEN);
@@ -933,16 +1101,10 @@ async fn remove_device(
         )
         .await
         .map_err(unavailable)?;
-    page(
-        language,
-        &session,
-        settings_mode(&context.mfa, id).await?,
-        !removed,
-        String::new(),
-        vec![],
-        context.mfa.devices(id).await.map_err(unavailable)?,
-    )
-    .await
+    if !removed {
+        return refusal(language, &session, "/mfa#remembered-devices").await;
+    }
+    Ok(redirect(language, "/mfa#remembered-devices"))
 }
 #[cfg(test)]
 #[path = "mfa_http_tests.rs"]

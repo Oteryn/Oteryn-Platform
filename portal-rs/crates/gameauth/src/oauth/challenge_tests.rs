@@ -9,8 +9,22 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    fmt::Debug,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+};
 use tower::ServiceExt;
+use tracing::{
+    Event,
+    field::{Field, Visit},
+    instrument::WithSubscriber,
+    span::{Attributes, Id, Record},
+};
+use tracing_subscriber::{
+    Layer, Registry,
+    layer::{Context, SubscriberExt},
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const REDIRECT: &str = "http://127.0.0.1:43210/callback";
@@ -574,18 +588,80 @@ async fn postgres_failures_for_unknown_and_known_emails_are_identical() -> TestR
     db.close().await
 }
 
+#[derive(Clone, Default)]
+struct TraceCapture(Arc<Mutex<Vec<String>>>);
+
+struct TraceFields<'a> {
+    values: &'a mut Vec<String>,
+    target: &'a str,
+}
+
+impl Visit for TraceFields<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        // Timings can coincidentally contain a six-digit challenge answer.
+        if self.target != "sqlx::query" || !matches!(field.name(), "elapsed" | "elapsed_secs") {
+            self.values.push(format!("{value:?}"));
+        }
+    }
+
+    fn record_str(&mut self, _field: &Field, value: &str) {
+        self.values.push(value.to_owned());
+    }
+}
+
+impl Layer<Registry> for TraceCapture {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, Registry>) {
+        event.record(&mut TraceFields {
+            values: &mut self.0.lock().expect("trace buffer"),
+            target: event.metadata().target(),
+        });
+    }
+
+    fn on_new_span(&self, span: &Attributes<'_>, _: &Id, _: Context<'_, Registry>) {
+        span.record(&mut TraceFields {
+            values: &mut self.0.lock().expect("trace buffer"),
+            target: span.metadata().target(),
+        });
+    }
+
+    fn on_record(&self, id: &Id, fields: &Record<'_>, ctx: Context<'_, Registry>) {
+        fields.record(&mut TraceFields {
+            values: &mut self.0.lock().expect("trace buffer"),
+            target: ctx.metadata(id).expect("registered span").target(),
+        });
+    }
+}
+
 #[tokio::test]
 async fn postgres_http_challenge_success_and_replay() -> TestResult {
     let Some(db) = Database::open().await? else {
         return Ok(());
     };
+    let capture = TraceCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    // Scope the subscriber to each poll of this flow.
+    let result = exercise_http_challenge(&db, &capture)
+        .with_subscriber(subscriber)
+        .await;
+    db.close().await?;
+    result
+}
+
+async fn exercise_http_challenge(db: &Database, capture: &TraceCapture) -> TestResult {
     let config = policy();
     let (account, email) = db.account().await?;
     for _ in 0..5 {
         record_failure(&db.pool, &config, &email, source(9)).await?;
     }
-    let mut input = code(&db, account).await?;
-    let tokens = token_app(&db, config.clone(), source(1));
+    let mut input = code(db, account).await?;
+    tracing::trace!("challenge trace event probe");
+    let span = tracing::trace_span!(
+        "challenge_trace_probe",
+        initial = "challenge trace span probe",
+        updated = tracing::field::Empty,
+    );
+    span.record("updated", "challenge trace record probe");
+    let tokens = token_app(db, config.clone(), source(1));
     let (status, body, cache) = post_token(&tokens, form(&input)).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(cache, "no-store");
@@ -598,7 +674,7 @@ async fn postgres_http_challenge_success_and_replay() -> TestResult {
     );
     assert!((1..=120).contains(&expires_in));
     // The browser check: a wrong answer shows a new code, the right one returns.
-    let browser = browser_app(&db, Some(account), config.clone()).await?;
+    let browser = browser_app(db, Some(account), config.clone()).await?;
     let query = attempt_query(&id, RETURN, STATE);
     let (status, html) = get_page(&browser, &query).await?;
     assert_eq!(status, StatusCode::OK);
@@ -618,6 +694,8 @@ async fn postgres_http_challenge_success_and_replay() -> TestResult {
     let html = String::from_utf8(to_bytes(r.into_body(), 65536).await?.to_vec())?;
     assert!(html.contains("role=\"alert\""));
     let second = shown_code(&html);
+    let mut answers = vec![first.as_str(), wrong, second.as_str()];
+    let rotated;
     // The replaced code no longer works... unless it happens to repeat.
     if second != first {
         let r = post_page(
@@ -626,15 +704,16 @@ async fn postgres_http_challenge_success_and_replay() -> TestResult {
         )
         .await?;
         assert_eq!(r.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(r.into_body(), 65536).await?.to_vec())?;
+        rotated = shown_code(&html);
+        answers.push(&rotated);
     }
     let (_, html) = get_page(&browser, &query).await?;
+    let answer = shown_code(&html);
+    answers.push(&answer);
     let r = post_page(
         &browser,
-        format!(
-            "{query}&_csrf={}&answer={}",
-            "a".repeat(64),
-            shown_code(&html)
-        ),
+        format!("{query}&_csrf={}&answer={answer}", "a".repeat(64)),
     )
     .await?;
     assert_eq!(r.status(), StatusCode::FOUND);
@@ -652,25 +731,20 @@ async fn postgres_http_challenge_success_and_replay() -> TestResult {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // The retry issues exactly one credential.
     input.challenge_id = Some(id.clone());
-    input.challenge_token = Some(proof);
+    input.challenge_token = Some(proof.clone());
     let (status, body, cache) = post_token(&tokens, form(&input)).await?;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(cache, "no-store");
     let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(
-        verify_access(
-            &db.pool,
-            &oauth(),
-            v["access_token"].as_str().unwrap_or_default()
-        )
-        .await?,
-        account
-    );
+    let access = v["access_token"].as_str().expect("access token issued");
+    let refresh = v["refresh_token"].as_str().expect("refresh token issued");
+    assert_eq!(verify_access(&db.pool, &oauth(), access).await?, account);
     let (status, body, _) = post_token(&tokens, form(&input)).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        &body[..],
-        br#"{"error":"invalid_grant","error_description":"The provided authorization grant is invalid."}"#
+    assert!(
+        body.as_slice()
+            == br#"{"error":"invalid_grant","error_description":"The provided authorization grant is invalid."}"#,
+        "unexpected replay error body"
     );
     assert_eq!(
         db.scalar(
@@ -680,7 +754,37 @@ async fn postgres_http_challenge_success_and_replay() -> TestResult {
         .await?,
         1
     );
-    db.close().await
+    let fields = capture.0.lock().expect("trace buffer");
+    for marker in [
+        "challenge trace event probe",
+        "challenge trace span probe",
+        "challenge trace record probe",
+    ] {
+        assert!(
+            fields.iter().any(|field| field == marker),
+            "missing {marker}"
+        );
+    }
+    for (label, value) in [
+        ("authorization code", input.code.as_str()),
+        ("PKCE verifier", input.code_verifier.as_str()),
+        ("signed proof", proof.as_str()),
+        ("access token", access),
+        ("refresh token", refresh),
+    ]
+    .into_iter()
+    .chain(
+        answers
+            .into_iter()
+            .map(|answer| ("challenge answer", answer)),
+    ) {
+        assert!(!value.is_empty(), "missing {label} fixture");
+        assert!(
+            !fields.iter().any(|field| field.contains(value)),
+            "tracing exposed {label}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

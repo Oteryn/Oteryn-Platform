@@ -112,7 +112,8 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
             input.ends_at = now + Duration::days(14);
         }
         input.validate(now)?;
-        let row = crate::lifecycle::create_listing(&mut tx, oteryn_core::new_id(), &input).await?;
+        let row =
+            crate::lifecycle::create_listing(&mut tx, oteryn_core::new_id(), &input, None).await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -175,24 +176,34 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
             return Ok(outcome);
         }
         let now = clock(tx).await?;
-        if listing.ends_at <= now {
+        let tibia = tibia_funding(tx, &listing).await?;
+        if listing.ends_at <= now || (tibia && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_auction_payment_windows WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_funding_reversals WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_auction_funding_failures WHERE listing_id=$1)",
+        ).bind(id).fetch_one(&mut **tx).await?) {
             return Err(Error::IllegalTransition);
         }
-        let (leader, price) = proxy_bid(&listing, account, maximum)?;
+        let (leader, price) = funded_proxy_bid(&listing, account, maximum)?;
         let mut accounts = vec![account];
         if let Some(old) = listing.leader {
             accounts.push(old);
         }
         self.funds_lock(tx, accounts).await?;
-        // Even an immediately outbid maximum must be fully funded.
+        let amount = if tibia {
+            maximum / 10 + i64::from(maximum % 10 != 0)
+        } else {
+            maximum
+        };
         self.reservations
             .reserve(
                 tx,
                 Reservation {
                     id,
+                    listing_id: listing.id,
                     account,
                     currency: listing.currency,
-                    amount: maximum,
+                    amount,
                 },
             )
             .await?;
@@ -369,6 +380,7 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
                     &mut tx,
                     Reservation {
                         id: offer_id,
+                        listing_id: listing.id,
                         account,
                         currency: listing.currency,
                         amount,
@@ -460,6 +472,7 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
                             &mut tx,
                             Reservation {
                                 id: offer_id,
+                                listing_id: listing.id,
                                 account: owner,
                                 currency: listing.currency,
                                 amount: selected.amount,
@@ -614,6 +627,9 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
         let listing = lock_listing_row(&mut tx, id).await?;
+        if listing.state == State::Active && tibia_funding(&mut tx, &listing).await? {
+            return Err(Error::IllegalTransition);
+        }
         let result = self.settle_locked(&mut tx, &listing, key).await?;
         tx.commit().await?;
         Ok(result)
@@ -756,4 +772,21 @@ async fn settlement(db: &mut PgConnection, id: Uuid) -> Result<Settlement, Error
         .fetch_optional(db)
         .await?
         .ok_or(Error::NotFound)
+}
+
+pub(crate) async fn tibia_funding(db: &mut PgConnection, listing: &Listing) -> Result<bool, Error> {
+    if listing.kind != crate::Kind::Character
+        || listing.currency != Currency::Coins
+        || listing.form != Form::Auction
+    {
+        return Ok(false);
+    }
+    // Listings read through a legacy schema retain the full reserve.
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE((to_jsonb(l)->>'tibia_funding')::boolean,false)
+             FROM bazaar_listings l WHERE id=$1",
+    )
+    .bind(listing.id)
+    .fetch_one(db)
+    .await?)
 }

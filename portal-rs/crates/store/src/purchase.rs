@@ -20,6 +20,7 @@ pub enum Error {
     UnknownAccount,
     Conflict,
     Limited(u32),
+    Funding(oteryn_wallet::Refusal),
     Unavailable,
 }
 impl From<Error> for oteryn_db::retry::TransactionError<Error> {

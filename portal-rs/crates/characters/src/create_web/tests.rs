@@ -142,6 +142,42 @@ async fn pages_escape_input_localize_and_use_accessible_components() -> TestResu
     }
     Ok(())
 }
+#[tokio::test]
+async fn committed_receipt_and_roster_visibility_are_distinct() -> TestResult {
+    let character = Uuid::now_v7();
+    let entry = crate::lcfa::CharacterSummary {
+        character_id: crate::lcfa::CharacterId::parse(&character.to_string())?,
+        world_id: crate::lcfa::WorldId::parse(&Uuid::now_v7().to_string())?,
+        name: "Aldric".into(),
+        availability: crate::lcfa::Availability::Available,
+    };
+    for (lang, waiting, ready) in [
+        ("en", "may take a moment", "now in the account roster"),
+        ("pl", "może chwilę potrwać", "jest już na liście"),
+    ] {
+        for roster in [None, Some(&[][..]), Some(std::slice::from_ref(&entry))] {
+            let response = super::page::created(lang, character, roster, true);
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = html(response).await?;
+            assert!(
+                body.contains(if roster.is_some_and(|entries| !entries.is_empty()) {
+                    ready
+                } else {
+                    waiting
+                })
+            );
+            assert!(body.contains(r#"href="/account#characters""#));
+            let unavailable = if lang == "pl" {
+                "lista postaci jest niedostępna"
+            } else {
+                "roster is unavailable"
+            };
+            assert_eq!(body.contains(unavailable), roster.is_none());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct Session(Arc<Mutex<BrowserContext>>);
 fn app(pool: PgPool, settings: Settings, account: Option<Uuid>) -> (Router, Session) {
@@ -252,6 +288,9 @@ impl Database {
             include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
             include_str!("../../../../migrations/20261105190000_t25_world_registry.sql"),
             include_str!("../../../../migrations/20261105220231_t22c_creation_policy.sql"),
+            include_str!(
+                "../../../../migrations/20261125100001_gap01_create_requests_by_account.sql"
+            ),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await?;
         }
@@ -262,9 +301,8 @@ impl Database {
         }))
     }
     async fn account(&self, status: &str) -> Result<Uuid, sqlx::Error> {
-        let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only',$3,'en')").bind(id).bind(format!("{id}@example.invalid")).bind(status).execute(&self.pool).await?;
-        Ok(id)
+        let mut conn = self.pool.acquire().await?;
+        insert_account(&mut conn, Uuid::now_v7(), status).await
     }
     async fn world(&self) -> Result<Uuid, sqlx::Error> {
         let id = Uuid::now_v7();
@@ -286,6 +324,14 @@ impl Database {
         Ok(())
     }
 }
+async fn insert_account(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    status: &str,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only',$3,'en')").bind(id).bind(format!("{id}@example.invalid")).bind(status).execute(conn).await?;
+    Ok(id)
+}
 fn input(world: Uuid) -> Submission {
     Submission {
         id: Uuid::now_v7(),
@@ -294,6 +340,93 @@ fn input(world: Uuid) -> Submission {
         sex: crate::commands::Sex::Female,
         vocation: crate::commands::Vocation::Druid,
     }
+}
+#[tokio::test]
+async fn db_caller_transaction_controls_pending_account_creation_and_replay() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let service = Creation::new(db.pool.clone(), settings());
+    let disabled = Creation::new(db.pool.clone(), Settings::default());
+    let input = input(db.world().await?);
+    let account = Uuid::now_v7();
+
+    let mut tx = db.pool.begin().await?;
+    insert_account(&mut tx, account, "pending_verification").await?;
+    assert!(matches!(
+        disabled.submit_in(&mut tx, account, input.clone()).await,
+        Err(Error::Unavailable)
+    ));
+    let rolled_back = service.submit_in(&mut tx, account, input.clone()).await?;
+    let inside: Uuid = sqlx::query_scalar("SELECT id FROM character_commands WHERE account_id=$1")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(inside, rolled_back);
+    tx.rollback().await?;
+    let persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1)
+             OR EXISTS(SELECT 1 FROM character_commands WHERE account_id=$1)",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!persisted);
+
+    let mut tx = db.pool.begin().await?;
+    insert_account(&mut tx, account, "pending_verification").await?;
+    let operation = service.submit_in(&mut tx, account, input.clone()).await?;
+    assert_eq!(
+        service.submit_in(&mut tx, account, input.clone()).await?,
+        operation
+    );
+    assert!(matches!(
+        service
+            .submit_in(
+                &mut tx,
+                account,
+                Submission {
+                    vocation: crate::commands::Vocation::Monk,
+                    ..input.clone()
+                }
+            )
+            .await,
+        Err(Error::SubmissionConflict)
+    ));
+    tx.commit().await?;
+
+    let mut tx = db.pool.begin().await?;
+    assert!(oteryn_identity::accounts::Accounts::mark_verified(&mut tx, account).await?);
+    assert_eq!(
+        service.submit_in(&mut tx, account, input.clone()).await?,
+        operation
+    );
+    assert!(matches!(
+        service
+            .submit_in(
+                &mut tx,
+                account,
+                Submission {
+                    id: Uuid::now_v7(),
+                    ..input.clone()
+                }
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    tx.commit().await?;
+    assert_eq!(service.submit(account, input).await?, operation);
+    assert_eq!(service.status(account, operation).await?, Outcome::Pending);
+    let counts: (i64, i32) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_commands WHERE account_id=$1), requests
+         FROM character_create_web_limits WHERE account_id=$1 AND surface='create'",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (1, 1));
+    db.close().await
 }
 #[tokio::test]
 async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResult {
@@ -312,6 +445,15 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
     );
     let operation = a?;
     assert_eq!(operation, b?);
+    let duplicate = Submission {
+        id: Uuid::now_v7(),
+        name: "  ALDRIC  STONE  ".into(),
+        ..input.clone()
+    };
+    assert!(matches!(
+        service.submit(account, duplicate).await,
+        Err(Error::Duplicate)
+    ));
     let raw: String = sqlx::query_scalar("SELECT intent_json FROM character_commands WHERE id=$1")
         .bind(operation)
         .fetch_one(&db.pool)
@@ -336,7 +478,7 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
     for changed in [changed, vocation, sex] {
         assert!(matches!(
             service.submit(account, changed).await,
-            Err(Error::Invalid)
+            Err(Error::SubmissionConflict)
         ));
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM character_commands")
@@ -483,6 +625,55 @@ async fn db_browser_actor_to_command_flash_and_owner_only_status() -> TestResult
     db.close().await
 }
 #[tokio::test]
+async fn db_browser_changed_submission_renders_retryable_form() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account("active").await?;
+    let world = db.world().await?;
+    let (app, _) = app(db.pool.clone(), settings(), Some(account));
+    let submission = Uuid::now_v7();
+    let first = app
+        .clone()
+        .oneshot(post("Aldric", world, submission, CSRF))
+        .await?;
+    let original = first.headers()["location"].to_str()?;
+    assert!(original.starts_with("/en/account/characters/requests/"));
+    let replay = app
+        .clone()
+        .oneshot(post("Aldric", world, submission, CSRF))
+        .await?;
+    assert_eq!(replay.headers()["location"], original);
+
+    let conflict = app
+        .clone()
+        .oneshot(post("Belric", world, submission, CSRF))
+        .await?;
+    assert_eq!(conflict.status(), StatusCode::FOUND);
+    assert_eq!(conflict.headers()["location"], "/en/account/characters/new");
+    let form = app
+        .clone()
+        .oneshot(Request::get("/en/account/characters/new").body(Body::empty())?)
+        .await?;
+    let form = html(form).await?;
+    assert!(form.contains(r#"value="Belric""#));
+    let (_, rendered) = form
+        .split_once(r#"name="submission" value=""#)
+        .ok_or("missing submission field")?;
+    let (rendered, _) = rendered.split_once('"').ok_or("missing submission value")?;
+    let fresh = Uuid::parse_str(rendered)?;
+    assert_ne!(fresh, submission);
+    assert_eq!(fresh.get_version_num(), 7);
+
+    let retry = app.oneshot(post("Belric", world, fresh, CSRF)).await?;
+    assert_eq!(retry.status(), StatusCode::FOUND);
+    let retry_location = retry.headers()["location"].to_str()?;
+    assert!(retry_location.starts_with("/en/account/characters/requests/"));
+    assert_ne!(retry_location, original);
+    db.close().await
+}
+#[tokio::test]
 async fn db_rate_limits_are_shared_and_expire() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
@@ -569,7 +760,21 @@ async fn db_receipts_decide_outcome_and_expiry_alone_stays_pending() -> TestResu
             .status(),
         StatusCode::OK
     );
-    assert_eq!(service.status(account, operation).await?, Outcome::Created);
+    let character = Uuid::parse_str("01934f10-7c04-7001-805b-3b1122334401")?;
+    assert_eq!(
+        service.status(account, operation).await?,
+        Outcome::Created(character)
+    );
+    assert_eq!(
+        super::recent_requests(&db.pool, account).await?,
+        vec![(operation, "Aldric Stone".to_owned())]
+    );
+    let other = db.account("active").await?;
+    assert!(super::recent_requests(&db.pool, other).await?.is_empty());
+    assert!(matches!(
+        service.status(other, operation).await,
+        Err(Error::NotFound)
+    ));
     let rejected = service.submit(account, input(world)).await?;
     let receipt = include_str!("../commands/fixtures/rejected-receipt.json").replace(
         "0192a000-0000-7000-8000-000000000001",

@@ -1,10 +1,79 @@
 <!doctype html>
 <html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
-<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1><nav class="op-tabs" aria-label="{{ title }}">{% if manage %}<a href="/admin/roles">{{ roles_label }}</a>{% endif %}</nav>
+<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1><nav class="op-tabs" aria-label="{{ title }}">
+{% if players %}<a href="/admin/players">{{ players_label }}</a>{% endif %}
+{% if manage %}<a href="/admin/roles">{{ roles_label }}</a>{% endif %}
+{% for (href, label) in section_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
+{% if moderate_reports %}<a href="/admin/moderation/reports">{{ reports_label }}</a>{% endif %}
+{% if let Some(label) = mail_link %}<a href="/admin/mail-outbox">{{ label }}</a>{% endif %}
+{% if let Some(label) = invitations_label %}<a href="/admin/roles/invitations">{{ label }}</a>{% endif %}
+{% if let Some(label) = registration_policy_label %}<a href="/admin/registration-policy?lang={{ lang }}">{{ label }}</a>{% endif %}
+{% if let Some(label) = errors_label %}<a href="/admin/errors">{{ label }}</a>{% endif %}
+{% if let Some(label) = system_label %}<a href="/admin/system">{{ label }}</a>{% endif %}
+{% if let Some(label) = status_label %}<a href="/admin/status?lang={{ lang }}">{{ label }}</a>{% endif %}
+{% if can_view_charts %}<a href="/admin/charts?lang={{ lang }}">{{ charts_label }}</a>{% endif %}
+{% if let Some(label) = newsletter_label %}<a href="/admin/newsletter">{{ label }}</a>{% endif %}
+{% if let Some(label) = forum_label %}<a href="/admin/forum?lang={{ lang }}">{{ label }}</a>{% endif %}
+{% for (href, label) in editorial_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
+{% if let Some(label) = client_build_link %}<a href="/admin/client-build">{{ label }}</a>{% endif %}
+{% if let Some(label) = world_daily_link %}<a href="/admin/today?lang={{ lang }}">{{ label }}</a>{% endif %}
+{% if let Some(label) = character_cases_link %}<a href="/admin/character-cases">{{ label }}</a>{% endif %}
+{% if let Some(label) = enforcement_link %}<a href="/admin/moderation/enforcement">{{ label }}</a>{% endif %}
+{% if let Some(label) = audit_link %}<a href="/admin/console/audit?lang={{ lang }}">{{ label }}</a>{% endif %}
+{% if let Some(label) = projections_link %}<a href="/admin/public-projections">{{ label }}</a>{% endif %}
+{% if let Some(label) = operations_link %}<a href="/admin/world-operations">{{ label }}</a>{% endif %}
+{% if let Some((label, title)) = world_catalog_link %}<a href="/admin/world" title="{{ title }}">{{ label }}</a>{% endif %}
+{% if let Some(label) = downloads_link %}<a href="/admin/downloads">{{ label }}</a>{% endif %}
+{% if let Some(label) = audit_evidence_link %}<a href="/admin/audit-evidence">{{ label }}</a>{% endif %}
+{% if let Some(label) = native_login_link %}<a href="/admin/native-login">{{ label }}</a>{% endif %}
+{% if let Some(label) = pages_link %}<a href="/admin/pages">{{ label }}</a>{% endif %}
+{% if let Some(label) = closure_link %}<a href="/admin/account-closure">{{ label }}</a>{% endif %}
+{% if let Some(label) = incidents_link %}<a href="/admin/incidents">{{ label }}</a>{% endif %}
+{% if let Some(label) = operational_mail_link %}<a href="/admin/operational-mail">{{ label }}</a>{% endif %}
+<a href="/admin/referrals?lang={{ lang }}">{{ self.referral_operations() }}</a>
+{% if hireling_status.is_some() %}<a href="#hireling-status">{{ self.hireling_text("hireling-status-title") }}</a>{% endif %}
+</nav>
+{% if let Some(status) = account_reads %}
+<section class="op-panel op-stack" aria-labelledby="account-read-status">
+<h2 id="account-read-status">{{ self.text("account-read-status-heading") }}</h2>
+<dl>
+<dt>{{ self.text("account-read-api") }}</dt>
+<dd>{% if status.configured %}{{ self.text("account-read-configured") }}{% else %}{{ self.text("account-read-unconfigured") }}{% endif %}</dd>
+<dt>{{ self.text("account-read-journal") }}</dt><dd>{{ self.text("account-read-journal-pending") }}</dd>
+<dt>{{ self.text("account-read-coins") }}</dt><dd>{{ self.text("account-read-coins-off") }}</dd>
+<dt>{{ self.text("account-read-consents") }}</dt>
+<dd>{% if optional_consents %}{{ self.text("account-read-consents-enabled") }}{% else %}{{ self.text("account-read-consents-disabled") }}{% endif %}</dd>
+</dl>
+</section>
+{% endif %}
 {% if manage %}<section class="op-stack"><h2>{{ roles_label }}</h2><ul>{% for (_, key) in roles %}<li>{{ key }}</li>{% endfor %}</ul>
-<form method="post" action="/admin/roles" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="op-field"><label for="account">{{ account_label }}</label><input class="op-input" id="account" name="account" required></div><div class="op-field"><label for="role">{{ role_label }}</label><select class="op-input" id="role" name="role" required>{% for (id,key) in roles %}<option value="{{ id }}">{{ key }}</option>{% endfor %}</select></div><div class="op-row"><button class="op-button" name="action" value="grant">{{ grant }}</button><button class="op-button op-button--secondary" name="action" value="revoke">{{ revoke }}</button></div></form>
+<form method="post" action="/admin/roles" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="op-field"><label for="account">{{ account_label }}</label><input class="op-input" id="account" name="account" required></div><div class="op-field"><label for="role">{{ role_label }}</label><select class="op-input" id="role" name="role" required>{% for (id,key) in roles %}<option value="{{ id }}">{{ key }}</option>{% endfor %}</select></div><div class="op-row"><button class="op-button" name="action" value="grant">{{ grant }}</button>{% if privileged_grants.is_some() %}<button class="op-button op-button--secondary" name="action" value="request-grant">{% if lang == "pl" %}Poproś o nadanie roli uprzywilejowanej{% else %}Request privileged grant{% endif %}</button>{% endif %}<button class="op-button op-button--secondary" name="action" value="revoke">{{ revoke }}</button></div></form>
 <details><summary>{% if lang == "pl" %}Dostępne uprawnienia{% else %}Available permissions{% endif %}</summary><ul>{% for permission in self.permission_catalog() %}<li><code>{{ permission.as_str() }}</code></li>{% endfor %}</ul></details>
-<p>{% if lang == "pl" %}Zmiany ról uprzywilejowanych wymagają odrębnego zatwierdzenia.{% else %}Privileged role changes require separate approval.{% endif %}</p>
+<p>{% if lang == "pl" %}Nadanie roli uprzywilejowanej wymaga zatwierdzenia przez drugiego administratora.{% else %}A second administrator must approve a privileged grant.{% endif %}</p>
+{% if let Some(grants) = privileged_grants %}
+<section class="op-stack">
+<h3>{% if lang == "pl" %}Wnioski o nadanie ról{% else %}Pending role grants{% endif %}</h3>
+{% if grants.is_empty() %}<p>{% if lang == "pl" %}Brak oczekujących wniosków.{% else %}No pending requests.{% endif %}</p>{% endif %}
+{% for grant in grants %}
+<div class="op-panel op-stack">
+<p>{{ role_label }} <code>{{ grant.role_key }}</code></p>
+<p>{{ account_label }} <code>{{ grant.target }}</code></p>
+<p>{% if lang == "pl" %}Wnioskodawca{% else %}Requested by{% endif %} <code>{{ grant.requester }}</code></p>
+<details><summary>{% if lang == "pl" %}Uprawnienia roli{% else %}Role permissions{% endif %}</summary>
+<ul>{% for permission in grant.permissions %}<li><code>{{ permission }}</code></li>{% endfor %}</ul></details>
+{% if self.can_approve(grant) %}
+<form method="post" action="/admin/roles">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="grant_request" value="{{ grant.id }}">
+<input type="hidden" name="version" value="{{ grant.version }}">
+<button class="op-button" name="action" value="approve-grant">{% if lang == "pl" %}Zatwierdź i nadaj rolę{% else %}Approve and grant role{% endif %}</button>
+</form>
+{% endif %}
+</div>
+{% endfor %}
+{% if let Some(after) = next_grant %}<a href="/admin/roles?lang={{ lang }}&amp;grant_after={{ after }}">{% if lang == "pl" %}Starsze wnioski{% else %}Older requests{% endif %}</a>{% endif %}
+</section>
+{% endif %}
 <form method="post" action="/admin/roles" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <label for="role-key">{% if lang == "pl" %}Klucz nowej roli{% else %}New role key{% endif %}</label>
@@ -23,4 +92,7 @@
 </form>
 </section>{% endif %}
 {% if let Some(after) = next %}<a href="/admin/roles?after={{ after }}">{% if lang == "pl" %}Następna strona{% else %}Next page{% endif %}</a>{% endif %}
+{% if let Some(hirelings) = hireling_status %}
+{% include "admin/hireling_status.html" %}
+{% endif %}
 </main></body></html>

@@ -9,7 +9,12 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use sqlx::PgPool;
+use std::{
+    io::{self, Write},
+    sync::{Arc, Mutex},
+};
 use tower::ServiceExt;
+use tracing_subscriber::{filter::Targets, layer::SubscriberExt};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CHILD: &str = "PORTAL_OAUTH_MFA_WEB_CHILD";
 const KEY: [u8; 32] = [7; 32];
@@ -255,6 +260,8 @@ impl Database {
 const CHALLENGE_CHILD: &str = "PORTAL_NATIVE_CHALLENGE_WEB_CHILD";
 const RETURN: &str = "http://127.0.0.1:50123/callback";
 const RETURN_STATE: &str = "Zm9yLXRoZS1uYXRpdmUtbG9naW4tY2hhbGxlbmdlLXRlc3Q";
+// SOURCE: RFC 7636 Appendix B, public PKCE S256 test vector.
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 /// OTERYN_NATIVE_LOGIN_CHALLENGE_V1 through the full `oteryn_web::router`: a
 /// source-triggered challenge stays completable under the shared limiter, a
@@ -297,7 +304,7 @@ fn postgres_web_native_challenge_completes_through_the_router() -> Result {
 }
 
 /// Runs only inside the child process started above.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn challenge_router_flow() -> Result {
     if std::env::var_os(CHALLENGE_CHILD).is_none() {
         return Ok(());
@@ -325,7 +332,74 @@ fn token_post(body: String) -> Result<Request<Body>> {
         .body(Body::from(body))?)
 }
 
+#[derive(Clone, Default)]
+struct TraceCapture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for TraceCapture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("trace buffer lock poisoned"))?
+            .write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn assert_challenge_traces(capture: &TraceCapture, credentials: &[(&str, &str)]) -> Result {
+    let bytes = capture.0.lock().map_err(|_| "trace buffer lock poisoned")?;
+    let output = std::str::from_utf8(&bytes)?;
+    for (label, credential) in credentials {
+        assert!(!credential.is_empty(), "missing test credential: {label}");
+        assert!(
+            !output.contains(credential),
+            "captured tracing exposed the test {label}"
+        );
+    }
+    for (method, route, status) in [
+        ("GET", "/oauth/authorize", 200),
+        ("POST", "/oauth/authorize", 302),
+        ("POST", "/oauth/token", 401),
+        ("POST", "/oauth/token", 403),
+        ("GET", "/oauth/challenge", 303),
+        ("GET", "/oauth/challenge", 200),
+        ("POST", "/oauth/challenge", 302),
+        ("POST", "/oauth/token", 200),
+        ("POST", "/oauth/token", 400),
+        ("POST", "/oauth/token", 429),
+        ("GET", "/oauth/challenge", 429),
+    ] {
+        let span = format!("method={method} route=\"{route}\"");
+        let response = format!("status={status}");
+        assert!(
+            output.lines().any(|line| line.contains(&span)
+                && line.contains("finished processing request")
+                && line.contains(&response)),
+            "missing request trace for {method} {route} with status {status}"
+        );
+    }
+    Ok(())
+}
+
 async fn challenge_flow(db: &Database) -> Result {
+    let capture = TraceCapture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::registry()
+        // Omit SQL query timings, whose digits can coincide with the browser answer.
+        .with(
+            Targets::new()
+                .with_default(tracing::Level::TRACE)
+                .with_target("sqlx::query", tracing::Level::WARN),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone()),
+        );
+    let _subscriber = tracing::subscriber::set_default(subscriber);
     let id: AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('native@example.test',$1,'active','en',now()) RETURNING id")
         .bind(crate::password::hash(PASSWORD)?).fetch_one(&db.pool).await?;
     let cookie = db.session(id, None).await?;
@@ -356,10 +430,7 @@ async fn challenge_flow(db: &Database) -> Result {
         ("grant_type", "authorization_code"),
         ("client_id", "native-test"),
         ("redirect_uri", REDIRECT),
-        (
-            "code_verifier",
-            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
-        ),
+        ("code_verifier", VERIFIER),
         ("code", code.as_str()),
     ])?;
     // Nineteen refused token requests from the same source, then the real one:
@@ -462,8 +533,13 @@ async fn challenge_flow(db: &Database) -> Result {
             ("challenge_token", proof.as_str()),
         ])?
     );
-    let r = app.clone().oneshot(token_post(retry)?).await?;
+    let r = app.clone().oneshot(token_post(retry.clone())?).await?;
     assert_eq!(r.status(), StatusCode::OK);
+    let tokens: serde_json::Value = serde_json::from_slice(&to_bytes(r.into_body(), 4096).await?)?;
+    let access = tokens["access_token"].as_str().ok_or("access token")?;
+    let refresh = tokens["refresh_token"].as_str().ok_or("refresh token")?;
+    let replay = app.clone().oneshot(token_post(retry)?).await?;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
     // One budget for both routes: from a fresh window, token and challenge
     // requests alternate, forty pass and the forty-first and -second (one of
     // each) are refused. The limiter's window is wall-clock; a run that
@@ -497,7 +573,27 @@ async fn challenge_flow(db: &Database) -> Result {
                 "{statuses:?}"
             );
             assert_eq!(statuses[40..], [StatusCode::TOO_MANY_REQUESTS; 2]);
-            return Ok(());
+            return assert_challenge_traces(
+                &capture,
+                &[
+                    ("OAuth code", &code),
+                    ("PKCE verifier", VERIFIER),
+                    ("challenge ID", &challenge),
+                    ("challenge answer", &answer),
+                    ("challenge proof", &proof),
+                    ("access token", access),
+                    ("refresh token", refresh),
+                    ("CSRF token", csrf),
+                    (
+                        "signed-in session token",
+                        signed_in.split_once('=').ok_or("session cookie")?.1,
+                    ),
+                    (
+                        "anonymous session token",
+                        guest.split_once('=').ok_or("session cookie")?.1,
+                    ),
+                ],
+            );
         }
         assert_eq!(round, 0, "the limiter window rolled over twice");
     }

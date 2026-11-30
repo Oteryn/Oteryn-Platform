@@ -34,13 +34,25 @@ pub fn module_router() -> Router<AppState> {
     Router::new()
 }
 
-pub(super) fn module_routes() -> Router<AppState> {
+pub(super) fn module_routes(module_entry_pages: bool) -> Router<AppState> {
     Router::new()
         .route("/pl", get(localized_home))
         .route("/en", get(localized_home))
         .route("/pl/", get(localized_home))
         .route("/en/", get(localized_home))
         .route("/language/{lang}", get(switch_language))
+        .merge(crate::entry_points::routes(module_entry_pages))
+}
+
+pub(super) fn shop_fallback_routes() -> Router<AppState> {
+    Router::new()
+        .route("/static/thais/shop-pl.html", get(shop_fallback))
+        .route("/static/thais/shop-en.html", get(shop_fallback))
+}
+
+async fn shop_fallback(request: Request) -> Response {
+    let lang = path_language(request.uri().path()).unwrap_or_else(|| negotiate(request.headers()));
+    oteryn_ui::shop_fallback(&request_chrome(&request, lang))
 }
 
 /// Build the public surface with explicit transport options.
@@ -79,6 +91,11 @@ impl Language {
     /// Translate a message from the shared Fluent catalog.
     pub fn text(self, id: &str) -> String {
         message(self, id)
+    }
+
+    /// Select the browser locale from the saved preference and Accept-Language.
+    pub fn negotiate(headers: &HeaderMap) -> Self {
+        negotiate(headers)
     }
 
     fn parse(value: &str) -> Option<Self> {
@@ -134,7 +151,7 @@ fn message(lang: Language, id: &str) -> String {
     oteryn_ui::text(lang.code(), id)
 }
 
-fn request_chrome(request: &Request, lang: Language) -> oteryn_ui::Chrome {
+pub(super) fn request_chrome(request: &Request, lang: Language) -> oteryn_ui::Chrome {
     request
         .extensions()
         .get::<oteryn_ui::Chrome>()
@@ -187,7 +204,11 @@ async fn localized_home(request: Request) -> Response {
     oteryn_ui::home(&chrome, &resolve(data).await)
 }
 pub(crate) fn path_language(path: &str) -> Option<Language> {
-    Language::parse(path.split('/').nth(1).unwrap_or_default())
+    match path {
+        "/static/thais/shop-pl.html" => Some(Language::Pl),
+        "/static/thais/shop-en.html" => Some(Language::En),
+        _ => Language::parse(path.split('/').nth(1).unwrap_or_default()),
+    }
 }
 async fn switch_language(Path(lang): Path<String>) -> Response {
     let Some(language) = Language::parse(&lang) else {
@@ -241,7 +262,19 @@ async fn policy(mut request: Request, next: Next) -> Response {
         response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let status = response.status();
-    if path != oteryn_gameauth::locator::PATH
+    let registration_paused = !json
+        && status == StatusCode::SERVICE_UNAVAILABLE
+        && response
+            .extensions()
+            .get::<crate::register::PausedRegistration>()
+            .is_some();
+    if !matches!(
+        path.as_str(),
+        oteryn_gameauth::locator::PATH
+            | "/internal/v1/game-auth/native-runtime-status"
+            | "/internal/v1/game-auth/native-scope-assignments"
+            | "/internal/v1/game-auth/native-scope-revocations"
+    ) && !registration_paused
         && matches!(
             status.as_u16(),
             400 | 403 | 404 | 405 | 413 | 422 | 429 | 500 | 503
@@ -274,10 +307,15 @@ async fn policy(mut request: Request, next: Next) -> Response {
         }
         response = replacement;
     }
-    let headers = response.headers_mut();
     let csp = format!(
         "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
+    let csp = if let Some(turnstile) = response.extensions().get::<crate::chrome::TurnstileCsp>() {
+        turnstile.extend(&csp)
+    } else {
+        csp
+    };
+    let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, value);
     }
@@ -309,7 +347,10 @@ async fn policy(mut request: Request, next: Next) -> Response {
         header::VARY,
         HeaderValue::from_static("Accept, Accept-Language, Cookie"),
     );
-    let cache = if path.starts_with("/static/") && status.is_success() {
+    let html = headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/html"));
+    let cache = if path.starts_with("/static/") && status.is_success() && !html {
         if hashed_name(&path) {
             "public, max-age=31536000, immutable"
         } else {
@@ -352,6 +393,35 @@ mod tests {
                 .to_vec(),
         )?)
     }
+
+    #[tokio::test]
+    async fn shop_fallback_serves_a_complete_localized_document() -> TestResult {
+        for lang in ["pl", "en"] {
+            let path = format!("/static/thais/shop-{lang}.html");
+            let app = app()?;
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::get(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = html(response).await?;
+            let title = oteryn_ui::text(lang, "shop-fallback-title");
+            assert!(!title.is_empty());
+            assert!(body.contains(&format!("<h1>{title}</h1>")));
+            assert!(body.contains("id=\"portal-header\""));
+            assert!(body.contains("role=\"status\""));
+
+            let response = app
+                .oneshot(HttpRequest::head(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(html(response).await?.is_empty());
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn r7_device_keeps_contract_error() -> TestResult {
         let response = app()?
@@ -378,6 +448,68 @@ mod tests {
             html(response).await?.is_empty(),
             "locator 503 must be empty"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_wire_refusals_keep_empty_bodies() -> TestResult {
+        use oteryn_internal_api::guard::{Identity, VerifiedClient};
+
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let config = |key: &str| {
+            Some(match key {
+                "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED"
+                | "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED" => "true",
+                "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => {
+                    r#"{"node":["01934f10-7c02-7001-805b-3b1122334401/01934f10-7c02-7001-805b-3b1122334402"]}"#
+                }
+                "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES" => {
+                    r#"{"authority":["01934f10-7c02-7001-805b-3b1122334401/01934f10-7c02-7001-805b-3b1122334402"]}"#
+                }
+                _ => return None,
+            }.to_owned())
+        };
+        let disabled = app()?;
+        let enabled = finish(
+            oteryn_gameauth::runtime::configured_routes(pool.clone(), config)
+                .merge(oteryn_gameauth::scopes::configured_routes(pool, config)),
+        );
+
+        for (path, peer) in [
+            ("/internal/v1/game-auth/native-runtime-status", "node"),
+            (
+                "/internal/v1/game-auth/native-scope-assignments",
+                "authority",
+            ),
+            (
+                "/internal/v1/game-auth/native-scope-revocations",
+                "authority",
+            ),
+        ] {
+            let verified = VerifiedClient::from_verified_tls13_http11(Identity::san(peer)?);
+            for accept in ["text/html", "application/json"] {
+                for (router, identity, status) in [
+                    (&disabled, None, StatusCode::SERVICE_UNAVAILABLE),
+                    (&enabled, None, StatusCode::UNAUTHORIZED),
+                    (&enabled, Some(verified.clone()), StatusCode::BAD_REQUEST),
+                ] {
+                    let mut request = HttpRequest::post(path)
+                        .header(header::ACCEPT, accept)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{"))?;
+                    if let Some(identity) = identity {
+                        request.extensions_mut().insert(identity);
+                    }
+                    let response = router.clone().oneshot(request).await?;
+                    assert_eq!(response.status(), status, "{path} ({accept})");
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    assert!(
+                        html(response).await?.is_empty(),
+                        "{path} ({accept}, {status})"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -449,14 +581,41 @@ mod tests {
             "<main ",
             "<footer ",
             "href=\"#main\"",
-            "<h1 id=\"hero-title\">News</h1>",
+            "<h1 id=\"hero-title\">Home</h1>",
+            "<h2>News</h2>",
             "href=\"/pl/\"",
         ] {
             assert!(body.contains(expected), "missing {expected}");
         }
-        assert_eq!(body.matches("<script").count(), 1);
+        assert_eq!(body.matches("<script").count(), 2);
         assert!(body.contains("src=\"/static/thais/home.js\""));
+        assert!(body.contains("src=\"/static/status/status.js\""));
         assert!(!body.contains("style="));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_start_resolves_to_a_localized_guide() -> TestResult {
+        let app = app()?;
+        let response = app
+            .clone()
+            .oneshot(HttpRequest::get("/getting-started").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()[header::LOCATION], "/pl/start");
+        for lang in ["pl", "en"] {
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::get(format!("/{lang}/start")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            assert!(html(response).await?.contains("id=\"jak-zaczac\""));
+        }
+        let response = app
+            .oneshot(HttpRequest::get("/de/start").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
 

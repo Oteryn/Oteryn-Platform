@@ -3,9 +3,11 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
-use std::sync::Arc;
+use std::{io::Write, os::unix::fs::OpenOptionsExt, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -27,14 +29,23 @@ fn tokens() -> Result<ServiceTokens, Box<dyn std::error::Error>> {
     std::fs::create_dir(&dir)?;
     let current = dir.join("current");
     let previous = dir.join("previous");
-    std::fs::write(
-        &current,
-        format!("{:x}\n", Sha256::digest(CURRENT.as_bytes())),
-    )?;
-    std::fs::write(
-        &previous,
-        format!("{:X}", Sha256::digest(PREVIOUS.as_bytes())),
-    )?;
+    for (path, hash) in [
+        (
+            &current,
+            format!("{:x}\n", Sha256::digest(CURRENT.as_bytes())),
+        ),
+        (
+            &previous,
+            format!("{:X}", Sha256::digest(PREVIOUS.as_bytes())),
+        ),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(hash.as_bytes())?;
+    }
     let result = ServiceTokens::from_files(&current, Some(&previous));
     std::fs::remove_dir_all(dir)?;
     Ok(result?)
@@ -49,7 +60,7 @@ impl AccountStateLookup for TestAccounts {
     ) -> Future<'a, AccountState> {
         Box::pin(async move {
             let state: Option<String> =
-                sqlx::query_scalar("SELECT state FROM fixture_accounts WHERE id = $1 FOR UPDATE")
+                sqlx::query_scalar("SELECT state FROM accounts WHERE id = $1 FOR UPDATE")
                     .bind(account)
                     .fetch_optional(connection)
                     .await
@@ -63,7 +74,32 @@ impl AccountStateLookup for TestAccounts {
     }
 }
 #[derive(Debug)]
-struct TestAuthority;
+struct TestSigner(SigningKey);
+impl TestSigner {
+    fn sign_input(&self, input: &str) -> String {
+        format!(
+            "{input}.{}",
+            URL_SAFE_NO_PAD.encode(self.0.sign(input.as_bytes()).to_bytes())
+        )
+    }
+}
+impl GrantSigner for TestSigner {
+    fn prepare(&self) -> Future<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn sign(&self, payload: &[u8], _: u64, _: u64) -> Result<String, Error> {
+        let header = URL_SAFE_NO_PAD.encode(grant::header("test")?);
+        Ok(self.sign_input(&format!("{header}.{}", URL_SAFE_NO_PAD.encode(payload))))
+    }
+
+    fn resign(&self, input: &str, _: u64, _: u64) -> Result<String, Error> {
+        Ok(self.sign_input(input))
+    }
+}
+
+#[derive(Debug)]
+struct TestAuthority(Option<Arc<TestSigner>>);
 impl AdmissionAuthority for TestAuthority {
     fn redeem<'a>(
         &'a self,
@@ -115,7 +151,10 @@ impl AdmissionAuthority for TestAuthority {
                     protocol_major: 1,
                     transport_profile: 1,
                 },
-                token: "synthetic.header.signature".into(),
+                token: match &self.0 {
+                    Some(signer) => signer.sign(br#"{"profile":"test"}"#, 0, 0)?,
+                    None => "synthetic.header.signature".into(),
+                },
                 expires_at_ms: now + 20_000,
             })
         })
@@ -162,6 +201,11 @@ impl Database {
         ))
         .execute(&pool)
         .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261128120400_gap_id_5_admission_replay_generation.sql"
+        ))
+        .execute(&pool)
+        .await?;
         // §19.3 fence and the §19.4 attempt namespace every fresh admission touches.
         sqlx::raw_sql(include_str!(
             "../../../../migrations/20261112100008_s19_play_generations.sql"
@@ -169,8 +213,8 @@ impl Database {
         .execute(&pool)
         .await?;
         sqlx::raw_sql("CREATE TABLE native_recovery_handles (handle_hash bytea PRIMARY KEY, account_id uuid NOT NULL, revoked_at bigint); CREATE TABLE native_recoveries (attempt_ref uuid PRIMARY KEY)").execute(&pool).await?;
-        sqlx::raw_sql("CREATE TABLE fixture_accounts (id uuid PRIMARY KEY, state text NOT NULL); CREATE TABLE fixture_tickets (hash bytea PRIMARY KEY, account_id uuid NOT NULL, used boolean NOT NULL DEFAULT false)").execute(&pool).await?;
-        sqlx::query("INSERT INTO fixture_accounts VALUES ($1, 'active')")
+        sqlx::raw_sql("CREATE TABLE accounts (id uuid PRIMARY KEY, state text NOT NULL, native_security_generation bigint NOT NULL DEFAULT 1); CREATE TABLE fixture_tickets (hash bytea PRIMARY KEY, account_id uuid NOT NULL, used boolean NOT NULL DEFAULT false)").execute(&pool).await?;
+        sqlx::query("INSERT INTO accounts VALUES ($1, 'active')")
             .bind(Uuid::parse_str(ACCOUNT)?)
             .execute(&pool)
             .await?;
@@ -195,7 +239,7 @@ impl Database {
                 ..Default::default()
             },
             Arc::new(TestAccounts),
-            Arc::new(TestAuthority),
+            Arc::new(TestAuthority(None)),
         )
     }
     async fn close(self) -> TestResult {
@@ -345,7 +389,12 @@ async fn default_off_and_missing_configuration_fail_closed() -> TestResult {
 #[test]
 fn invalid_hash_files_and_redacted_debug() -> TestResult {
     let path = std::env::temp_dir().join(format!("admission-hash-{}", Uuid::now_v7()));
-    std::fs::write(&path, "invalid")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(b"invalid")?;
     assert!(ServiceTokens::from_files(&path, None).is_err());
     std::fs::remove_file(path)?;
     assert_eq!(format!("{:?}", tokens()?), "ServiceTokens{redacted}");
@@ -381,7 +430,7 @@ async fn db_suspended_unknown_and_ambiguous_accounts_are_refused_and_rolled_back
         return Ok(());
     };
     for state in ["suspended", "unknown", "ambiguous"] {
-        sqlx::query("UPDATE fixture_accounts SET state = $1")
+        sqlx::query("UPDATE accounts SET state = $1")
             .bind(state)
             .execute(&db.pool)
             .await?;
@@ -395,7 +444,7 @@ async fn db_suspended_unknown_and_ambiguous_accounts_are_refused_and_rolled_back
                 .await?
         );
     }
-    sqlx::query("DELETE FROM fixture_accounts")
+    sqlx::query("DELETE FROM accounts")
         .execute(&db.pool)
         .await?;
     assert_eq!(
@@ -428,6 +477,48 @@ async fn db_same_attempt_is_idempotent_and_changed_attempt_conflicts() -> TestRe
     assert_eq!(db.count().await?, 1);
     db.close().await
 }
+#[tokio::test]
+async fn db_retained_attempt_denies_stale_generation_and_preserves_conflict() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let signer = Arc::new(TestSigner(SigningKey::from_bytes(&[7; 32])));
+    let app = router(
+        db.pool.clone(),
+        AdmissionConfig {
+            enabled: true,
+            tokens: Some(db.tokens.clone()),
+            signer: Some(signer.clone()),
+            ..Default::default()
+        },
+        Arc::new(TestAccounts),
+        Arc::new(TestAuthority(Some(signer))),
+    );
+    let admitted = send(app.clone(), CURRENT, body()).await?;
+    let retry = send(app.clone(), CURRENT, body()).await?;
+    assert_eq!(admitted.0, StatusCode::OK);
+    assert_eq!(retry.0, StatusCode::OK);
+    assert!(wire::token(&admitted.1)? == wire::token(&retry.1)?);
+    // Model the Identity writer advancing authorization while retaining the binding.
+    sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1")
+        .execute(&db.pool)
+        .await?;
+    let changed = body().replace_bytes(TICKET.as_bytes(), b"another-synthetic-ticket");
+    assert_eq!(
+        send(app.clone(), CURRENT, changed).await?,
+        (
+            StatusCode::CONFLICT,
+            Error::AttemptConflict.body(Some(ATTEMPT))
+        )
+    );
+    let stale = send(app, CURRENT, body()).await?;
+    assert_eq!(db.count().await?, 1);
+    db.close().await?;
+    assert_eq!(stale.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(stale.1, Error::SecurityDenied.body(Some(ATTEMPT)));
+    Ok(())
+}
+
 #[tokio::test]
 async fn db_concurrent_same_attempt_creates_one_row() -> TestResult {
     let Some(db) = Database::new().await? else {

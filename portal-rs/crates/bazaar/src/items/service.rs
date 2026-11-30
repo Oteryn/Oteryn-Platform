@@ -1,5 +1,5 @@
 use super::*;
-use crate::{BidOutcome, Offer, Reservation, proxy_bid};
+use crate::{BidOutcome, Offer, Reservation, funded_proxy_bid};
 
 #[derive(Debug, Clone)]
 pub struct Items<A, R, G> {
@@ -112,6 +112,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 accept_offers: matches!(input.mode, Mode::Offers | Mode::Buy),
                 ends_at: end,
             },
+            None,
         )
         .await?;
         sqlx::query("INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity,requested_price,buy_now_price,message) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
@@ -194,7 +195,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         if row.ends_at <= now {
             return Err(Error::IllegalTransition);
         }
-        let (leader, price) = proxy_bid(&row, actor, amount)?;
+        let (leader, price) = funded_proxy_bid(&row, actor, amount)?;
         let mut actors = vec![actor];
         if let Some(old) = row.leader {
             actors.push(old);
@@ -207,6 +208,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: actor,
                     currency: Currency::Coins,
                     amount,
@@ -297,7 +299,13 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
             return Err(Error::Denied);
         }
         crate::bounded::admit_offer(&mut tx, listing).await?;
-        let offer = request;
+        // Wanted notices bind the seller's deposit to the request ID.
+        // A sell offer owns a separate, server-generated coin hold key.
+        let offer = if row.form == Form::WantToBuy {
+            request
+        } else {
+            oteryn_core::new_id()
+        };
         if row.form == Form::WantToBuy {
             if !self
                 .authority
@@ -313,6 +321,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                     &mut tx,
                     Reservation {
                         id: offer,
+                        listing_id: listing,
                         account: actor,
                         currency: Currency::Coins,
                         amount,
@@ -388,6 +397,16 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
             }
 
             let buyer = if row.form == Form::WantToBuy {
+                if !resumed
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1)",
+                    )
+                    .bind(selected)
+                    .fetch_one(&mut *tx)
+                    .await?
+                {
+                    return Err(Error::IdempotencyConflict);
+                }
                 actor
             } else {
                 chosen.account
@@ -403,6 +422,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                         &mut tx,
                         Reservation {
                             id: selected,
+                            listing_id: listing,
                             account: buyer,
                             currency: Currency::Coins,
                             amount: chosen.amount,
@@ -526,6 +546,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: actor,
                     currency: Currency::Coins,
                     amount,
@@ -569,6 +590,7 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: winner,
                     currency: Currency::Coins,
                     amount: row.leader_max.ok_or(Error::Denied)?,

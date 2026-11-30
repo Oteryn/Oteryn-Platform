@@ -56,7 +56,7 @@ receives 401. Purpose keys must be distinct from Character/Bazaar/public project
 identities; deployment owners provision that separation.
 
 Responses are at most 256 bytes and always `Cache-Control: no-store`.
-200 contains the canonical accepted result; non-200 responses have empty bodies,
+200 contains the canonical `accepted` or `superseded` result; non-200 responses have empty bodies,
 using 400/401/409/429/503 (contract diagnostics 5002–5007). Initial enqueue returns
 retryable 503; 200 follows only after the worker commits. Identical retries use a
 stable local receipt identity. Game retries 429/503 with bounded backoff up to 10s.
@@ -67,9 +67,11 @@ There is no pull API or inbound Game listener, and page rendering never calls Ga
 Each subject publication is a complete snapshot. Empty lists withdraw display;
 they do not mean VOID or zero standings. The worker validates canonical bytes,
 registered World identity, immutable question/occurrence identity, revision order,
-correction lineage and final-state rules. Equal revision with different content,
-revision gaps and regressions fail closed. SCHEDULED/LOCKED observations retain
-controls but never open predictions or appear as decided outcomes.
+correction lineage and final-state rules. In the same recovery fence, a lower
+revision is superseded, and equal content retains its first observation. Equal
+revision with different content fails closed. Revision gaps await predecessors. SCHEDULED/LOCKED observations retain
+controls and can appear in the Portal prediction view. Only a current SCHEDULED
+record opens the form before its lock time.
 
 Game acknowledges retained snapshots/correction lineage before advancing either
 family watermark. Platform processes its durable queue in arrival order. Serving
@@ -83,14 +85,15 @@ records cannot be rewritten by recovery.
 Watermarks are monotone within an epoch, complete_through <= observed_at, with no
 future time beyond 1s uncertainty. Every serve checks
 `now - complete_through + 1 <= 30`. Staleness closes serving with 503; it cannot
-fabricate results. No snapshot manifest or extra feed is required.
+fabricate results. A snapshot must be covered by its own family watermark. No
+snapshot manifest or extra feed is required.
 
 Native ANL audit envelopes remain Game-owned. Platform retains canonical admitted
 snapshots, their verified SPKI identity, local receipts and derived adapter audit
 payloads. These local records are not native Game provenance. For compatibility,
 historical SQL columns named `signature` and `peer_certificate_sha256` store the
 verified SPKI identity; old signature metadata and certificate digests fail the
-new grammar. No migration or old migration checksum change is needed.
+new grammar. The prediction migration leaves the published feed migrations unchanged.
 Local audit expiry uses immutable snapshot observation timestamps; first observed
 final-freeze retention is preserved across retries. Raw inbox/audit/history is
 bounded to P90D; minimal non-reuse, receipt and final-state controls persist.
@@ -101,8 +104,11 @@ Owner acceptance flags `accepted_sources`, `accepted_season_rules`,
 `accepted_final_freeze`, `accepted_pki` default true. `OTERYN_LEAGUE_POLICY` may
 supply these boolean members; malformed policy refuses. Policy flags never
 substitute for deployment trust or Game source facts. Outcome mappings, seasons,
-scoring, guild attribution and correction windows remain Game-owned. There are no
-predictions, stakes, rewards, Wallet/Store effects or inferred season-pass sources.
+scoring, guild attribution and correction windows remain Game-owned. The Portal records one stake-free prediction per
+eligible account and scores it from the verified CLOSED result. There are no
+rewards, Wallet/Store effects or inferred season-pass sources. See the
+[GAP-64 qualification notes](../../../../../docs/product/GAP-64_LEAGUE_QUALIFICATION.md)
+for operator status and remaining producer evidence.
 
 Defaults: 16 TLS connections, 2s handshake, 5s exchange, 120 requests/minute,
 64 queued requests per worker tick. Lower connection/batch caps through

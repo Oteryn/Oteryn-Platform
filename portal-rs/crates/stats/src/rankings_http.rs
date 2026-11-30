@@ -10,21 +10,58 @@ use axum::{
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
 use serde::Deserialize;
 
-struct Unavailable;
-impl PublicCatalog for Unavailable {
-    fn characters(&self, _: Kind) -> CatalogFuture<'_> {
-        Box::pin(async { Err(Error::Unavailable) })
+#[derive(Clone)]
+enum Source {
+    Custom(Rankings),
+    Configured(Arc<ConfiguredSources>),
+}
+struct ConfiguredSources {
+    growth: super::catalog::GrowthCatalog,
+    events: super::events::EventCatalog,
+}
+impl Source {
+    fn availability(&self, kind: Kind) -> Result<(), Error> {
+        match self {
+            Self::Custom(reader) => reader.catalog.availability(kind),
+            Self::Configured(sources) if kind.is_growth() => sources.growth.availability(),
+            Self::Configured(sources) if matches!(kind, Kind::NameChanges | Kind::Transfers) => {
+                sources.events.availability()
+            }
+            Self::Configured(_) => Err(Error::Unsupported),
+        }
     }
 }
-/// A current privacy/catalog adapter is required before enabling public statistics.
+
+#[derive(Clone)]
+struct Surface {
+    enabled: bool,
+    source: Source,
+}
+
+/// The public surface retains its default-off flag and the synthetic staging adapter.
 pub fn configured_router(db: PgPool) -> Router {
-    router(Rankings {
-        db,
-        enabled: std::env::var("PORTAL_GROWTH_RANKINGS_ENABLED").as_deref() == Ok("true"),
-        catalog: Arc::new(Unavailable),
-    })
+    let enabled = std::env::var("PORTAL_GROWTH_RANKINGS_ENABLED").as_deref() == Ok("true");
+    let source = if crate::staging::enabled() {
+        Source::Custom(Rankings {
+            catalog: Arc::new(crate::staging::Samples::new(db.clone())),
+            db,
+            enabled,
+        })
+    } else {
+        Source::Configured(Arc::new(ConfiguredSources {
+            growth: super::catalog::GrowthCatalog::configured(db.clone()),
+            events: super::events::EventCatalog::configured(db),
+        }))
+    };
+    mount(Surface { enabled, source })
 }
 pub fn router(state: Rankings) -> Router {
+    mount(Surface {
+        enabled: state.enabled,
+        source: Source::Custom(state),
+    })
+}
+fn mount(state: Surface) -> Router {
     Router::new()
         .route("/{lang}/stats/rankings/{kind}", get(handle))
         .with_state(state)
@@ -120,7 +157,10 @@ struct Page {
     message: String,
     hint: String,
     labels: Vec<String>,
-    kinds: Vec<(String, String)>,
+    kinds: Vec<(String, String, bool)>,
+    kind: String,
+    enabled: bool,
+    show_filters: bool,
     rows: Vec<(usize, String, String, String)>,
     worlds: Vec<(String, String)>,
     vocations: Vec<String>,
@@ -132,7 +172,7 @@ struct Page {
     next: String,
 }
 async fn handle(
-    State(state): State<Rankings>,
+    State(state): State<Surface>,
     Path((lang, kind)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -155,8 +195,17 @@ async fn handle(
         .to_vec(),
         kinds: Kind::ALL
             .iter()
-            .map(|(_, k)| (k.to_string(), text.get(k)))
+            .map(|(kind, slug)| {
+                (
+                    slug.to_string(),
+                    text.get(slug),
+                    state.source.availability(*kind).is_ok(),
+                )
+            })
             .collect(),
+        kind: kind.clone(),
+        enabled: state.enabled,
+        show_filters: state.enabled,
         rows: vec![],
         worlds: vec![],
         vocations: (0..=5)
@@ -179,9 +228,21 @@ async fn handle(
             .map(|(k, _)| *k)
             .ok_or(Error::NotFound)?;
         let filters = parse(raw.as_deref().unwrap_or(""))?;
-        let ranking = state
-            .load(k, time::OffsetDateTime::now_utc().date(), &filters)
-            .await?;
+        let today = time::OffsetDateTime::now_utc().date();
+        let ranking = match &state.source {
+            Source::Custom(reader) => reader.load(k, today, &filters).await?,
+            source @ Source::Configured(sources) => {
+                source.availability(k)?;
+                if k.is_growth() {
+                    sources.growth.load(k, today, &filters).await?
+                } else {
+                    sources.events.load(k, today, &filters).await?
+                }
+            }
+        };
+        if matches!(k, Kind::NameChanges | Kind::Transfers) {
+            page.hint = text.get("observed");
+        }
         page.worlds = ranking.worlds;
         page.world = filters.world.map(|v| v.to_string()).unwrap_or_default();
         page.vocation = filters.vocation.map(|v| v.to_string()).unwrap_or_default();
@@ -219,15 +280,17 @@ async fn handle(
     let status = match result {
         Ok(()) => StatusCode::OK,
         Err(e) => {
+            page.show_filters &= !matches!(e, Error::Unavailable | Error::Unsupported);
             page.message = text.get(match e {
                 Error::Disabled | Error::NotFound => "not-found",
                 Error::Invalid => "invalid",
                 Error::Unavailable => "unavailable",
+                Error::Unsupported => "unsupported",
             });
             match e {
                 Error::Disabled | Error::NotFound => StatusCode::NOT_FOUND,
                 Error::Invalid => StatusCode::BAD_REQUEST,
-                Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                Error::Unavailable | Error::Unsupported => StatusCode::SERVICE_UNAVAILABLE,
             }
         }
     };
@@ -279,7 +342,9 @@ mod tests {
             for (_, key) in Kind::ALL {
                 assert!(!text.get(key).is_empty());
             }
-            assert!(!text.get("unavailable").is_empty());
+            for key in ["unavailable", "unsupported", "observed"] {
+                assert!(!text.get(key).is_empty());
+            }
         }
     }
 }

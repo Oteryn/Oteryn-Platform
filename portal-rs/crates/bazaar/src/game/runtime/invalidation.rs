@@ -83,7 +83,8 @@ impl Runtime {
             return Ok(());
         }
         let settling: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1)
+            "SELECT EXISTS(SELECT 1 FROM bazaar_auction_annulments WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1)
                  OR EXISTS(SELECT 1 FROM bazaar_item_sales WHERE listing_id=$1)
                  OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales WHERE listing_id=$1)
                  OR EXISTS(SELECT 1 FROM bazaar_game_outbox WHERE listing_id=$1

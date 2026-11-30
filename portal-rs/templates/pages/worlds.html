@@ -21,7 +21,7 @@
 </header>
 <main id="main" tabindex="-1" class="op-panel op-stack">
   <h1>{{ language.text("worlds-title") }}</h1>
-  <p class="op-muted">{{ language.text("worlds-description") }}</p>
+  {% if registry_only %}<p class="op-muted">{{ language.text("worlds-description") }}</p>{% endif %}
   {% if worlds.is_empty() %}
     {% call empty::empty(language.text("worlds-empty"), language.text("worlds-empty-description"), language.text("home-link"), "/") %}{% endcall %}
   {% else %}
@@ -32,12 +32,13 @@
         {% if let Some(pvp) = world.pvp %}<dt>{{ language.text("worlds-pvp") }}</dt><dd>{{ pvp }}</dd>{% endif %}
         {% if let Some(location) = world.location %}<dt>{{ language.text("worlds-location") }}</dt><dd>{{ location }}</dd>{% endif %}
         <dt>{{ language.text("worlds-status") }}</dt>
-        <dd>{% if world.status == "online" %}{% call badge::badge(language.text("worlds-online"), "success") %}{% endcall %}{% else %}{% call badge::badge(language.text("worlds-unknown"), "warning") %}{% endcall %}{% endif %}</dd>
+        <dd>{% if world.status == "online" %}{% call badge::badge(self.status_label(world.status), "success") %}{% endcall %}{% else %}{% call badge::badge(self.status_label(world.status), "warning") %}{% endcall %}{% endif %}</dd>
         <dt>{{ language.text("worlds-players") }}</dt>
         <dd>{% if let Some(count) = world.count %}{{ count }}{% else %}{{ language.text("worlds-unknown") }}{% endif %}</dd>
         <dt>{{ language.text("worlds-as-of") }}</dt>
-        <dd>{% if let Some(as_of) = world.as_of %}{{ as_of }}{% else %}{{ language.text("worlds-unknown") }}{% endif %}</dd>
+        <dd>{% if let Some(as_of) = world.as_of_utc() %}<time datetime="{{ as_of }}">{{ as_of }}</time>{% if let Some(age) = world.observation_age_seconds %} ({{ age }} s){% endif %}{% else %}{{ language.text("worlds-unknown") }}{% endif %}</dd>
       </dl>
+      <a href="/{{ lang }}/worlds/{{ world.id }}/uptime">{{ language.text("world-uptime-title") }} · {{ world.name }}</a>
     </article>
     {% endfor %}
   {% endif %}

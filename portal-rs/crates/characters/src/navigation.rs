@@ -1,16 +1,28 @@
 //! Account section navigation, using existing feature flags.
 use oteryn_ui::{Group, Registry};
-/// Register the character creation link when the browser route is mounted.
+/// Register character and account display links.
 pub fn register(registry: &mut Registry) {
-    let flag = |key| std::env::var(key).as_deref() == Ok("true");
-    // Match the mount condition in create_web::configured_router.
     registry.section(
-        flag("OTERYN_CHARACTER_CREATE_WEB_ENABLED")
-            && flag("OTERYN_CHARACTER_COMMANDS_ENABLED")
-            && flag("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED"),
+        crate::create_web::Settings::configured().exchange_ready(),
         "create-character",
         "shell-create-character",
         "account/characters/new",
+        Group::Account,
+        false,
+    );
+    registry.section(
+        std::env::var("OTERYN_ACCOUNT_BADGES_ENABLED").as_deref() == Ok("true"),
+        "account-badges",
+        "shell-account-badges",
+        "account/badges",
+        Group::Account,
+        false,
+    );
+    registry.section(
+        true,
+        "account-display",
+        "shell-account-display",
+        "account/display",
         Group::Account,
         false,
     );
@@ -24,7 +36,13 @@ mod tests {
     #[test]
     fn character_creation_link_requires_all_route_flags() -> std::io::Result<()> {
         const EXPECT_LINK: &str = "OTERYN_TEST_EXPECT_CHARACTER_CREATION_LINK";
+        const SOURCE: &str = "oteryn:character-authority:primary";
         if let Ok(expected) = env::var(EXPECT_LINK) {
+            crate::create_web::Settings::configure_exchange(crate::commands::Settings {
+                enabled: true,
+                source_authority: SOURCE.into(),
+                ..Default::default()
+            });
             let mut registry = Registry::default();
             register(&mut registry);
             let chrome = registry.chrome("en", "/en/", oteryn_ui::Account::Anonymous);
@@ -48,7 +66,7 @@ mod tests {
                 "navigation::tests::character_creation_link_requires_all_route_flags",
             ]);
             child.env(EXPECT_LINK, disabled.is_none().to_string());
-            child.env_remove("OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY");
+            child.env("OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY", SOURCE);
             for flag in flags {
                 child.env(
                     flag,

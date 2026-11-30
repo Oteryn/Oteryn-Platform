@@ -4,6 +4,7 @@ oauth-approve = Allow
 oauth-deny = Cancel
 oauth-skip = Skip to content
 oauth-account-services = Allow the registered game client to access account services, including coin purchases (game:account-services)?
+oauth-account-read = Allow this registered client to read your account summary and portal notifications (account:read)?
 challenge-title = Oteryn sign-in check
 challenge-intro = Your sign-in needs one extra check. Type the code below and confirm, then return to the game. The game continues automatically.
 challenge-code-label = Code

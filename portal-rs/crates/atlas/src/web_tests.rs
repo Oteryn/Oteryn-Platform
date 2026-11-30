@@ -17,10 +17,13 @@ async fn flag_off_hides_route() -> TestResult {
         directory: PathBuf::from("unused"),
         world,
     });
-    let response = app
-        .oneshot(Request::get("/en/atlas").body(Body::empty())?)
-        .await?;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for path in ["/en/atlas", "/en/atlas/7/100/200", "/en/atlas?q=npc"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
     Ok(())
 }
 
@@ -95,7 +98,23 @@ async fn postgres_viewer_routes() -> TestResult {
             "secret",
             serde_json::json!({"declaration":{"npc":"hidden-npc","cell":{"x":100,"y":200,"floor":7}}}),
         ),
-        ("npcs", "public-npc", serde_json::json!({})),
+        (
+            "npc-placements",
+            "prefix",
+            serde_json::json!({"declaration":{"npc":"a-keeper","cell":{"x":101,"y":200,"floor":7}}}),
+        ),
+        (
+            "npcs",
+            "a-keeper",
+            serde_json::json!({"definition":{"name":"Keeper of Keys"}}),
+        ),
+        (
+            "npcs",
+            "public-npc",
+            serde_json::json!({"definition": {"semantics": {"presentation": {
+                "state": "KNOWN", "value": {"name": {"state": "KNOWN", "value": "Keeper"}}
+            }}}}),
+        ),
         ("npcs", "hidden-npc", serde_json::json!({})),
     ] {
         sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ('01900000-0000-7000-8000-000000000001',$1,$2,$3,true)").bind(oteryn_world::canonical_kind(kind)).bind(key).bind(data).execute(&pool).await?;
@@ -151,10 +170,108 @@ async fn postgres_viewer_routes() -> TestResult {
         let body = String::from_utf8(to_bytes(r.into_body(), 1_000_000).await?.to_vec())?;
         assert!(body.contains(&format!("lang=\"{lang}\"")));
         assert!(body.contains("&#34;x&#34;:100"));
+        assert!(body.contains("aria-describedby=\"help status\""));
+        assert!(body.contains("id=\"status\" role=\"status\" aria-atomic=\"true\""));
+        assert!(body.contains(&translate(lang, "controls")));
+        assert!(body.contains(&translate(lang, "position")));
         assert!(body.contains("public-npc"));
         assert!(!body.contains("hidden-npc"));
     }
+    let mut bodies = Vec::new();
     for path in [
+        "/en/atlas/7/100/200?zoom=0",
+        "/en/atlas?x=100&y=200&z=7&zoom=0",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+        let data = body.split_once("data-map=\"").ok_or("map data")?.1;
+        bodies.push(data.split_once('"').ok_or("map data end")?.0.to_owned());
+    }
+    assert_eq!(bodies[0], bodies[1]);
+    let response = app
+        .clone()
+        .oneshot(Request::get("/en/atlas?q=KEEPER").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+    let exact = body
+        .find(">Keeper (100, 200, 7)</a>")
+        .ok_or("exact match")?;
+    let prefix = body
+        .find(">Keeper of Keys (101, 200, 7)</a>")
+        .ok_or("prefix match")?;
+    assert!(exact < prefix);
+    assert!(!body.contains("hidden-npc"));
+    let pinned_tile = format!("{tile}?publication=01900000-0000-7000-8000-000000000001");
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::get(&pinned_tile).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let next = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(next)
+        .bind(&version)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(next)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::get(&pinned_tile).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query(
+        "UPDATE world_active_version SET version_id='01900000-0000-7000-8000-000000000001'",
+    )
+    .execute(&pool)
+    .await?;
+    let mut publisher = pool.begin().await?;
+    sqlx::query("LOCK TABLE world_entities IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *publisher)
+        .await?;
+    let page = tokio::spawn(
+        app.clone()
+            .oneshot(Request::get("/en/atlas").body(Body::empty())?),
+    );
+    // Wait until the viewer has read its initial publication and reaches the marker read.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE relation='world_entities'::regclass AND mode='AccessShareLock' AND NOT granted)",
+            ).fetch_one(&pool).await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await??;
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(next)
+        .execute(&mut *publisher)
+        .await?;
+    publisher.commit().await?;
+    assert_eq!(page.await??.status(), StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query(
+        "UPDATE world_active_version SET version_id='01900000-0000-7000-8000-000000000001'",
+    )
+    .execute(&pool)
+    .await?;
+    for path in [
+        "/en/atlas/7/100/200?x=100",
+        "/en/atlas/7/99/200",
+        "/en/atlas?q=%00",
         "/en/atlas?x=-1&y=200",
         "/en/atlas?x=99&y=200",
         "/en/atlas?x=100",
@@ -186,11 +303,22 @@ async fn postgres_viewer_routes() -> TestResult {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        app.oneshot(Request::get("/en/atlas?z=99").body(Body::empty())?)
+        app.clone()
+            .oneshot(Request::get("/en/atlas?z=99").body(Body::empty())?)
             .await?
             .status(),
         StatusCode::NOT_FOUND
     );
+    let pinned = app
+        .oneshot(
+            Request::get("/en/atlas?z=99&version=01900000-0000-7000-8000-000000000001")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(pinned.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(pinned.headers()[header::CACHE_CONTROL], "no-store");
+    let pinned_body = String::from_utf8(to_bytes(pinned.into_body(), 4096).await?.to_vec())?;
+    assert!(pinned_body.contains("World data is currently unavailable."));
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

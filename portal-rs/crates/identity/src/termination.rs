@@ -5,6 +5,8 @@
 //! Blocker checks must serialize with email changes, bazaar activity and wallet reserves.
 //! Unknown state must return a refusal. No production adapter is assumed here.
 pub mod game_closure;
+pub mod retention;
+pub mod status;
 
 use crate::{AccountId, accounts::Account, password};
 use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
@@ -128,6 +130,7 @@ pub trait Boundary: std::fmt::Debug + Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Revalidate the actor and hold its authorization through the mutation.
     fn authorize<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
@@ -204,6 +207,20 @@ async fn check_role_survivors(
     Ok(())
 }
 
+/// Read the same open lifecycle record that the closure page uses.
+pub async fn pending_closure(
+    pool: &PgPool,
+    account: Uuid,
+) -> std::result::Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_terminations
+         WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL)",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await
+}
+
 impl Terminations {
     pub fn new(pool: PgPool, config: Config, boundary: Arc<dyn Boundary>) -> Result<Self> {
         Ok(Self {
@@ -216,8 +233,7 @@ impl Terminations {
         self.config.enabled
     }
     pub async fn has_pending(&self, account: AccountId) -> Result<bool> {
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_terminations WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL)")
-            .bind(account).fetch_one(&self.pool).await?)
+        Ok(pending_closure(&self.pool, account).await?)
     }
     fn enabled(&self) -> Result<()> {
         if !self.config.enabled {
@@ -246,14 +262,16 @@ impl Terminations {
         if locked.status != "active" {
             return Err(Error::Unavailable);
         }
-        self.boundary.authorize(&mut tx, account, proof).await?;
         verify_password(current_password, locked.password_hash).await?;
+        self.boundary.authorize(&mut tx, account, proof).await?;
         if let Some(pending) = pending(&mut tx, account).await? {
             tx.commit().await?;
             return Ok(pending);
         }
         self.boundary.check_blockers(&mut tx, account).await?;
         check_role_survivors(&mut tx, account).await?;
+        // Sudo may have expired while waiting for one of the blocker locks.
+        self.boundary.authorize(&mut tx, account, proof).await?;
         let termination: Termination = sqlx::query_as("INSERT INTO account_terminations (account_id,scheduled_for) VALUES ($1,now()+make_interval(days=>$2)) RETURNING *")
             .bind(account).bind(self.config.grace_days).fetch_one(&mut *tx).await?;
         self.boundary.requested(&mut tx, &termination).await?;
@@ -277,9 +295,10 @@ impl Terminations {
         if !matches!(locked.status.as_str(), "active" | "suspended") {
             return Err(Error::Unavailable);
         }
-        self.boundary.authorize(&mut tx, account, proof).await?;
         verify_password(current_password, locked.password_hash).await?;
-        let termination = pending(&mut tx, account).await?.ok_or(Error::NoPending)?;
+        let termination = pending(&mut tx, account).await?;
+        self.boundary.authorize(&mut tx, account, proof).await?;
+        let termination = termination.ok_or(Error::NoPending)?;
         self.boundary.cancelled(&mut tx, &termination).await?;
         sqlx::query(
             "UPDATE account_terminations SET cancelled_at=now(),updated_at=now() WHERE id=$1",
@@ -335,6 +354,20 @@ impl Terminations {
         self.boundary.check_blockers(&mut tx, account).await?;
         check_role_survivors(&mut tx, account).await?;
         self.boundary.revoke(&mut tx, account, true).await?;
+        // Retain only the verified address digests needed to dispose of
+        // invitations whose recipient is an address rather than an account ID.
+        sqlx::query(
+            "UPDATE account_terminations SET disposal_addresses = ARRAY(
+                SELECT sha256(convert_to(lower(email), 'UTF8')) FROM accounts WHERE id = $2
+                UNION
+                SELECT sha256(convert_to(lower(email), 'UTF8')) FROM account_backup_emails
+                WHERE account_id = $2
+             ) WHERE id = $1",
+        )
+        .bind(termination.id)
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM account_backup_emails WHERE account_id=$1")
             .bind(account)
             .execute(&mut *tx)
@@ -342,7 +375,7 @@ impl Terminations {
         sqlx::query("UPDATE tickets SET status='closed',closed_at=now(),updated_at=now(),lock_version=lock_version+1 WHERE account_id=$1 AND status IN ('open','waiting_staff','waiting_user')")
             .bind(account).execute(&mut *tx).await?;
         // Closed status and a non-PHC password prevent credential use even after a retry.
-        sqlx::query("UPDATE accounts SET email=$2,password_hash='!closed',status='closed',email_verified_at=NULL,public_account_association=false,public_status_visible=false,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
+        sqlx::query("UPDATE accounts SET email=$2,password_hash='!closed',status='closed',email_verified_at=NULL,display_name='',public_account_association=false,public_status_visible=false,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
             .bind(account).bind(format!("terminated+{account}")).execute(&mut *tx).await?;
         sqlx::query(
             "UPDATE account_terminations SET finalized_at=now(),updated_at=now() WHERE id=$1",

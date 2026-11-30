@@ -78,6 +78,27 @@ fn source(fixture: &catalog_fixture::Fixture) -> Source {
         fixture.sha256(),
     )
 }
+// Seed the durable receipt to exercise the refresh consumer independently.
+async fn authorize_initial(db: &PgPool, source: &Source) -> Result<(), sqlx::Error> {
+    let fence = &source.fence;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES (uuidv7(),'world.catalog.authorized',$1,$2,$3,uuidv7())",
+    )
+    .bind(&fence.snapshot_id)
+    .bind(serde_json::json!({"active":null,"configured":null}))
+    .bind(serde_json::json!({
+        "snapshot_id": fence.snapshot_id,
+        "artifact_sha256": source.expected_sha256,
+        "source_revision": fence.source_revision,
+        "authority_epoch": fence.authority_epoch,
+        "ruleset_id": fence.ruleset_id,
+        "content_profile_id": fence.content_profile_id
+    }))
+    .execute(db)
+    .await?;
+    Ok(())
+}
 struct Producer {
     task: tokio::task::JoinHandle<()>,
     url: url::Url,
@@ -153,7 +174,41 @@ async fn unavailable_then_available_producer_recovers_without_restart()
     );
     assert!(ready.load(Ordering::Acquire));
     assert_eq!(producer.requests.load(Ordering::SeqCst), 2);
-    let catalogue = CatalogStore::new(db.pool.clone(), Some(source)).with_readiness(ready);
+    let catalogue =
+        CatalogStore::new(db.pool.clone(), Some(source.clone())).with_readiness(ready.clone());
+    assert!(
+        catalogue.active_version_id().await?.is_none(),
+        "a verified but unreviewed candidate became public"
+    );
+    let staged: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM world_catalog_candidates WHERE snapshot_id=$1)",
+    )
+    .bind(fixture.text("snapshot_id"))
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(staged);
+    let mut wrong_approval = source.clone();
+    wrong_approval.expected_sha256 = "f".repeat(64);
+    authorize_initial(&db.pool, &wrong_approval).await?;
+    refresh_source_in_background(
+        db.pool.clone(),
+        source.clone(),
+        true,
+        RetryPolicy::new(1, 1, 1)?,
+        ready.clone(),
+    )
+    .await??;
+    assert!(catalogue.active_version_id().await?.is_none());
+    authorize_initial(&db.pool, &source).await?;
+    refresh_source_in_background(
+        db.pool.clone(),
+        source,
+        true,
+        RetryPolicy::new(1, 1, 1)?,
+        ready,
+    )
+    .await??;
+    assert_eq!(producer.requests.load(Ordering::SeqCst), 3);
     assert!(catalogue.active_version_id().await?.is_some());
     assert!(
         catalogue
@@ -348,6 +403,27 @@ async fn retired_epoch_delayed_refresh_cannot_replace_publication()
             .await?,
         None
     );
+    // A fresh refresh also refuses new evidence from the retired epoch.
+    let mut input = catalog_fixture::supported_source();
+    input["source_revision"] = "c".repeat(40).into();
+    let retired = catalog_fixture::emit(input);
+    let mut source = source(&retired);
+    let producer = producer(retired.bytes, 0).await?;
+    source.file = PathBuf::new();
+    source.url = Some(producer.url.clone());
+    let ready = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        refresh_source_in_background(
+            db.pool.clone(),
+            source,
+            true,
+            RetryPolicy::new(1, 1, 1)?,
+            ready.clone(),
+        )
+        .await?,
+        Err(Error::ProvenanceConflict)
+    );
+    assert!(!ready.load(Ordering::Acquire));
     db.close().await?;
     eprintln!(
         "retired_epoch_delayed_refresh_cannot_replace_publication: {:?}",
@@ -399,6 +475,7 @@ async fn paused_first_epoch_refresh_is_fenced_before_its_first_publication()
     };
     let a = catalog_fixture::supported();
     let mut sa = source(&a);
+    let candidate_a = oteryn_world::catalog::verify(&a.bytes, &a.sidecar, &sa.fence)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     sa.file = PathBuf::new();
     sa.url = Some(url::Url::parse(&format!(
@@ -429,17 +506,23 @@ async fn paused_first_epoch_refresh_is_fenced_before_its_first_publication()
     let policy = RetryPolicy::new(1, 1, 1)?;
     let delayed = refresh_source_in_background(
         db.pool.clone(),
-        sa,
+        sa.clone(),
         true,
         policy,
         Arc::new(AtomicBool::new(false)),
     );
     tokio::time::timeout(Duration::from_secs(3), paused).await??;
+    candidate_a.persist_inactive(&db.pool).await?;
+    authorize_initial(&db.pool, &sa).await?;
     let mut input = catalog_fixture::supported_source();
     input["authority_epoch"] = "native-epoch-2".into();
     let b = catalog_fixture::emit(input);
     let producer = producer(b.bytes.clone(), 0).await?;
     let mut sb = source(&b);
+    oteryn_world::catalog::verify(&b.bytes, &b.sidecar, &sb.fence)?
+        .persist_inactive(&db.pool)
+        .await?;
+    authorize_initial(&db.pool, &sb).await?;
     sb.file = PathBuf::new();
     sb.url = Some(producer.url.clone());
     refresh_source_in_background(
@@ -465,6 +548,44 @@ async fn paused_first_epoch_refresh_is_fenced_before_its_first_publication()
         started.elapsed()
     );
     Ok(())
+}
+
+// Seed the original schema directly so the migration test can still exercise
+// that schema before later review metadata exists.
+async fn persist_pre_authority_fixture(
+    pool: &PgPool,
+    fixture: &catalog_fixture::Fixture,
+    source: &Source,
+) -> Result<oteryn_world::catalog::Candidate, Box<dyn std::error::Error>> {
+    let fence = &source.fence;
+    let candidate = oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, fence)?;
+    sqlx::query(
+        "INSERT INTO world_catalog_candidates
+         (snapshot_id,artifact_sha256,source_revision,authority_epoch,ruleset_id,content_profile_id,artifact)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(&fence.snapshot_id)
+    .bind(&source.expected_sha256)
+    .bind(&fence.source_revision)
+    .bind(&fence.authority_epoch)
+    .bind(&fence.ruleset_id)
+    .bind(&fence.content_profile_id)
+    .bind(&fixture.bytes)
+    .execute(pool)
+    .await?;
+    let mut record = fixture.value["entities"][0].clone();
+    record.sort_all_objects();
+    sqlx::query(
+        "INSERT INTO world_catalog_records(snapshot_id,record_class,record_key,capability_id,record)
+         VALUES ($1,'entity',$2,$3,$4)",
+    )
+    .bind(&fence.snapshot_id)
+    .bind(record["content_key"].as_str().ok_or("missing fixture key")?)
+    .bind(record["capability_id"].as_str().ok_or("missing fixture capability")?)
+    .bind(serde_json::to_vec(&record)?)
+    .execute(pool)
+    .await?;
+    Ok(candidate)
 }
 
 #[tokio::test]
@@ -526,15 +647,12 @@ async fn migration_copies_aliases_and_denies_conflicting_approvals()
     // Populate the predecessor schema with two previously accepted epochs.
     let old = catalog_fixture::supported();
     let old_source = source(&old);
-    let old = oteryn_world::catalog::verify(&old.bytes, &old.sidecar, &old_source.fence)?;
-    old.persist_inactive(&pool).await?;
+    let old = persist_pre_authority_fixture(&pool, &old, &old_source).await?;
     let mut current_input = catalog_fixture::supported_source();
     current_input["authority_epoch"] = "migration-current-epoch".into();
     let current = catalog_fixture::emit(current_input);
     let current_source = source(&current);
-    let current =
-        oteryn_world::catalog::verify(&current.bytes, &current.sidecar, &current_source.fence)?;
-    current.persist_inactive(&pool).await?;
+    let current = persist_pre_authority_fixture(&pool, &current, &current_source).await?;
     for candidate in [&old, &current] {
         let id = Uuid::now_v7();
         sqlx::query(
@@ -695,6 +813,12 @@ async fn publication_reservation_row_lock_obeys_attempt_deadline()
     let Some(db) = Database::open().await? else {
         return Ok(());
     };
+    let fixture = catalog_fixture::supported();
+    let source = source(&fixture);
+    oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence)?
+        .persist_inactive(&db.pool)
+        .await?;
+    authorize_initial(&db.pool, &source).await?;
     let mut tx = db.pool.begin().await?;
     sqlx::query("SELECT singleton FROM world_catalog_publication WHERE singleton FOR UPDATE")
         .fetch_one(&mut *tx)
@@ -702,7 +826,7 @@ async fn publication_reservation_row_lock_obeys_attempt_deadline()
     let ready = Arc::new(AtomicBool::new(false));
     let task = refresh_source_in_background(
         db.pool.clone(),
-        source(&catalog_fixture::supported()),
+        source,
         true,
         RetryPolicy::new(1, 1, 1)?,
         ready.clone(),

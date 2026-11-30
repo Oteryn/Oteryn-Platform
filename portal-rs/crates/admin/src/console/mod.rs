@@ -6,11 +6,17 @@ pub mod access;
 pub mod approvals;
 pub mod audit;
 pub mod players;
+pub mod wallet_reconcile;
 
+mod locale;
 mod projection;
+mod sanctions;
+pub use remediation::Selection as RemediationSelection;
+mod remediation;
 mod stored;
 pub use stored::StoredChannel;
 mod alerts;
+mod character_creation;
 mod dashboard;
 mod database;
 mod nodes;
@@ -24,7 +30,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -109,16 +115,40 @@ pub enum Error {
     Denied,
     #[error("invalid query")]
     Invalid,
+    #[error("Game read refused")]
+    Read(GameReadError),
     #[error("channel unavailable")]
     Unavailable,
     #[error("storage unavailable")]
     Storage(#[from] sqlx::Error),
+}
+#[derive(Debug, Clone, Copy)]
+pub enum GameReadError {
+    InvalidTarget,
+    CharacterOnline,
+}
+impl GameReadError {
+    fn key(self) -> &'static str {
+        match self {
+            Self::InvalidTarget => "game-read-invalid-target",
+            Self::CharacterOnline => "game-read-character-online",
+        }
+    }
+    fn status(self) -> StatusCode {
+        match self {
+            Self::InvalidTarget => StatusCode::BAD_REQUEST,
+            Self::CharacterOnline => StatusCode::CONFLICT,
+        }
+    }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::Read(error) => {
+                return locale::error_page("en", error.status(), text("en", error.key()));
+            }
             _ => StatusCode::SERVICE_UNAVAILABLE,
         }
         .into_response()
@@ -287,11 +317,13 @@ pub struct AgentView {
 /// The store returns status only after checking actor, target and request ownership.
 #[derive(Debug, Clone, Copy)]
 pub enum QueryStatus {
+    Unavailable,
     Pending,
     InProgress,
     Succeeded,
     Failed,
     Rejected,
+    ReadError(GameReadError),
     Expired,
     Cancelled,
 }
@@ -300,9 +332,10 @@ impl QueryStatus {
         match self {
             Self::Pending => "pending",
             Self::InProgress => "in-progress",
-            Self::Succeeded => "unavailable",
+            Self::Unavailable | Self::Succeeded => "unavailable",
             Self::Failed => "failed",
             Self::Rejected => "rejected",
+            Self::ReadError(error) => error.key(),
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
         }
@@ -375,6 +408,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         pool,
         Permission::Access,
     )
+    .map(|router| router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     routes(Console {
@@ -424,6 +458,7 @@ pub fn router<P: Permissions, C: Channel, I: web::StaffSession, A: AccountStateR
         accounts,
         Permission::Access,
     )
+    .route_layer(axum::middleware::from_fn(locale::response_language))
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -465,40 +500,8 @@ struct QueryForm {
     lang: String,
     _csrf: String,
 }
-fn lang(headers: &HeaderMap, selection: &Selection) -> &'static str {
-    if selection.lang.as_deref() == Some("en")
-        || (selection.lang.is_none()
-            && headers
-                .get(header::ACCEPT_LANGUAGE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("en")))
-    {
-        "en"
-    } else {
-        "pl"
-    }
-}
-fn text(lang: &str, key: &str) -> String {
-    let Ok(locale) = lang.parse::<unic_langid::LanguageIdentifier>() else {
-        return String::new();
-    };
-    let mut bundle = fluent_bundle::FluentBundle::new(vec![locale]);
-    let source = if lang == "en" {
-        include_str!("en.ftl")
-    } else {
-        include_str!("pl.ftl")
-    };
-    let Ok(resource) = fluent_bundle::FluentResource::try_new(source.to_owned()) else {
-        return String::new();
-    };
-    if bundle.add_resource(resource).is_err() {
-        return String::new();
-    }
-    bundle
-        .get_message(key)
-        .and_then(|m| m.value())
-        .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
-        .unwrap_or_default()
+pub(crate) fn text(lang: &str, key: &str) -> String {
+    locale::message(lang, key, None, false).unwrap_or_default()
 }
 fn connected(view: &AgentView, op: Operation, now: SystemTime) -> bool {
     view.owner_epoch > 0
@@ -559,12 +562,18 @@ async fn render<P: Permissions, C: Channel>(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     q.validate()?;
+    let language = locale::select(q.lang.as_deref(), &headers).ok_or(Error::Invalid)?;
     if q.target.is_some()
         && !operations
             .iter()
             .all(|op| matches!(op, Operation::World | Operation::Node))
     {
-        return Err(Error::Invalid);
+        let error = GameReadError::InvalidTarget;
+        return Ok(locale::error_page(
+            language,
+            error.status(),
+            text(language, error.key()),
+        ));
     }
     s.permissions.navigation(context).await?;
     let mut allowed = true;
@@ -576,7 +585,6 @@ async fn render<P: Permissions, C: Channel>(
     if !allowed && (q.agent.is_some() || q.target.is_some() || q.request.is_some()) {
         return Err(Error::Denied);
     }
-    let language = lang(&headers, &q);
     let mut sections = Vec::new();
     for op in operations {
         let mut section = Section {
@@ -610,7 +618,7 @@ async fn render<P: Permissions, C: Channel>(
                 && q.request.is_none_or(|id| id == result.request_id)
                 && let Ok(age) = SystemTime::now().duration_since(result.observed_at)
             {
-                section.freshness = format!("{} {}", age.as_secs(), text(language, "seconds"));
+                section.freshness = locale::seconds_ago(language, age.as_secs());
                 section.state = text(
                     language,
                     if age < Duration::from_secs(60) {
@@ -660,6 +668,7 @@ async fn render<P: Permissions, C: Channel>(
             sections.push(dashboard::section(&s.pool, language).await);
         }
         sections.push(alerts::section(&s.pool, language).await);
+        sections.push(character_creation::section(&s.pool, language).await);
     }
     let mut nav = Vec::new();
     for op in [
@@ -673,6 +682,12 @@ async fn render<P: Permissions, C: Channel>(
                 format!("/console/{}?lang={language}", op.page()),
                 text(language, op.title()),
             ));
+            if matches!(op, Operation::Worlds) {
+                nav.push((
+                    format!("/admin/{language}/world-directories"),
+                    text(language, "world-directories"),
+                ));
+            }
         }
     }
     let op = operations[0];
@@ -779,10 +794,17 @@ async fn submit<P: Permissions, C: Channel>(
         lang: Some(form.lang.clone()),
     };
     q.validate()?;
-    if uri.path() != format!("/console/{}", form.operation.page())
-        || matches!(form.operation, Operation::World | Operation::Node) != target.is_some()
-    {
+    if uri.path() != format!("/console/{}", form.operation.page()) {
         return Err(Error::Invalid);
+    }
+    if matches!(form.operation, Operation::World | Operation::Node) != target.is_some() {
+        let language = if form.lang == "en" { "en" } else { "pl" };
+        let error = GameReadError::InvalidTarget;
+        return Ok(locale::error_page(
+            language,
+            error.status(),
+            text(language, error.key()),
+        ));
     }
     s.permissions.check(context, form.operation).await?;
     let view = s

@@ -10,3 +10,13 @@ reset-error = Link jest nieprawidłowy lub wygasł albo hasła nie są identyczn
 reset-breached = To nowe hasło występuje w znanych wyciekach danych. Wybierz inne hasło. Jeśli link resetujący wygasł, poproś o nowy.
 reset-mail-subject = Zresetuj hasło do Oteryn
 reset-mail-body = Otwórz ten link w ciągu 60 minut, aby zresetować hasło. Jeśli nie prosisz o zmianę, zignoruj tę wiadomość.
+
+reset-reissue-title = Wymień klucz odzyskiwania
+reset-reissue-help = Aby wymienić klucz odzyskiwania, wpisz zweryfikowany zapasowy adres e-mail, na który wysłano ten link.
+reset-reissue-completed = Nowy klucz odzyskiwania jest aktywny. Poprzedni klucz już nie działa.
+reset-reissue-proof-error = Aby wymienić klucz odzyskiwania, otwórz ważny link wysłany na zweryfikowany zapasowy adres e-mail.
+reset-reissue-confirm-error = Nie udało się potwierdzić klucza. Sprawdź zapisany klucz lub poproś o nowy link.
+reset-reissue-save = Zapisz ten klucz w bezpiecznym miejscu. Wpisz go poniżej, aby zastąpić poprzedni klucz.
+reset-reissue-key = Klucz odzyskiwania
+reset-reissue-confirm = Potwierdź nowy klucz
+reset-reissue-new-link = Poproś o nowy link

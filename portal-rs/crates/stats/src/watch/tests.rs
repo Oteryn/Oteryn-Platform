@@ -63,21 +63,7 @@ async fn database() -> Result<Option<PgPool>> {
     sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105231206_t70_watches.sql"
-    ))
-    .execute(&pool)
-    .await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105130000_t36_notifications.sql"
-    ))
-    .execute(&pool)
-    .await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105120000_t37_outbox.sql"
-    ))
-    .execute(&pool)
-    .await?;
+    oteryn_db::migrate(&pool).await?;
     Ok(Some(pool))
 }
 async fn dispose(pool: PgPool) -> Result<()> {
@@ -191,6 +177,10 @@ async fn postgres_notification_outbox_retry_and_hidden_guild_member() -> Result<
         .fetch_one(&pool)
         .await?;
     assert_eq!(count, 1);
+    let template_kind: String = sqlx::query_scalar("SELECT template_kind FROM email_outbox")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(template_kind, "news");
     for kind in [
         EventKind::Online,
         EventKind::LevelUp,
@@ -326,5 +316,432 @@ fn localized_messages_and_bad_input() -> Result<()> {
     assert_eq!(message(Locale::En)?.0, "Watch list");
     assert!(serde_json::from_str::<Subscription>("{}").is_err());
     assert!(serde_json::from_str::<EventKind>("\"unknown\"").is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn readiness_shows_localized_source_states() -> Result<()> {
+    let db = PgPool::connect_lazy("postgres://unused@localhost:1/unused")?;
+    let app = http::configured_with(db, web::Readiness::default());
+    for (lang, title, unavailable) in [
+        ("en", "Statistics availability", "Unavailable"),
+        ("pl", "Dostępność statystyk", "Niedostępne"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(format!("/{lang}/stats")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let body = axum::body::to_bytes(response.into_body(), 64_000).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(title));
+        assert!(html.contains(unavailable));
+        assert!(!html.contains("/account/stats-watches"));
+    }
+    let invalid = app
+        .oneshot(Request::get("/fr/stats").body(Body::empty())?)
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_configured_watch_access_lifecycle() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let Some(pool) = database().await? else {
+        return Ok(());
+    };
+    let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at) VALUES ('watch@example.invalid','fixture','en','active',now()) RETURNING id")
+        .fetch_one(&pool).await?;
+    let session = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let session_hash = Sha256::digest(&session).to_vec();
+    sqlx::query("INSERT INTO web_sessions(id_hash, account_id, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 hour')")
+        .bind(&session_hash).bind(account).bind(&csrf).execute(&pool).await?;
+    let mut config = web::Readiness::default();
+    config.watches = true;
+    let app = http::configured_with(pool.clone(), config);
+    let settings = "/en/account/stats-watches";
+    let cookie = format!("{}={session}", oteryn_web::session::COOKIE_NAME);
+    for (body, expected) in [
+        ("action=issue".to_owned(), StatusCode::FORBIDDEN),
+        (
+            format!("action=invalid&_csrf={csrf}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(settings)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    let issued = app
+        .clone()
+        .oneshot(
+            Request::post(settings)
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("action=issue&_csrf={csrf}")))?,
+        )
+        .await?;
+    assert_eq!(issued.status(), StatusCode::OK);
+    assert_eq!(issued.headers()["cache-control"], "private, no-store");
+    let body = axum::body::to_bytes(issued.into_body(), 64_000).await?;
+    let (_, rest) = std::str::from_utf8(&body)?
+        .split_once("id=\"watch-token\" type=\"text\" value=\"")
+        .ok_or("missing token field")?;
+    let (token, _) = rest.split_once('"').ok_or("missing token field end")?;
+    let watch = Subscription {
+        target_kind: TargetKind::Guild,
+        target_id: Uuid::now_v7(),
+        event_kind: EventKind::GuildChange,
+    };
+    let other = Uuid::now_v7();
+    sqlx::query("INSERT INTO stats_watches(account_id,target_kind,target_id,event_kind) VALUES($1,'guild',$3,'guild_change'),($2,'guild',$3,'guild_change')")
+        .bind(account).bind(other).bind(watch.target_id).execute(&pool).await?;
+    let path = "/api/v1/stats/watches";
+    for (method, data, expected) in [
+        ("GET", String::new(), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            "POST",
+            serde_json::to_string(&watch)?,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("DELETE", "{}".into(), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "DELETE",
+            serde_json::to_string(&watch)?,
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(data))?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    let remaining: Vec<Uuid> = sqlx::query_scalar("SELECT account_id FROM stats_watches")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(remaining, vec![other]);
+    sqlx::query("INSERT INTO stats_watches(account_id,target_kind,target_id,event_kind) VALUES($1,'guild',$2,'guild_change')")
+        .bind(account).bind(watch.target_id).execute(&pool).await?;
+    for (body, expected) in [
+        ("action=remove_all".to_owned(), StatusCode::FORBIDDEN),
+        (
+            format!("action=remove_all&_csrf={csrf}"),
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(settings)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    let remaining: Vec<Uuid> = sqlx::query_scalar("SELECT account_id FROM stats_watches")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(remaining, vec![other]);
+    let authorization = format!("Bearer {token}");
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(account)
+        .execute(&pool)
+        .await?;
+    let refused = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header("authorization", &authorization)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(account)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        access::owner(&pool, token)
+            .await
+            .map_err(|code| code.to_string())?,
+        None
+    );
+
+    // Account status changes revoke the browser session. Sign in again before
+    // exercising expiration and explicit revocation for a new credential.
+    let session = "c".repeat(64);
+    let csrf = "d".repeat(64);
+    let session_hash = Sha256::digest(&session).to_vec();
+    let cookie = format!("{}={session}", oteryn_web::session::COOKIE_NAME);
+    sqlx::query("INSERT INTO web_sessions(id_hash, account_id, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 hour')")
+        .bind(&session_hash).bind(account).bind(&csrf).execute(&pool).await?;
+    let (token, _) = access::update(&pool, account, &session_hash, access::Action::Issue)
+        .await
+        .map_err(|code| code.to_string())?
+        .ok_or("credential was not issued")?;
+    let authorization = format!("Bearer {token}");
+    let expired = sqlx::query("UPDATE stats_watch_access SET expires_at=now() WHERE token_hash=$1")
+        .bind(Sha256::digest(&token).to_vec())
+        .execute(&pool)
+        .await?;
+    assert_eq!(expired.rows_affected(), 1);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header("authorization", &authorization)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let revoked = app
+        .oneshot(
+            Request::post(settings)
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("action=revoke&_csrf={csrf}")))?,
+        )
+        .await?;
+    assert_eq!(revoked.status(), StatusCode::SEE_OTHER);
+    let remaining_tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM stats_watch_access")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(remaining_tokens, 0);
+    let (previous, _) = access::update(&pool, account, &session_hash, access::Action::Issue)
+        .await
+        .map_err(|code| code.to_string())?
+        .ok_or("credential was not issued")?;
+    assert_eq!(
+        access::owner(&pool, &previous)
+            .await
+            .map_err(|code| code.to_string())?,
+        Some(account)
+    );
+    let (replacement, _) = access::update(&pool, account, &session_hash, access::Action::Issue)
+        .await
+        .map_err(|code| code.to_string())?
+        .ok_or("credential was not replaced")?;
+    assert!(
+        access::owner(&pool, &previous)
+            .await
+            .map_err(|code| code.to_string())?
+            .is_none()
+    );
+    assert_eq!(
+        access::owner(&pool, &replacement)
+            .await
+            .map_err(|code| code.to_string())?,
+        Some(account)
+    );
+    sqlx::query("UPDATE web_sessions SET id_hash=$1 WHERE id_hash=$2")
+        .bind(Sha256::digest("e".repeat(64)).to_vec())
+        .bind(session_hash)
+        .execute(&pool)
+        .await?;
+    assert!(
+        access::owner(&pool, &replacement)
+            .await
+            .map_err(|code| code.to_string())?
+            .is_none()
+    );
+    dispose(pool).await
+}
+
+#[tokio::test]
+async fn postgres_qualified_death_watch() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let Some(pool) = database().await? else {
+        return Ok(());
+    };
+    let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at) VALUES ('death-watch@example.invalid','fixture','en','active',now()) RETURNING id")
+        .fetch_one(&pool).await?;
+    let session = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let session_hash = Sha256::digest(&session).to_vec();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 hour')")
+        .bind(&session_hash).bind(account).bind(&csrf).execute(&pool).await?;
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&pool)
+            .await?;
+    let now = now - 10;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='lcfa-test',complete_through=$1,observed_at=$1")
+        .bind(now).execute(&pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'lcfa-test','1','1',$2,$3)")
+        .bind(account).bind(now).bind(vec![0_u8;32]).execute(&pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')")
+        .bind(account).bind(character).bind(world).execute(&pool).await?;
+    sqlx::query("INSERT INTO character_profiles(account_id,character_id,hidden,show_deaths) VALUES($1,$2,false,true)")
+        .bind(account).bind(character).execute(&pool).await?;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=1")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload) VALUES ('character_profile','',true,1,1,$1,$4),('character_profile',$2,false,1,1,$1,$3)")
+        .bind(now).bind(character.to_string())
+        .bind(serde_json::json!({"source_authority":"test-game","profile":[{"name":"Aldric","world_id":world}]}))
+        .bind(serde_json::json!({"source_authority":"test-game"}))
+        .execute(&pool).await?;
+    sqlx::query("INSERT INTO public_deaths_v2_watermark(id,authority,epoch,complete_through) VALUES(1,'test-game',1,$1)")
+        .bind(now).execute(&pool).await?;
+    sqlx::query("INSERT INTO public_deaths_v2(subject,authority,epoch,revision,digest,deaths,observed) VALUES($1,'test-game',1,1,$2,$3,$4)")
+        .bind(character.to_string()).bind(vec![0_u8;32])
+        .bind(serde_json::json!([{"death_occurrence_id":Uuid::now_v7(),"occurred_at":(now-10).to_string(),"level":"42","pvp":false,"killers":[]}]))
+        .bind(now).execute(&pool).await?;
+
+    let mut config = web::Readiness::default();
+    config.watches = true;
+    let source = deaths::Source {
+        game: "test-game".into(),
+        ownership: "lcfa-test".into(),
+    };
+    let app = http::configured_with_source(pool.clone(), config, Some(source.clone()));
+    let issued = app
+        .clone()
+        .oneshot(
+            Request::post("/en/account/stats-watches")
+                .header(
+                    "cookie",
+                    format!("{}={session}", oteryn_web::session::COOKIE_NAME),
+                )
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("action=issue&_csrf={csrf}")))?,
+        )
+        .await?;
+    assert_eq!(issued.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(issued.into_body(), 64_000).await?;
+    let page = std::str::from_utf8(&body)?;
+    assert!(page.contains("Death watches"));
+    let (_, token_field) = page
+        .split_once("id=\"watch-token\" type=\"text\" value=\"")
+        .ok_or("missing token field")?;
+    let (token, _) = token_field
+        .split_once('"')
+        .ok_or("missing token field end")?;
+    let subscription = Subscription {
+        target_kind: TargetKind::Character,
+        target_id: character,
+        event_kind: EventKind::Death,
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/stats/watches")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(serde_json::to_string(&subscription)?))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = app
+        .oneshot(
+            Request::get("/api/v1/stats/watches")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?,
+        serde_json::json!([subscription])
+    );
+
+    // Advance the source and job clocks explicitly; persist the subscription
+    // before the entire transition window, including clock uncertainty.
+    sqlx::query("UPDATE stats_watches SET created_at=to_timestamp($1) WHERE account_id=$2")
+        .bind(now - 1)
+        .bind(account)
+        .execute(&pool)
+        .await?;
+    let job = deaths::Job {
+        source,
+        notify: Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(deaths::Recipients(pool.clone())),
+            unsubscribe: oteryn_notify::Unsubscribe::new(
+                vec![7; 32],
+                "https://example.invalid/unsubscribe".into(),
+            )?,
+        },
+    };
+    job.poll(deaths::Clock::Fixed(now)).await?;
+    assert_eq!(watch_notifications(&pool).await?, 0);
+
+    let occurrence = Uuid::now_v7();
+    publish_death(&pool, character, occurrence, now + 3, 2).await?;
+    job.poll(deaths::Clock::Fixed(now + 3)).await?;
+    assert_eq!(watch_notifications(&pool).await?, 1);
+    publish_death(&pool, character, occurrence, now + 3, 3).await?;
+    job.poll(deaths::Clock::Fixed(now + 3)).await?;
+    assert_eq!(watch_notifications(&pool).await?, 1);
+
+    let denied = Uuid::now_v7();
+    publish_death(&pool, character, denied, now + 6, 4).await?;
+    sqlx::query("UPDATE character_profiles SET show_deaths=false WHERE character_id=$1")
+        .bind(character)
+        .execute(&pool)
+        .await?;
+    job.poll(deaths::Clock::Fixed(now + 6)).await?;
+    assert_eq!(watch_notifications(&pool).await?, 1);
+    sqlx::query("UPDATE character_profiles SET show_deaths=true WHERE character_id=$1")
+        .bind(character)
+        .execute(&pool)
+        .await?;
+    publish_death(&pool, character, denied, now + 6, 5).await?;
+    job.poll(deaths::Clock::Fixed(now + 6)).await?;
+    assert_eq!(watch_notifications(&pool).await?, 1);
+    dispose(pool).await
+}
+
+async fn watch_notifications(pool: &PgPool) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM notifications")
+        .fetch_one(pool)
+        .await?)
+}
+
+async fn publish_death(
+    db: &PgPool,
+    character: Uuid,
+    occurrence: Uuid,
+    at: i64,
+    revision: i64,
+) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE public_deaths_v2 SET deaths=$2,observed=$3,revision=$4 WHERE subject=$1")
+        .bind(character.to_string())
+        .bind(serde_json::json!([{"death_occurrence_id":occurrence,"occurred_at":at.to_string(),"level":"42","pvp":false,"killers":[]}]))
+        .bind(at).bind(revision).execute(&mut *tx).await?;
+    sqlx::query("UPDATE public_deaths_v2_watermark SET complete_through=$1")
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE public_snapshots SET watermark=$1 WHERE family='character_profile' AND is_watermark")
+        .bind(at).execute(&mut *tx).await?;
+    sqlx::query("UPDATE account_character_feed SET complete_through=$1,observed_at=$1")
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }

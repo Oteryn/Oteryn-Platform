@@ -38,29 +38,41 @@
                 {% else %}
                 <li><a href="#bestiariusz">{{ chrome.text("thais-nav-bestiary") }}</a></li>
                 {% endif %}
-                {% for key in ["places", "wiki", "calculators", "atlas", "houses", "delivery"] %}
+                {% for key in ["places", "wiki", "calculators", "atlas", "houses", "delivery", "atlas-bestiary", "wiki-places"] %}
                 {% if let Some(link) = chrome.link(key) %}<li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>{% endif %}
                 {% endfor %}
+                <li><a href="/{{ chrome.lang }}/status"{% if chrome.service_status_current %} aria-current="page"{% endif %}>{{ chrome.text("service-status") }}</a></li>
                 {% if interior %}
                   {% for key in ["worlds", "world-stats"] %}
                   {% if let Some(link) = chrome.link(key) %}<li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>{% endif %}
                   {% endfor %}
                 {% endif %}
+                {% if let Some(link) = chrome.link("stats-readiness") %}<li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>{% endif %}
               </ul>
             </div>
-            {% if chrome.first_link("league,puzzles,collection,pass").is_some() %}
+            {% if chrome.first_link("league,puzzles,collection,collection-pvp,pass").is_some() %}
             <div class="om-column">
               <h2 class="om-heading">{{ chrome.text("thais-nav-activities") }}</h2>
               <ul>
-                {% for key in ["league", "puzzles", "collection", "pass"] %}
+                {% for key in ["league", "puzzles", "collection", "collection-pvp", "pass"] %}
                 {% if let Some(link) = chrome.link(key) %}<li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>{% endif %}
+                {% endfor %}
+              </ul>
+            </div>
+            {% endif %}
+            {% if !chrome.editorial_menu.world.is_empty() %}
+            <div class="om-column">
+              <h2 class="om-heading">{{ chrome.text("discovery-navigation") }}</h2>
+              <ul>
+                {% for link in chrome.editorial_menu.world %}
+                <li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>
                 {% endfor %}
               </ul>
             </div>
             {% endif %}
           </div>
         {% if interior %}</details>{% else %}</div>{% endif %}
-        {% if chrome.first_link("online,party,bazaar,guilds,deaths,rankings,growth-rankings,guild-stats,compare").is_some() %}
+        {% if chrome.first_link("forum,online,party,bazaar,guilds,deaths,rankings,growth-rankings,guild-stats,compare,characters").is_some() || !chrome.editorial_menu.community.is_empty() %}
         {% if interior %}
         <details class="om-section" name="portal-sections">
           <summary class="om-top-link"><span class="om-label">{{ chrome.text("shell-community") }}</span><span class="om-chevron" aria-hidden="true"></span></summary>
@@ -71,11 +83,11 @@
           </button>
           {% endif %}
           <div id="portal-community-panel" class="om-panel"{% if !interior %} hidden{% endif %}>
-            {% if chrome.first_link("online,party,bazaar,guilds,deaths").is_some() %}
+            {% if chrome.first_link("forum,online,party,bazaar,guilds,deaths,characters").is_some() %}
             <div class="om-column">
               <h2 class="om-heading">{{ chrome.text("thais-nav-players") }}</h2>
               <ul>
-                {% for key in ["online", "party", "bazaar", "guilds", "deaths"] %}
+                {% for key in ["forum", "online", "party", "bazaar", "guilds", "deaths", "characters"] %}
                 {% if let Some(link) = chrome.link(key) %}<li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>{% endif %}
                 {% endfor %}
               </ul>
@@ -88,6 +100,16 @@
                 {% if let Some(link) = chrome.link("rankings") %}<li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ chrome.text("thais-nav-experience") }}</a></li>{% endif %}
                 {% for key in ["growth-rankings", "guild-stats", "compare"] %}
                 {% if let Some(link) = chrome.link(key) %}<li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>{% endif %}
+                {% endfor %}
+              </ul>
+            </div>
+            {% endif %}
+            {% if !chrome.editorial_menu.community.is_empty() %}
+            <div class="om-column">
+              <h2 class="om-heading">{{ chrome.text("discovery-navigation") }}</h2>
+              <ul>
+                {% for link in chrome.editorial_menu.community %}
+                <li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>
                 {% endfor %}
               </ul>
             </div>
@@ -105,14 +127,24 @@
         {% else %}
           <a class="om-top-link om-mobile-only" href="#status"><span class="om-label">{{ chrome.text("worlds-title") }}</span></a>
         {% endif %}
+        {% if let Some(link) = chrome.link("start") %}
+        <a class="om-top-link" href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}><span class="om-label">{{ link.label }}</span></a>
+        {% else %}
         <a class="om-top-link" href="{% if interior %}{{ chrome.home_url() }}{% endif %}#jak-zaczac"><span class="om-label">{{ chrome.text("thais-nav-start") }}</span></a>
+        {% endif %}
       </div>
       <div class="om-tools">
         {% if chrome.signed_in() %}
           {% if chrome.account_mounted %}
-          <a class="om-login" href="/account" data-account-link{% if chrome.current_section == "account-overview" %} aria-current="page"{% endif %}>
+          {% if let Some(link) = chrome.link("account-overview") %}
+          <a class="om-login" href="{{ link.url }}" data-account-link{% if link.current %} aria-current="page"{% endif %}>
             <svg aria-hidden="true" viewBox="0 0 24 24"><use href="/static/thais/icons.svg#ic-user"></use></svg>{{ chrome.text("stage-my-account") }}
           </a>
+          {% else if !interior %}
+          <a class="om-login" href="#podglad-konta" data-account-link aria-haspopup="dialog">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><use href="/static/thais/icons.svg#ic-user"></use></svg>{{ chrome.text("stage-my-account") }}
+          </a>
+          {% endif %}
           {% if interior %}
           <details class="om-fallback-account">
             <summary>{{ chrome.text("stage-my-account") }}</summary>
@@ -124,12 +156,12 @@
           {% endif %}
         {% else %}
           {% if chrome.login_mounted %}
-          <a class="om-login" href="/{{ chrome.lang }}/login">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><use href="/static/thais/icons.svg#ic-user"></use></svg>{{ chrome.text("stage-login") }}
+          <a class="om-login" href="/{{ chrome.lang }}/login"{% if chrome.login_current %} aria-current="page"{% endif %}>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><use href="/static/thais/icons.svg#ic-user"></use></svg>{{ chrome.text("shell-login") }}
           </a>
           {% endif %}
         {% endif %}
-        <a class="om-shop" href="{% if let Some(link) = chrome.link("shop") %}{% if chrome.signed_in() %}{{ link.url }}{% else if chrome.login_mounted %}/{{ chrome.lang }}/login{% else %}/static/thais/shop-{{ chrome.lang }}.html{% endif %}{% else %}/static/thais/shop-{{ chrome.lang }}.html{% endif %}"{% if chrome.current_section == "shop" %} aria-current="page"{% endif %}>
+        <a class="om-shop" href="{% if chrome.shop_fallback %}/static/thais/shop-{{ chrome.lang }}.html{% else if let Some(link) = chrome.link("shop") %}{% if chrome.signed_in() %}{{ link.url }}{% else if chrome.login_mounted %}/{{ chrome.lang }}/login{% else %}/static/thais/shop-{{ chrome.lang }}.html{% endif %}{% else %}/static/thais/shop-{{ chrome.lang }}.html{% endif %}"{% if chrome.shop_fallback || chrome.current_section == "shop" %} aria-current="page"{% endif %}>
           <svg class="coin-icon" aria-hidden="true" viewBox="0 0 24 24"><use href="/static/thais/icons.svg#ic-coins"></use></svg>{{ chrome.text("shell-shop") }}
         </a>
       </div>

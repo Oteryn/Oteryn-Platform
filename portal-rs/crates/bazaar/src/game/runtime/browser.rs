@@ -1,5 +1,11 @@
 use super::*;
-use crate::{Evidence, State};
+use crate::{
+    Evidence, State,
+    search::{
+        BazaarSearch, PAGE_SIZE, SearchCandidate, SearchField, SearchFlags, SearchListing,
+        SearchQuery, SearchSort, SearchTab, WatchProjection, matches_query,
+    },
+};
 use askama::Template;
 use axum::{
     Extension, Form as BrowserForm, Router,
@@ -23,14 +29,42 @@ struct Card {
     price: i64,
     currency: String,
     owner: bool,
+    can_bid: bool,
+    deposit: Option<(String, i64)>,
     refused: bool,
     completed: bool,
     cancelled: bool,
+    payment: Option<Payment>,
+    bid_reserve: Option<i64>,
+    sale: Option<SaleAmounts>,
+    commission_bps: i64,
+    proceeds: Option<Proceeds>,
+}
+#[derive(Debug, sqlx::FromRow)]
+struct SaleAmounts {
+    commission: i64,
+    seller_net: i64,
+}
+#[derive(Debug)]
+struct Proceeds {
+    transferable: i64,
+    pending: i64,
+    pending_by_maturity: Vec<(OffsetDateTime, i64)>,
+}
+#[derive(Debug)]
+struct Payment {
+    applied: i64,
+    released: i64,
+    payable: bool,
+    scoped: bool,
+    due: i64,
+    deadline: String,
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ kind_label }}<select name=\"kind\"><option value=\"character\">{{ character_label }}</option><option value=\"item\">{{ item_label }}</option></select></label><label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label><label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">Coins</option><option value=\"GOLD\">Gold</option></select></label><label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ card.currency }}</p><p role=\"status\">{% if card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if detail && card.owner && !card.completed && !card.refused %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><button name=\"action\" value=\"resume\">{{ resume_label }}</button><button name=\"action\" value=\"cancel\">{{ cancel_label }}</button></form>{% endif %}{% if detail && card.state == \"active\" && !card.owner %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/bids\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\">{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
-    ext = "html"
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}{% include \"bazaar/listing_deposit_quote.html\" %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ kind_label }}<select name=\"kind\"><option value=\"character\">{{ character_label }}</option><option value=\"item\">{{ item_label }}</option></select></label><label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label><label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">Coins</option><option value=\"GOLD\">Gold</option></select></label><label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ card.currency }}</p><p role=\"status\">{% if card.state == \"annulled\" %}{{ self.text(\"payment-annulled\") }}{% elif card.state == \"payment_expired\" %}{{ self.text(\"payment-expired\") }}{% elif card.state == \"returning\" %}{{ self.text(\"auction-returning\") }}{% elif card.state == \"closing\" %}{{ self.text(\"auction-closing\") }}{% elif card.state == \"awaiting_payment\" %}{{ self.text(\"payment-awaiting\") }}{% elif card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% include \"bazaar/auction_payment.html\" %}{% if let Some((label, amount)) = card.deposit %}<p>{{ self.text(label) }}: {{ amount }} {{ self.text(\"deposit-coins\") }}</p>{% endif %}{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if detail && card.owner && !card.completed && !card.refused && card.state != \"annulled\" && card.state != \"awaiting_payment\" && card.state != \"payment_expired\" && card.state != \"returning\" && card.state != \"closing\" %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><button name=\"action\" value=\"resume\">{{ resume_label }}</button><button name=\"action\" value=\"cancel\">{{ cancel_label }}</button></form>{% endif %}{% if detail && card.can_bid %}<form method=\"post\" action=\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %} name=\"action\" value=\"bid\"{% endif %}>{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
+    ext = "html",
+    config = "src/characters/askama.toml"
 )]
 struct Page<'a> {
     lang: &'a str,
@@ -64,11 +98,15 @@ struct Page<'a> {
     csrf: String,
     request: Uuid,
     create: bool,
+    deposit_amount: i64,
     detail: bool,
     cards: Vec<Card>,
     next: String,
 }
 fn translated(lang: &str, key: &str) -> String {
+    translated_args(lang, key, None)
+}
+fn translated_args(lang: &str, key: &str, args: Option<&fluent_bundle::FluentArgs<'_>>) -> String {
     let Ok(id) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
     };
@@ -87,15 +125,34 @@ fn translated(lang: &str, key: &str) -> String {
     bundle
         .get_message(key)
         .and_then(|m| m.value())
-        .map(|v| bundle.format_pattern(v, None, &mut vec![]).into_owned())
+        .map(|v| bundle.format_pattern(v, args, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
 impl<'a> Page<'a> {
+    fn history_text(&self, key: &str) -> String {
+        crate::history::text(self.lang, key)
+    }
+
     fn text(&self, key: &str) -> String {
         translated(self.lang, key)
     }
     fn progress(&self, bps: &u16) -> String {
         format!("{}.{:02}%", bps / 100, bps % 100)
+    }
+    fn sale_commission_rate(&self, bps: &i64) -> String {
+        let percent = format!("{:.2}", *bps as f64 / 100.0);
+        let percent = percent.trim_end_matches('0').trim_end_matches('.');
+        let percent = if self.lang == "pl" {
+            percent.replace('.', ",")
+        } else {
+            percent.to_owned()
+        };
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("rate", format!("{percent}%"));
+        translated_args(self.lang, "sale-commission-rate", Some(&args))
+    }
+    fn maturity_date(&self, date: &OffsetDateTime) -> String {
+        oteryn_wallet::view::utc_date(self.lang, *date)
     }
     fn timestamp(&self, value: &u64) -> String {
         i64::try_from(*value)
@@ -136,6 +193,7 @@ impl<'a> Page<'a> {
             csrf: String::new(),
             request: oteryn_core::new_id(),
             create: false,
+            deposit_amount: 0,
             detail: false,
             cards: vec![],
             next: String::new(),
@@ -155,9 +213,23 @@ fn answer(page: Page<'_>, status: StatusCode) -> Response {
 }
 fn failure(lang: &str, e: Error) -> Response {
     let mut page = Page::new(lang);
+    if let Error::OutgoingGuard(refusal) = e {
+        page.message = match (lang, refusal) {
+            ("pl", oteryn_wallet::Refusal::OutgoingFrozen) => {
+                "Wysyłanie monet z tego konta jest zablokowane. Skontaktuj się z pomocą.".into()
+            }
+            ("pl", oteryn_wallet::Refusal::SensitiveHold { until }) => {
+                format!("Wysyłanie monet jest wstrzymane do {until}.")
+            }
+            _ => refusal.to_string(),
+        };
+        return answer(page, StatusCode::FORBIDDEN);
+    }
     page.message = translated(
         lang,
-        if matches!(e, Error::Unavailable | Error::Database(_) | Error::Backlog) {
+        if matches!(e, Error::CoinsPendingMaturity) {
+            "coins-pending-maturity"
+        } else if matches!(e, Error::Unavailable | Error::Database(_) | Error::Backlog) {
             "unavailable"
         } else {
             "denied"
@@ -190,6 +262,10 @@ impl Runtime {
         Router::new()
             .route("/{locale}/bazaar", get(index))
             .route("/{locale}/bazaar/items", get(index))
+            .route(
+                "/{locale}/bazaar/discovery",
+                get(discover).post(set_preference),
+            )
             .route("/{locale}/account/bazaar", get(own))
             .route("/{locale}/account/bazaar/sell", get(new).post(create))
             .route("/{locale}/bazaar/items/new", get(new))
@@ -234,27 +310,96 @@ impl Runtime {
             sqlx::query("SET LOCAL statement_timeout='2s'")
                 .execute(&mut *tx)
                 .await?;
+            // The index page only identifies candidates. Read action state after
+            // taking the same listing lock order as bid, payment and close.
+            sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
+                .bind(candidate.id)
+                .execute(&mut *tx)
+                .await?;
+            let Some(candidate) =
+                candidate_page(&mut tx, actor, Some(candidate.id), only_own, None)
+                    .await?
+                    .pop()
+            else {
+                continue;
+            };
             let row = candidate.row;
             let owner = actor == Some(row.owner);
-            let refused: bool = sqlx::query_scalar(
-                "SELECT refusal_code IS NOT NULL FROM bazaar_authority_assets WHERE listing_id=$1",
+            let (refused, consent, cancelling): (bool, bool, bool) = sqlx::query_as(
+                "SELECT refusal_code IS NOT NULL,publication_consent,cancel_requested
+                 FROM bazaar_authority_assets WHERE listing_id=$1",
             )
             .bind(row.id)
             .fetch_one(&mut *tx)
             .await?;
             let completed = row.state == State::Completed;
-            let buyer: bool = if let Some(actor) = actor {
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1 AND buyer=$2 UNION ALL SELECT 1 FROM bazaar_authority_gold_sales WHERE listing_id=$1 AND buyer=$2)").bind(row.id).bind(actor).fetch_one(&mut *tx).await?
-            } else {
-                false
-            };
+            let payment_buyer = actor.is_some() && actor == candidate.payment_buyer;
+            let awaiting_payment = row.state == State::Active
+                && candidate.payment_deadline.is_some()
+                && !candidate.annulled
+                && !candidate.payment_failed
+                && !cancelling;
             let eligible = row.state == State::Active
+                && !candidate.payment_failed
+                && !candidate.annulled
+                && !cancelling
+                && consent
+                && !refused
+                && (candidate.payment_deadline.is_none() || payment_buyer)
                 && self
                     .authority()
                     .escrow_ready(&mut tx, &row)
                     .await
                     .map_err(core_error)?;
-            if !eligible && !owner && !buyer {
+            let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?;
+            let payment_expired = awaiting_payment && candidate.payment_deadline <= Some(now);
+            let payment = if payment_buyer && !candidate.annulled && !candidate.payment_failed {
+                let due = candidate.payment_due.ok_or(Error::Conflict)?;
+                let scoped = oteryn_wallet::op_auth::enabled()
+                    || super::funding::scoped_payment_required(
+                        &mut tx,
+                        &row,
+                        actor.ok_or(Error::Conflict)?,
+                    )
+                    .await?;
+                Some(Payment {
+                    applied: candidate.payment_applied.ok_or(Error::Conflict)?,
+                    released: candidate.payment_released.ok_or(Error::Conflict)?,
+                    payable: awaiting_payment
+                        && !payment_expired
+                        && eligible
+                        && due > 0
+                        && row.price <= oteryn_wallet::MAX_BALANCE,
+                    scoped,
+                    due,
+                    deadline: candidate
+                        .payment_deadline
+                        .ok_or(Error::Conflict)?
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .map_err(|_| Error::Invalid)?,
+                })
+            } else {
+                None
+            };
+            let buyer = if payment_buyer {
+                true
+            } else if let Some(actor) = actor {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1 AND buyer=$2 UNION ALL SELECT 1 FROM bazaar_authority_gold_sales WHERE listing_id=$1 AND buyer=$2 UNION ALL SELECT 1 FROM bazaar_auction_funding_failures WHERE listing_id=$1 AND buyer=$2)").bind(row.id).bind(actor).fetch_one(&mut *tx).await?
+            } else {
+                false
+            };
+            let visible = eligible && candidate.payment_deadline.is_none();
+            let can_bid = visible
+                && actor.is_some()
+                && !owner
+                && row.ends_at > now
+                && (row.currency != Currency::Coins
+                    || actor.is_some_and(|actor| {
+                        crate::funded_proxy_bid(&row, actor, oteryn_wallet::MAX_BALANCE).is_ok()
+                    }));
+            if !visible && !owner && !buyer {
                 continue;
             }
             let finalizing = completed
@@ -263,10 +408,30 @@ impl Runtime {
                     .latest(&mut tx, row.id, Command::Unlock)
                     .await?
                     .is_some_and(|(_, receipt)| receipt.committed);
+            let sale = if completed && !finalizing && owner {
+                sqlx::query_as(
+                    "SELECT commission, seller_net FROM bazaar_settlements
+                     WHERE listing_id=$1 AND seller=$2 AND currency=$3 AND completed_at IS NOT NULL
+                         AND ($3='coins' OR NOT EXISTS (
+                             SELECT FROM bazaar_authority_gold_sales WHERE listing_id=$1
+                         ))
+                     UNION ALL
+                     SELECT fee_amount AS commission, seller_amount AS seller_net
+                     FROM bazaar_authority_gold_sales
+                     WHERE listing_id=$1 AND seller=$2 AND $3='gold' AND completed_at IS NOT NULL",
+                )
+                .bind(row.id)
+                .bind(row.owner)
+                .bind(row.currency)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
             let mut snapshot = None;
             let mut publication = None;
             let mut quantity = 0;
-            let name = if eligible && row.kind == Kind::Character {
+            let name = if visible && row.kind == Kind::Character {
                 use crate::characters::CharacterEvidence;
                 let approved = self
                     .authority()
@@ -277,7 +442,7 @@ impl Runtime {
                 let name = approved.name.clone();
                 snapshot = Some(approved);
                 name
-            } else if eligible {
+            } else if visible {
                 use crate::items::ItemAuthority;
                 let approved = self
                     .authority()
@@ -304,6 +469,30 @@ impl Runtime {
                     },
                 )
             };
+            let bid_reserve = if self.config.coin_maturity
+                && listing.is_some()
+                && eligible
+                && row.currency == Currency::Coins
+                && row.leader.is_some()
+                && row.leader == actor
+            {
+                sqlx::query_scalar(
+                    "SELECT amount FROM bazaar_coin_holds
+                     WHERE id=$1 AND account_id=$2 AND NOT completed AND settlement_id IS NULL",
+                )
+                .bind(row.reservation)
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
+            let proceeds = if self.config.coin_maturity && owner && row.currency == Currency::Coins
+            {
+                seller_proceeds(&mut tx, row.id, row.owner).await?
+            } else {
+                None
+            };
             tx.commit().await?;
             cards.push(Card {
                 snapshot,
@@ -319,6 +508,16 @@ impl Runtime {
                 },
                 state: if finalizing {
                     "finalizing".into()
+                } else if candidate.annulled {
+                    "annulled".into()
+                } else if row.state == State::Active && (candidate.payment_failed || cancelling) {
+                    "returning".into()
+                } else if payment_expired {
+                    "payment_expired".into()
+                } else if awaiting_payment {
+                    "awaiting_payment".into()
+                } else if row.state == State::Active && row.ends_at <= now {
+                    "closing".into()
                 } else {
                     format!("{:?}", row.state).to_ascii_lowercase()
                 },
@@ -330,15 +529,199 @@ impl Runtime {
                 }
                 .into(),
                 owner,
+                can_bid,
+                deposit: if owner && (candidate.deposit_amount > 0 || candidate.deposit_waived) {
+                    Some((
+                        if candidate.deposit_waived {
+                            "deposit-waived"
+                        } else if candidate.deposit_refunded {
+                            "deposit-refunded"
+                        } else if matches!(
+                            row.state,
+                            State::Cancelled | State::Expired | State::Annulled
+                        ) {
+                            "deposit-retained"
+                        } else {
+                            "deposit-charged"
+                        }
+                        .into(),
+                        candidate.deposit_amount,
+                    ))
+                } else {
+                    None
+                },
                 refused,
                 completed,
                 cancelled: row.state == State::Cancelled,
+                payment,
+                bid_reserve,
+                sale,
+                // At 10,000 units the charge gives the rate in basis points,
+                // independent of rounding on the actual sale.
+                commission_bps: row.currency.commission(10_000).map_err(core_error)?,
+                proceeds,
             });
         }
         if listing.is_some() && cards.is_empty() {
             return Err(Error::NotFound);
         }
         Ok((cards, next))
+    }
+}
+async fn seller_proceeds(
+    db: &mut PgConnection,
+    listing: Uuid,
+    seller: Uuid,
+) -> Result<Option<Proceeds>, Error> {
+    // This is the net sale credit by maturity, independent of subsequent spending.
+    let rows: Vec<(i64, Option<OffsetDateTime>, i64)> = sqlx::query_as(
+        "SELECT s.seller_net,l.matures_at,
+                COALESCE(sum(a.net) FILTER (WHERE l.matures_at IS NOT NULL),0)::bigint
+         FROM bazaar_settlements s
+         LEFT JOIN wallet_bazaar_sale_allocations a ON a.sale_id=s.id
+         LEFT JOIN wallet_purchase_lots l ON l.purchase_id=a.seller_lot_id AND l.account_id=s.seller
+             AND l.matures_at>statement_timestamp()
+         WHERE s.listing_id=$1 AND s.seller=$2 AND s.completed_at IS NOT NULL
+             AND s.currency='coins'
+         GROUP BY s.seller_net,l.matures_at ORDER BY l.matures_at",
+    )
+    .bind(listing)
+    .bind(seller)
+    .fetch_all(db)
+    .await?;
+    let Some(&(net, _, _)) = rows.first() else {
+        return Ok(None);
+    };
+    let pending_by_maturity: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(_, date, amount)| date.map(|date| (date, amount)))
+        .collect();
+    let pending: i64 = pending_by_maturity.iter().map(|(_, amount)| amount).sum();
+    if pending > net {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(Proceeds {
+        transferable: net - pending,
+        pending,
+        pending_by_maturity,
+    }))
+}
+
+enum FundingRequest {
+    Deposit(i64),
+    Bid { listing: Uuid, maximum: i64 },
+    Pay { listing: Uuid },
+}
+
+impl Runtime {
+    async fn funding_timing(
+        &self,
+        actor: Uuid,
+        request: FundingRequest,
+        recovery: Option<OffsetDateTime>,
+    ) -> Result<Option<oteryn_wallet::Refusal>, Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let amount = match request {
+            FundingRequest::Deposit(amount) => Some(amount),
+            FundingRequest::Bid { listing, maximum } => {
+                let bid: Option<(bool, bool, i64)> = sqlx::query_as(
+                    "SELECT l.tibia_funding, (l.kind='item' OR l.mature_coin_funding),
+                            COALESCE(h.amount,0)
+                     FROM bazaar_listings l LEFT JOIN bazaar_coin_holds h
+                         ON h.id=l.id AND h.account_id=$2 AND NOT h.completed
+                         AND h.settlement_id IS NULL
+                     WHERE l.id=$1 AND l.currency='coins'",
+                )
+                .bind(listing)
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?;
+                // This is the increase the existing reserve path tried to fund.
+                let Some((tibia, mature, held)) = bid else {
+                    return Ok(None);
+                };
+                if !mature {
+                    return Ok(None);
+                }
+                let required = if tibia {
+                    maximum / 10 + i64::from(maximum % 10 != 0)
+                } else {
+                    maximum
+                };
+                Some(required.saturating_sub(held))
+            }
+            FundingRequest::Pay { listing } => {
+                sqlx::query_scalar(
+                    "SELECT p.price-h.amount
+                 FROM bazaar_auction_payment_windows p
+                 JOIN bazaar_listings l ON l.id=p.listing_id AND l.mature_coin_funding
+                 JOIN bazaar_coin_holds h ON h.id=p.reservation AND h.account_id=p.buyer
+                     AND h.settlement_id IS NULL AND NOT h.completed
+                 WHERE p.listing_id=$1 AND p.buyer=$2",
+                )
+                .bind(listing)
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+        };
+        let Some(amount) = amount.filter(|amount| *amount > 0) else {
+            return Ok(None);
+        };
+        let snapshot = oteryn_wallet::view::read_balance(&mut *tx, actor)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        tx.commit().await?;
+        Ok(snapshot.transfer_timing(amount, recovery))
+    }
+
+    async fn funding_failure(
+        &self,
+        lang: &str,
+        error: Error,
+        actor: Uuid,
+        request: FundingRequest,
+    ) -> Response {
+        use oteryn_wallet::Refusal;
+        if !self.config.coin_maturity {
+            return failure(lang, error);
+        }
+        let recovery = match error {
+            Error::CoinsPendingMaturity => None,
+            Error::OutgoingGuard(Refusal::SensitiveHold { until }) => Some(until),
+            _ => return failure(lang, error),
+        };
+        let timing = self.funding_timing(actor, request, recovery).await;
+        let refusal = match timing {
+            Ok(Some(refusal)) => refusal,
+            _ => match recovery {
+                Some(until) => Refusal::SensitiveHold { until },
+                None => return failure(lang, error),
+            },
+        };
+        let mut args = fluent_bundle::FluentArgs::new();
+        let key = match refusal {
+            Refusal::InsufficientFunds => "insufficient-funds",
+            Refusal::SensitiveHold { until } => {
+                args.set("date", oteryn_wallet::view::utc_date(lang, until));
+                "outgoing-hold-deadline"
+            }
+            Refusal::CoinsPendingMaturity {
+                transferable,
+                eligible_at,
+            } => {
+                args.set("transferable", transferable);
+                args.set("date", oteryn_wallet::view::utc_date(lang, eligible_at));
+                "maturity-deadline"
+            }
+            _ => return failure(lang, error),
+        };
+        let mut page = Page::new(lang);
+        page.message = translated_args(lang, key, Some(&args));
+        answer(page, StatusCode::FORBIDDEN)
     }
 }
 #[derive(Default, Deserialize)]
@@ -388,6 +771,810 @@ async fn index(
     };
     answer(page, StatusCode::OK)
 }
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct DiscoveryQuery {
+    text: String,
+    kind: String,
+    currency: String,
+    price_min: String,
+    price_max: String,
+    level_min: String,
+    level_max: String,
+    world: String,
+    with_bids: bool,
+    tab: SearchTab,
+    sort: SearchSort,
+    page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
+}
+
+impl DiscoveryQuery {
+    fn criteria(&self) -> Result<(SearchQuery, Option<DiscoveryCursor>), Error> {
+        fn optional(value: &str) -> Option<String> {
+            (!value.is_empty()).then(|| value.to_owned())
+        }
+        fn bound(value: &str) -> Result<Option<i64>, Error> {
+            optional(value)
+                .map(|value| value.parse().map_err(|_| Error::Invalid))
+                .transpose()
+        }
+        if !matches!(self.tab, SearchTab::Current | SearchTab::Watched)
+            || matches!(self.sort, SearchSort::SkillAsc | SearchSort::SkillDesc)
+            || (self.after.is_some() && self.page == 0)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut facets = std::collections::BTreeMap::new();
+        if !self.world.is_empty() {
+            let world: Uuid = self.world.parse().map_err(|_| Error::Invalid)?;
+            if world.is_nil() {
+                return Err(Error::Invalid);
+            }
+            facets.insert(SearchField::World, world.to_string());
+        }
+        let query = SearchQuery {
+            text: self.text.clone(),
+            kind: optional(&self.kind),
+            form: Some("auction".into()),
+            currency: optional(&self.currency),
+            price_min: bound(&self.price_min)?,
+            price_max: bound(&self.price_max)?,
+            level_min: bound(&self.level_min)?,
+            level_max: bound(&self.level_max)?,
+            facets,
+            with_bids: self.with_bids,
+            tab: self.tab,
+            sort: self.sort,
+            page: self.page,
+            ..SearchQuery::default()
+        };
+        query.validate().map_err(core_error)?;
+        let after = self
+            .after
+            .as_deref()
+            .map(|value| DiscoveryCursor::decode(value, self.sort))
+            .transpose()?
+            .flatten();
+        Ok((query, after))
+    }
+
+    fn url(&self, lang: &str) -> Result<String, Error> {
+        let query = serde_urlencoded::to_string(self).map_err(|_| Error::Invalid)?;
+        Ok(format!("/{lang}/bazaar/discovery?{query}"))
+    }
+
+    fn saved(query: &SearchQuery) -> Option<Self> {
+        let input = Self {
+            text: query.text.clone(),
+            kind: query.kind.clone().unwrap_or_default(),
+            currency: query.currency.clone().unwrap_or_default(),
+            price_min: query.price_min.map(|v| v.to_string()).unwrap_or_default(),
+            price_max: query.price_max.map(|v| v.to_string()).unwrap_or_default(),
+            level_min: query.level_min.map(|v| v.to_string()).unwrap_or_default(),
+            level_max: query.level_max.map(|v| v.to_string()).unwrap_or_default(),
+            world: query
+                .facets
+                .get(&SearchField::World)
+                .cloned()
+                .unwrap_or_default(),
+            with_bids: query.with_bids,
+            tab: query.tab,
+            sort: query.sort,
+            page: 0,
+            after: None,
+        };
+        let mut normalized = query.clone();
+        normalized.page = 0;
+        if normalized.form.is_none() {
+            normalized.form = Some("auction".into());
+        }
+        (input.criteria().ok()?.0 == normalized).then_some(input)
+    }
+}
+
+#[derive(Template)]
+#[template(path = "bazaar/discovery.html", config = "src/characters/askama.toml")]
+struct DiscoveryPage<'a> {
+    lang: &'a str,
+    criteria: DiscoveryQuery,
+    current_url: String,
+    toggle_tab_url: String,
+    previous: Option<String>,
+    next: Option<String>,
+    csrf: Option<String>,
+    listings: Vec<SearchListing>,
+    saved: Vec<(String, Option<String>)>,
+}
+
+impl DiscoveryPage<'_> {
+    fn text(&self, key: &str) -> String {
+        translated(self.lang, key)
+    }
+}
+
+impl Runtime {
+    fn discovery(&self) -> Result<BazaarSearch<PlatformAccounts, DiscoveryProjection<'_>>, Error> {
+        self.config.current()?;
+        self.authority().enabled()?;
+        // This router is mounted only for the explicitly enabled PLAT3 runtime.
+        Ok(BazaarSearch::new(
+            self.pool.clone(),
+            PlatformAccounts {
+                enabled: true,
+                session_hash: None,
+            },
+            DiscoveryProjection(self.authority()),
+            SearchFlags {
+                public_listings_enabled: true,
+                account_features_enabled: true,
+                gold_enabled: true,
+            },
+        ))
+    }
+}
+
+struct DiscoveryProjection<'a>(&'a Authority);
+
+const DISCOVERY_BATCH: usize = PAGE_SIZE + 1;
+
+struct DiscoveryPageRows {
+    listings: Vec<SearchListing>,
+    next: Option<DiscoveryCursor>,
+}
+
+impl BazaarSearch<PlatformAccounts, DiscoveryProjection<'_>> {
+    async fn discovery_page(
+        &self,
+        actor: Option<Uuid>,
+        query: &SearchQuery,
+        after: Option<DiscoveryCursor>,
+    ) -> Result<DiscoveryPageRows, crate::Error> {
+        let mut tx = self.begin_search(actor, query).await?;
+        let result = self
+            .projection
+            .page(&mut tx, actor, query, after)
+            .await
+            .map_err(discovery_error)?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct DiscoveryRow {
+    #[sqlx(flatten)]
+    candidate: Candidate,
+    search_level: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum DiscoveryKey {
+    Timestamp(OffsetDateTime),
+    Number(i64),
+}
+
+#[derive(Clone, Copy)]
+struct DiscoveryCursor {
+    id: Uuid,
+    ends_at: OffsetDateTime,
+    key: DiscoveryKey,
+}
+
+impl DiscoveryCursor {
+    fn from_row(row: &DiscoveryRow, sort: SearchSort) -> Result<Self, Error> {
+        let candidate = &row.candidate;
+        let key = match sort {
+            SearchSort::Ending | SearchSort::EndingDesc => {
+                DiscoveryKey::Timestamp(candidate.ends_at)
+            }
+            SearchSort::Newest | SearchSort::Oldest => {
+                DiscoveryKey::Timestamp(candidate.created_at)
+            }
+            SearchSort::PriceAsc | SearchSort::PriceDesc => DiscoveryKey::Number(candidate.price),
+            SearchSort::LevelAsc | SearchSort::LevelDesc => {
+                DiscoveryKey::Number(row.search_level.ok_or(Error::Invalid)?)
+            }
+            SearchSort::SkillAsc | SearchSort::SkillDesc => return Err(Error::Invalid),
+        };
+        Ok(Self {
+            id: candidate.id,
+            ends_at: candidate.ends_at,
+            key,
+        })
+    }
+
+    fn encode(self) -> String {
+        let key = match self.key {
+            DiscoveryKey::Timestamp(timestamp) => timestamp.unix_timestamp_nanos(),
+            DiscoveryKey::Number(number) => i128::from(number),
+        };
+        format!("{},{},{key}", self.id, self.ends_at.unix_timestamp_nanos())
+    }
+
+    fn decode(value: &str, sort: SearchSort) -> Result<Option<Self>, Error> {
+        fn timestamp(value: &str) -> Result<OffsetDateTime, Error> {
+            OffsetDateTime::from_unix_timestamp_nanos(value.parse().map_err(|_| Error::Invalid)?)
+                .map_err(|_| Error::Invalid)
+        }
+        let mut fields = value.splitn(3, ',');
+        let id: Uuid = fields
+            .next()
+            .ok_or(Error::Invalid)?
+            .parse()
+            .map_err(|_| Error::Invalid)?;
+        if id.is_nil() {
+            return Err(Error::Invalid);
+        }
+        let Some(ends_at) = fields.next() else {
+            // Old links contain just the listing ID and can use their page number.
+            return Ok(None);
+        };
+        let ends_at = timestamp(ends_at)?;
+        let value = fields.next().ok_or(Error::Invalid)?;
+        let key = match sort {
+            SearchSort::Ending | SearchSort::EndingDesc if timestamp(value)? == ends_at => {
+                DiscoveryKey::Timestamp(ends_at)
+            }
+            SearchSort::Newest | SearchSort::Oldest => DiscoveryKey::Timestamp(timestamp(value)?),
+            SearchSort::PriceAsc
+            | SearchSort::PriceDesc
+            | SearchSort::LevelAsc
+            | SearchSort::LevelDesc => {
+                DiscoveryKey::Number(value.parse().map_err(|_| Error::Invalid)?)
+            }
+            _ => return Err(Error::Invalid),
+        };
+        Ok(Some(Self { id, ends_at, key }))
+    }
+}
+
+impl DiscoveryProjection<'_> {
+    async fn watermark(
+        &self,
+        db: &mut PgConnection,
+    ) -> Result<Option<(OffsetDateTime, OffsetDateTime)>, Error> {
+        if !self.0.fresh(db).await? {
+            return Ok(None);
+        }
+        let Some(watermark) = self.0.projection(db, "WATERMARK", Uuid::nil()).await? else {
+            return Ok(None);
+        };
+        let timestamp = |key| {
+            let seconds = i64::try_from(number(&watermark, key)?).map_err(|_| Error::Invalid)?;
+            OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| Error::Invalid)
+        };
+        Ok(Some((
+            timestamp("complete_through")?,
+            timestamp("observed_at")?,
+        )))
+    }
+
+    async fn page(
+        &self,
+        db: &mut PgConnection,
+        actor: Option<Uuid>,
+        query: &SearchQuery,
+        mut after: Option<DiscoveryCursor>,
+    ) -> Result<DiscoveryPageRows, Error> {
+        let mut page = DiscoveryPageRows {
+            listings: Vec::with_capacity(PAGE_SIZE),
+            next: None,
+        };
+        let Some(watermark) = self.watermark(db).await? else {
+            return Ok(page);
+        };
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *db)
+            .await?;
+        let watched_by = if query.tab == SearchTab::Watched {
+            Some(actor.ok_or(Error::Denied)?)
+        } else {
+            None
+        };
+        let boundary_listing = after.map(|cursor| cursor.id);
+        let mut last = None;
+        let mut skip = if after.is_some() {
+            0
+        } else {
+            query.page as usize * PAGE_SIZE
+        };
+        loop {
+            let rows = self.rows(db, query, watched_by, None, after, as_of).await?;
+            let exhausted = rows.len() < DISCOVERY_BATCH;
+            for row in &rows {
+                // A bid can move the previous page's last listing past its own cursor.
+                if Some(row.candidate.id) == boundary_listing {
+                    continue;
+                }
+                // SQL provides an ordered shortlist. Only current publication
+                // proof can make a row count toward the page or the lookahead.
+                let Some(candidate) = self.approved(db, &row.candidate, watermark).await? else {
+                    continue;
+                };
+                if !candidate.visible(as_of) || !matches_query(&candidate.listing, query) {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                } else if page.listings.len() == PAGE_SIZE {
+                    page.next = last;
+                    return Ok(page);
+                } else {
+                    page.listings.push(candidate.listing);
+                    if page.listings.len() == PAGE_SIZE {
+                        last = Some(DiscoveryCursor::from_row(row, query.sort)?);
+                    }
+                }
+            }
+            if exhausted {
+                return Ok(page);
+            }
+            after = rows
+                .last()
+                .map(|row| DiscoveryCursor::from_row(row, query.sort))
+                .transpose()?;
+        }
+    }
+
+    async fn rows(
+        &self,
+        db: &mut PgConnection,
+        query: &SearchQuery,
+        watched_by: Option<Uuid>,
+        listing: Option<Uuid>,
+        after: Option<DiscoveryCursor>,
+        as_of: OffsetDateTime,
+    ) -> Result<Vec<DiscoveryRow>, Error> {
+        let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT l.*, ");
+        let text = query.text.trim();
+        let by_level = matches!(query.sort, SearchSort::LevelAsc | SearchSort::LevelDesc);
+        let needs_level = by_level || query.level_min.is_some() || query.level_max.is_some();
+        let needs_name = !text.is_empty() && text.is_ascii();
+        let world = query.facets.get(&SearchField::World);
+        sql.push(if needs_level {
+            "snapshot.level"
+        } else {
+            "NULL::bigint"
+        })
+        .push(" AS search_level FROM ");
+        if let Some(actor) = watched_by {
+            sql.push("bazaar_watches w JOIN bazaar_discovery_auctions l ON l.id=w.listing_id AND w.account=")
+                .push_bind(actor);
+        } else {
+            sql.push("bazaar_discovery_auctions l");
+        }
+        sql.push(
+            " JOIN bazaar_game_projections p ON p.kind='STATUS' AND p.subject=l.id
+                   AND p.source_authority=",
+        )
+        .push_bind(&self.0.config.projection_authority)
+        .push(" AND p.projection_epoch=")
+        .push_bind(self.0.fence.projection_epoch.to_string())
+        .push("::text::numeric");
+        if needs_name {
+            sql.push(" LEFT JOIN bazaar_item_details item ON l.kind='item' AND item.id=l.id");
+        }
+        if needs_name || needs_level || world.is_some() {
+            // Use the same latest committed lock as the character proof.
+            sql.push(" LEFT JOIN LATERAL (
+                    SELECT CASE WHEN r.receipt IS JSON OBJECT THEN r.receipt::jsonb #>
+                        '{result_data,signed_snapshot,snapshot}' END AS data
+                    FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
+                    WHERE o.listing_id=l.id AND l.kind='character' AND o.command='LockBazaarCharacter'
+                      AND r.outcome='COMMITTED'
+                      AND r.recovery_generation=")
+                .push_bind(self.0.fence.recovery_generation.to_string())
+                .push("::text::numeric ORDER BY o.source_revision DESC LIMIT 1
+                ) evidence ON true");
+        }
+        if needs_level {
+            sql.push(
+                " CROSS JOIN LATERAL (
+                SELECT CASE WHEN evidence.data->>'level' ~ '^[0-9]{1,19}$' THEN
+                    CASE WHEN (evidence.data->>'level')::numeric <= 9223372036854775807
+                         THEN (evidence.data->>'level')::bigint END
+                    END AS level
+                ) snapshot",
+            );
+        }
+        sql.push(" WHERE l.ends_at>").push_bind(as_of)
+            .push(" AND CASE WHEN p.canonical_body IS JSON OBJECT THEN
+                        p.canonical_body::jsonb->>'state'=CASE l.kind
+                            WHEN 'item' THEN 'ESCROWED' ELSE 'locked' END
+                        ELSE false END
+                    AND NOT EXISTS (SELECT FROM bazaar_game_quarantine q
+                        WHERE q.source_authority=p.source_authority AND q.kind=p.kind AND q.subject=p.subject)");
+        if let Some(id) = listing {
+            sql.push(" AND l.id=").push_bind(id);
+        }
+        if let Some(kind) = &query.kind {
+            sql.push(" AND l.kind=").push_bind(if kind == "item" {
+                Kind::Item
+            } else {
+                Kind::Character
+            });
+        }
+        if let Some(currency) = &query.currency {
+            sql.push(" AND l.currency=")
+                .push_bind(if currency == "coins" {
+                    Currency::Coins
+                } else {
+                    Currency::Gold
+                });
+        }
+        if let Some(min) = query.price_min {
+            sql.push(" AND l.price>=").push_bind(min);
+        }
+        if let Some(max) = query.price_max {
+            sql.push(" AND l.price<=").push_bind(max);
+        }
+        if query.with_bids {
+            sql.push(" AND l.leader IS NOT NULL");
+        }
+        if let Some(world) = world {
+            sql.push(" AND evidence.data->>'world_id'=")
+                .push_bind(world);
+        }
+        if needs_name {
+            // Leave Unicode matching to the Rust matcher to preserve its case folding.
+            sql.push(
+                " AND (octet_length(coalesce(item.definition_key,evidence.data->>'name'))
+                            <> length(coalesce(item.definition_key,evidence.data->>'name'))
+                            OR strpos(lower(coalesce(item.definition_key,evidence.data->>'name')
+                                          COLLATE \"C\"),",
+            )
+            .push_bind(text.to_ascii_lowercase())
+            .push(")>0)");
+        }
+        if by_level {
+            sql.push(" AND snapshot.level IS NOT NULL");
+        }
+        if let Some(min) = query.level_min {
+            sql.push(" AND snapshot.level>=").push_bind(min);
+        }
+        if let Some(max) = query.level_max {
+            sql.push(" AND snapshot.level<=").push_bind(max);
+        }
+
+        let (key, descending) = match query.sort {
+            SearchSort::Ending => ("l.ends_at", false),
+            SearchSort::EndingDesc => ("l.ends_at", true),
+            SearchSort::Newest => ("l.created_at", true),
+            SearchSort::Oldest => ("l.created_at", false),
+            SearchSort::PriceAsc => ("l.price", false),
+            SearchSort::PriceDesc => ("l.price", true),
+            SearchSort::LevelAsc => ("snapshot.level", false),
+            SearchSort::LevelDesc => ("snapshot.level", true),
+            SearchSort::SkillAsc | SearchSort::SkillDesc => return Err(Error::Invalid),
+        };
+        if let Some(cursor) = after {
+            // In ascending order use a row comparison so PostgreSQL can seek
+            // through the matching btree. Reverse only the primary sort key.
+            if descending {
+                sql.push(" AND (").push(key).push("<");
+                bind_discovery_key(&mut sql, cursor.key);
+                sql.push(" OR (").push(key).push("=");
+                bind_discovery_key(&mut sql, cursor.key);
+                sql.push(" AND (l.ends_at,l.id)>(")
+                    .push_bind(cursor.ends_at)
+                    .push(",")
+                    .push_bind(cursor.id)
+                    .push(")))");
+            } else if key == "l.ends_at" {
+                sql.push(" AND (l.ends_at,l.id)>(")
+                    .push_bind(cursor.ends_at)
+                    .push(",")
+                    .push_bind(cursor.id)
+                    .push(")");
+            } else {
+                sql.push(" AND (").push(key).push(",l.ends_at,l.id)>(");
+                bind_discovery_key(&mut sql, cursor.key);
+                sql.push(",")
+                    .push_bind(cursor.ends_at)
+                    .push(",")
+                    .push_bind(cursor.id)
+                    .push(")");
+            }
+        }
+        sql.push(" ORDER BY ")
+            .push(key)
+            .push(if descending { " DESC" } else { " ASC" });
+        if key != "l.ends_at" {
+            sql.push(",l.ends_at");
+        }
+        sql.push(",l.id LIMIT ").push_bind(if listing.is_some() {
+            1
+        } else {
+            DISCOVERY_BATCH as i64
+        });
+        Ok(sql.build_query_as().fetch_all(db).await?)
+    }
+
+    async fn approved(
+        &self,
+        db: &mut PgConnection,
+        candidate: &Candidate,
+        (complete_through, observed_at): (OffsetDateTime, OffsetDateTime),
+    ) -> Result<Option<SearchCandidate>, Error> {
+        use crate::{characters::CharacterEvidence, items::ItemAuthority};
+
+        let row = &candidate.row;
+        let mut facets = std::collections::BTreeMap::new();
+        let (kind, name, level) = match row.kind {
+            Kind::Character => {
+                let Some(snapshot) = self.0.approved(db, row).await.map_err(core_error)? else {
+                    return Ok(None);
+                };
+                facets.insert(SearchField::World, vec![snapshot.world]);
+                (
+                    "character",
+                    snapshot.name,
+                    i64::try_from(snapshot.level).ok(),
+                )
+            }
+            Kind::Item => {
+                let Some(publication) = self.0.publication(db, row).await.map_err(core_error)?
+                else {
+                    return Ok(None);
+                };
+                ("item", publication.name, None)
+            }
+        };
+        Ok(Some(SearchCandidate {
+            listing: SearchListing {
+                id: row.id,
+                name,
+                kind: kind.into(),
+                form: "auction".into(),
+                currency: match row.currency {
+                    Currency::Coins => "coins",
+                    Currency::Gold => "gold",
+                }
+                .into(),
+                price: Some(row.price),
+                level,
+                achievement_points: None,
+                skills: Default::default(),
+                facets,
+                has_bids: row.leader.is_some(),
+                rare_name: None,
+                created_at: candidate.created_at,
+                ends_at: row.ends_at,
+                ended: false,
+                sale_price: None,
+            },
+            publication_authorized: true,
+            privacy_current: true,
+            clock_safe: true,
+            projection_epoch: self.0.fence.projection_epoch,
+            highest_epoch: self.0.fence.projection_epoch,
+            complete_through,
+            observed_at,
+            mine: false,
+            my_bid: false,
+        }))
+    }
+}
+
+fn bind_discovery_key(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, key: DiscoveryKey) {
+    match key {
+        DiscoveryKey::Timestamp(timestamp) => sql.push_bind(timestamp),
+        DiscoveryKey::Number(number) => sql.push_bind(number),
+    };
+}
+
+impl WatchProjection for DiscoveryProjection<'_> {
+    async fn current_watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        _actor: Uuid,
+        listing: Uuid,
+    ) -> Result<Option<SearchCandidate>, crate::Error> {
+        let Some(watermark) = self.watermark(db).await.map_err(discovery_error)? else {
+            return Ok(None);
+        };
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *db)
+            .await?;
+        let rows = self
+            .rows(
+                db,
+                &SearchQuery::default(),
+                None,
+                Some(listing),
+                None,
+                as_of,
+            )
+            .await
+            .map_err(discovery_error)?;
+        match rows.first() {
+            Some(row) => self
+                .approved(db, &row.candidate, watermark)
+                .await
+                .map_err(discovery_error),
+            None => Ok(None),
+        }
+    }
+}
+
+fn discovery_error(e: Error) -> crate::Error {
+    match e {
+        Error::Database(e) => crate::Error::Database(e),
+        _ => crate::Error::Disabled,
+    }
+}
+
+async fn discover(
+    HttpState(runtime): HttpState<Runtime>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+    Query(input): Query<DiscoveryQuery>,
+) -> Response {
+    if let Err(e) = locale(&lang) {
+        return failure("en", e);
+    }
+    match render_discovery(&runtime, &session, &lang, input).await {
+        Ok(body) => ([(header::CACHE_CONTROL, "no-store, private")], Html(body)).into_response(),
+        Err(e) => failure(&lang, e),
+    }
+}
+
+async fn render_discovery(
+    runtime: &Runtime,
+    session: &BrowserSession,
+    lang: &str,
+    input: DiscoveryQuery,
+) -> Result<String, Error> {
+    let (query, after) = input.criteria()?;
+    let actor = session.account_id().await;
+    let search = runtime.discovery()?;
+    let mut saved = Vec::new();
+    let csrf = if let Some(actor) = actor {
+        for (name, query) in search.saved(actor).await.map_err(core_error)? {
+            let url = DiscoveryQuery::saved(&query)
+                .map(|q| q.url(lang))
+                .transpose()?;
+            saved.push((name, url));
+        }
+        Some(session.csrf_token().await?)
+    } else {
+        None
+    };
+    // Bound total scan time while the authority issuer lock is held.
+    let results = tokio::time::timeout(
+        Duration::seconds(2).unsigned_abs(),
+        search.discovery_page(actor, &query, after),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?
+    .map_err(core_error)?;
+    let current_url = input.url(lang)?;
+    let toggle_tab_url = DiscoveryQuery {
+        tab: if input.tab == SearchTab::Watched {
+            SearchTab::Current
+        } else {
+            SearchTab::Watched
+        },
+        page: 0,
+        after: None,
+        ..input.clone()
+    }
+    .url(lang)?;
+    let page_url = |page, after| {
+        DiscoveryQuery {
+            page,
+            after,
+            ..input.clone()
+        }
+        .url(lang)
+    };
+    let previous = input
+        .page
+        .checked_sub(1)
+        .map(|page| page_url(page, None))
+        .transpose()?;
+    let next = results
+        .next
+        .filter(|_| input.page < 10_000)
+        .map(|cursor| page_url(input.page + 1, Some(cursor.encode())))
+        .transpose()?;
+    DiscoveryPage {
+        lang,
+        criteria: input,
+        current_url,
+        toggle_tab_url,
+        previous,
+        next,
+        csrf,
+        listings: results.listings,
+        saved,
+    }
+    .render()
+    .map_err(|_| Error::Unavailable)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PreferenceAction {
+    Watch,
+    Unwatch,
+    Save,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preference {
+    action: PreferenceAction,
+    listing: Option<Uuid>,
+    name: Option<String>,
+    #[serde(rename = "_csrf")]
+    _csrf: Option<String>,
+}
+
+async fn set_preference(
+    HttpState(runtime): HttpState<Runtime>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+    Query(input): Query<DiscoveryQuery>,
+    BrowserForm(preference): BrowserForm<Preference>,
+) -> Response {
+    if let Err(e) = locale(&lang) {
+        return failure("en", e);
+    }
+    let Some(actor) = session.account_id().await else {
+        return failure(&lang, Error::Denied);
+    };
+    match apply_preference(&runtime, actor, &lang, input, preference).await {
+        Ok(url) => (
+            [(header::CACHE_CONTROL, "no-store, private")],
+            Redirect::to(&url),
+        )
+            .into_response(),
+        Err(e) => failure(&lang, e),
+    }
+}
+
+async fn apply_preference(
+    runtime: &Runtime,
+    actor: Uuid,
+    lang: &str,
+    input: DiscoveryQuery,
+    preference: Preference,
+) -> Result<String, Error> {
+    let (mut query, _) = input.criteria()?;
+    let url = input.url(lang)?;
+    let search = runtime.discovery()?;
+    match (preference.action, preference.listing, preference.name) {
+        (action @ (PreferenceAction::Watch | PreferenceAction::Unwatch), Some(id), None) => {
+            tokio::time::timeout(
+                Duration::seconds(2).unsigned_abs(),
+                search.watch(actor, id, matches!(action, PreferenceAction::Watch)),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(core_error)?;
+        }
+        (PreferenceAction::Save, None, Some(name)) => {
+            query.page = 0;
+            search
+                .save(actor, &name, &query)
+                .await
+                .map_err(core_error)?;
+        }
+        (PreferenceAction::Delete, None, Some(name)) => {
+            search
+                .delete_saved(actor, &name)
+                .await
+                .map_err(core_error)?;
+        }
+        _ => return Err(Error::Invalid),
+    }
+    Ok(url)
+}
+
 async fn own(
     Query(query): Query<CatalogueQuery>,
     HttpState(runtime): HttpState<Runtime>,
@@ -437,18 +1624,60 @@ async fn detail(
     };
     answer(page, StatusCode::OK)
 }
-async fn new(Path(lang): Path<String>, Extension(session): Extension<BrowserSession>) -> Response {
+async fn new(
+    HttpState(runtime): HttpState<Runtime>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+) -> Response {
     if let Err(e) = locale(&lang) {
         return failure("en", e);
     }
-    if session.account_id().await.is_none() {
+    let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
+    };
+    sell_form(&runtime, &session, &lang, actor, StatusCode::OK).await
+}
+
+async fn sell_form(
+    runtime: &Runtime,
+    session: &BrowserSession,
+    lang: &str,
+    actor: Uuid,
+    status: StatusCode,
+) -> Response {
+    let mut page = Page::new(lang);
+    let quote = async {
+        runtime.config.current()?;
+        let hash = session.identity_hash().await.ok_or(Error::Denied)?;
+        let hash = <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| Error::Denied)?;
+        let mut db = runtime.pool.acquire().await?;
+        let amount = runtime.character_deposit_quote(&mut db, actor).await?;
+        if !super::super::listing_deposit::issue_browser_quote(
+            &mut db,
+            actor,
+            &hash,
+            page.request,
+            amount,
+        )
+        .await?
+        {
+            return Err(Error::Denied);
+        }
+        Ok(amount)
     }
-    let mut page = Page::new(&lang);
+    .await;
+    page.deposit_amount = match quote {
+        Ok(amount) => amount,
+        Err(error) => return failure(lang, error),
+    };
     page.create = true;
     page.csrf = session.csrf_token().await.unwrap_or_default();
-    answer(page, StatusCode::OK)
+    if status == StatusCode::CONFLICT {
+        page.message = translated(lang, "deposit-quote-changed");
+    }
+    answer(page, status)
 }
+
 async fn create(
     HttpState(runtime): HttpState<Runtime>,
     Path(lang): Path<String>,
@@ -466,9 +1695,21 @@ async fn create(
         Ok(hash) => hash,
         Err(e) => return failure(&lang, e),
     };
-    match runtime.create(actor, hash, input).await {
+    match runtime.create_auction(actor, hash, input, true).await {
         Ok(id) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
-        Err(e) => failure(&lang, e),
+        Err(Error::DepositQuoteChanged) => {
+            sell_form(&runtime, &session, &lang, actor, StatusCode::CONFLICT).await
+        }
+        Err(e) => {
+            runtime
+                .funding_failure(
+                    &lang,
+                    e,
+                    actor,
+                    FundingRequest::Deposit(runtime.config.listing_deposit_tc),
+                )
+                .await
+        }
     }
 }
 #[derive(Deserialize)]
@@ -492,18 +1733,32 @@ async fn bid(
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
+    let session_hash = session.identity_hash().await;
     match runtime
-        .bid(
+        .bid_with_session(
             actor,
             id,
             input.maximum,
             input.buyer_character_id,
             input.request_id,
+            session_hash.as_deref(),
         )
         .await
     {
         Ok(()) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
-        Err(e) => failure(&lang, e),
+        Err(e) => {
+            runtime
+                .funding_failure(
+                    &lang,
+                    e,
+                    actor,
+                    FundingRequest::Bid {
+                        listing: id,
+                        maximum: input.maximum,
+                    },
+                )
+                .await
+        }
     }
 }
 fn session_hash(headers: &HeaderMap) -> Result<[u8; 32], Error> {
@@ -553,6 +1808,8 @@ async fn rate(
     keys.account = Some(actor.to_string());
     let policy = if request.uri().path().ends_with("/sell") {
         oteryn_web::ratelimit::NamedPolicy::MarketplaceListing
+    } else if request.uri().path().ends_with("/discovery") {
+        oteryn_web::ratelimit::NamedPolicy::MarketplaceWatch
     } else {
         oteryn_web::ratelimit::NamedPolicy::MarketplaceBid
     };
@@ -597,6 +1854,11 @@ async fn control(
         .await
     {
         Ok(()) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
+        Err(e) if input.action == "pay" => {
+            runtime
+                .funding_failure(&lang, e, actor, FundingRequest::Pay { listing: id })
+                .await
+        }
         Err(e) => failure(&lang, e),
     }
 }
@@ -606,6 +1868,26 @@ struct Candidate {
     #[sqlx(flatten)]
     row: Listing,
     created_at: OffsetDateTime,
+    #[sqlx(default)]
+    payment_buyer: Option<Uuid>,
+    #[sqlx(default)]
+    payment_deadline: Option<OffsetDateTime>,
+    #[sqlx(default)]
+    payment_due: Option<i64>,
+    #[sqlx(default)]
+    payment_applied: Option<i64>,
+    #[sqlx(default)]
+    payment_released: Option<i64>,
+    #[sqlx(default)]
+    payment_failed: bool,
+    #[sqlx(default)]
+    annulled: bool,
+    #[sqlx(default)]
+    deposit_amount: i64,
+    #[sqlx(default)]
+    deposit_waived: bool,
+    #[sqlx(default)]
+    deposit_refunded: bool,
 }
 impl std::ops::Deref for Candidate {
     type Target = Listing;
@@ -620,11 +1902,758 @@ async fn candidate_page(
     only_own: bool,
     cursor: Option<(OffsetDateTime, Uuid)>,
 ) -> Result<Vec<Candidate>, Error> {
-    Ok(sqlx::query_as("SELECT l.* FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id WHERE ($1::uuid IS NULL OR l.id=$1) AND (NOT $2 OR l.owner=$3) AND (l.state='active' OR l.owner=$3 OR EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3) OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=l.id AND s.buyer=$3)) AND ($4::timestamptz IS NULL OR (l.created_at,l.id)<($4,$5)) ORDER BY l.created_at DESC,l.id DESC LIMIT 50").bind(listing).bind(only_own).bind(actor).bind(cursor.map(|c|c.0)).bind(cursor.map(|c|c.1)).fetch_all(db).await?)
+    Ok(sqlx::query_as(
+        "SELECT l.*,p.buyer AS payment_buyer,p.deadline AS payment_deadline,
+                CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.price-p.original_reserve,0) END AS payment_due,
+                CASE WHEN p.listing_id IS NOT NULL THEN LEAST(p.price,p.original_reserve) END AS payment_applied,
+                CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.original_reserve-p.price,0) END AS payment_released,
+                (f.listing_id IS NOT NULL OR v.listing_id IS NOT NULL) AS payment_failed,
+                n.listing_id IS NOT NULL AS annulled,l.listing_deposit_tc AS deposit_amount,
+                l.listing_deposit_waived AS deposit_waived,
+                EXISTS(SELECT 1 FROM wallet_operations w
+                       WHERE w.reference_id=l.id AND w.reason='bazaar-listing-deposit-refund') AS deposit_refunded
+         FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
+         LEFT JOIN bazaar_auction_payment_windows p ON p.listing_id=l.id
+         LEFT JOIN bazaar_auction_annulments n ON n.listing_id=l.id
+         LEFT JOIN bazaar_auction_funding_failures f ON f.listing_id=l.id
+         LEFT JOIN bazaar_funding_reversals v ON v.listing_id=l.id
+         WHERE ($1::uuid IS NULL OR l.id=$1)
+           AND (NOT $2 OR l.owner=$3 OR p.buyer=$3)
+           AND ((l.state='active' AND p.listing_id IS NULL) OR l.owner=$3 OR p.buyer=$3 OR f.buyer=$3
+                OR EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3)
+                OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=l.id AND s.buyer=$3))
+           AND ($4::timestamptz IS NULL OR (l.created_at,l.id)<($4,$5))
+         ORDER BY l.created_at DESC,l.id DESC LIMIT 50",
+    )
+    .bind(listing)
+    .bind(only_own)
+    .bind(actor)
+    .bind(cursor.map(|c| c.0))
+    .bind(cursor.map(|c| c.1))
+    .fetch_all(db)
+    .await?)
 }
 #[cfg(test)]
 mod catalogue_tests {
     use super::*;
+    use crate::game::authority_tests::{BrowserFixture, uid};
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+
+    #[test]
+    fn sale_commission_rate_is_localized() -> Result<(), Box<dyn std::error::Error>> {
+        for (lang, currency, expected) in [
+            ("en", Currency::Coins, "(rate 10%)"),
+            ("pl", Currency::Coins, "(stawka 10%)"),
+            ("en", Currency::Gold, "(rate 2.5%)"),
+            ("pl", Currency::Gold, "(stawka 2,5%)"),
+        ] {
+            let label = Page::new(lang).sale_commission_rate(&currency.commission(10_000)?);
+            assert_eq!(label.replace(['\u{2068}', '\u{2069}'], ""), expected);
+        }
+        Ok(())
+    }
+
+    async fn discovery_request(
+        db: &BrowserFixture,
+        query: &str,
+        cookie: Option<&str>,
+        form: Option<&str>,
+    ) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
+        let mut request = Request::builder().uri(format!("/en/bazaar/discovery{query}"));
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        if form.is_some() {
+            request = request
+                .method("POST")
+                .header(header::ORIGIN, "https://portal.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        let mut request = request.body(Body::from(form.unwrap_or_default().to_owned()))?;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        let response = db.runtime.browser_router().oneshot(request).await?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, private"
+            );
+        }
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        Ok((status, String::from_utf8(body.to_vec())?))
+    }
+
+    async fn discovery_cookie(
+        db: &BrowserFixture,
+        actor: Uuid,
+        token: &str,
+        csrf: &str,
+    ) -> Result<String, sqlx::Error> {
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(actor).bind(csrf).execute(&db.pool).await?;
+        Ok(format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+    }
+
+    #[tokio::test]
+    async fn postgres_auction_maturity_displays_private_reserve_and_proceeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let mut db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let seller = uid("11");
+        let buyer = uid("13");
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1),($2)")
+            .bind(seller)
+            .bind(buyer)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE bazaar_listings SET leader=$2,leader_max=15000,reservation=id WHERE id=$1",
+        )
+        .bind(listing)
+        .bind(buyer)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO bazaar_coin_holds(id,account_id,amount) VALUES($1,$2,1500)")
+            .bind(listing)
+            .bind(buyer)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let render = async |db: &BrowserFixture, actor, lang| {
+            let mut page = Page::new(lang);
+            page.detail = true;
+            page.request = uid("50");
+            page.cards = db.runtime.cards(actor, Some(listing), false, None).await?.0;
+            Ok::<_, Box<dyn std::error::Error>>(page.render()?)
+        };
+        let (off_en, off_pl) = (
+            render(&db, Some(buyer), "en").await?,
+            render(&db, Some(buyer), "pl").await?,
+        );
+        Arc::make_mut(&mut db.runtime.config).coin_maturity = true;
+        for (lang, label, off) in [
+            ("en", "Bid reserve", off_en),
+            ("pl", "Rezerwacja oferty", off_pl),
+        ] {
+            let html = render(&db, Some(buyer), lang).await?;
+            assert!(html.contains(&format!("<dt>{label}</dt><dd>1500 Coins</dd>")));
+            assert!(!off.contains(label));
+            assert!(!render(&db, Some(seller), lang).await?.contains(label));
+            assert!(!render(&db, None, lang).await?.contains(label));
+        }
+
+        // Existing payment-window fields render for the winner in both locales.
+        sqlx::query(
+            "INSERT INTO bazaar_auction_payment_windows
+             (listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+             VALUES($1,$2,$1,10000,1500,'2090-01-03 12:30 UTC',$3)",
+        )
+        .bind(listing)
+        .bind(buyer)
+        .bind(uid("55"))
+        .execute(&db.pool)
+        .await?;
+        for (lang, applied, due, deadline) in [
+            (
+                "en",
+                "Bid reserve applied",
+                "Amount due",
+                "Payment deadline (UTC)",
+            ),
+            (
+                "pl",
+                "Wykorzystana rezerwa licytacji",
+                "Kwota do zapłaty",
+                "Termin płatności (UTC)",
+            ),
+        ] {
+            let html = render(&db, Some(buyer), lang).await?;
+            assert!(html.contains(&format!("<dt>{applied}</dt>\n  <dd>1500 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{due}</dt>\n  <dd>8500 Coins</dd>")));
+            assert!(html.contains(deadline));
+            assert!(html.contains(r#"datetime="2090-01-03T12:30:00Z""#));
+            assert!(!render(&db, Some(seller), lang).await?.contains(deadline));
+        }
+
+        let mut tx = db.pool.begin().await?;
+        let sale = uid("51");
+        let capture = uid("52");
+        let seller_lot = uid("53");
+        crate::lifecycle::write_coin_sale(
+            &mut tx,
+            &crate::Settlement {
+                id: sale,
+                listing_id: listing,
+                buyer,
+                seller,
+                currency: Currency::Coins,
+                amount: 10000,
+                commission: 1000,
+                seller_net: 9000,
+                reservation: listing,
+            },
+            "maturity-ui",
+        )
+        .await?;
+        crate::lifecycle::write_listing(
+            &mut tx,
+            listing,
+            crate::lifecycle::Event::Listing(State::AwaitingDelivery),
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount)
+                    VALUES($1,'settlement',$3,10000),($2,'settlement',$3,3600)",
+        )
+        .bind(capture)
+        .bind(seller_lot)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+             VALUES($1,$2,$3,9000,0)",
+        )
+        .bind(uid("56"))
+        .bind(capture)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO wallet_purchase_lots
+            (purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,
+             sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+             VALUES($1,$2,$1,'fixture',$1::uuid::text,'test:sandbox',true,
+                    '2090-01-01 10:15 UTC'::timestamptz-interval '30 days',
+                    '2090-01-01 10:15 UTC',30,'test',3600,3600)",
+        )
+        .bind(seller_lot)
+        .bind(seller)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
+                     VALUES($1,1,$2,4000,true)")
+            .bind(capture).bind(seller_lot).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO wallet_bazaar_sale_allocations
+                     (id,sale_id,capture_operation_id,position,purchase_id,seller_lot_id,gross_before,gross,net)
+                     VALUES($1,$2,$3,1,$4,$4,0,4000,3600)")
+            .bind(uid("54")).bind(sale).bind(capture).bind(seller_lot).execute(&mut *tx).await?;
+        crate::lifecycle::complete_coin_sale(&mut tx, listing).await?;
+        crate::lifecycle::write_listing(
+            &mut tx,
+            listing,
+            crate::lifecycle::Event::Listing(State::Completed),
+        )
+        .await?;
+        tx.commit().await?;
+
+        for (lang, commission, rate, transferable, pending, date) in [
+            (
+                "en",
+                "Commission",
+                "rate",
+                "Transferable proceeds",
+                "Pending proceeds",
+                "Jan 1, 2090, 10:15:00 UTC",
+            ),
+            (
+                "pl",
+                "Prowizja",
+                "stawka",
+                "Wpływy do przekazania",
+                "Oczekujące wpływy",
+                "01.01.2090, 10:15:00 UTC",
+            ),
+        ] {
+            let html = render(&db, Some(seller), lang).await?;
+            let commission_row =
+                format!("<p><span>{commission}: 1000 Coins</span> ({rate} 10%)</p>");
+            assert!(
+                html.replace(['\u{2068}', '\u{2069}'], "")
+                    .contains(&commission_row)
+            );
+            assert!(html.contains(&format!("<dt>{transferable}</dt><dd>5400 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{pending}</dt><dd>3600 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{date}</dt><dd>3600 Coins</dd>")));
+            assert!(!render(&db, Some(buyer), lang).await?.contains(pending));
+            assert!(matches!(
+                render(&db, None, lang).await,
+                Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::NotFound))
+            ));
+        }
+        for (lang, maturity, recovery, insufficient, lot_date, recovery_date) in [
+            (
+                "en",
+                "5400 transferable",
+                "Outgoing coins are on hold until",
+                "Insufficient funds.",
+                "Jan 1, 2090, 10:15:00 UTC",
+                "Jan 2, 2090, 12:30:00 UTC",
+            ),
+            (
+                "pl",
+                "Obecnie możesz przekazać 5400",
+                "Wysyłanie monet jest wstrzymane do",
+                "Niewystarczające środki.",
+                "01.01.2090, 10:15:00 UTC",
+                "02.01.2090, 12:30:00 UTC",
+            ),
+        ] {
+            let until = time::macros::datetime!(2090-01-02 12:30 UTC);
+            let hold = || Error::OutgoingGuard(oteryn_wallet::Refusal::SensitiveHold { until });
+            for (amount, error, message, date) in [
+                (5401, Error::CoinsPendingMaturity, maturity, Some(lot_date)),
+                (5400, hold(), recovery, Some(recovery_date)),
+                (5401, hold(), maturity, Some(recovery_date)),
+                (9001, hold(), insufficient, None),
+            ] {
+                let response = db
+                    .runtime
+                    .funding_failure(lang, error, seller, FundingRequest::Deposit(amount))
+                    .await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024).await?;
+                let html = std::str::from_utf8(&bytes)?.replace(['\u{2068}', '\u{2069}'], "");
+                assert!(html.contains(message), "{html}");
+                match date {
+                    Some(date) => assert!(html.contains(date), "{html}"),
+                    None => assert!(!html.contains("2090"), "{html}"),
+                }
+            }
+        }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_rechecks_moderation_after_waiting_for_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let mut staff = db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(64002)")
+            .execute(&mut *staff)
+            .await?;
+        sqlx::query(
+            "INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason)
+                      VALUES($1,1,$2,'staff suspended sale')",
+        )
+        .bind(listing)
+        .bind(uid("11"))
+        .execute(&mut *staff)
+        .await?;
+        let (pool, runtime) = (db.pool.clone(), db.runtime.clone());
+        let request = tokio::spawn(async move {
+            runtime
+                .discovery()?
+                .discovery_page(None, &SearchQuery::default(), None)
+                .await
+                .map_err(core_error)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=64002 AND NOT granted)"
+                ).fetch_one(&pool).await? {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await??;
+        staff.commit().await?;
+        let result = request.await??;
+        assert!(result.listings.is_empty());
+        assert!(result.next.is_none());
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_watch_waits_for_listing_before_taking_issuer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let mut worker = db.pool.begin().await?;
+        crate::locking::listing_gate(&mut worker).await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *worker)
+            .await?;
+        sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR UPDATE")
+            .bind(listing)
+            .execute(&mut *worker)
+            .await?;
+        let (pool, runtime) = (db.pool.clone(), db.runtime.clone());
+        let watch = tokio::spawn(async move {
+            runtime
+                .discovery()?
+                .watch(uid("13"), listing, true)
+                .await
+                .map_err(core_error)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))"
+                ).bind(pid).fetch_one(&pool).await? {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await??;
+        sqlx::query("SELECT singleton FROM bazaar_game_issuer WHERE singleton FOR UPDATE NOWAIT")
+            .execute(&mut *worker)
+            .await?;
+        worker.commit().await?;
+        watch.await??;
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_watched_discovery_scopes_candidates_before_publication_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let buyer = uid("13");
+        db.runtime.discovery()?.watch(buyer, listing, true).await?;
+        db.seed_unwatched_listings(listing).await?;
+        let cookie = discovery_cookie(&db, buyer, &"b".repeat(64), &"c".repeat(64)).await?;
+        let (status, body) = discovery_request(&db, "?tab=watched", Some(&cookie), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("fixture-sword"));
+        let (status, body) = discovery_request(&db, "?text=fixture-sword", None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("fixture-sword"));
+        let (status, body) = discovery_request(&db, "", None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches("fixture-sword").count(), 1);
+        let (status, body) = discovery_request(&db, "?page=1", None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("fixture-sword"));
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_pages_published_auctions_with_stable_ties()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let mut expected = db.publish_items(PAGE_SIZE + 1).await?;
+        expected.push(uid("20"));
+        let first = "?sort=price_desc&price_min=10000";
+        let (status, body) = discovery_request(&db, first, None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches("fixture-sword").count(), PAGE_SIZE);
+        for id in &expected[..PAGE_SIZE] {
+            assert!(body.contains(&id.to_string()));
+        }
+        let anchor = expected[PAGE_SIZE - 1];
+        assert!(body.contains(&format!("after={anchor}")));
+        for suffix in [String::new(), format!("&after={anchor}")] {
+            let (status, body) =
+                discovery_request(&db, &format!("{first}&page=1{suffix}"), None, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.matches("fixture-sword").count(), 2);
+            for id in &expected[PAGE_SIZE..] {
+                assert!(body.contains(&id.to_string()));
+            }
+            for id in &expected[..PAGE_SIZE] {
+                assert!(!body.contains(&id.to_string()));
+            }
+        }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_next_survives_a_bid_moving_the_anchor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listings = db.publish_items(PAGE_SIZE + 2).await?;
+        let anchor = listings[PAGE_SIZE - 1];
+        let buyer = uid("13");
+        let challenger = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+             VALUES($1,'challenger@example.test','fixture','active','en',now())",
+        )
+        .bind(challenger)
+        .execute(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        for actor in [buyer, challenger] {
+            sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "WITH credit AS (
+                     INSERT INTO wallet_operations(id,kind,account_id,amount)
+                     VALUES(uuidv7(),'adjustment',$1,20000) RETURNING id,account_id,amount
+                 )
+                 INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+                 SELECT uuidv7(),id,account_id,amount,0 FROM credit",
+            ).bind(actor).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        let core = db.runtime.core(None);
+        core.bid(anchor, buyer, 11000, &Uuid::now_v7().to_string())
+            .await?;
+        let deadline: OffsetDateTime =
+            sqlx::query_scalar("SELECT clock_timestamp()+interval '1 minute'")
+                .fetch_one(&db.pool)
+                .await?;
+        sqlx::query(
+            "UPDATE bazaar_listings SET ends_at=$2,created_at=$2-interval '1 day' WHERE id=ANY($1)",
+        )
+        .bind(&listings)
+        .bind(deadline)
+        .execute(&db.pool)
+        .await?;
+
+        let mut next_queries = Vec::new();
+        for sort in [
+            "price_asc",
+            "ending",
+            "price_desc",
+            "ending_desc",
+            "newest",
+            "oldest",
+        ] {
+            let (status, html) =
+                discovery_request(&db, &format!("?sort={sort}&price_min=10001"), None, None)
+                    .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(html.matches("fixture-sword").count(), PAGE_SIZE);
+            assert!(html.contains(&anchor.to_string()));
+            let next = html
+                .split_once("rel=\"next\" href=\"/en/bazaar/discovery")
+                .and_then(|(_, href)| href.split_once('"'))
+                .ok_or("missing Next link")?
+                .0
+                .replace("&#38;", "&");
+            assert!(next.contains(&format!("&page=1&after={anchor}")), "{sort}");
+            next_queries.push((sort, next));
+        }
+        let bid = core
+            .bid(anchor, challenger, 12000, &Uuid::now_v7().to_string())
+            .await?;
+        assert!(bid.price > 10002);
+        assert!(bid.ends_at > deadline + Duration::minutes(1));
+
+        let mut wrong_results = Vec::new();
+        for (sort, next) in &next_queries {
+            let (status, html) = discovery_request(&db, next, None, None).await?;
+            assert_eq!(status, StatusCode::OK, "{sort}");
+            if html.matches("<article>").count() != 2
+                || !listings[PAGE_SIZE..]
+                    .iter()
+                    .all(|id| html.contains(&format!("href=\"/en/bazaar/{id}\"")))
+            {
+                wrong_results.push(*sort);
+            }
+        }
+        assert!(
+            wrong_results.is_empty(),
+            "Next returned the wrong listings for {wrong_results:?}"
+        );
+
+        sqlx::query("UPDATE bazaar_authority_assets SET cancel_requested=true WHERE listing_id=$1")
+            .bind(anchor)
+            .execute(&db.pool)
+            .await?;
+        let (status, html) = discovery_request(&db, &next_queries[0].1, None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(html.matches("<article>").count(), 2);
+        for id in &listings[PAGE_SIZE..] {
+            assert!(html.contains(&format!("href=\"/en/bazaar/{id}\"")));
+        }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_history_cascades_have_sale_leading_indexes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        for table in ["bazaar_history_watches", "bazaar_history_dismissals"] {
+            let indexed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM pg_index i JOIN pg_attribute a
+                      ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+                    WHERE i.indrelid=to_regclass($1) AND a.attname='sale'
+                      AND i.indisvalid AND i.indisready AND i.indpred IS NULL
+                 )",
+            )
+            .bind(table)
+            .fetch_one(&db.pool)
+            .await?;
+            assert!(
+                indexed,
+                "{table} needs a sale-leading index for cascading deletes"
+            );
+        }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_filters_current_public_auctions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let mut db = BrowserFixture::new().await;
+        let (status, body) = discovery_request(
+            &db,
+            "?text=FIXTURE&kind=item&currency=coins&price_max=10000&sort=price_desc",
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("fixture-sword"));
+        assert!(!body.contains(r#"name="_csrf""#));
+        assert!(body.contains(r#"value="price_desc" selected"#));
+        for query in [
+            "?text=missing",
+            "?price_max=9999",
+            "?kind=character",
+            "?with_bids=true",
+            "?world=018f0000-0000-7000-8000-000000000012",
+        ] {
+            let (status, body) = discovery_request(&db, query, None, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!body.contains("fixture-sword"));
+        }
+        let (status, _) = discovery_request(&db, "?price_min=10&price_max=1", None, None).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        sqlx::query("UPDATE bazaar_listings SET created_at=now()-interval '1 day',ends_at=now()-interval '1 second'")
+            .execute(&db.pool)
+            .await?;
+        let (_, body) = discovery_request(&db, "", None, None).await?;
+        assert!(!body.contains("fixture-sword"));
+        Arc::make_mut(&mut db.runtime.config)
+            .authority
+            .config
+            .enabled = false;
+        let (status, _) = discovery_request(&db, "", None, None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_preferences_are_session_bound_and_recheck_visibility()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let csrf = "c".repeat(64);
+        let seller = discovery_cookie(&db, uid("11"), &"a".repeat(64), &csrf).await?;
+        let buyer_csrf = "d".repeat(64);
+        let buyer = discovery_cookie(&db, uid("13"), &"b".repeat(64), &buyer_csrf).await?;
+        let listing = uid("20");
+        let watch = format!("_csrf={csrf}&action=watch&listing={listing}");
+        let (status, _) = discovery_request(&db, "?tab=watched", None, None).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = discovery_request(&db, "", None, Some(&watch)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some("action=watch")).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some(&watch)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let save = format!("_csrf={csrf}&action=save&name=Private+swords");
+        let (status, _) = discovery_request(
+            &db,
+            "?text=fixture&sort=price_desc",
+            Some(&seller),
+            Some(&save),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&seller), None).await?;
+        assert!(body.contains("fixture-sword"));
+        assert!(body.contains("Private swords"));
+        assert!(body.contains("sort=price_desc"));
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&buyer), None).await?;
+        assert!(!body.contains("fixture-sword"));
+        assert!(!body.contains("Private swords"));
+        let (status, _) = discovery_request(&db, "", Some(&buyer), Some(&watch)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let buyer_delete = format!("_csrf={buyer_csrf}&action=delete&name=Private+swords");
+        let (status, _) = discovery_request(&db, "", Some(&buyer), Some(&buyer_delete)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, body) = discovery_request(&db, "", Some(&seller), None).await?;
+        assert!(body.contains("Private swords"));
+
+        let watermark: String = sqlx::query_scalar(
+            "SELECT canonical_body FROM bazaar_game_projections WHERE kind='WATERMARK'",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query("DELETE FROM bazaar_game_projections WHERE kind='WATERMARK'")
+            .execute(&db.pool)
+            .await?;
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&seller), None).await?;
+        assert!(!body.contains("fixture-sword"));
+        let buyer_watch = format!("_csrf={buyer_csrf}&action=watch&listing={listing}");
+        let (status, _) = discovery_request(&db, "", Some(&buyer), Some(&buyer_watch)).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let mut tx = db.pool.begin().await?;
+        let now = super::super::now(&mut tx).await?;
+        Outbox {
+            settings: Settings {
+                preparation_enabled: true,
+                game_enabled: false,
+            },
+        }
+        .ingest(
+            &mut tx,
+            &db.runtime.authority().config.projection_authority,
+            watermark.as_bytes(),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        let (_, body) = discovery_request(&db, "?tab=watched", Some(&seller), None).await?;
+        assert!(body.contains("fixture-sword"));
+        let mut tx = db.pool.begin().await?;
+        for state in [State::AwaitingDelivery, State::Completed] {
+            crate::lifecycle::write_listing(
+                &mut tx,
+                listing,
+                crate::lifecycle::Event::Listing(state),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let (_, body) = discovery_request(&db, "", Some(&seller), None).await?;
+        assert!(!body.contains(&listing.to_string()));
+        let unwatch = format!("_csrf={csrf}&action=unwatch&listing={listing}");
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some(&unwatch)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let delete = format!("_csrf={csrf}&action=delete&name=Private+swords");
+        let (status, _) = discovery_request(&db, "", Some(&seller), Some(&delete)).await?;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, body) = discovery_request(&db, "", Some(&seller), None).await?;
+        assert!(!body.contains("Private swords"));
+        db.end().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn postgres_terminal_history_cannot_hide_active_catalogue_candidate()
     -> Result<(), Box<dyn std::error::Error>> {

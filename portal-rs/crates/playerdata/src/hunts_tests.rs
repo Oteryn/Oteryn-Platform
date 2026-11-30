@@ -122,7 +122,7 @@ fn comparisons_reject_duplicates_and_filters_reject_bad_input() -> Result<(), Er
     Ok(())
 }
 
-async fn database() -> Result<Option<(sqlx::PgPool, String)>, Box<dyn std::error::Error>> {
+async fn isolated_database() -> Result<Option<(sqlx::PgPool, String)>, Box<dyn std::error::Error>> {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("PostgreSQL hunt test skipped: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(None);
@@ -139,6 +139,12 @@ async fn database() -> Result<Option<(sqlx::PgPool, String)>, Box<dyn std::error
     sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await?;
+    Ok(Some((pool, schema)))
+}
+async fn database() -> Result<Option<(sqlx::PgPool, String)>, Box<dyn std::error::Error>> {
+    let Some((pool, schema)) = isolated_database().await? else {
+        return Ok(None);
+    };
     sqlx::raw_sql(include_str!(
         "../../../migrations/20261105230109_t73_hunts.sql"
     ))
@@ -476,6 +482,285 @@ async fn postgres_http_owner_details_comparison_and_bad_query()
         )
         .await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    cleanup(&pool, &schema).await?;
+    Ok(())
+}
+
+#[test]
+fn unclassified_place_preserves_measured_duration() {
+    let mut session = fixture();
+    session.places = [("".to_owned(), session.duration_seconds)].into();
+    assert_eq!(session.validate(), Ok(()));
+}
+
+#[tokio::test]
+async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::sessions;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use oteryn_internal_api::{
+        guard::{Binding, Identity, IdentityMap, VerifiedClient},
+        playerdata::sessions as codec,
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+        eprintln!("PostgreSQL reconciled hunt test skipped: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let Some((pool, schema)) = isolated_database().await? else {
+        return Err("missing test database".into());
+    };
+    oteryn_db::migrate(&pool).await?;
+
+    let contract = include_str!(
+        "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
+    );
+    let golden = |kind: &str| {
+        contract
+            .lines()
+            .find(|line| line.starts_with('{') && line.contains(kind))
+            .ok_or("missing G-9 example")
+    };
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&pool)
+            .await?;
+    let start = now - 180;
+    let segment = golden("\"record_kind\":\"HUNT_SEGMENT\"")?;
+    let binding = codec::record(segment.as_bytes())?;
+    let account = Uuid::parse_str(&binding.account)?;
+    let character = Uuid::parse_str(&binding.character)?;
+    let generation = Uuid::parse_str(&binding.generation)?;
+    let session = Uuid::parse_str(&binding.session)?;
+    let record = serde_json::from_str::<serde_json::Value>(segment)?;
+    let world = record["record"]["world_id"]
+        .as_str()
+        .ok_or("missing world")?;
+    let first = segment
+        .replace("\"1793836800\"", &format!("\"{start}\""))
+        .replace("\"1793836860\"", &format!("\"{}\"", start + 60))
+        .replace("\"SESSION_END\"", "\"CONTEXT_CHANGE\"")
+        .replace("\"final_segment\":true", "\"final_segment\":false");
+    let final_segment = segment
+        .replace("\"1793836800\"", &format!("\"{}\"", start + 60))
+        .replace("\"1793836860\"", &format!("\"{}\"", start + 120))
+        .replace("\"source_revision\":\"1\"", "\"source_revision\":\"3\"")
+        .replace("\"segment_index\":0", "\"segment_index\":1")
+        .replace(&binding.segment, &Uuid::now_v7().to_string())
+        .replace("\"rare_drop_count\":1", "\"rare_drop_count\":0");
+    let drop = golden("\"record_kind\":\"RARE_DROP\"")?
+        .replace("\"1793836830\"", &format!("\"{}\"", start + 30));
+
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+         VALUES($1,'g9@example.test','x','active','en')",
+    )
+    .bind(account)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+         source_authority='test',complete_through=$1,observed_at=$1 WHERE id=1",
+    )
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
+             projection_revision,source_observed_at,content_digest)
+         VALUES($1,'test','1','1',$2,decode(repeat('00',32),'hex'))",
+    )
+    .bind(account)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+         VALUES($1,$2,$3::uuid,'G9 Fixture','AVAILABLE')",
+    )
+    .bind(account)
+    .bind(character)
+    .bind(world)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+             from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at)
+         VALUES($1,$2,$3::uuid,1,1,1,1,1,to_timestamp($4))",
+    )
+    .bind(character)
+    .bind(account)
+    .bind(world)
+    .bind(start - 1)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted)
+         VALUES($1,$2,$3,true)",
+    )
+    .bind(&binding.authority)
+    .bind(account)
+    .bind(generation)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO pd_g9_catalogue_keys
+         SELECT $1,'fixture.v1',unnest(ARRAY['vocation:knight','place:cave','item:ruby','rarity:rare'])",
+    )
+    .bind(&binding.authority)
+    .execute(&pool)
+    .await?;
+
+    let identity = Identity::san("sessions.oteryn.internal")?;
+    let identities = IdentityMap::new(vec![Binding {
+        identity: identity.clone(),
+        group: sessions::GROUP.into(),
+    }])?;
+    let app = sessions::router(
+        pool.clone(),
+        sessions::Settings {
+            ingest: true,
+            source: binding.authority.clone(),
+            ..sessions::Settings::default()
+        },
+        Arc::new(identities),
+    );
+    let publish = async |bytes: &str| -> Result<StatusCode, Box<dyn std::error::Error>> {
+        let mut request = Request::post(sessions::RECORDS)
+            .header("content-type", "application/json")
+            .body(Body::from(bytes.to_owned()))?;
+        request
+            .extensions_mut()
+            .insert(VerifiedClient::from_verified_tls13_http11(identity.clone()));
+        Ok(app.clone().oneshot(request).await?.status())
+    };
+    let reader = projection::Reader::new(
+        pool.clone(),
+        &binding.authority,
+        Flags {
+            read: true,
+            party: false,
+        },
+    );
+    let disabled = projection::Reader::new(pool.clone(), &binding.authority, Flags::default());
+    let filter = Filter::default();
+    assert!(matches!(
+        disabled.read(account, now, &filter, &[]).await,
+        Err(Error::Unavailable)
+    ));
+    let too_many: [Uuid; 9] = std::array::from_fn(|_| Uuid::now_v7());
+    for ids in [too_many.as_slice(), &[session, session]] {
+        assert!(matches!(
+            reader.read(account, now, &filter, ids).await,
+            Err(Error::Invalid)
+        ));
+    }
+
+    // A final segment can arrive first. Neither it nor the prefix missing the
+    // sealed drop may produce a hunt, including through an explicit detail read.
+    for bytes in [&final_segment, &first] {
+        assert_eq!(publish(bytes).await?, StatusCode::OK);
+        assert!(reader.read(account, now, &filter, &[]).await?.is_empty());
+        assert!(matches!(
+            reader.read(account, now, &filter, &[session]).await,
+            Err(Error::NotFound)
+        ));
+    }
+    assert_eq!(publish(&drop).await?, StatusCode::OK);
+    let result = reader.read(account, now, &filter, &[]).await?;
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].session.session_id, session);
+    assert_eq!(result[0].session.character_id, character);
+    assert_eq!(result[0].session.duration_seconds, 120);
+    assert_eq!(result[0].session.experience_gained, 200);
+    assert_eq!(result[0].session.party, None);
+    assert_eq!(result[0].drops.len(), 1);
+    assert_eq!(result[0].drops[0].item_key, "item:ruby");
+    assert_eq!(result[0].drops[0].occurred_at, start + 30);
+    assert_eq!(result[0].session.loot.get("item:ruby"), Some(&2));
+    for bytes in [&first, &final_segment, &drop] {
+        assert_eq!(publish(bytes).await?, StatusCode::OK);
+    }
+    assert_eq!(
+        reader.read(account, now, &filter, &[session]).await?,
+        result
+    );
+    assert!(matches!(
+        reader.read(Uuid::now_v7(), now, &filter, &[session]).await,
+        Err(Error::Unavailable | Error::NotFound)
+    ));
+
+    let transfer = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,
+             target_account_id,binding_json,intent_json)
+         VALUES($1,$1,$1::uuid::text,'TransferCharacterOwnership',$2,$3,
+                json_build_object('character_id',$4::uuid::text)::text,'{}')",
+    )
+    .bind(transfer)
+    .bind(account)
+    .bind(Uuid::now_v7())
+    .bind(character)
+    .execute(&pool)
+    .await?;
+    assert!(reader.read(account, now, &filter, &[]).await?.is_empty());
+    assert_eq!(publish(&first).await?, StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("DELETE FROM character_commands WHERE id=$1")
+        .bind(transfer)
+        .execute(&pool)
+        .await?;
+
+    assert_eq!(
+        reader.read(account, now, &filter, &[session]).await?,
+        result
+    );
+
+    // Each member expires independently. Expiry of the earliest segment must
+    // hide the entire hunt even while its final segment remains live.
+    let expired_at = start + 60 + 90 * 86400;
+    assert!(
+        reader
+            .read(account, expired_at, &filter, &[])
+            .await?
+            .is_empty()
+    );
+    assert_eq!(publish(&first).await?, StatusCode::OK);
+    assert!(
+        reader
+            .read(account, expired_at, &filter, &[])
+            .await?
+            .is_empty()
+    );
+
+    let restore = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)
+         VALUES($1,'{}','00000000000000000002')",
+    )
+    .bind(restore)
+    .execute(&pool)
+    .await?;
+    assert!(matches!(
+        reader.read(account, now, &filter, &[session]).await,
+        Err(Error::Unavailable)
+    ));
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=now() WHERE restore_event_id=$1",
+    )
+    .bind(restore)
+    .execute(&pool)
+    .await?;
+    // Ingest may acknowledge retained exact bytes in the old generation.
+    assert_eq!(publish(&first).await?, StatusCode::OK);
+    assert!(matches!(
+        reader.read(account, now, &filter, &[session]).await,
+        Err(Error::Unavailable)
+    ));
     cleanup(&pool, &schema).await?;
     Ok(())
 }

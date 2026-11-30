@@ -2,12 +2,11 @@
 //! (`docs/contracts/OTERYN_PAYMENT_PROVIDER_WEBHOOK_V1.md`). A verified event
 //! is recorded once by its event ID and drives the existing coin purchase
 //! reversal through `CoinPurchases::webhook_in`, in the transaction that
-//! records the event. No real provider is wired yet:
-//! the route exists only when `PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED=true`,
-//! a signing secret is configured and the sandbox coin purchases run.
+//! records the event. Stripe deliveries use their own authenticated adapter
+//! at the same route when Stripe coin purchases are selected.
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -37,6 +36,7 @@ pub const VERSION: u64 = 1;
 pub const MAX_BODY_BYTES: usize = 16384;
 /// A timestamp further than this from the portal clock is refused.
 pub const TOLERANCE_SECONDS: i64 = 300;
+const HANDLER_DEADLINE: Duration = Duration::from_secs(5);
 const MIN_SECRET_BYTES: usize = 32;
 const MAX_SECRET_BYTES: usize = 1024;
 
@@ -98,7 +98,7 @@ pub enum Outcome {
     IllegalTransition,
 }
 impl Outcome {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
             Self::Ignored => "ignored",
@@ -107,7 +107,7 @@ impl Outcome {
             Self::IllegalTransition => "illegal_transition",
         }
     }
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "applied" => Self::Applied,
             "ignored" => Self::Ignored,
@@ -145,7 +145,9 @@ pub enum Delivery {
     Unauthenticated,
     /// 413: body over `MAX_BODY_BYTES`.
     TooLarge,
-    /// 503: off, or the outcome is unknown (nothing recorded; retry).
+    /// 202: verified Stripe evidence is durable and awaits reconciliation.
+    Queued { event_id: String },
+    /// 503: off, or the outcome is unknown and the same event should be retried.
     Unavailable,
 }
 
@@ -194,7 +196,7 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
-fn unhex(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(value: &str) -> Option<Vec<u8>> {
     let digit = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -225,7 +227,7 @@ fn now() -> Option<i64> {
 }
 
 /// Exactly one value of `name`, as ASCII.
-fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     if values.next().is_some() {
@@ -321,13 +323,9 @@ impl ProviderWebhook {
         }
     }
 
-    /// One transaction under the event ID's lock: a recorded ID is a replay or
-    /// a conflict; a new one gets its effect and its row, committed together
-    /// with the decision. A reversal runs through the coin purchase webhook
-    /// in this same transaction, keyed by a sub-event ID derived from the
-    /// event ID, so the event row and the reversal commit or roll back
-    /// together and a retry after a failure applies the reversal once. An
-    /// unknown effect rolls back and answers 503.
+    /// Serialize each event ID and bind it to the signed body. A verified
+    /// wait commits with its funding fence and is retried with the same body.
+    /// Unknown effects roll back and answer 503.
     async fn record(
         &self,
         envelope: &Envelope,
@@ -335,6 +333,7 @@ impl ProviderWebhook {
         digest: &[u8],
     ) -> Result<Delivery, Error> {
         let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended('payment_provider_webhook:' || $1, 0))",
         )
@@ -348,7 +347,7 @@ impl ProviderWebhook {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some((stored, outcome)) = existing {
-            if stored == digest {
+            if stored == digest && outcome != "pending" {
                 tx.commit().await?;
                 let outcome = Outcome::parse(&outcome).ok_or(Error::InvalidInput)?;
                 return Ok(Delivery::Replay {
@@ -356,29 +355,39 @@ impl ProviderWebhook {
                     outcome,
                 });
             }
-            sqlx::query("INSERT INTO audit_log(actor,action,target,before,after,request_id) VALUES(NULL,'payment_provider_webhook.event_replay_refused',$1,$2::text::jsonb,$3::text::jsonb,$4)")
+            if stored != digest {
+                sqlx::query(
+                    "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                     VALUES(NULL,'payment_provider_webhook.event_replay_refused',
+                            $1,$2::text::jsonb,$3::text::jsonb,$4)",
+                )
                 .bind(&envelope.event_id)
                 .bind(json!({"body_sha256": hex(&stored), "outcome": outcome}).to_string())
                 .bind(json!({"body_sha256": hex(digest), "type": envelope.kind}).to_string())
                 .bind(oteryn_core::new_id())
                 .execute(&mut *tx)
                 .await?;
-            tx.commit().await?;
-            return Ok(Delivery::Conflict);
+                tx.commit().await?;
+                return Ok(Delivery::Conflict);
+            }
         }
         let outcome = match reversal {
-            None => Outcome::Ignored,
+            None => Some(Outcome::Ignored),
             Some(reversal) => self.reverse(&mut tx, envelope, reversal).await?,
         };
-        sqlx::query("INSERT INTO payment_provider_webhook_events (event_id,body_sha256,event_type,order_reference,outcome) VALUES ($1,$2,$3,$4,$5)")
+        sqlx::query("INSERT INTO payment_provider_webhook_events (event_id,body_sha256,event_type,order_reference,outcome) VALUES ($1,$2,$3,$4,$5)
+                    ON CONFLICT (event_id) DO UPDATE SET outcome=EXCLUDED.outcome")
             .bind(&envelope.event_id)
             .bind(digest)
             .bind(&envelope.kind)
             .bind(reversal.map(|r| r.order_reference.as_str()))
-            .bind(outcome.as_str())
+            .bind(outcome.map_or("pending", Outcome::as_str))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        let Some(outcome) = outcome else {
+            return Ok(Delivery::Unavailable);
+        };
         let event_id = envelope.event_id.clone();
         Ok(match outcome {
             Outcome::Applied | Outcome::Ignored => Delivery::Accepted { event_id, outcome },
@@ -387,21 +396,21 @@ impl ProviderWebhook {
     }
 
     /// Maps a refund or chargeback onto the coin order paid through this
-    /// order reference. Only a definite answer is returned; anything else is
-    /// an error, so nothing is recorded.
+    /// order reference. A verified wait is retryable and an unknown effect
+    /// is returned as an error.
     async fn reverse(
         &self,
         tx: &mut Transaction<'static, Postgres>,
         envelope: &Envelope,
         reversal: &Reversal,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Option<Outcome>, Error> {
         let intent: Option<Uuid> = sqlx::query_scalar("SELECT i.id FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id WHERE i.provider=$1 AND i.provider_reference=$2")
             .bind(self.signer.name())
             .bind(&reversal.order_reference)
             .fetch_optional(&mut **tx)
             .await?;
         let Some(intent_id) = intent else {
-            return Ok(Outcome::UnknownOrder);
+            return Ok(Some(Outcome::UnknownOrder));
         };
         let event = CoinEvent {
             event_id: format!(
@@ -420,11 +429,11 @@ impl ProviderWebhook {
         let body = serde_json::to_vec(&event).map_err(|_| Error::InvalidInput)?;
         let signature = self.signer.sign(&body)?;
         match self.coins.webhook_in(tx, &body, &signature).await {
-            Ok(_) => Ok(Outcome::Applied),
+            Ok(outcome) => Ok(outcome.map(|_| Outcome::Applied)),
             // The amount, currency or reference differs from the order.
-            Err(Error::InvalidInput) => Ok(Outcome::Rejected),
-            Err(Error::IllegalTransition) => Ok(Outcome::IllegalTransition),
-            Err(Error::NotFound) => Ok(Outcome::UnknownOrder),
+            Err(Error::InvalidInput) => Ok(Some(Outcome::Rejected)),
+            Err(Error::IllegalTransition) => Ok(Some(Outcome::IllegalTransition)),
+            Err(Error::NotFound) => Ok(Some(Outcome::UnknownOrder)),
             // Disabled, wallet or database failure, a signer mismatch: unknown.
             Err(error) => Err(error),
         }
@@ -454,6 +463,15 @@ fn respond(delivery: Delivery) -> Response {
             )
                 .into_response();
         }
+        Delivery::Queued { event_id } => {
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "version": VERSION, "event_id": event_id, "outcome": "pending"
+                })),
+            )
+                .into_response();
+        }
         Delivery::Conflict => StatusCode::CONFLICT,
         Delivery::Invalid => StatusCode::BAD_REQUEST,
         Delivery::Unauthenticated => StatusCode::UNAUTHORIZED,
@@ -463,27 +481,45 @@ fn respond(delivery: Delivery) -> Response {
     status.into_response()
 }
 
-async fn receive(
-    State(service): State<Option<Arc<ProviderWebhook>>>,
-    request: Request,
-) -> Response {
+#[derive(Clone)]
+enum Receiver {
+    Sandbox(Arc<ProviderWebhook>),
+    Stripe(Arc<crate::stripe::webhook::Service>),
+}
+
+async fn receive(State(service): State<Option<Receiver>>, request: Request) -> Response {
     // Off or unconfigured: 503 before the body is read.
     let Some(service) = service else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let limit = match service {
+        Receiver::Sandbox(_) => MAX_BODY_BYTES,
+        Receiver::Stripe(_) => crate::stripe::webhook::MAX_BODY_BYTES,
     };
     let declared = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > MAX_BODY_BYTES) {
+    if declared.is_some_and(|length| length > limit) {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let (parts, body) = request.into_parts();
-    let Ok(body) = to_bytes(body, MAX_BODY_BYTES).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    // Include body collection, pool acquisition and the decision in one deadline.
+    let delivery = sqlx::__rt::timeout(HANDLER_DEADLINE, async {
+        let body = to_bytes(body, limit).await.ok()?;
+        Some(match service {
+            Receiver::Sandbox(service) => service.deliver(&parts.headers, &body).await,
+            Receiver::Stripe(service) => service.deliver(&parts.headers, &body).await,
+        })
+    })
+    .await;
+    let delivery = match delivery {
+        Ok(Some(delivery)) => delivery,
+        Ok(None) => return respond(Delivery::TooLarge),
+        Err(_) => Delivery::Unavailable,
     };
-    let mut response = respond(service.deliver(&parts.headers, &body).await);
+    let mut response = respond(delivery);
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -493,7 +529,16 @@ async fn receive(
 
 /// The route; without a service (the default) it answers 503.
 pub fn router(service: Option<Arc<ProviderWebhook>>) -> Router {
-    Router::new().route(PATH, post(receive)).with_state(service)
+    Router::new()
+        .route(PATH, post(receive))
+        .with_state(service.map(Receiver::Sandbox))
+}
+
+pub fn stripe_router(coins: Arc<CoinPurchases>, provider: crate::stripe::StripeProvider) -> Router {
+    let service = crate::stripe::webhook::Service { coins, provider };
+    Router::new()
+        .route(PATH, post(receive))
+        .with_state(Some(Receiver::Stripe(Arc::new(service))))
 }
 
 /// Composition from the environment: the coin purchase service and the

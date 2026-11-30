@@ -106,6 +106,21 @@ impl From<Code> for Refusal {
     }
 }
 pub fn parse_issuer_error(status: u16, b: &[u8], attempt: &str) -> Option<Refusal> {
+    parse_error(status, b, Some(attempt), false)
+}
+
+/// During protocol 3 rollback only this protocol 2 refusal is meaningful.
+pub(crate) fn issuer_protocol2_unsupported(status: u16, b: &[u8], attempt: Option<&str>) -> bool {
+    status == Code::UnsupportedVersion.status()
+        && parse_error(status, b, attempt, true).is_some_and(|r| r.code == Code::UnsupportedVersion)
+}
+
+fn parse_error(
+    status: u16,
+    b: &[u8],
+    attempt: Option<&str>,
+    require_echo: bool,
+) -> Option<Refusal> {
     if !check_json(b, 2) {
         return None;
     }
@@ -115,7 +130,8 @@ pub fn parse_issuer_error(status: u16, b: &[u8], attempt: &str) -> Option<Refusa
         &["protocol_version", "error", "attempt_ref"],
         &["attempt_ref"],
     ) || v["protocol_version"].as_i64()? != 2
-        || (!v["attempt_ref"].is_null() && v["attempt_ref"].as_str()? != attempt)
+        || (require_echo && v.get("attempt_ref").is_none())
+        || (!v["attempt_ref"].is_null() && Some(v["attempt_ref"].as_str()?) != attempt)
         || !exact(&v["error"], &["code", "public_class"], &[])
     {
         return None;

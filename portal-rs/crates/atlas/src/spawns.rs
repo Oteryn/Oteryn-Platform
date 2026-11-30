@@ -1,7 +1,8 @@
 //! Spawn overlay and owner-only annotations, disabled by default.
+use crate::web::{active_world, configured_directory, contains, manifest};
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, FromRef, Path, Query, State},
     http::{StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
@@ -10,8 +11,8 @@ use axum::{
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use oteryn_world::{WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, types::Uuid};
-use std::collections::HashMap;
+use sqlx::{PgPool, Postgres, Transaction, types::Uuid};
+use std::{collections::HashMap, path::PathBuf};
 fn unavailable(_: impl std::fmt::Display) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
@@ -32,6 +33,27 @@ pub fn configured_router(pool: PgPool) -> Router {
     }))
 }
 pub fn router(pool: PgPool, enabled: bool, world_enabled: bool) -> Router {
+    router_with_directory(pool, enabled, world_enabled, configured_directory())
+}
+
+#[derive(Clone)]
+struct SpawnState {
+    pool: PgPool,
+    directory: PathBuf,
+}
+
+impl FromRef<SpawnState> for PgPool {
+    fn from_ref(state: &SpawnState) -> Self {
+        state.pool.clone()
+    }
+}
+
+fn router_with_directory(
+    pool: PgPool,
+    enabled: bool,
+    world_enabled: bool,
+    directory: PathBuf,
+) -> Router {
     if !enabled || !world_enabled {
         return Router::new();
     }
@@ -45,7 +67,10 @@ pub fn router(pool: PgPool, enabled: bool, world_enabled: bool) -> Router {
         )
         .route("/atlas/map-reports", post(report))
         .layer(DefaultBodyLimit::max(8192))
-        .with_state(pool.clone())
+        .with_state(SpawnState {
+            pool: pool.clone(),
+            directory,
+        })
         .layer(middleware::from_fn_with_state(
             SessionLayer::new(pool),
             oteryn_web::session::middleware,
@@ -92,6 +117,7 @@ pub struct SpawnPoint {
 #[serde(deny_unknown_fields)]
 struct Viewport {
     version: String,
+    publication: Option<Uuid>,
     floor: u8,
     min_x: u16,
     min_y: u16,
@@ -115,18 +141,11 @@ async fn spawn_layer(
         return Err(StatusCode::BAD_REQUEST);
     }
     let world = WorldStore::new(pool, WorldOptions { enabled: true });
-    let version = world
-        .active_version_id()
-        .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !world
-        .import_report(version)
-        .await
-        .map_err(unavailable)?
-        .is_some_and(|r| {
-            r.status == oteryn_world::VersionStatus::Ready && r.source_commit == view.version
-        })
+    let (version, commit) = active_world(&world).await?;
+    if commit != view.version
+        || view
+            .publication
+            .is_some_and(|requested| requested != version)
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -154,12 +173,14 @@ async fn spawn_layer(
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 if !creatures.contains_key(&point.creature) {
-                    let allowed = world
+                    let entity = world
                         .get_entity("Creature", &point.creature)
                         .await
-                        .map_err(unavailable)?
-                        .is_some_and(|e| e.version_id == version);
-                    creatures.insert(point.creature.clone(), allowed);
+                        .map_err(unavailable)?;
+                    if entity.as_ref().is_some_and(|e| e.version_id != version) {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    creatures.insert(point.creature.clone(), entity.is_some());
                 }
                 if creatures[&point.creature] {
                     output.push(SpawnPoint {
@@ -201,6 +222,7 @@ struct Marker {
     y: i32,
     floor: i16,
     label: String,
+    version: Option<Uuid>,
 }
 #[derive(Serialize)]
 struct PrivateMarkers {
@@ -212,7 +234,7 @@ async fn markers(
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Json<PrivateMarkers>, StatusCode> {
     let account = owner(&pool, &session).await?;
-    let markers = sqlx::query_as("SELECT id,x,y,floor,label FROM atlas_private_markers WHERE account_id=$1 ORDER BY created_at,id").bind(account).fetch_all(&pool).await.map_err(unavailable)?;
+    let markers = sqlx::query_as("SELECT id,x,y,floor,label,world_version_id AS version FROM atlas_private_markers WHERE account_id=$1 ORDER BY created_at,id").bind(account).fetch_all(&pool).await.map_err(unavailable)?;
     Ok(Json(PrivateMarkers {
         csrf_token: session.csrf_token().await.map_err(unavailable)?,
         markers,
@@ -221,6 +243,7 @@ async fn markers(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Annotation {
+    version: Uuid,
     x: u16,
     y: u16,
     floor: u8,
@@ -231,16 +254,27 @@ fn valid_text(text: &str, min: usize, max: usize) -> bool {
         && text.trim() == text
         && !text.chars().any(char::is_control)
 }
-async fn add_marker(
-    State(pool): State<PgPool>,
-    Extension(session): Extension<BrowserSession>,
-    Json(input): Json<Annotation>,
-) -> Result<Response, StatusCode> {
-    let account = owner(&pool, &session).await?;
-    if !valid_text(&input.text, 1, 80) {
+async fn annotation_transaction(
+    state: &SpawnState,
+    account: Uuid,
+    input: &Annotation,
+) -> Result<Transaction<'static, Postgres>, StatusCode> {
+    let world = WorldStore::new(state.pool.clone(), WorldOptions { enabled: true });
+    let (version, commit) = active_world(&world).await?;
+    if input.version != version {
+        return Err(StatusCode::CONFLICT);
+    }
+    if state.directory.as_os_str().is_empty() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let floor = manifest(&state.directory, &commit, input.floor)
+        .await
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if !contains(&floor, u32::from(input.x), u32::from(input.y)) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let mut tx = pool.begin().await.map_err(unavailable)?;
+
+    let mut tx = state.pool.begin().await.map_err(unavailable)?;
     // Writer waits are bounded by the shared mutation budget.
     oteryn_db::mutation_budget(&mut tx)
         .await
@@ -254,6 +288,34 @@ async fn add_marker(
     if active != Some(true) {
         return Err(StatusCode::FORBIDDEN);
     }
+    // Retain the publication checked against the manifest until the write commits.
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT w.id FROM world_active_version a
+         JOIN world_versions w ON w.id=a.version_id
+         WHERE a.singleton AND w.id=$1 AND w.source_commit=$2 AND w.status='ready'
+         FOR SHARE OF a,w",
+    )
+    .bind(version)
+    .bind(commit)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if current.is_none() {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(tx)
+}
+
+async fn add_marker(
+    State(state): State<SpawnState>,
+    Extension(session): Extension<BrowserSession>,
+    Json(input): Json<Annotation>,
+) -> Result<Response, StatusCode> {
+    let account = owner(&state.pool, &session).await?;
+    if !valid_text(&input.text, 1, 80) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let mut tx = annotation_transaction(&state, account, &input).await?;
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM atlas_private_markers WHERE account_id=$1")
             .bind(account)
@@ -263,7 +325,19 @@ async fn add_marker(
     if count >= 100 {
         return Err(StatusCode::CONFLICT);
     }
-    let marker: Marker = sqlx::query_as("INSERT INTO atlas_private_markers(account_id,x,y,floor,label) VALUES ($1,$2,$3,$4,$5) RETURNING id,x,y,floor,label").bind(account).bind(i32::from(input.x)).bind(i32::from(input.y)).bind(i16::from(input.floor)).bind(input.text).fetch_one(&mut *tx).await.map_err(unavailable)?;
+    let marker: Marker = sqlx::query_as(
+        "INSERT INTO atlas_private_markers(account_id,x,y,floor,label,world_version_id)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id,x,y,floor,label,world_version_id AS version",
+    )
+    .bind(account)
+    .bind(i32::from(input.x))
+    .bind(i32::from(input.y))
+    .bind(i16::from(input.floor))
+    .bind(input.text)
+    .bind(input.version)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
     Ok((StatusCode::CREATED, Json(marker)).into_response())
 }
@@ -284,30 +358,17 @@ async fn remove_marker(
     }
     Ok(StatusCode::NO_CONTENT)
 }
-/// Pending local queue is the narrow seam for the absent T33c support API.
+/// Submit to the local pending map report queue.
 async fn report(
-    State(pool): State<PgPool>,
+    State(state): State<SpawnState>,
     Extension(session): Extension<BrowserSession>,
     Json(input): Json<Annotation>,
 ) -> Result<StatusCode, StatusCode> {
-    let account = owner(&pool, &session).await?;
+    let account = owner(&state.pool, &session).await?;
     if !valid_text(&input.text, 10, 2000) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let mut tx = pool.begin().await.map_err(unavailable)?;
-    // Writer waits are bounded by the shared mutation budget.
-    oteryn_db::mutation_budget(&mut tx)
-        .await
-        .map_err(unavailable)?;
-    let active: Option<bool> =
-        sqlx::query_scalar("SELECT status='active' FROM accounts WHERE id=$1 FOR UPDATE")
-            .bind(account)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-    if active != Some(true) {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let mut tx = annotation_transaction(&state, account, &input).await?;
     let rejected: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM atlas_map_reports WHERE account_id=$1 AND status='rejected'",
     )
@@ -333,13 +394,14 @@ async fn report(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     sqlx::query(
-        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description) VALUES ($1,$2,$3,$4,$5)",
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,world_version_id) VALUES ($1,$2,$3,$4,$5,$6)",
     )
     .bind(account)
     .bind(i32::from(input.x))
     .bind(i32::from(input.y))
     .bind(i16::from(input.floor))
     .bind(input.text)
+    .bind(input.version)
     .execute(&mut *tx)
     .await
     .map_err(unavailable)?;
@@ -382,6 +444,8 @@ async fn texts(Path(lang): Path<String>) -> Result<Json<HashMap<String, String>>
         "failed",
         "sign-in",
         "loading",
+        "exit-fullscreen",
+        "spawns-unavailable",
     ] {
         let pattern = bundle
             .get_message(key)
@@ -398,7 +462,13 @@ async fn texts(Path(lang): Path<String>) -> Result<Json<HashMap<String, String>>
 /// The existing viewer uses a restrictive CSP; the overlay needs same-origin fetch.
 /// Apply after mounting the viewer, preserving all of its other directives.
 pub async fn viewer_policy(request: axum::extract::Request, next: middleware::Next) -> Response {
-    let viewer = matches!(request.uri().path(), "/pl/atlas" | "/en/atlas");
+    let viewer = matches!(
+        request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(axum::extract::MatchedPath::as_str),
+        Some("/{lang}/atlas" | "/{lang}/atlas/{floor}/{x}/{y}")
+    );
     let mut response = next.run(request).await;
     if viewer
         && let Some(value) = response

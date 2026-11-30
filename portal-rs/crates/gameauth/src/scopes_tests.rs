@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::tests::{Database, request};
 use oteryn_internal_api::{canonical, guard::Identity};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
@@ -6,7 +7,10 @@ type TestResult = crate::runtime::tests::TestResult;
 // SOURCE: Oteryn/Oteryn-Game@857f15f376907c592bb28d854fccff18a15cdf87
 // docs/contracts/OTERYN_GAME_NATIVE_RUNTIME_STATUS_PRODUCER_V1.md §§5,16.1.
 const ASSIGN: &str = r#"{"contract_version":1,"operation":"ReportScopeAssignmentV1","assignment_epoch":"1","world_id":"01934f10-7c02-7001-805b-3b1122334401","channel_id":"01934f10-7c03-7001-805b-3b1122334401","ownership_generation":"3","node_identity":"<certificate subject of the assigned node host's runtime-status identity>","assigned_at":"1789999990"}"#;
-const REVOKE: &str = r#"{"contract_version":1,"operation":"ReportScopeRevocationV1","assignment_epoch":"1","world_id":"01934f10-7c02-7001-805b-3b1122334401","channel_id":"01934f10-7c03-7001-805b-3b1122334401","ownership_generation":"4","revoked_at":"1790000100"}"#;
+const REVOKE: &str = include_str!("../tests/fixtures/native-scope-revocation-v1/revocation.json");
+const ASSIGN_PATH: &str = "/internal/v1/game-auth/native-scope-assignments";
+const REVOKE_PATH: &str = "/internal/v1/game-auth/native-scope-revocations";
+const RUNTIME_PATH: &str = "/internal/v1/game-auth/native-runtime-status";
 fn publication(revoke: bool) -> Result<Publication, StatusCode> {
     Publication::decode(
         &canonical::decode(if revoke { REVOKE } else { ASSIGN }.as_bytes(), 2048, 2)
@@ -60,18 +64,76 @@ fn golden_and_bad_input() -> TestResult {
     Ok(())
 }
 #[tokio::test]
+async fn long_dns_node_can_publish_scope_and_runtime_status() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let node = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    let raw = |node: &str| {
+        ASSIGN.replace(
+            "<certificate subject of the assigned node host's runtime-status identity>",
+            node,
+        )
+    };
+    for invalid in [format!("{node}d"), format!("{}.test", "a".repeat(64))] {
+        assert!(
+            Publication::decode(
+                &canonical::decode(raw(&invalid).as_bytes(), 2048, 2)?,
+                false
+            )
+            .is_err()
+        );
+    }
+    let p = Publication::decode(&canonical::decode(raw(&node).as_bytes(), 2048, 2)?, false)?;
+    let authority =
+        serde_json::json!({"authority": [format!("{}/{}", p.world, p.channel)]}).to_string();
+    let runtime_node =
+        serde_json::json!({(&node): [format!("{}/{}", p.world, p.channel)]}).to_string();
+    let lookup = |key: &str| match key {
+        "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED" | "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED" => {
+            Some("true".into())
+        }
+        "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES" => Some(authority.clone()),
+        "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => Some(runtime_node.clone()),
+        _ => None,
+    };
+    let scopes: Router = configured_routes(db.pool.clone(), lookup);
+    let response = scopes
+        .oneshot(request(
+            ASSIGN_PATH,
+            Some("authority"),
+            raw(&node).into_bytes(),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let runtime: Router = runtime::configured_routes(db.pool.clone(), lookup);
+    let response = runtime
+        .oneshot(request(
+            RUNTIME_PATH,
+            Some(&node),
+            runtime_report(&p, runtime::now()?)?,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored: String =
+        sqlx::query_scalar("SELECT node_identity FROM native_runtime_status_reports")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored, node);
+    db.close().await
+}
+
+#[tokio::test]
 async fn default_off_and_wrong_purpose() -> TestResult {
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unreachable")?;
-    let app: Router = configured_routes(pool.clone(), |_| None);
-    let req = || {
-        axum::http::Request::post("/internal/v1/game-auth/native-scope-assignments")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(ASSIGN))
-    };
-    assert_eq!(
-        app.oneshot(req()?).await?.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    let disabled: Router = configured_routes(pool.clone(), |_| None);
     let p = publication(false)?;
     let identities = Arc::new(IdentityMap::new(vec![
         Binding {
@@ -84,69 +146,190 @@ async fn default_off_and_wrong_purpose() -> TestResult {
         },
     ])?);
     let app: Router = router(pool, settings(&p)?, identities, Arc::new(NoAudit));
-    let mut request = req()?;
-    request
-        .extensions_mut()
-        .insert(VerifiedClient::from_verified_tls13_http11(Identity::san(
-            "node",
-        )?));
-    let response = app.oneshot(request).await?;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(
-        axum::body::to_bytes(response.into_body(), 1024)
-            .await?
-            .is_empty()
-    );
+    for (path, body) in [(ASSIGN_PATH, ASSIGN), (REVOKE_PATH, REVOKE)] {
+        let request = |identity| request(path, identity, body.as_bytes().to_vec());
+        for identity in [None, Some("authority")] {
+            assert_eq!(
+                disabled.clone().oneshot(request(identity)?).await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let response = app.clone().oneshot(request(Some("node"))?).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await?
+                .is_empty()
+        );
+    }
     Ok(())
 }
-#[tokio::test]
-async fn db_assignment_revocation_ordering_and_admission_denial() -> TestResult {
-    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
-        eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
-        return Ok(());
-    };
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&url)
-        .await?;
-    let schema = format!("t20_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let path = schema.clone();
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .after_connect(move |conn, _| {
-            let path = path.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(path)
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await?;
-    oteryn_db::migrate(&pool).await?;
-    let p = publication(false)?;
-    let settings = settings(&p)?;
+fn scope_app(pool: &PgPool, settings: &Settings) -> Result<Router, guard::ConfigError> {
     let identities = Arc::new(IdentityMap::new(vec![Binding {
         identity: Identity::san("authority")?,
         group: "native-scope-assignments".into(),
     }])?);
-    let scope_app: Router = router(
+    Ok(router(
         pool.clone(),
         settings.clone(),
         identities,
         Arc::new(NoAudit),
-    );
-    let request = crate::runtime::tests::request(
-        "/internal/v1/game-auth/native-scope-assignments",
-        Some("authority"),
-        ASSIGN.as_bytes().to_vec(),
-    )?;
-    let response = scope_app.oneshot(request).await?;
+    ))
+}
+
+fn runtime_report(p: &Publication, at: i64) -> Result<Vec<u8>, crate::runtime::tests::TestError> {
+    let mut report = crate::runtime::tests::value("1", at)?;
+    if let Value::Object(fields) = &mut report {
+        for (key, value) in fields {
+            match key.as_str() {
+                "world_id" => *value = string(p.world),
+                "channel_id" => *value = string(p.channel),
+                "assignment_epoch" => *value = string(p.epoch),
+                "scope_ownership_generation" => *value = string(p.generation),
+                _ => {}
+            }
+        }
+    }
+    Ok(canonical::encode(&report)?)
+}
+
+#[tokio::test]
+async fn db_revocation_wire_rejects_invalid_bytes_without_writes() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let p = publication(false)?;
+    let settings = settings(&p)?;
+    let app = scope_app(&db.pool, &settings)?;
+    publish(&db.pool, &settings, "authority", &p, &NoAudit).await?;
+    let at = runtime::now()?;
+    let report = runtime::Report::decode(&canonical::decode(&runtime_report(&p, at)?, 2048, 2)?)?;
+    runtime::ingest(&db.pool, p.node.as_deref().ok_or("missing node")?, &report).await?;
+
+    let snapshot = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT
+               (SELECT jsonb_agg(a ORDER BY world_id, channel_id)::text FROM native_scope_assignments a),
+               (SELECT jsonb_agg(r ORDER BY world_id, channel_id)::text FROM native_runtime_status_reports r)",
+        )
+        .fetch_one(&db.pool)
+    };
+    let before = snapshot().await?;
+    let fixtures = include_str!("../tests/fixtures/native-scope-revocation-v1/rejected.jsonl");
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for line in fixtures.lines() {
+        let (name, body): (String, String) =
+            serde_json::from_str(line).map_err(|_| "invalid revocation fixture")?;
+        cases.push((name, body.into_bytes()));
+    }
+    let Value::Object(fields) = canonical::decode(REVOKE.as_bytes(), 2048, 2)? else {
+        return Err("expected revocation fixture to be an object".into());
+    };
+    for (index, (name, _)) in fields.iter().enumerate() {
+        let mut removed = fields.clone();
+        removed.remove(index);
+        cases.push((
+            format!("missing {name}"),
+            canonical::encode(&Value::Object(removed))?,
+        ));
+        let mut null = fields.clone();
+        null[index].1 = Value::Null;
+        cases.push((
+            format!("null {name}"),
+            canonical::encode(&Value::Object(null))?,
+        ));
+        if index + 1 < fields.len() {
+            let mut swapped = fields.clone();
+            swapped.swap(index, index + 1);
+            cases.push((
+                format!("swap {name} with next member"),
+                canonical::encode(&Value::Object(swapped))?,
+            ));
+        }
+    }
+    cases.push(("non-UTF-8".into(), [REVOKE.as_bytes(), &[0xff]].concat()));
+    for (name, bytes) in cases {
+        let response = app
+            .clone()
+            .oneshot(request(REVOKE_PATH, Some("authority"), bytes)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        assert!(
+            axum::body::to_bytes(response.into_body(), 256)
+                .await?
+                .is_empty(),
+            "{name}"
+        );
+        assert_eq!(snapshot().await?, before, "{name} changed stored state");
+    }
+    let response = app
+        .clone()
+        .oneshot(request(REVOKE_PATH, Some("authority"), vec![b' '; 2049])?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(snapshot().await?, before);
+
+    let revocation_bytes = |epoch: &str, generation: &str, revoked_at: &str| {
+        let mut value = fields.clone();
+        for (key, field) in &mut value {
+            match key.as_str() {
+                "assignment_epoch" => *field = string(epoch),
+                "ownership_generation" => *field = string(generation),
+                "revoked_at" => *field = string(revoked_at),
+                _ => {}
+            }
+        }
+        canonical::encode(&Value::Object(value))
+    };
+    assert_eq!(revocation_bytes("1", "4", "1790000100")?, REVOKE.as_bytes());
+    let cases = [(1, 4, 1790000100), (2, 1, 0)]
+        .into_iter()
+        .chain((3_u32..=18).map(|epoch| (u64::from(epoch), 2_u64.pow(epoch), i64::from(epoch))))
+        .chain([(u64::MAX, u64::MAX, i64::MAX)]);
+    for (epoch, generation, revoked_at) in cases {
+        let bytes = revocation_bytes(
+            &epoch.to_string(),
+            &generation.to_string(),
+            &revoked_at.to_string(),
+        )?;
+        let response = app
+            .clone()
+            .oneshot(request(REVOKE_PATH, Some("authority"), bytes.clone())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 256)
+                .await?
+                .as_ref(),
+            br#"{"contract_version":1,"result":"accepted"}"#
+        );
+        let (stored_epoch, stored_generation, stored_time): (String, String, i64) = sqlx::query_as(
+            "SELECT assignment_epoch::text, ownership_generation::text, revoked_at FROM native_scope_assignments
+             WHERE world_id=$1 AND channel_id=$2 AND node_identity IS NULL",
+        )
+        .bind(p.world)
+        .bind(p.channel)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            bytes,
+            revocation_bytes(&stored_epoch, &stored_generation, &stored_time.to_string())?
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn db_assignment_revocation_ordering_and_admission_denial() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let pool = db.pool.clone();
+    let p = publication(false)?;
+    let settings = settings(&p)?;
+    let scope_app = scope_app(&pool, &settings)?;
+    let assignment_request = request(ASSIGN_PATH, Some("authority"), ASSIGN.as_bytes().to_vec())?;
+    let response = scope_app.clone().oneshot(assignment_request).await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         axum::body::to_bytes(response.into_body(), 256)
@@ -189,17 +372,6 @@ async fn db_assignment_revocation_ordering_and_admission_denial() -> TestResult 
     );
     // Exercise the runtime evidence path consumed by admission selection.
     let at = runtime::now()?;
-    let mut report = crate::runtime::tests::value("1", at)?;
-    if let Value::Object(fields) = &mut report {
-        for (key, value) in fields {
-            match key.as_str() {
-                "world_id" => *value = string(p.world),
-                "channel_id" => *value = string(p.channel),
-                "scope_ownership_generation" => *value = string(p.generation),
-                _ => {}
-            }
-        }
-    }
     let runtime_settings = runtime::Settings {
         enabled: true,
         peers: settings.nodes.clone(),
@@ -210,12 +382,12 @@ async fn db_assignment_revocation_ordering_and_admission_denial() -> TestResult 
         group: "native-runtime-status".into(),
     }])?);
     let app: Router = runtime::router(pool.clone(), runtime_settings.clone(), identities);
-    let request = crate::runtime::tests::request(
-        "/internal/v1/game-auth/native-runtime-status",
-        Some("node"),
-        canonical::encode(&report)?,
-    )?;
-    assert_eq!(app.clone().oneshot(request).await?.status(), StatusCode::OK);
+    let report = runtime_report(&p, at)?;
+    let old_report = || request(RUNTIME_PATH, Some("node"), report.clone());
+    assert_eq!(
+        app.clone().oneshot(old_report()?).await?.status(),
+        StatusCode::OK
+    );
     assert_eq!(
         runtime::read(&pool, &runtime_settings, p.world, p.channel, at)
             .await?
@@ -223,6 +395,20 @@ async fn db_assignment_revocation_ordering_and_admission_denial() -> TestResult 
         runtime::EvidenceState::Fresh
     );
     let r = publication(true)?;
+    let response = scope_app
+        .oneshot(request(
+            REVOKE_PATH,
+            Some("authority"),
+            REVOKE.as_bytes().to_vec(),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 256)
+            .await?
+            .as_ref(),
+        br#"{"contract_version":1,"result":"accepted"}"#
+    );
     assert_eq!(
         publish(&pool, &settings, "authority", &r, &NoAudit).await?,
         "accepted"
@@ -254,15 +440,14 @@ async fn db_assignment_revocation_ordering_and_admission_denial() -> TestResult 
             .state,
         runtime::EvidenceState::Invalid
     );
-    let request = crate::runtime::tests::request(
-        "/internal/v1/game-auth/native-runtime-status",
-        Some("node"),
-        canonical::encode(&report)?,
-    )?;
-    // The runtime reader currently treats a null revoked holder as unavailable.
     assert_eq!(
-        app.oneshot(request).await?.status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        app.clone().oneshot(old_report()?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let revoked_report = request(RUNTIME_PATH, Some("node"), runtime_report(&r, at)?)?;
+    assert_eq!(
+        app.clone().oneshot(revoked_report).await?.status(),
+        StatusCode::CONFLICT
     );
     let mut unknown_node = p.clone();
     unknown_node.node = Some("unknown".into());
@@ -299,12 +484,33 @@ async fn db_assignment_revocation_ordering_and_admission_denial() -> TestResult 
         publish(&pool, &settings, "authority", &r, &NoAudit).await?,
         "superseded"
     );
+    assert_eq!(
+        runtime::read(&pool, &runtime_settings, p.world, p.channel, at)
+            .await?
+            .state,
+        runtime::EvidenceState::Invalid
+    );
+    assert_eq!(
+        app.clone().oneshot(old_report()?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let new_report = request(RUNTIME_PATH, Some("node"), runtime_report(&same, at)?)?;
+    assert_eq!(
+        app.clone().oneshot(new_report).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        runtime::read(&pool, &runtime_settings, p.world, p.channel, at)
+            .await?
+            .state,
+        runtime::EvidenceState::Fresh
+    );
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
-    admin.close().await;
-    Ok(())
+    assert_eq!(
+        app.oneshot(old_report()?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    db.close().await
 }
 
 #[derive(Debug)]

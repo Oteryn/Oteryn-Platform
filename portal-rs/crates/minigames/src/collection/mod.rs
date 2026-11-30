@@ -153,7 +153,13 @@ impl Card {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OwnedCard {
     pub card: Card,
-    pub unlocked: bool,
+    pub state: CardState,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CardState {
+    Unlocked,
+    Locked,
+    Unavailable,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Deck {
@@ -162,7 +168,7 @@ pub struct Deck {
     pub name: String,
     pub cards: Vec<Uuid>,
 }
-fn valid_deck(name: &str, cards: &[Uuid]) -> Result<()> {
+pub(crate) fn valid_deck(name: &str, cards: &[Uuid]) -> Result<()> {
     if name.trim() != name
         || name.is_empty()
         || name.chars().count() > 40
@@ -182,3 +188,7 @@ fn valid_deck(name: &str, cards: &[Uuid]) -> Result<()> {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../collection_pvp/adapter_tests.rs"]
+mod adapter_tests;

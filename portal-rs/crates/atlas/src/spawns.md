@@ -3,7 +3,12 @@
 Enable only with `OTERYN_ATLAS_SPAWNS_ENABLED=true`, `OTERYN_ATLAS_ENABLED=true`
 and `OTERYN_WORLD_ENABLED=true`. All default to disabled. Browser mutations also
 require the canonical `OTERYN_PUBLIC_ORIGIN` used by the shared session/CSRF layer.
-The T41 viewer still requires its private tile directory.
+Set `OTERYN_ATLAS_DIRECTORY` to the private tile directory used by the viewer
+and annotation writes. The viewer accepts either `/{lang}/atlas?x=…&y=…&z=…`
+or `/{lang}/atlas/{floor}/{x}/{y}`. Its `q` search ranks approved NPC marker
+names and keys by exact, prefix, then substring match, case-insensitively.
+Search results and browser tile and spawn requests retain the page's publication
+UUID so a reimport of the same commit cannot replace part of the open map.
 
 The read-only Game reference is pinned at
 `857f15f376907c592bb28d854fccff18a15cdf87`. Import `Spawn.Source` records as
@@ -14,7 +19,8 @@ allow-listed. No Laravel Atlas routes or map-annotation endpoints exist to reuse
 Laravel support ownership and pending-report limits inform the local seam.
 
 `GET /atlas/spawns` requires `version` (full source commit), `floor` and inclusive
-`min_x,min_y,max_x,max_y`. It returns one `{spawn,cell,creature,respawn_ms}` per
+`min_x,min_y,max_x,max_y`. The viewer supplies the publication UUID as
+`publication` alongside the source commit. It returns one `{spawn,cell,creature,respawn_ms}` per
 visible monster point. A point without an ordinary respawn timer returns
 `respawn_ms: null`. Missing or mismatched world state is unavailable, and
 malformed queries are 400. The viewer groups points in a screen-space grid when zoomed out,
@@ -23,16 +29,24 @@ coordinates, respawn information and creature links in a keyboard-accessible lis
 No creature artwork is invented when a thumbnail-serving API is unavailable;
 the numbered map symbol identifies points and groups.
 
-Private routes require an active account and the shared synchronizer CSRF token:
+Private routes require an active account. Mutations also require the shared
+synchronizer CSRF token.
 
-- `GET /atlas/private-markers`: own markers and CSRF token only; private/no-store.
-- `POST /atlas/private-markers`: `{x,y,floor,text}`, label 1–80 characters, 201;
+- `GET /atlas/private-markers`: own markers and CSRF token only, private/no-store.
+  Each marker includes `version` (publication UUID or null for older markers).
+  Only markers matching the open publication have map links and dots. Owners
+  can still delete markers from earlier publications or with no recorded version.
+- `POST /atlas/private-markers`: `{version,x,y,floor,text}`, label 1–80 characters, 201;
   maximum 100 markers per account, checked under an account row lock.
 - `DELETE /atlas/private-markers/{id}`: owner-scoped, 204 or 404.
 - `POST /atlas/map-reports`: same location shape, description 10–2000 characters,
   201 after durable insertion into `atlas_map_reports`.
 
-Coordinates are unsigned 16-bit, floor unsigned 8-bit. Unknown fields and invalid
+Both POST routes require the current publication UUID as `version`. The
+transaction checks that publication remains active until insertion commits.
+A stale UUID returns 409. A floor without a valid manifest or coordinates
+outside its bounds return 422. Coordinates are unsigned 16-bit, floor unsigned
+8-bit, and manifest maximum coordinates are exclusive. Unknown fields and invalid
 numbers are rejected; surrounding whitespace and control characters in text are
 422. Unauthenticated reads are 401, inactive accounts 403, foreign marker IDs 404.
 No account ID is accepted from the client. All responses are private/no-store.

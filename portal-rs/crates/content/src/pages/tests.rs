@@ -53,6 +53,96 @@ async fn drop_pages_schema(root: PgPool, pool: PgPool, schema: &str) -> Result<(
 }
 
 #[tokio::test]
+async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required for the FAQ test")?;
+    let app = router(pool.clone());
+    let visit = async |path: String, expected| {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 100_000).await?.to_vec(),
+        )?)
+    };
+    for lang in ["en", "pl"] {
+        let index = visit(format!("/{lang}/faq"), StatusCode::OK).await?;
+        for slug in ["account-access", "client-download", "ticket-replies"] {
+            assert!(index.contains(&format!("href=\"/{lang}/faq/{slug}\"")));
+        }
+        let detail = visit(format!("/{lang}/faq/account-access"), StatusCode::OK).await?;
+        assert!(detail.contains(&format!("href=\"/{lang}/forgot-password\"")));
+        assert!(!detail.contains("<p> </p>"));
+        let start = visit(format!("/{lang}/start"), StatusCode::OK).await?;
+        assert!(start.contains(&format!("href=\"/{lang}/faq\"")));
+        for invalid in ["Bad--Slug".to_owned(), "a".repeat(157)] {
+            visit(format!("/{lang}/faq/{invalid}"), StatusCode::NOT_FOUND).await?;
+        }
+        visit(format!("/{lang}/faq?page=-1"), StatusCode::BAD_REQUEST).await?;
+        visit(format!("/{lang}/faq?page=1001"), StatusCode::BAD_REQUEST).await?;
+        visit(format!("/{lang}/faq?page=1"), StatusCode::NOT_FOUND).await?;
+    }
+
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM pages WHERE slug = 'faq-account-access'")
+        .fetch_one(&pool)
+        .await?;
+    // A new English revision requires review of the previously published translation.
+    sqlx::query("UPDATE editorial_pages SET revision = nextval('editorial_page_revision_seq') WHERE page_id = $1 AND locale = 'en'")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    visit("/en/faq/account-access".into(), StatusCode::OK).await?;
+    visit("/pl/faq/account-access".into(), StatusCode::NOT_FOUND).await?;
+    let polish = visit("/pl/faq".into(), StatusCode::OK).await?;
+    assert!(!polish.contains("/pl/faq/account-access"));
+    for scheduled in [Some("2099-01-01T00:00:00Z"), None] {
+        sqlx::query("UPDATE editorial_pages SET published_at = $2::text::timestamptz WHERE page_id = $1 AND locale = 'en'")
+            .bind(id)
+            .bind(scheduled)
+            .execute(&pool)
+            .await?;
+        visit("/en/faq/account-access".into(), StatusCode::NOT_FOUND).await?;
+        assert!(
+            !visit("/en/faq".into(), StatusCode::OK)
+                .await?
+                .contains("/en/faq/account-access")
+        );
+    }
+
+    sqlx::query(
+        "WITH added AS (
+            INSERT INTO pages(id,slug)
+            SELECT uuidv7(), 'faq-test-' || lpad(n::text, 2, '0')
+            FROM generate_series(1, 25) n
+            RETURNING id, slug
+        )
+        INSERT INTO editorial_pages(page_id,locale,title,body,published_at)
+        SELECT id,'en',slug,'Test answer',now() FROM added",
+    )
+    .execute(&pool)
+    .await?;
+    let first = visit("/en/faq".into(), StatusCode::OK).await?;
+    assert!(first.contains("href=\"?page=1\" rel=\"next\""));
+    assert!(first.contains("href=\"/en/faq/test-24\""));
+    assert!(!first.contains("href=\"/en/faq/test-25\""));
+    let second = visit("/en/faq?page=1".into(), StatusCode::OK).await?;
+    assert!(second.contains("href=\"?page=0\" rel=\"prev\""));
+    assert!(second.contains("href=\"/en/faq/test-25\""));
+    assert!(second.contains("href=\"/en/faq/ticket-replies\""));
+    assert!(!second.contains("href=\"/en/faq/test-24\""));
+    assert!(!second.contains("rel=\"next\""));
+    visit("/en/faq?page=2".into(), StatusCode::NOT_FOUND).await?;
+
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn relabeled_placeholder_pages_show_localized_draft_notice()
 -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -66,7 +156,9 @@ async fn relabeled_placeholder_pages_show_localized_draft_notice()
         ));
     }
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pages")
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pages WHERE slug IN ('terms-of-service','privacy-policy','cookie-policy')",
+        )
             .fetch_one(&pool)
             .await?,
         0
@@ -129,6 +221,26 @@ async fn relabeled_placeholder_pages_show_localized_draft_notice()
                 );
             }
         }
+    }
+    sqlx::query(
+        "UPDATE editorial_pages SET title = CASE WHEN locale = 'pl' THEN $1 ELSE $2 END
+         WHERE page_id = (SELECT id FROM pages WHERE slug = 'terms-of-service')",
+    )
+    .bind("Warunki korzystania z portalu")
+    .bind("Portal Terms and Conditions")
+    .execute(&pool)
+    .await?;
+    for (locale, title) in [
+        ("pl", "Warunki korzystania z portalu"),
+        ("en", "Portal Terms and Conditions"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(format!("/{locale}/legal/terms")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
     }
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
@@ -277,6 +389,12 @@ Updated English source",
     assert_eq!(translated, 0);
     persist_current(&pool, &auth, ctx, &slug, "en", &form).await?;
     let app = router(pool.clone());
+    sqlx::query(
+        "UPDATE editorial_pages SET published_at = NULL
+         WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('rules','support','report-a-bug','server-information'))",
+    )
+    .execute(&pool)
+    .await?;
     for (lang, message) in [
         ("en", "This page has not been published yet."),
         ("pl", "Ta strona nie została jeszcze opublikowana."),
@@ -371,6 +489,22 @@ Updated English source",
         StatusCode::NOT_FOUND
     );
     persist_current(&pool, &auth, ctx, &slug, "pl", &form).await?;
+    let source: i64 = sqlx::query_scalar(
+        "SELECT min(id) FROM editorial_revisions WHERE kind='page' AND object_key=$1 AND locale='en'",
+    )
+    .bind(&slug)
+    .fetch_one(&pool)
+    .await?;
+    let mut connection = pool.acquire().await?;
+    let target = crate::revisions::Target::Page {
+        slug: &slug,
+        locale: "pl",
+    };
+    assert!(matches!(
+        target.snapshot(&mut connection, source).await,
+        Err(crate::revisions::Error::Missing)
+    ));
+    drop(connection);
     assert_eq!(
         app.clone()
             .oneshot(Request::get(format!("/pl/pages/{slug}")).body(Body::empty())?)
@@ -689,6 +823,59 @@ Updated English source",
             .status(),
         StatusCode::NOT_FOUND
     );
+    let polish = browser_page_hidden(staff.clone(), &cookie, "pl").await?;
+    assert_eq!(
+        browser_page_submit(
+            staff.clone(),
+            &cookie,
+            token,
+            "pl",
+            &page_hidden(&polish, "expected_revision")?,
+            &page_hidden(&polish, "reviewed_source_revision")?,
+            "Polska strona",
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let delete = async |locale: &str, version: &str| {
+        let version = version.replace('+', "%2B").replace(' ', "%20");
+        Ok::<_, Box<dyn std::error::Error>>(staff.clone().oneshot(
+            Request::post(format!("/admin/pages/new-page/{locale}"))
+                .header("host", "staff.test")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://staff.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={token}&expected_revision={version}&reviewed_source_revision=0&title=Title&body=Content&action=delete"
+                )))?,
+        ).await?.status())
+    };
+    let english = browser_page_hidden(staff.clone(), &cookie, "en").await?;
+    assert_eq!(
+        delete("en", &page_hidden(&english, "expected_revision")?).await?,
+        StatusCode::SEE_OTHER
+    );
+    let orphan = browser_page_hidden(staff.clone(), &cookie, "pl").await?;
+    let orphan_revision = page_hidden(&orphan, "expected_revision")?;
+    assert!(!orphan_revision.is_empty());
+    assert_eq!(page_hidden(&orphan, "reviewed_source_revision")?, "0");
+    assert_eq!(delete("pl", "stale").await?, StatusCode::CONFLICT);
+    assert_eq!(
+        browser_page_submit(
+            staff.clone(),
+            &cookie,
+            token,
+            "pl",
+            &orphan_revision,
+            "0",
+            "Orphan save"
+        )
+        .await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(delete("pl", &orphan_revision).await?, StatusCode::SEE_OTHER);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug='new-page'").fetch_one(&pool).await?;
+    assert_eq!(remaining, 0);
     drop_pages_schema(root, pool, &schema).await?;
     eprintln!(
         "postgres_pages_publication_and_legal_history duration: {:?}",
@@ -862,25 +1049,242 @@ fn legal_edition(slug: &str, locale: &str, version: &str) -> LegalEdition {
 }
 
 #[tokio::test]
+async fn staff_pages_only_links_to_a_populated_next_page() -> Result<(), Box<dyn std::error::Error>>
+{
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database().await?.ok_or("PostgreSQL required")?;
+    let actor = legal_operator(&pool, "content_editor").await?;
+    // This fixture exercises the boundary between exactly 500 and 501 editions.
+    sqlx::query("DELETE FROM editorial_pages")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "WITH seeded AS (
+             INSERT INTO pages(id,slug)
+             SELECT uuidv7(),'page-' || lpad(n::text,3,'0') FROM generate_series(1,500) n
+             RETURNING id
+         )
+         INSERT INTO editorial_pages(page_id,locale,title,body)
+         SELECT id,'en','Page','Test page.' FROM seeded",
+    )
+    .execute(&pool)
+    .await?;
+    let app = staff_router(
+        pool.clone(),
+        oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(actor),
+        oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+    );
+    let load = |uri: &'static str, lang: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(uri)
+                        .header("host", "staff.test")
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 100_000).await?;
+            Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(body.to_vec())?)
+        }
+    };
+    let first = load("/admin/pages", "en").await?;
+    assert!(first.contains("/admin/pages/page-500/en"));
+    assert!(!first.contains("href=\"?page=1\""));
+
+    sqlx::query(
+        "WITH seeded AS (
+             INSERT INTO pages(id,slug) VALUES(uuidv7(),'page-501') RETURNING id
+         )
+         INSERT INTO editorial_pages(page_id,locale,title,body)
+         SELECT id,'en','Page','Test page.' FROM seeded",
+    )
+    .execute(&pool)
+    .await?;
+    for (lang, label) in [("en", "Next page"), ("pl", "Następna strona")] {
+        let first = load("/admin/pages", lang).await?;
+        assert!(first.contains(&format!("href=\"?page=1\">{label}</a>")));
+        assert!(!first.contains("/admin/pages/page-501/en"));
+        let second = load("/admin/pages?page=1", lang).await?;
+        assert!(second.contains("/admin/pages/page-501/en"));
+        assert!(!second.contains("href=\"?page=2\""));
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn operator_publishes_bilingual_signup_editions() -> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::{
+        consents::{PLACEHOLDER_LEGAL_VERSION, SignupEditionIssue},
+        register::{Registration, register, validate},
+    };
+
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let (root, pool, schema) = pages_database().await?.ok_or("PostgreSQL required")?;
     let actor = legal_operator(&pool, "content_editor").await?;
     let terms = "terms-test-edition";
     let privacy = "privacy-test-edition";
     let consents = ConsentConfig::published(terms.into(), privacy.into(), false);
-    assert!(consents.check_publication(&pool, "en").await.is_err());
+    let report = consents.live_readiness(&pool).await?;
+    assert_eq!(report.len(), 4);
+    assert!(
+        report
+            .iter()
+            .all(|row| row.issue == Some(SignupEditionIssue::Unpublished))
+    );
+
+    legal::install(&pool, Some("testing")).await?;
+    let preview = ConsentConfig::published(
+        PLACEHOLDER_LEGAL_VERSION.into(),
+        PLACEHOLDER_LEGAL_VERSION.into(),
+        true,
+    );
+    assert!(
+        preview
+            .live_readiness(&pool)
+            .await?
+            .iter()
+            .all(|row| row.issue == Some(SignupEditionIssue::Placeholder))
+    );
+    let live_drafts = ConsentConfig::published(
+        PLACEHOLDER_LEGAL_VERSION.into(),
+        PLACEHOLDER_LEGAL_VERSION.into(),
+        false,
+    );
+    for locale in ["en", "pl"] {
+        preview.check_publication(&pool, locale).await?;
+        assert!(live_drafts.check_publication(&pool, locale).await.is_err());
+    }
+
     for (slug, version) in [("terms-of-service", terms), ("privacy-policy", privacy)] {
-        for locale in ["en", "pl"] {
-            publish_legal_edition(&pool, actor, legal_edition(slug, locale, version)).await?;
+        publish_legal_edition(&pool, actor, legal_edition(slug, "en", version)).await?;
+    }
+    let report = consents.live_readiness(&pool).await?;
+    for row in &report {
+        let issue = (row.locale == "pl").then_some(SignupEditionIssue::StaleTranslation);
+        assert_eq!(row.issue, issue);
+    }
+    assert!(consents.check_publication(&pool, "en").await.is_err());
+
+    for (slug, version) in [("terms-of-service", terms), ("privacy-policy", privacy)] {
+        publish_legal_edition(&pool, actor, legal_edition(slug, "pl", version)).await?;
+    }
+    assert!(
+        consents
+            .live_readiness(&pool)
+            .await?
+            .iter()
+            .all(|row| row.issue.is_none()
+                && row.edition_version.as_ref() == Some(&row.expected_version))
+    );
+    for locale in ["en", "pl"] {
+        for (kind, version) in [("terms", terms), ("privacy", privacy)] {
+            let response = router(pool.clone())
+                .oneshot(Request::get(format!("/{locale}/legal/{kind}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 100_000).await?;
+            assert!(std::str::from_utf8(&body)?.contains(&format!("{version} 2026-11-23")));
         }
     }
-    // The check-signup-legal role runs this final-only check for both locales.
-    let mut tx = pool.begin().await?;
-    for locale in ["en", "pl"] {
-        consents.check_publication(&mut *tx, locale).await?;
+
+    let forbidden = legal_operator(&pool, "moderator").await?;
+    for (operator, status) in [(actor, StatusCode::OK), (forbidden, StatusCode::FORBIDDEN)] {
+        let list = staff_router(
+            pool.clone(),
+            oteryn_admin::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Identity(operator),
+            oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        )
+        .layer(axum::Extension(consents.clone()));
+        let response = list
+            .oneshot(
+                Request::get("/admin/pages")
+                    .header("host", "staff.test")
+                    .header("accept-language", "en")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        let body = to_bytes(response.into_body(), 100_000).await?;
+        let body = std::str::from_utf8(&body)?;
+        let ready = "All four editions are ready for live signup.";
+        assert_eq!(body.contains(ready), status == StatusCode::OK);
     }
-    tx.commit().await?;
+
+    let wrong_config = ConsentConfig::published("old-terms".into(), privacy.into(), false);
+    assert!(
+        wrong_config
+            .live_readiness(&pool)
+            .await?
+            .iter()
+            .filter(|row| row.slug == "terms-of-service")
+            .all(|row| row.issue == Some(SignupEditionIssue::VersionMismatch))
+    );
+    assert!(wrong_config.check_publication(&pool, "pl").await.is_err());
+
+    let signup = || Registration {
+        email: "legal-signup@example.invalid".into(),
+        password: "long-test-password99".into(),
+        password_confirmation: "long-test-password99".into(),
+        terms: Some(terms.into()),
+        privacy: Some(privacy.into()),
+    };
+    let bad_input = Registration {
+        privacy: Some("previous-privacy".into()),
+        ..signup()
+    };
+    assert_eq!(
+        validate(&bad_input, &consents),
+        [("privacy", "register-consent-error")]
+    );
+    assert!(
+        register(&pool, bad_input, &consents, "pl", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM account_consents")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES('AE9F0',ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .execute(&pool)
+        .await?;
+    let account = register(&pool, signup(), &consents, "pl", None)
+        .await?
+        .ok_or("account missing")?;
+    let accepted: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT c.document_kind,c.document_version,v.locale FROM account_consents c
+         JOIN page_legal_versions v
+         ON (v.page_id,v.locale,v.version)=(c.legal_page_id,c.legal_locale,c.document_version)
+         WHERE c.account_id=$1 ORDER BY c.document_kind",
+    )
+    .bind(account)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        accepted,
+        [
+            ("privacy".into(), privacy.into(), "pl".into()),
+            ("terms".into(), terms.into(), "pl".into())
+        ]
+    );
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }
@@ -896,7 +1300,9 @@ async fn operator_refuses_polish_before_english() -> Result<(), Box<dyn std::err
         Err(SaveError::MissingSource)
     ));
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pages")
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pages WHERE slug IN ('terms-of-service','privacy-policy','cookie-policy')",
+        )
             .fetch_one(&pool)
             .await?,
         0
@@ -992,6 +1398,85 @@ async fn operator_save_audits_actor_and_publication_time() -> Result<(), Box<dyn
     .fetch_one(&pool)
     .await?;
     assert_eq!(audit, (Some(actor), true, true));
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paired_page_window_requires_current_editions_and_editor_permission()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database().await?.ok_or("test database required")?;
+    let editor = legal_operator(&pool, "content_editor").await?;
+    let reader = legal_operator(&pool, "security_admin").await?;
+    let context = |account| oteryn_admin::rbac::CheckContext {
+        require_staff_mfa: false,
+        ..oteryn_admin::rbac::CheckContext::new(account)
+    };
+    let auth = oteryn_admin::rbac::MutationAuthorization::new(std::sync::Arc::new(
+        oteryn_admin::rbac::Authorizer::new(pool.clone(), Identity(editor)),
+    ));
+    let slug = "scheduled-launch";
+    let draft = PageForm {
+        title: "Launch".into(),
+        body: "Launch information".into(),
+        action: "save".into(),
+        ..PageForm::default()
+    };
+    persist_current(&pool, &auth, context(editor), slug, "en", &draft).await?;
+    let revision = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT en.updated_at::text,coalesce(pl.updated_at::text,'')
+             FROM pages p JOIN editorial_pages en ON en.page_id=p.id AND en.locale='en'
+             LEFT JOIN editorial_pages pl ON pl.page_id=p.id AND pl.locale='pl'
+             WHERE p.slug=$1",
+        )
+        .bind(slug)
+        .fetch_one(&pool)
+        .await
+    };
+    let mut form = PageForm {
+        schedule_revision: revision().await?.0,
+        schedule_at: "2030-05-10T12:00:00+02:00".into(),
+        schedule_until: "2030-05-10T13:00:00+02:00".into(),
+        action: "schedule".into(),
+        ..PageForm::default()
+    };
+    assert!(matches!(
+        persist(&pool, &auth, context(editor), slug, "en", &form).await,
+        Err(Error::InvalidInput)
+    ));
+    persist_current(&pool, &auth, context(editor), slug, "pl", &draft).await?;
+    (form.schedule_revision, form.translation_revision) = revision().await?;
+    assert!(matches!(
+        persist(&pool, &auth, context(reader), slug, "en", &form).await,
+        Err(Error::Denied)
+    ));
+    let mut reversed = form.clone();
+    reversed.schedule_until = "2030-05-10T09:59:00Z".into();
+    assert!(matches!(
+        persist(&pool, &auth, context(editor), slug, "en", &reversed).await,
+        Err(Error::InvalidInput)
+    ));
+    persist(&pool, &auth, context(editor), slug, "en", &form).await?;
+    assert!(matches!(
+        persist(&pool, &auth, context(editor), slug, "en", &form).await,
+        Err(Error::InvalidInput)
+    ));
+    let scheduled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM editorial_pages
+         WHERE published_at='2030-05-10T10:00:00Z' AND expires_at='2030-05-10T11:00:00Z'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(scheduled, 2);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='cms.page.scheduled' AND target=$1",
+    )
+    .bind(slug)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audits, 1);
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }

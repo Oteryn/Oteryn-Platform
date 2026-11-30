@@ -77,11 +77,9 @@ async fn database() -> Option<PgPool> {
         .after_connect(move |conn, _| {
             let schema = schema.clone();
             Box::pin(async move {
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SET search_path TO {schema},public"
-                )))
-                .execute(conn)
-                .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+                    .execute(conn)
+                    .await?;
                 Ok(())
             })
         })
@@ -230,6 +228,43 @@ async fn postgres_owner_optout_recompute_and_replay_fence() {
 }
 
 #[tokio::test]
+async fn postgres_published_day_is_withdrawn_after_participation_changes() {
+    let Some(pool) = database().await else { return };
+    let store = store(&pool, Arc::new(Source::default()));
+    let now = now(&pool).await;
+    let mut accounts = Vec::new();
+    for _ in 0..6 {
+        let id = account(&pool).await;
+        opt_in(&store, id).await;
+        for _ in 0..2 {
+            store.ingest(&session(id, now)).await.unwrap();
+        }
+        accounts.push(id);
+    }
+    let reader = accounts[0];
+    assert_eq!(store.daily(reader).await.unwrap()[0].sessions, 12);
+    sqlx::query("SET DateStyle TO 'SQL, DMY'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(store.daily(reader).await.unwrap()[0].sessions, 12);
+    let departing = accounts[5];
+    store
+        .set_preference(departing, departing, false)
+        .await
+        .unwrap();
+    assert!(store.daily(reader).await.unwrap().is_empty());
+
+    let replacement = account(&pool).await;
+    opt_in(&store, replacement).await;
+    for _ in 0..2 {
+        store.ingest(&session(replacement, now)).await.unwrap();
+    }
+    assert!(store.daily(reader).await.unwrap().is_empty());
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn postgres_unknown_evidence_bad_input_and_flags_deny() {
     let Some(pool) = database().await else { return };
     let source = Arc::new(Source::default());
@@ -250,7 +285,7 @@ async fn postgres_unknown_evidence_bad_input_and_flags_deny() {
     s.place_key = "place:cave".into();
     store.ingest(&s).await.unwrap();
     source.revoked.store(true, Ordering::SeqCst);
-    assert!(matches!(store.daily(id).await, Err(Error::Denied)));
+    assert!(matches!(store.daily(id).await, Err(Error::Unavailable)));
     assert!(matches!(store.ingest(&s).await, Err(Error::Denied)));
     let unresolved = PlacesStore::new(
         pool.clone(),
@@ -291,7 +326,16 @@ async fn postgres_unknown_evidence_bad_input_and_flags_deny() {
 async fn postgres_http_owner_form_csrf_and_localization() {
     let Some(pool) = database().await else { return };
     let id = account(&pool).await;
-    let store = store(&pool, Arc::new(Source::default()));
+    let source = Arc::new(Source::default());
+    let store = store(&pool, source.clone());
+    let clock = now(&pool).await;
+    for _ in 0..5 {
+        let participant = account(&pool).await;
+        opt_in(&store, participant).await;
+        for _ in 0..2 {
+            store.ingest(&session(participant, clock)).await.unwrap();
+        }
+    }
     let login = Router::new()
         .route(
             "/test-login",
@@ -357,6 +401,8 @@ async fn postgres_http_owner_form_csrf_and_localization() {
     assert_eq!(page.status(), StatusCode::OK);
     let html =
         String::from_utf8(to_bytes(page.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(html.contains("place:cave"));
+    assert!(html.contains(">1000</dd>"));
     assert!(html.contains("Mapa łowisk"));
     assert!(html.contains("name=\"participating\""));
     let csrf = html
@@ -417,6 +463,7 @@ async fn postgres_http_owner_form_csrf_and_localization() {
     assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
     assert!(store.preference(id, id).await.unwrap());
     let filtered = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/en/atlas/places?account_id=other")
@@ -427,6 +474,51 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .await
         .unwrap();
     assert_eq!(filtered.status(), StatusCode::BAD_REQUEST);
+    let unresolved = PlacesStore::new(
+        pool.clone(),
+        Flags {
+            aggregate: true,
+            ingest: false,
+        },
+        Arc::new(UnresolvedSource),
+    );
+    let unresolved = router(unresolved)
+        .oneshot(
+            Request::builder()
+                .uri("/en/atlas/places")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unresolved.status(), StatusCode::OK);
+    let bytes = to_bytes(unresolved.into_body(), 65536).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(html.contains("name=\"participating\""));
+    assert!(html.contains("Hunting-place data is unavailable."));
+    assert!(!html.contains("place:cave"));
+    source.revoked.store(true, Ordering::SeqCst);
+    let unavailable = app
+        .oneshot(
+            Request::builder()
+                .uri("/pl/atlas/places")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unavailable.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let bytes = to_bytes(unavailable.into_body(), 65536).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(html.contains("Dane o łowiskach są niedostępne."));
+    assert!(html.contains("name=\"participating\""));
+    assert!(!html.contains("place:cave"));
     eprintln!("PostgreSQL T81: HTTP owner/CSRF/Polish page passed");
     pool.close().await;
 }
@@ -467,4 +559,47 @@ async fn r9_places_retention_batch() {
             "bounded participation cleanup"
         );
     }
+}
+
+#[tokio::test]
+async fn postgres_replay_fences_start_at_contribution_removal() {
+    let Some(pool) = database().await else { return };
+    let store = store(&pool, Arc::new(Source::default()));
+    for cleanup in [false, true] {
+        let owner = account(&pool).await;
+        opt_in(&store, owner).await;
+        sqlx::query("UPDATE pd_places_preferences SET updated_at=now()-interval '89 days' WHERE account_id=$1")
+            .bind(owner).execute(&pool).await.unwrap();
+        let session = session(owner, now(&pool).await - 75 * 86400);
+        store.ingest(&session).await.unwrap();
+        let before = now(&pool).await;
+        if cleanup {
+            sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            PlacesRetention { pool: pool.clone() }
+                .purge()
+                .await
+                .unwrap();
+        } else {
+            store.set_preference(owner, owner, false).await.unwrap();
+        }
+        let deadline: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM expires_at)::bigint
+            FROM pd_places_replay_fences WHERE source_authority=$1 AND session_id=$2",
+        )
+        .bind(&session.source_authority)
+        .bind(session.session_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let after = now(&pool).await;
+        assert!(
+            (before + 120 * 86400..=after + 120 * 86400).contains(&deadline),
+            "deadline for cleanup={cleanup}: {deadline}"
+        );
+    }
+    pool.close().await;
 }

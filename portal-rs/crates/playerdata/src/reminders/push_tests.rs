@@ -1,0 +1,384 @@
+use super::*;
+use crate::dashboard::{Actor, Result};
+use crate::reminders::{Evidence, Kind, Reminders};
+use axum::{body::Body, http::Request};
+use sha2::{Digest, Sha256};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tower::ServiceExt;
+
+const PATH: &str = "/en/account/journal/reminders";
+const ORIGIN: &str = "https://portal.example";
+const ENDPOINT: &str = "https://fcm.googleapis.com/fcm/send/test-browser";
+const PUBLIC_KEY: &str =
+    "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+
+#[derive(Debug)]
+struct EvidenceSource {
+    fresh: AtomicBool,
+    consent: AtomicBool,
+}
+impl Authority for EvidenceSource {
+    fn revalidate(&self, intent: &Intent, now: i64) -> Result<Option<Evidence>> {
+        let current = self.fresh.load(Ordering::SeqCst);
+        Ok(Some(Evidence {
+            observed_at_ms: if current { now } else { now - 10_001 },
+            clock_uncertainty_ms: 0,
+            current_cut: None,
+            baseline_complete: true,
+            active_account: true,
+            channel_opt_in: self.consent.load(Ordering::SeqCst),
+            source_due_at_ms: Some(intent.due_at_ms),
+            premium_commercial_agrees: true,
+            stamina_minutes: None,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Capture(Mutex<Vec<(String, Uuid)>>);
+#[async_trait::async_trait]
+impl Transport for Capture {
+    async fn send(&self, subscription: &Subscription, reference: Uuid) -> Result<SendOutcome> {
+        self.0
+            .lock()
+            .map_err(|_| denied())?
+            .push((subscription.endpoint.clone(), reference));
+        Ok(SendOutcome::Sent)
+    }
+}
+
+async fn account(pool: &PgPool, digit: char) -> Result<(Uuid, String, String)> {
+    let owner = Uuid::now_v7();
+    let cookie = digit.to_string().repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query(
+        "INSERT INTO accounts(id,email,status,email_verified_at,password_hash,locale)
+                 VALUES($1,$2,'active',now(),'unused','en')",
+    )
+    .bind(owner)
+    .bind(format!("{owner}@example.test"))
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+                 VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3)")
+        .bind(Sha256::digest(cookie.as_bytes()).to_vec())
+        .bind(owner)
+        .bind(&csrf)
+        .execute(pool).await?;
+    Ok((owner, format!("{}={cookie}", session::COOKIE_NAME), csrf))
+}
+
+fn subscription(endpoint: &str) -> serde_json::Value {
+    serde_json::json!({
+        "endpoint": endpoint,
+        "keys": {"p256dh": PUBLIC_KEY, "auth": "AAAAAAAAAAAAAAAAAAAAAA"},
+        "expirationTime": null,
+    })
+}
+
+async fn request(
+    app: &Router,
+    method: &str,
+    cookie: &str,
+    csrf: &str,
+    origin: &str,
+    body: serde_json::Value,
+) -> Result<StatusCode> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(PATH)
+                .header("cookie", cookie)
+                .header("x-csrf-token", csrf)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))?,
+        )
+        .await?
+        .status())
+}
+
+#[tokio::test]
+async fn postgres_browser_consent_and_reference_only_delivery() -> Result<()> {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("PostgreSQL push test skipped: PORTAL_TEST_DATABASE_URL unset");
+        return Ok(());
+    };
+    let schema = format!("push_{}", Uuid::now_v7().simple());
+    let admin = PgPool::connect(&url).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let search_path = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    let result = async {
+        oteryn_db::migrate(&pool).await?;
+        exercise(&pool).await
+    }
+    .await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    result
+}
+
+async fn exercise(pool: &PgPool) -> Result<()> {
+    let flags = Flags {
+        reminders: true,
+        web_push: true,
+        ..Flags::default()
+    };
+    let (owner, cookie, csrf) = account(pool, 'a').await?;
+    let (_, other, other_csrf) = account(pool, 'b').await?;
+    let disabled = browser_router(pool.clone(), Flags::default(), ORIGIN, PUBLIC_KEY.into());
+    let app = browser_router(pool.clone(), flags, ORIGIN, PUBLIC_KEY.into());
+    let body = subscription(ENDPOINT);
+    assert_eq!(
+        request(&disabled, "GET", &cookie, &csrf, ORIGIN, body.clone()).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "GET", &cookie, &csrf, ORIGIN, body.clone()).await?,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "POST", "", "", ORIGIN, body.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&app, "POST", &cookie, "", ORIGIN, body.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &cookie,
+            &csrf,
+            "https://other.example",
+            body.clone()
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &cookie,
+            &csrf,
+            ORIGIN,
+            subscription("https://fcm.googleapis.com@other.example/")
+        )
+        .await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(&app, "POST", &cookie, &csrf, ORIGIN, body.clone()).await?,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, "POST", &other, &other_csrf, ORIGIN, body.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    let revoke = serde_json::json!({"endpoint": ENDPOINT});
+    assert_eq!(
+        request(&app, "DELETE", &other, &other_csrf, ORIGIN, revoke.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+
+    let reminders = Reminders {
+        pool: pool.clone(),
+        flags,
+    };
+    let authority = EvidenceSource {
+        fresh: AtomicBool::new(true),
+        consent: AtomicBool::new(true),
+    };
+    let capture = Capture::default();
+    let actor = Actor {
+        account: owner,
+        active: true,
+        staff_access: false,
+    };
+    let mut intent = Intent {
+        owner,
+        character: None,
+        cut: None,
+        kind: Kind::Premium,
+        entity: "private-premium".into(),
+        channel: Channel::WebPush,
+        due_at_ms: 1,
+    };
+    let now = now_ms()?;
+    let id = reminders.schedule(actor, &intent, &authority, now).await?;
+    assert!(
+        reminders
+            .dispatch(id, &intent, &authority, &PushDelivery, now)
+            .await?
+    );
+    assert!(
+        !reminders
+            .dispatch(id, &intent, &authority, &PushDelivery, now)
+            .await?
+    );
+    let (left, right) = tokio::join!(
+        deliver_next(&reminders, &authority, &capture),
+        deliver_next(&reminders, &authority, &capture),
+    );
+    assert_eq!(u8::from(left?) + u8::from(right?), 1);
+    assert_eq!(
+        *capture.0.lock().map_err(|_| denied())?,
+        [(ENDPOINT.into(), id)]
+    );
+
+    // Even an enqueue replay after the transport attempt keeps the original claim.
+    let mut retry = pool.begin().await?;
+    PushDelivery.enqueue(&mut retry, id, &intent).await?;
+    retry.commit().await?;
+    assert!(!deliver_next(&reminders, &authority, &capture).await?);
+
+    for state in ["stale", "consent", "expired", "revoked"] {
+        intent.entity = state.into();
+        let id = reminders.schedule(actor, &intent, &authority, now).await?;
+        assert!(
+            reminders
+                .dispatch(id, &intent, &authority, &PushDelivery, now)
+                .await?
+        );
+        match state {
+            "stale" => authority.fresh.store(false, Ordering::SeqCst),
+            "consent" => authority.consent.store(false, Ordering::SeqCst),
+            "expired" => {
+                sqlx::query(
+                    "UPDATE pd_journal_push_subscriptions SET expires_at_ms=1 WHERE account_id=$1",
+                )
+                .bind(owner)
+                .execute(pool)
+                .await?;
+            }
+            _ => {
+                assert_eq!(
+                    request(&app, "DELETE", &cookie, &csrf, ORIGIN, revoke.clone()).await?,
+                    StatusCode::NO_CONTENT
+                );
+                assert_eq!(
+                    request(&app, "POST", &cookie, &csrf, ORIGIN, body.clone()).await?,
+                    StatusCode::NO_CONTENT
+                );
+            }
+        }
+        assert!(!deliver_next(&reminders, &authority, &capture).await?);
+        assert_eq!(capture.0.lock().map_err(|_| denied())?.len(), 1);
+        authority.fresh.store(true, Ordering::SeqCst);
+        authority.consent.store(true, Ordering::SeqCst);
+        assert_eq!(
+            request(&app, "POST", &cookie, &csrf, ORIGIN, body.clone()).await?,
+            StatusCode::NO_CONTENT
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_request_encrypts_only_the_reference() -> Result<()> {
+    use http_body_util::BodyExt;
+
+    let (vapid, _) = ece::generate_keypair_and_auth_secret()?;
+    let vapid = p256::SecretKey::from_slice(vapid.raw_components()?.private_key())?;
+    let vapid =
+        VapidKey::from_base64(&URL_SAFE_NO_PAD.encode(vapid.to_bytes())).ok_or_else(denied)?;
+    let (receiver, auth) = ece::generate_keypair_and_auth_secret()?;
+    let subscription = Subscription {
+        endpoint: ENDPOINT.into(),
+        keys: Keys {
+            p256dh: URL_SAFE_NO_PAD.encode(receiver.pub_as_raw()?),
+            auth: URL_SAFE_NO_PAD.encode(auth),
+        },
+        expires_at_ms: None,
+    };
+    let reference = Uuid::now_v7();
+    let request = push_request(&vapid, ORIGIN, &subscription, reference)?;
+    assert_eq!(request.uri(), ENDPOINT);
+    assert_eq!(request.method(), "POST");
+    assert_eq!(request.headers()["ttl"], "0");
+    assert_eq!(request.headers()[header::CONTENT_ENCODING], "aes128gcm");
+    assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
+    assert!(
+        request.headers()[header::AUTHORIZATION]
+            .to_str()?
+            .starts_with("vapid t=")
+    );
+    let bytes = request.into_body().collect().await?.to_bytes();
+    let payload = ece::decrypt(&receiver.raw_components()?, &auth, &bytes)?;
+    assert_eq!(payload, reference.to_string().as_bytes());
+    Ok(())
+}
+
+#[test]
+fn vapid_authorization_is_a_verifiable_es256_jwt_for_the_endpoint_origin() -> Result<()> {
+    use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+
+    let secret = p256::SecretKey::from_slice(&[7u8; 32])?;
+    let key =
+        VapidKey::from_base64(&URL_SAFE_NO_PAD.encode(secret.to_bytes())).ok_or_else(denied)?;
+    let now = 1_800_000_000;
+    let value = key
+        .authorization(ENDPOINT, ORIGIN, now)
+        .ok_or_else(denied)?;
+    let (token, public) = value
+        .strip_prefix("vapid t=")
+        .and_then(|rest| rest.split_once(", k="))
+        .ok_or_else(denied)?;
+    let public = URL_SAFE_NO_PAD.decode(public)?;
+    // The advertised key is the uncompressed SEC1 point of the configured secret.
+    assert_eq!(
+        public,
+        p256::PublicKey::from_sec1_bytes(&public)?
+            .to_sec1_bytes()
+            .to_vec()
+    );
+    assert_eq!(
+        p256::PublicKey::from_sec1_bytes(&public)?,
+        secret.public_key()
+    );
+    assert_eq!((public.len(), public[0]), (65, 4));
+    let (signed, signature) = token.rsplit_once('.').ok_or_else(denied)?;
+    let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature)?)?;
+    VerifyingKey::from_sec1_bytes(&public)?.verify(signed.as_bytes(), &signature)?;
+    let (head, claims) = signed.split_once('.').ok_or_else(denied)?;
+    let head: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(head)?)?;
+    assert_eq!(head["alg"], "ES256");
+    assert_eq!(head["typ"], "JWT");
+    let claims: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims)?)?;
+    assert_eq!(claims["aud"], "https://fcm.googleapis.com");
+    assert_eq!(claims["sub"], ORIGIN);
+    let exp = claims["exp"].as_u64().ok_or_else(denied)?;
+    assert!(exp > now && exp <= now + 24 * 60 * 60);
+    // A tampered claim set no longer verifies.
+    let forged = signed.replacen('.', ".e30", 1);
+    assert!(
+        VerifyingKey::from_sec1_bytes(&public)?
+            .verify(forged.as_bytes(), &signature)
+            .is_err()
+    );
+    Ok(())
+}

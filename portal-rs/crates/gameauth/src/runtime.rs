@@ -150,7 +150,7 @@ impl Settings {
             && !self.peers.is_empty()
             && self.peers.len() <= 256
             && self.peers.iter().all(|p| {
-                bounded_text(&p.name, 128, |b| (0x20..=0x7e).contains(&b))
+                crate::scopes::valid_node_reference(&p.name)
                     && !p.scopes.is_empty()
                     && p.scopes.len() <= 256
                     && p.scopes.iter().all(|(w, c)| {
@@ -304,7 +304,7 @@ async fn assignment_matches(
     } else {
         "SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR SHARE"
     };
-    let assignment: Option<(String, String, String)> = sqlx::query_as(query)
+    let assignment: Option<(String, String, Option<String>)> = sqlx::query_as(query)
         .bind(report.world_id)
         .bind(report.channel_id)
         .fetch_optional(&mut *tx)
@@ -314,7 +314,7 @@ async fn assignment_matches(
         highest.as_deref() == Some(epoch.as_str())
             && epoch == report.assignment_epoch.to_string()
             && generation == report.ownership_generation.to_string()
-            && identity == peer
+            && identity.as_deref() == Some(peer)
     }))
 }
 
@@ -649,7 +649,7 @@ fn scoped_identities(raw: &str) -> Option<Vec<Peer>> {
     };
     let mut parsed = Vec::new();
     for (name, scopes) in peers {
-        let identity = Identity::san(&name).ok()?;
+        let identity = Identity::dns_san(&name).ok()?;
         let Value::Array(scopes) = scopes else {
             return None;
         };
@@ -681,8 +681,10 @@ fn node_identities(raw: &str) -> Option<Vec<(String, String)>> {
         let Value::String(node) = node else {
             return None;
         };
-        Identity::san(&san).ok()?;
-        Identity::san(&node).ok()?;
+        Identity::dns_san(&san).ok()?;
+        if !crate::scopes::valid_node_reference(&node) {
+            return None;
+        }
         if nodes.iter().any(|(_, other)| *other == node) {
             return None;
         }
@@ -718,7 +720,7 @@ pub(crate) fn purpose_isolated(lookup: &impl Fn(&str) -> Option<String>) -> Opti
     }
     if let Some(san) = lookup("GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY") {
         bindings.push(Binding {
-            identity: Identity::san(&san).ok()?,
+            identity: Identity::dns_san(&san).ok()?,
             group: "native-evidence".into(),
         });
     }
@@ -793,7 +795,7 @@ pub(crate) fn configuration(lookup: impl Fn(&str) -> Option<String>) -> Option<C
         locator.nodes = node_identities(&raw)?;
     }
     let peer_identity = lookup("GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY")
-        .map(|s| Identity::san(&s))
+        .map(|s| Identity::dns_san(&s))
         .transpose()
         .ok()?;
     if let Some(identity) = &peer_identity {

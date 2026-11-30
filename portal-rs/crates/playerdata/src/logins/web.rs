@@ -2,8 +2,8 @@
 use super::{Error, Flags, Logins, UnavailableAuthority};
 use askama::Template;
 use axum::{
-    Extension, Router,
-    extract::{Request, State},
+    Extension, Json, Router,
+    extract::{RawQuery, Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::{Html, IntoResponse, Response},
@@ -43,6 +43,10 @@ pub fn configured_router(pool: PgPool) -> Router {
     router(service, layer)
 }
 pub fn router(service: Logins, layer: SessionLayer) -> Router {
+    let actions = ActionLinks {
+        sessions: std::env::var("OTERYN_ACCOUNT_SESSIONS").as_deref() == Ok("true"),
+        password: oteryn_identity::navigation::sudo_enabled(),
+    };
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes.route(&format!("{prefix}/account/game-logins"), get(show));
@@ -52,7 +56,8 @@ pub fn router(service: Logins, layer: SessionLayer) -> Router {
             layer,
             session::middleware,
         ))
-        .with_state(service);
+        .with_state(service)
+        .layer(Extension(actions));
     oteryn_web::ratelimit::finish_routes(routes).layer(axum::middleware::from_fn(private_policy))
 }
 async fn private_policy(request: Request, next: Next) -> Response {
@@ -66,9 +71,15 @@ fn private(response: impl IntoResponse) -> Response {
     );
     response
 }
+#[derive(Clone, Copy)]
+struct ActionLinks {
+    sessions: bool,
+    password: bool,
+}
+
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><main><h1>{{ title }}</h1><p>{{ status }}</p><ol>{% for entry in entries %}<li><p>{{ entry }}</p></li>{% endfor %}</ol><details><summary>{{ not_me }}</summary><p>{{ security }}</p><p>{{ password }}</p></details></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><main><h1>{{ title }}</h1><p>{{ status }}</p><ol>{% for entry in entries %}<li><p>{{ entry }}</p></li>{% endfor %}</ol><details><summary>{{ not_me }}</summary><p>{{ security }}</p>{% if actions.sessions %}<p><a href=\"/{{ lang }}/account/sessions\">{{ sessions }}</a></p>{% endif %}{% if actions.password %}<p><a href=\"/{{ lang }}/password/change\">{{ password }}</a></p>{% endif %}</details></main></body></html>",
     ext = "html"
 )]
 struct Page {
@@ -78,6 +89,8 @@ struct Page {
     entries: Vec<String>,
     not_me: String,
     security: String,
+    actions: ActionLinks,
+    sessions: String,
     password: String,
 }
 fn text(language: Language, key: &str) -> Result<String, StatusCode> {
@@ -112,7 +125,9 @@ fn date(ms: i64) -> Result<String, StatusCode> {
 async fn show(
     State(service): State<Logins>,
     Extension(language): Extension<Language>,
+    Extension(actions): Extension<ActionLinks>,
     session: Option<Extension<BrowserSession>>,
+    RawQuery(query): RawQuery,
 ) -> Response {
     let Some(Extension(session)) = session else {
         return private(StatusCode::FORBIDDEN);
@@ -120,11 +135,17 @@ async fn show(
     let Some(actor) = session.account_id().await else {
         return private(StatusCode::FORBIDDEN);
     };
-    let result = async {
-        let entries = service.history(actor).await.map_err(|e| match e {
-            Error::Denied => StatusCode::FORBIDDEN,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
-        })?;
+    let entries = match service.history(actor).await {
+        Ok(entries) => entries,
+        Err(Error::Denied) => return private(StatusCode::FORBIDDEN),
+        Err(_) => return private(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    if query.as_deref() == Some("view=latest") {
+        return private(Json(
+            serde_json::json!({"entered_at": latest_fresh(&entries)}),
+        ));
+    }
+    let result = (|| {
         let mut lines = Vec::new();
         let mut stale = false;
         for entry in entries {
@@ -169,15 +190,51 @@ async fn show(
             entries: lines,
             not_me: text(language, "logins-not-me")?,
             security: text(language, "logins-security")?,
+            actions,
+            sessions: text(language, "logins-sessions")?,
             password: text(language, "logins-password")?,
         };
         page.render()
             .map(Html)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-    }
-    .await;
+    })();
     match result {
         Ok(html) => private(html),
         Err(status) => private(status),
+    }
+}
+
+// History is ordered newest first. If that event is stale, the latest login is unknown.
+fn latest_fresh(entries: &[super::Entry]) -> Option<i64> {
+    entries
+        .first()
+        .filter(|entry| !entry.stale)
+        .map(|entry| entry.entered_at)
+}
+
+#[cfg(test)]
+#[path = "web_tests.rs"]
+mod web_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_summary_requires_a_current_newest_entry() {
+        let entry = |entered_at, stale| crate::logins::Entry {
+            login_event_id: uuid::Uuid::now_v7(),
+            character: None,
+            entered_at,
+            left_at: None,
+            end_reason: None,
+            stale,
+        };
+        assert_eq!(
+            latest_fresh(&[entry(20, false), entry(10, false)]),
+            Some(20)
+        );
+        assert_eq!(latest_fresh(&[entry(20, true), entry(10, false)]), None);
+        assert_eq!(latest_fresh(&[]), None);
     }
 }

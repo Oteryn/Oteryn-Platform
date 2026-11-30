@@ -2,6 +2,7 @@
 //! No network I/O runs under an account lock. Commands/replay evidence are durable;
 //! timeouts, partial detach and unauthenticated input never establish closure eligibility.
 pub mod http;
+pub mod reconcile;
 pub mod runtime;
 mod wire;
 use super::*;
@@ -198,10 +199,31 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         if existing.is_some() {
-            sqlx::query("UPDATE plat3_closure_work SET invalid=true WHERE termination_id=$1")
-                .bind(wire::id(&intent.termination_id)?)
-                .execute(&mut *tx)
-                .await?;
+            let recorded = sqlx::query(
+                "INSERT INTO plat3_closure_receipt_conflicts(operation_id,receipt_sha256,receipt)
+                 VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+            )
+            .bind(operation)
+            .bind(digest(raw))
+            .bind(raw)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if recorded == 0 {
+                // A byte-identical conflict replay adds no evidence after review.
+                return Err(Error::Conflict);
+            }
+            sqlx::query(
+                "UPDATE plat3_closure_work SET invalid=true,
+                    receipt_conflict_operation_id=CASE
+                        WHEN NOT invalid OR receipt_conflict_operation_id=$2 THEN $2 END
+                 WHERE termination_id=$1",
+            )
+            .bind(wire::id(&intent.termination_id)?)
+            .bind(operation)
+            .execute(&mut *tx)
+            .await?;
+            reconcile::archive_current_projection(&mut tx, account).await?;
             tx.commit().await?;
             return Err(Error::Conflict);
         }
@@ -244,8 +266,46 @@ impl GameBoundary {
         let mut tx = pool.begin().await?;
         let account = wire::id(&projection.account_id)?;
         lock(&mut tx, account).await?.ok_or(Error::UnknownState)?;
+        let now = now(&mut tx).await?;
+        if wire::number(&projection.source_observed_at, false)? > now + 5 {
+            return Err(Error::InvalidInput);
+        }
+        let (epoch, invalid): (String, bool) = sqlx::query_as(
+            "SELECT highest_epoch,invalid FROM plat3_closure_feed WHERE id=1 FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let incoming = wire::number(&projection.projection_epoch, true)?;
+        let highest = wire::number(&epoch, false)?;
+        if invalid {
+            return Err(Error::UnknownState);
+        }
+        let existing: Option<(Vec<u8>, String, String, bool)> = sqlx::query_as(
+            "SELECT snapshot,epoch,revision,invalid FROM plat3_closure_snapshots
+             WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let replay = existing
+            .as_ref()
+            .is_some_and(|(snapshot, _, _, invalid)| !invalid && snapshot == raw);
+        if incoming < highest {
+            // Acknowledge the retained terminal publication without restoring
+            // its eligibility as proof in the current feed epoch.
+            return if replay
+                && projection.closures.first().is_some_and(|record| {
+                    matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
+                }) {
+                Ok(())
+            } else {
+                Err(Error::UnknownState)
+            };
+        }
         // Cancellation, finalization and publication serialize on this account.
-        // Keep collecting proof for issued resolutions until Game has confirmed them.
+        // Keep collecting proof for issued resolutions until Game confirms them.
+        // A confirmed result can be republished unchanged in a newer epoch.
+        // The locked feed row serializes this decision with watermark advances.
         let has_work: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                  SELECT 1 FROM plat3_closure_work w
@@ -258,53 +318,52 @@ impl GameBoundary {
                                SELECT 1 FROM plat3_closure_commands c
                                JOIN plat3_closure_receipts r USING(operation_id)
                                JOIN plat3_closure_snapshots s ON s.account_id=w.account_id
+                               CROSS JOIN LATERAL (
+                                   SELECT convert_from(s.snapshot,'UTF8')::jsonb->'closures' AS closures,
+                                          convert_from(r.receipt,'UTF8')::jsonb AS receipt
+                               ) evidence
                                WHERE c.termination_id=w.termination_id
                                  AND c.command='ResolveAccountClosure'
-                                 AND NOT s.invalid
-                                 AND convert_from(r.receipt,'UTF8')::jsonb->>'outcome'='COMMITTED'
-                                 AND convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0->>'operation_id'=c.operation_id::text
-                                 AND convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0->>'receipt_digest'=encode(r.receipt_sha256,'hex')
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM plat3_closure_commands newer
+                                     WHERE newer.termination_id=c.termination_id
+                                       AND newer.command=c.command AND newer.source_revision>c.source_revision
+                                 )
+                                 AND NOT w.invalid AND NOT s.invalid
+                                 AND evidence.receipt->>'outcome'='COMMITTED'
+                                 AND evidence.closures->0->>'operation_id'=c.operation_id::text
+                                 AND evidence.closures->0->>'receipt_digest'=encode(r.receipt_sha256,'hex')
+                                 AND evidence.closures->0->>'termination_id'=t.id::text
+                                 AND evidence.closures->0->>'closure_state'=
+                                     CASE WHEN t.cancelled_at IS NOT NULL THEN 'CANCELLED'
+                                          WHEN t.finalized_at IS NOT NULL THEN 'FINALIZED' END
+                                 AND evidence.closures->0->>'closure_state'=
+                                     evidence.receipt->'result_data'->>'closure_state'
+                                 AND evidence.closures->0->>'lifecycle_generation'=
+                                     evidence.receipt->'result_data'->>'lifecycle_generation'
+                                 AND evidence.closures->0->>'proof_sha256'=
+                                     evidence.receipt->'result_data'->>'proof_sha256'
+                                 AND (s.epoch=$2 OR evidence.closures
+                                                     <> convert_from($3,'UTF8')::jsonb->'closures')
                             )))
              )",
         )
         .bind(account)
+        .bind(&projection.projection_epoch)
+        .bind(raw)
         .fetch_one(&mut *tx)
         .await?;
         if !has_work {
-            let replay: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM plat3_closure_snapshots WHERE account_id=$1
-                  AND NOT invalid AND snapshot=$2)",
-            )
-            .bind(account)
-            .bind(raw)
-            .fetch_one(&mut *tx)
-            .await?;
             return if replay {
                 Ok(())
             } else {
                 Err(Error::NoPending)
             };
         }
-        let now = now(&mut tx).await?;
-        if wire::number(&projection.source_observed_at, false)? > now + 5 {
-            return Err(Error::InvalidInput);
-        }
-        let (epoch, invalid): (String, bool) = sqlx::query_as(
-            "SELECT highest_epoch,invalid FROM plat3_closure_feed WHERE id=1 FOR UPDATE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let incoming = wire::number(&projection.projection_epoch, true)?;
-        let highest = wire::number(&epoch, false)?;
-        if invalid || incoming < highest {
-            return Err(Error::UnknownState);
-        }
         if incoming > highest {
             sqlx::query("UPDATE plat3_closure_feed SET highest_epoch=$1,watermark=NULL,signature=NULL WHERE id=1")
                 .bind(&projection.projection_epoch).execute(&mut *tx).await?;
         }
-        let existing:Option<(Vec<u8>,String,String,bool)>=sqlx::query_as("SELECT snapshot,epoch,revision,invalid FROM plat3_closure_snapshots WHERE account_id=$1 FOR UPDATE")
-            .bind(account).fetch_optional(&mut *tx).await?;
         let mut gap = false;
         if let Some((old, epoch, revision, invalid)) = existing {
             let pair = (wire::number(&epoch, true)?, wire::number(&revision, true)?);
@@ -319,6 +378,8 @@ impl GameBoundary {
             if new == pair {
                 let old = Projection::parse(&old)?;
                 if old.closures != projection.closures {
+                    reconcile::archive_current_projection(&mut tx, account).await?;
+                    reconcile::archive_projection(&mut tx, account, &projection, raw).await?;
                     sqlx::query(
                         "UPDATE plat3_closure_snapshots SET invalid=true WHERE account_id=$1",
                     )
@@ -335,7 +396,12 @@ impl GameBoundary {
                     Ok(())
                 };
             }
-            gap = invalid || (new.0 == pair.0 && new.1 != pair.1.saturating_add(1));
+            let missing_revision = new.0 == pair.0 && new.1 != pair.1.saturating_add(1);
+            if missing_revision {
+                reconcile::archive_current_projection(&mut tx, account).await?;
+                reconcile::archive_projection(&mut tx, account, &projection, raw).await?;
+            }
+            gap = invalid || missing_revision;
         }
         sqlx::query("INSERT INTO plat3_closure_snapshots(account_id,snapshot,signature,epoch,revision,invalid) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id) DO UPDATE SET snapshot=EXCLUDED.snapshot,signature=EXCLUDED.signature,epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,invalid=EXCLUDED.invalid")
             .bind(account).bind(raw).bind(publication_digest(raw)).bind(&projection.projection_epoch).bind(&projection.projection_revision).bind(gap).execute(&mut *tx).await?;
@@ -346,8 +412,7 @@ impl GameBoundary {
             Ok(())
         }
     }
-    /// Watermark freshness never repairs a revision conflict or a recovery cut.
-    /// Such subjects stay pending until the owning full-resync adapter is qualified.
+    /// Watermark freshness alone never repairs a revision conflict or recovery cut.
     pub async fn ingest_watermark(
         &self,
         pool: &PgPool,
@@ -614,7 +679,9 @@ impl GameBoundary {
         {
             return Err(Error::UnknownState);
         }
-        if intent.account_id != termination.account_id.to_string()
+        if intent.command != "CloseAccount"
+            || intent.operation_id != operation.to_string()
+            || intent.account_id != termination.account_id.to_string()
             || intent.termination_id != termination.id.to_string()
             || intent.scheduled_for != termination.scheduled_for.unix_timestamp().to_string()
             || intent.lifecycle_generation != generation.to_string()
@@ -622,48 +689,28 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
-        let (epoch,watermark,signature,invalid):(String,Option<Vec<u8>>,Option<Vec<u8>>,bool)=sqlx::query_as("SELECT highest_epoch,watermark,signature,invalid FROM plat3_closure_feed WHERE id=1 FOR UPDATE").fetch_one(&mut **tx).await?;
-        if invalid {
-            return Err(Error::UnknownState);
-        }
-        let wm_raw = watermark.ok_or(Error::UnknownState)?;
-        if publication_digest(&wm_raw) != signature.ok_or(Error::UnknownState)?.as_slice() {
-            return Err(Error::UnknownState);
-        }
-        let wm = Watermark::parse(&wm_raw)?;
-        let now = now(tx).await?;
-        if wm.source_authority != self.authority
-            || wm.projection_epoch != epoch
-            || !wm.fresh(now)?
-            || now
-                .saturating_add(1)
-                .saturating_sub(wire::number(&wm.complete_through, false)?)
-                > self.limits.stale_seconds
-        {
-            return Err(Error::UnknownState);
-        }
+        let (wm, now) = self.fresh_watermark(tx).await?;
         let (raw,signature,invalid):(Vec<u8>,Vec<u8>,bool)=sqlx::query_as("SELECT snapshot,signature,invalid FROM plat3_closure_snapshots WHERE account_id=$1 FOR UPDATE").bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
         if publication_digest(&raw) != signature.as_slice() {
             return Err(Error::UnknownState);
         }
         let projection = Projection::parse(&raw)?;
-        let record = projection.closures.first().ok_or(Error::UnknownState)?;
-        if invalid
-            || projection.source_authority != self.authority
-            || projection.projection_epoch != epoch
-            || wire::number(&projection.source_observed_at, false)?
-                > wire::number(&wm.complete_through, false)?
-            || wire::number(&projection.source_observed_at, false)?
-                < wire::number(&receipt.decided_at, false)?
-            || record.termination_id != termination.id.to_string()
-            || record.operation_id != operation.to_string()
-            || record.lifecycle_generation != generation.to_string()
-            || record.closure_state != "CLOSED_DETACHED"
-            || record.receipt_digest != wire::hex(&hash)
-            || record.proof_sha256 != result.proof_sha256
-        {
+        if invalid {
             return Err(Error::UnknownState);
         }
+        reconcile::require_matching_projection(&projection, &wm, &receipt, result, &hash)?;
+        self.require_detached_portfolio(tx, termination.account_id, &receipt, result, now)
+            .await
+    }
+
+    async fn require_detached_portfolio(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: AccountId,
+        receipt: &Receipt,
+        result: &wire::ClosureResult,
+        now: u64,
+    ) -> Result<()> {
         // LCFA is independently authenticated by its owning adapter. Lock both feed
         // and complete snapshot so a withdrawal cannot race the final commit.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
@@ -672,11 +719,11 @@ impl GameBoundary {
         sqlx::query(
             "SELECT account_id FROM account_character_snapshots WHERE account_id=$1 FOR UPDATE",
         )
-        .bind(termination.account_id)
+        .bind(account)
         .execute(&mut **tx)
         .await?;
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_character_feed f JOIN account_character_snapshots s ON s.account_id=$1 WHERE f.id=1 AND f.highest_epoch=$2 AND f.watermark_epoch=$2 AND s.projection_epoch=$2 AND s.projection_revision=$3 AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5 AND f.complete_through <= $6+1 AND f.observed_at <= $6+1 AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)")
-            .bind(termination.account_id).bind(&result.projection_epoch).bind(&result.projection_revision).bind(&self.authority).bind(wire::time(&receipt.decided_at)?).bind(i64::try_from(now).map_err(|_| Error::UnknownState)?).bind(i64::try_from(self.limits.stale_seconds).map_err(|_|Error::InvalidInput)?).fetch_one(&mut **tx).await?;
+            .bind(account).bind(&result.projection_epoch).bind(&result.projection_revision).bind(&self.authority).bind(wire::time(&receipt.decided_at)?).bind(i64::try_from(now).map_err(|_| Error::UnknownState)?).bind(i64::try_from(self.limits.stale_seconds).map_err(|_|Error::InvalidInput)?).fetch_one(&mut **tx).await?;
         if !valid {
             return Err(Error::UnknownState);
         }

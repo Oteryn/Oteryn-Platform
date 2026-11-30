@@ -244,7 +244,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
                     .registry
                     .snapshot()
                     .await
-                    .map_err(|_| Error::Unavailable)?;
+                    .map_err(|error| signing_refusal(error, Error::Unavailable))?;
                 *self.trust.lock().map_err(|_| Error::Unavailable)? =
                     Some((Instant::now(), snapshot));
             }
@@ -265,7 +265,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
                     .registry
                     .snapshot_in(db)
                     .await
-                    .map_err(|_| Error::Unavailable)?;
+                    .map_err(|error| signing_refusal(error, Error::Unavailable))?;
                 *self.trust.lock().map_err(|_| Error::Unavailable)? =
                     Some((Instant::now(), snapshot));
             }
@@ -278,7 +278,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
             let input = signing_input(&typed_header(&kid, self.header_type)?, payload)?;
             let signed = ring
                 .sign(input.as_bytes(), expires_at, now, trust)
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| signing_refusal(error, Error::Unavailable))?;
             if signed.key_id() != kid {
                 return Err(Error::Unavailable);
             }
@@ -293,10 +293,15 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
         self.with_trust(Error::ReconciliationRequired, |ring, trust| {
             let signature = ring
                 .resign(&kid, input.as_bytes(), expires_at, now, trust)
-                .map_err(|_| Error::ReconciliationRequired)?;
+                .map_err(|error| signing_refusal(error, Error::ReconciliationRequired))?;
             Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
         })
     }
+}
+
+fn signing_refusal(error: keys::KeyError, response: Error) -> Error {
+    tracing::warn!(%error, "native admission signing refused");
+    response
 }
 
 /// Opens existing custody (never provisions keys) only when `issuance` permits
@@ -319,9 +324,11 @@ pub fn configured_signer(
     let custody = lookup(KEY_CUSTODY_FILE).ok_or(keys::KeyError::BadInput)?;
     let wrapping = lookup(KEY_WRAPPING_FILE).ok_or(keys::KeyError::BadInput)?;
     let witness = lookup(WITNESS_DIRECTORY).ok_or(keys::KeyError::BadInput)?;
-    let storage = keys::EncryptedFileStorage::from_key_file(
+    let storage = keys::EncryptedFileStorage::from_named_key_file(
         std::path::PathBuf::from(custody),
         std::path::Path::new(&wrapping),
+        KEY_CUSTODY_FILE,
+        KEY_WRAPPING_FILE,
     )?;
     let ring = Keyring::open(settings.clone(), storage)?;
     let registry = PublicTrustRegistry::new(pool, settings, witness.into())?;
@@ -362,9 +369,11 @@ pub fn configured_recovery_signer(
     {
         return Err(keys::KeyError::BadInput);
     }
-    let storage = keys::EncryptedFileStorage::from_key_file(
+    let storage = keys::EncryptedFileStorage::from_named_key_file(
         std::path::PathBuf::from(custody),
         std::path::Path::new(&wrapping),
+        RECOVERY_KEY_CUSTODY_FILE,
+        RECOVERY_KEY_WRAPPING_FILE,
     )?;
     let ring = Keyring::open_scoped(settings.clone(), keys::Scope::Recovery, storage)?;
     let registry =
@@ -554,6 +563,30 @@ fn record(world: Uuid, row: &sqlx::postgres::PgRow) -> Result<Option<Route>, Err
     }))
 }
 
+/// Fence route publishing for this World until the caller commits or rolls
+/// back. Take this before changing World metadata or locking any channel row.
+pub async fn lock_route_publication(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    world: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('native-world-routes:' || $1::uuid::text, 0))")
+        .bind(world)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Take the shared side of the publication fence before reading or locking
+/// channel records. Concurrent issuers can hold it for the same World.
+pub(super) async fn lock_world_routes(db: &mut PgConnection, world: Uuid) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('native-world-routes:' || $1::uuid::text, 0))")
+        .bind(world)
+        .execute(db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    Ok(())
+}
+
 /// Read the complete World's route records in canonical order. Qualification
 /// and endpoint collision checks must see every page, including disabled and
 /// keyless records whose otherwise valid endpoints can collide (§19.2.1 M1).
@@ -701,8 +734,8 @@ pub(super) async fn revalidate(
     current(db, world, route.channel, &route.endpoint, &route.revision).await
 }
 /// §19.2.3 M1 at signing: no other valid route record of the World may have
-/// taken the selected endpoint since selection. Only the selected record is
-/// share-locked, so a write to another record does not wait for the grant.
+/// taken the selected endpoint. The World fence holds route publications until
+/// the issuance transaction finishes.
 pub(super) async fn unshared(
     db: &mut PgConnection,
     world: Uuid,

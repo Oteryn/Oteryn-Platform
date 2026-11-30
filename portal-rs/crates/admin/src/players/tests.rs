@@ -37,7 +37,7 @@ struct Backend {
     id: Uuid,
 }
 impl Accounts for Backend {
-    async fn search(&self, _: &str) -> Result<Vec<Account>, Error> {
+    async fn search(&self, _: SearchQuery<'_>) -> Result<Vec<Account>, Error> {
         Ok(vec![self.account(self.id).await?.unwrap()])
     }
     async fn account(&self, id: Uuid) -> Result<Option<Account>, Error> {
@@ -164,6 +164,7 @@ impl Db {
                 players: true,
                 characters: true,
                 coin_holds: true,
+                game_revocation_export: true,
             },
             Staff,
             Backend { id: self.target },
@@ -200,7 +201,18 @@ async fn postgres_read_note_and_logout_success_refusal_bad_input() {
     };
     let s = db.service();
     let c = context(db.support);
-    assert_eq!(s.search(c, "example").await.unwrap().len(), 1);
+    assert_eq!(
+        s.search(
+            c,
+            &db.target.to_string(),
+            SearchField::AccountId,
+            MatchMode::Exact
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
     assert_eq!(s.account(c, db.target).await.unwrap().id, db.target);
     assert_eq!(s.sessions(c, db.target).await.unwrap().len(), 1);
     assert_eq!(s.characters(c, db.target).await.unwrap().len(), 1);
@@ -434,7 +446,7 @@ impl StaffSession for Browser {
 #[derive(Clone)]
 struct DeniedCharacters(Backend);
 impl Accounts for DeniedCharacters {
-    async fn search(&self, query: &str) -> Result<Vec<Account>, Error> {
+    async fn search(&self, query: SearchQuery<'_>) -> Result<Vec<Account>, Error> {
         self.0.search(query).await
     }
     async fn account(&self, id: Uuid) -> Result<Option<Account>, Error> {
@@ -486,6 +498,7 @@ async fn postgres_http_detail_keeps_account_and_notes_when_characters_denied() {
             players: true,
             characters: true,
             coin_holds: false,
+            ..Flags::default()
         },
         PanelConfig {
             admin_panel: true,
@@ -533,6 +546,7 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
             players: true,
             characters: true,
             coin_holds: false,
+            ..Flags::default()
         },
         PanelConfig {
             admin_panel: true,
@@ -572,6 +586,45 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
             .to_vec(),
     )
     .unwrap();
+    assert!(
+        !body.contains("<li>Example ·"),
+        "non-owner saw the character name"
+    );
+    assert!(body.contains("<h2>Characters</h2><p>This information is currently unavailable.</p>"));
+    let owner_app = http::router(
+        db.pool.clone(),
+        Flags {
+            players: true,
+            characters: true,
+            ..Flags::default()
+        },
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Browser(db.support),
+        Staff,
+        Backend { id: db.support },
+    );
+    let response = owner_app
+        .oneshot(
+            Request::get(format!("/admin/players/{}", db.support))
+                .header("host", "staff.test")
+                .header("accept-language", "en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let own = String::from_utf8(
+        to_bytes(response.into_body(), 100000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(own.contains("<li>Example ·"));
     let csrf = body
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -601,7 +654,11 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
         assert_eq!(response.status(), status);
     }
     for (uri, host, status) in [
-        ("/admin/players?q=example", "staff.test", StatusCode::OK),
+        (
+            "/admin/players?q=example%40example.invalid",
+            "staff.test",
+            StatusCode::OK,
+        ),
         (
             "/admin/players?q=%00",
             "staff.test",
@@ -645,6 +702,7 @@ async fn postgres_flags_and_pending_security_fail_closed() {
             players: true,
             characters: false,
             coin_holds: false,
+            ..Flags::default()
         },
         Staff,
         Backend { id: db.target },
@@ -698,7 +756,10 @@ async fn postgres_real_identity_lookup_safe_projection_and_missing_character_wat
         projection: Some(projection::configured(db.pool.clone(), true, &|_| None)),
     };
     let account = adapter
-        .search("PLAYER@example.invalid")
+        .search(SearchQuery::Email(
+            "PLAYER@example.invalid",
+            MatchMode::Exact,
+        ))
         .await
         .unwrap()
         .remove(0);
@@ -706,10 +767,13 @@ async fn postgres_real_identity_lookup_safe_projection_and_missing_character_wat
     let debug = format!("{account:?}");
     assert!(!debug.contains("example.invalid"));
     assert!(!debug.contains("fixture-credential"));
-    assert!(adapter.search("partial").await.is_err());
+    assert!(SearchQuery::parse("partial", SearchField::Auto, MatchMode::Exact).is_err());
     assert!(
         adapter
-            .search("missing@example.invalid")
+            .search(SearchQuery::Email(
+                "missing@example.invalid",
+                MatchMode::Exact
+            ))
             .await
             .unwrap()
             .is_empty()
@@ -785,6 +849,11 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
         (db.target, " "),
         (db.target, "bad\0reason"),
         (Uuid::nil(), "Reason"),
+        (Uuid::new_v4(), "Reason"),
+        (
+            Uuid::parse_str("019a0000-0000-7000-c000-000000000001").unwrap(),
+            "Reason",
+        ),
     ] {
         assert!(matches!(
             s.kick(context(kicker), target, reason).await,
@@ -898,8 +967,6 @@ async fn kick_session(app: axum::Router, path: &str) -> (String, String) {
             .to_vec(),
     )
     .unwrap();
-    assert!(body.contains("value=\"kick\""));
-    assert!(body.contains("for=\"kick-reason\""));
     let csrf = body
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -932,13 +999,14 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
     };
     let kicker = kick_fixture(&db).await;
     let path = format!("/admin/players/{}", db.target);
-    let app = |account: Uuid, mfa: bool| {
+    let app = |account: Uuid, mfa: bool, game_revocation_export| {
         http::router(
             db.pool.clone(),
             Flags {
                 players: true,
                 characters: false,
                 coin_holds: false,
+                game_revocation_export,
             },
             PanelConfig {
                 admin_panel: true,
@@ -950,10 +1018,10 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         )
     };
     // Support staff reach the page but lack the kick permission.
-    let (cookie, csrf) = kick_session(app(db.support, true), &path).await;
+    let (cookie, csrf) = kick_session(app(db.support, true, true), &path).await;
     assert_eq!(
         kick_post(
-            app(db.support, true),
+            app(db.support, true, true),
             &path,
             &cookie,
             format!("_csrf={csrf}&action=kick&reason=Reason")
@@ -961,7 +1029,7 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         .await,
         StatusCode::FORBIDDEN
     );
-    let (cookie, csrf) = kick_session(app(kicker, true), &path).await;
+    let (cookie, csrf) = kick_session(app(kicker, true, true), &path).await;
     for (body, status) in [
         (
             "_csrf=wrong&action=kick&reason=Reason".to_owned(),
@@ -973,14 +1041,14 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         ),
     ] {
         assert_eq!(
-            kick_post(app(kicker, true), &path, &cookie, body).await,
+            kick_post(app(kicker, true, true), &path, &cookie, body).await,
             status
         );
     }
     // Without confirmed staff MFA the guard refuses before the handler.
     assert_eq!(
         kick_post(
-            app(kicker, false),
+            app(kicker, false, true),
             &path,
             &cookie,
             format!("_csrf={csrf}&action=kick&reason=Reason")
@@ -989,12 +1057,22 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
+        kick_post(
+            app(kicker, true, false),
+            &path,
+            &cookie,
+            format!("_csrf={csrf}&action=kick&reason=Reason")
+        )
+        .await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
         kick_state(&db).await,
         (1, "active".into(), "synthetic-hash".into(), 0)
     );
     assert_eq!(
         kick_post(
-            app(kicker, true),
+            app(kicker, true, true),
             &path,
             &cookie,
             format!("_csrf={csrf}&action=kick&reason=Abusive+session")
@@ -1115,6 +1193,7 @@ async fn postgres_coin_hold_release_permission_reason_audit_and_idempotent() {
             players: true,
             characters: false,
             coin_holds: false,
+            ..Flags::default()
         },
         Staff,
         Backend { id: db.target },
@@ -1302,6 +1381,7 @@ async fn postgres_http_coin_hold_release_csrf_permission_mfa_and_result() {
                 players: true,
                 characters: false,
                 coin_holds: true,
+                ..Flags::default()
             },
             PanelConfig {
                 admin_panel: true,
@@ -1908,6 +1988,7 @@ async fn postgres_stale_hold_form_preserves_replacement_and_receipt() {
             players: true,
             characters: false,
             coin_holds: true,
+            ..Flags::default()
         },
         PanelConfig {
             admin_panel: true,
@@ -2045,6 +2126,7 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
                 players: true,
                 characters: false,
                 coin_holds: false,
+                game_revocation_export: true,
             },
             PanelConfig {
                 admin_panel: true,
@@ -2220,5 +2302,418 @@ async fn self_kick_commits_with_live_session() {
         .await;
     assert_eq!(result.expect("authorized self kick"), before + 1);
     assert_eq!(kick_state(&db).await.0, before + 1);
+    db.close().await;
+}
+
+#[test]
+fn targeted_search_validates_field_and_match() {
+    let id = Uuid::now_v7().to_string();
+    assert!(matches!(
+        SearchQuery::parse(&id, SearchField::AccountId, MatchMode::Exact),
+        Ok(SearchQuery::AccountId(_))
+    ));
+    assert!(matches!(
+        SearchQuery::parse(&id.replace('-', ""), SearchField::Auto, MatchMode::Exact),
+        Ok(SearchQuery::AccountId(_))
+    ));
+    for value in [&id[..12], &id.replace('-', ""), &Uuid::nil().to_string()] {
+        assert!(matches!(
+            SearchQuery::parse(value, SearchField::AccountId, MatchMode::Exact),
+            Err(Error::BadInput)
+        ));
+    }
+    for (value, field) in [
+        ("abc-def", SearchField::AccountId),
+        (" A B ", SearchField::Email),
+        ("ab", SearchField::Character),
+        ("alice", SearchField::Auto),
+    ] {
+        assert!(matches!(
+            SearchQuery::parse(value, field, MatchMode::Prefix),
+            Err(Error::BadInput)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn postgres_targeted_search_and_account_field_edits() {
+    use oteryn_identity::staff_account::Field;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else {
+        return;
+    };
+    let other = Uuid::now_v7();
+    for (id, email) in [
+        (db.target, "player_name@example.invalid"),
+        (other, "playerxname@example.invalid"),
+        (db.approver, "staff@example.invalid"),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active','en',now())")
+            .bind(id).bind(email).execute(&db.pool).await.unwrap();
+    }
+    let players = Players::new(
+        db.pool.clone(),
+        Flags {
+            players: true,
+            ..Flags::default()
+        },
+        Staff,
+        IdentityAccounts {
+            accounts: oteryn_identity::accounts::Accounts {
+                pool: db.pool.clone(),
+            },
+            projection: None,
+        },
+    );
+    let support = context(db.support);
+    let admin = context(db.approver);
+    assert!(matches!(
+        players
+            .search(
+                context(other),
+                "player",
+                SearchField::Email,
+                MatchMode::Prefix
+            )
+            .await,
+        Err(Error::Authorization(crate::rbac::Error::Denied))
+    ));
+    let rows = players
+        .search(support, "PLAYER_", SearchField::Email, MatchMode::Prefix)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [db.target]
+    );
+    assert!(matches!(
+        players
+            .search(support, "Player", SearchField::Character, MatchMode::Exact)
+            .await,
+        Err(Error::NotFound)
+    ));
+    sqlx::query("INSERT INTO accounts(email,password_hash,locale) SELECT 'bulk-'||n||'@example.invalid','fixture','en' FROM generate_series(1,51) AS n")
+        .execute(&db.pool).await.unwrap();
+    assert!(matches!(
+        players
+            .search(support, "bulk-", SearchField::Email, MatchMode::Prefix)
+            .await,
+        Err(Error::TooManyResults)
+    ));
+    assert!(matches!(
+        players
+            .edit(
+                support,
+                db.target,
+                Field::DisplayName,
+                "Alina",
+                "ticket review"
+            )
+            .await,
+        Err(Error::Authorization(crate::rbac::Error::Denied))
+    ));
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) SELECT id,$1 FROM roles WHERE key='support'")
+        .bind(Permission::EditPlayerDisplayName.as_str()).execute(&db.pool).await.unwrap();
+    assert!(
+        players
+            .edit(
+                support,
+                db.target,
+                Field::DisplayName,
+                " Alina Żółć ",
+                "ticket review"
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !players
+            .edit(
+                support,
+                db.target,
+                Field::DisplayName,
+                "Alina Żółć",
+                "ticket review"
+            )
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        players
+            .edit(support, db.target, Field::Locale, "pl", "ticket review")
+            .await,
+        Err(Error::Authorization(crate::rbac::Error::Denied))
+    ));
+    assert!(matches!(
+        players
+            .edit(
+                admin,
+                db.approver,
+                Field::DisplayName,
+                "Alina",
+                "ticket review"
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    for (field, value, reason) in [
+        (Field::Email, "plain text", "ticket review"),
+        (
+            Field::Email,
+            "Player <player@example.invalid>",
+            "ticket review",
+        ),
+        (Field::Locale, "de", "ticket review"),
+        (Field::PublicStatusVisible, "1", "ticket review"),
+        (Field::DisplayName, "Alina\nNowak", "ticket review"),
+        (Field::DisplayName, "Alina", " "),
+    ] {
+        assert!(matches!(
+            players.edit(admin, db.target, field, value, reason).await,
+            Err(Error::BadInput)
+        ));
+    }
+    assert!(matches!(
+        players
+            .edit(
+                admin,
+                db.target,
+                Field::Email,
+                "playerxname@example.invalid",
+                "ticket review"
+            )
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(
+        players
+            .edit(
+                admin,
+                db.target,
+                Field::PublicStatusVisible,
+                "true",
+                "ticket review"
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        players
+            .edit(
+                admin,
+                db.target,
+                Field::Email,
+                " corrected@EXAMPLE.invalid ",
+                "ticket review"
+            )
+            .await
+            .unwrap()
+    );
+    let state: (String, String, String, bool, i64, i64) = sqlx::query_as(
+        "SELECT email,display_name,status,email_verified_at IS NOT NULL,privacy_revision,native_security_generation FROM accounts WHERE id=$1",
+    ).bind(db.target).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(
+        state,
+        (
+            "corrected@example.invalid".into(),
+            "Alina Żółć".into(),
+            "pending_verification".into(),
+            false,
+            1,
+            2
+        )
+    );
+
+    let audit: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT actor,after->>'field',after->>'reason' FROM audit_log WHERE action='players.account.edited' AND target=$1 ORDER BY created_at",
+    ).bind(db.target.to_string()).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(
+        audit,
+        [
+            (db.support, "display-name".into(), "ticket review".into()),
+            (
+                db.approver,
+                "public-status-visible".into(),
+                "ticket review".into()
+            ),
+            (db.approver, "email".into(), "ticket review".into()),
+        ]
+    );
+    assert!(
+        players
+            .edit(admin, db.target, Field::Locale, "pl", "ticket review")
+            .await
+            .unwrap()
+    );
+    let verification: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT o.payload->>'locale', t.used_at IS NULL FROM outbox o
+         JOIN account_email_tokens t ON t.token_hash=sha256(convert_to(o.payload->>'token','UTF8'))
+         WHERE o.kind='email.verify' AND t.account_id=$1 ORDER BY t.created_at",
+    )
+    .bind(db.target)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(verification, [("en".into(), false), ("pl".into(), true)]);
+    let privacy_revisions: Vec<i64> = sqlx::query_scalar(
+        "SELECT revision FROM account_privacy_events WHERE account_id=$1 ORDER BY revision",
+    )
+    .bind(db.target)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(privacy_revisions, [1, 2]);
+
+    for _ in 0..3 {
+        assert!(
+            !players
+                .edit(admin, db.target, Field::Locale, "pl", "ticket review")
+                .await
+                .unwrap()
+        );
+    }
+    assert!(matches!(
+        players
+            .edit(admin, db.target, Field::Locale, "en", "ticket review")
+            .await,
+        Err(Error::RateLimited)
+    ));
+    for _ in 0..28 {
+        assert!(
+            players
+                .search(
+                    support,
+                    "absent@example.invalid",
+                    SearchField::Email,
+                    MatchMode::Exact
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(matches!(
+        players
+            .search(
+                support,
+                "absent@example.invalid",
+                SearchField::Email,
+                MatchMode::Exact
+            )
+            .await,
+        Err(Error::RateLimited)
+    ));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn backlog_pg_attestation_rechecks_ticket_after_waiting_for_account() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'ticket-owner@local.test','unused','active','en',now())")
+        .bind(db.target).execute(&db.pool).await.unwrap();
+    let ticket: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,uuidv7(),'account','Account recovery') RETURNING id")
+        .bind(db.target).fetch_one(&db.pool).await.unwrap();
+    let service = db.service();
+    let actor = context(db.support);
+    assert!(matches!(
+        service.attest_reset_evidence(actor, Uuid::nil()).await,
+        Err(Error::BadInput)
+    ));
+    assert!(matches!(
+        service
+            .attest_reset_evidence_for(actor, ticket, db.approver)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(
+        service
+            .attest_reset_evidence_for(actor, ticket, db.target)
+            .await
+            .is_ok()
+    );
+    let mut lock = db.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(db.target)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let target = db.target;
+    let pending = tokio::spawn(async move {
+        service
+            .attest_reset_evidence_for(actor, ticket, target)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(blocker)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM tickets WHERE id=$1")
+        .bind(ticket)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+    let result = pending.await.unwrap();
+    let evidence: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM support_mfa_reset_evidence WHERE ticket_id=$1")
+            .bind(ticket)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    db.close().await;
+    assert!(matches!(result, Err(Error::NotFound)));
+    assert_eq!(evidence, 1);
+}
+
+#[tokio::test]
+async fn backlog_pg_mfa_approval_rolls_back_when_evidence_expires_during_audit() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    let service = db.service();
+    sqlx::query("INSERT INTO support_mfa_reset_evidence(id,ticket_id,account_id,verified_by) VALUES($1,uuidv7(),$2,$3)")
+        .bind(db.evidence).bind(db.target).bind(db.support).execute(&db.pool).await.unwrap();
+    let request = service
+        .request_reset(context(db.support), db.target, db.evidence, "Verified")
+        .await
+        .unwrap();
+    sqlx::query("CREATE FUNCTION wait_for_reset_evidence_deadline() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN IF NEW.action='players.mfa_reset.completed' THEN PERFORM pg_sleep_until(e.expires_at) FROM support_mfa_reset_evidence e JOIN player_mfa_reset_requests r ON r.evidence=e.id WHERE r.id=(NEW.after->>'request')::uuid; END IF; RETURN NEW; END $fn$")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER wait_for_reset_evidence_deadline BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION wait_for_reset_evidence_deadline()")
+        .execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE support_mfa_reset_evidence SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1")
+        .bind(db.evidence).execute(&db.pool).await.unwrap();
+    let result = service
+        .approve_reset(context(db.approver), db.target, request)
+        .await;
+    let (approved, reset): (Option<Uuid>, bool) = sqlx::query_as("SELECT r.approved_by,s.reset FROM player_mfa_reset_requests r JOIN test_security s ON s.account_id=r.account_id WHERE r.id=$1")
+        .bind(request).fetch_one(&db.pool).await.unwrap();
+    assert!(matches!(result, Err(Error::Denied)));
+    assert_eq!((approved, reset), (None, false));
+    sqlx::query("DROP TRIGGER wait_for_reset_evidence_deadline ON audit_log")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE support_mfa_reset_evidence SET expires_at=clock_timestamp()+interval '1 hour' WHERE id=$1")
+        .bind(db.evidence).execute(&db.pool).await.unwrap();
+    service
+        .approve_reset(context(db.approver), db.target, request)
+        .await
+        .unwrap();
     db.close().await;
 }

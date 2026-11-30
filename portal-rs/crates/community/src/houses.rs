@@ -1,5 +1,5 @@
 //! G-4 house catalogue. Ingest evidence never grants public owner visibility.
-use crate::v2_watermark::Part;
+use crate::{v2_watermark::Part, world_directories::WorldPicker};
 use askama::Template;
 use axum::{
     Router,
@@ -50,7 +50,7 @@ pub struct Config {
 }
 #[derive(Clone)]
 struct Houses {
-    contract_accepted: bool,
+    serving_qualified: bool,
     db: PgPool,
     config: Config,
     privacy: Arc<dyn OwnerVisibility>,
@@ -74,10 +74,10 @@ fn routes<S: Clone + Send + Sync + 'static>(
     privacy: Arc<dyn OwnerVisibility>,
     config: Config,
     part: Part,
-    contract_accepted: bool,
+    serving_qualified: bool,
 ) -> Router<S> {
     let state = Houses {
-        contract_accepted,
+        serving_qualified,
         db,
         config: config.clone(),
         privacy,
@@ -150,11 +150,12 @@ fn configured<S: Clone + Send + Sync + 'static>(db: PgPool, part: Part) -> Route
                 source_authority: std::env::var("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY")
                     .unwrap_or_default(),
             },
-            serving_enabled: prerequisite
-                && std::env::var("PORTAL_HOUSES_SERVING_ENABLED").as_deref() == Ok("true"),
+            serving_enabled: crate::world_directories::houses_enabled(|key| {
+                std::env::var(key).ok()
+            }),
         },
         part,
-        false, // G-4 house rev 1 is CANDIDATE, without a Game producer.
+        crate::deaths::g4_public_serving_qualified(|key| std::env::var(key).ok()),
     )
 }
 #[derive(serde::Deserialize, Default)]
@@ -165,6 +166,7 @@ struct Query {
 struct House {
     name: String,
     world: String,
+    world_name: String,
     key: String,
     kind: String,
     town: String,
@@ -181,6 +183,10 @@ struct Page {
     labels: Vec<String>,
     houses: Vec<House>,
     unavailable: bool,
+    detail: bool,
+    base: String,
+    back: String,
+    picker: WorldPicker,
 }
 fn label(en: bool, key: &str) -> String {
     let mut bundle = fluent_bundle::FluentBundle::new(vec![if en {
@@ -210,12 +216,13 @@ fn timestamp(value: &str) -> Option<String> {
 }
 async fn load(
     state: &Houses,
-    world: Option<&str>,
+    picker: &WorldPicker,
     key: Option<&str>,
     en: bool,
 ) -> Result<Vec<House>, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    if !state.contract_accepted {
+    let world = picker.selected();
+    if !state.serving_qualified {
         return Err(unavailable);
     }
     let privacy_cut = crate::privacy::Cut::read(&state.db)
@@ -247,9 +254,6 @@ async fn load(
             .try_get::<Option<serde_json::Value>, _>("payload")
             .map_err(|_| unavailable)?
         else {
-            if world.is_none() && key.is_none() {
-                return Err(unavailable);
-            }
             continue;
         };
         identities.push(v.clone());
@@ -259,6 +263,9 @@ async fn load(
         }
         let w = v["world_id"].as_str().ok_or(unavailable)?;
         let k = v["house_key"].as_str().ok_or(unavailable)?;
+        let Some(world_name) = picker.name(w) else {
+            continue;
+        };
         if world.is_some_and(|wanted| wanted != w) || key.is_some_and(|wanted| wanted != k) {
             continue;
         }
@@ -301,6 +308,7 @@ async fn load(
         houses.push(House {
             name: value("name")?,
             world: w.into(),
+            world_name: world_name.into(),
             key: k.into(),
             kind: label(en, &value("kind")?),
             town: value("town")?,
@@ -361,24 +369,34 @@ async fn page(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let key = uri.path().split_once("/houses/").map(|(_, s)| s);
-    if query
-        .world
-        .as_deref()
-        .is_some_and(|s| !houses_schema::world(s))
+    let world = query.world.filter(|value| !value.is_empty());
+    if world.as_deref().is_some_and(|s| !houses_schema::world(s))
         || key.is_some_and(|s| !houses_schema::house_key(s))
-        || (key.is_some() && query.world.is_none())
+        || (key.is_some() && world.is_none())
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let en = uri.path().starts_with("/en/");
-    let result = load(&state, query.world.as_deref(), key, en).await;
+    let (picker, result) = match WorldPicker::load(&state.db, world.as_deref()).await {
+        Ok(picker) => {
+            let result = load(&state, &picker, key, en).await;
+            (picker, result)
+        }
+        Err(StatusCode::NOT_FOUND) => return StatusCode::NOT_FOUND.into_response(),
+        Err(status) => (WorldPicker::default(), Err(status)),
+    };
+    let lang = if en { "en" } else { "pl" };
+    let base = format!("/{lang}/houses");
+    let back = picker
+        .selected()
+        .map_or_else(|| base.clone(), |id| format!("{base}?world={id}"));
     let unavailable = result.is_err();
     let houses = result.unwrap_or_default();
     if !unavailable && key.is_some() && houses.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let page = Page {
-        lang: if en { "en" } else { "pl" },
+        lang,
         labels: [
             "title",
             "unavailable",
@@ -390,12 +408,20 @@ async fn page(
             "rent",
             "status",
             "details",
+            "world",
+            "all-worlds",
+            "apply",
+            "back",
         ]
         .iter()
         .map(|k| label(en, k))
         .collect(),
         houses,
         unavailable,
+        detail: key.is_some(),
+        base,
+        back,
+        picker,
     };
     match page.render() {
         Ok(html) => (

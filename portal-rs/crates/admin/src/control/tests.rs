@@ -1,6 +1,26 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+
+#[test]
+fn inventory_result_supports_stash_balances() {
+    let mut result = serde_json::json!({
+        "items": [],
+        "stash_balances": [{"type_id":42,"count":"9007199254740993"}],
+        "next_cursor":null
+    });
+    assert!(result_schema::valid_success(
+        "player.inventory.get",
+        1,
+        &result
+    ));
+    result["stash_balances"][0]["instance_id"] = serde_json::json!("item-42");
+    assert!(!result_schema::valid_success(
+        "player.inventory.get",
+        1,
+        &result
+    ));
+}
 use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use std::collections::BTreeSet;
@@ -622,6 +642,64 @@ async fn pg_advertisements_ownership_epochs_and_connectivity_fail_closed() {
             .len(),
         5
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn pg_enqueue_retry_binds_normalized_reason() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let store = db.store();
+    let input = request();
+    store.enqueue(&input).await.unwrap();
+
+    let mut retry = input.clone();
+    retry.request_id = Uuid::now_v7();
+    retry.reason["ticket_ref"] = json!(null);
+    let replayed = store.enqueue(&retry).await.unwrap();
+    assert_eq!(replayed.request_id, input.request_id);
+    assert_eq!(replayed.reason, input.reason);
+
+    retry.reason["text"] = json!("Different reason");
+    assert!(matches!(store.enqueue(&retry).await, Err(Error::Conflict)));
+    retry.reason = input.reason.clone();
+    retry.reason["ticket_ref"] = json!("CASE-7");
+    assert!(matches!(store.enqueue(&retry).await, Err(Error::Conflict)));
+    assert!(store.get(retry.request_id).await.unwrap().is_none());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn pg_enqueue_retry_binds_approval_evidence() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let store = db.store();
+    let mut input = request();
+    input.risk_class = RiskClass::R4;
+    input.approvals.push(Approval {
+        approval_id: Uuid::now_v7(),
+        approver: Uuid::now_v7(),
+        approved_at: input.issued_at - Duration::seconds(1),
+        preview_digest: vec![8; 32],
+        decision: Decision::Approved,
+    });
+    let saved = store.enqueue(&input).await.unwrap();
+
+    let mut retry = input.clone();
+    retry.request_id = Uuid::now_v7();
+    let replayed = store.enqueue(&retry).await.unwrap();
+    assert_eq!(replayed.request_id, input.request_id);
+    assert_eq!(replayed.approvals, saved.approvals);
+
+    retry.approvals[0].preview_digest = vec![9; 32];
+    assert!(matches!(store.enqueue(&retry).await, Err(Error::Conflict)));
+    retry.approvals.clear();
+    assert!(matches!(store.enqueue(&retry).await, Err(Error::Conflict)));
+    assert!(store.get(retry.request_id).await.unwrap().is_none());
     db.close().await;
 }
 

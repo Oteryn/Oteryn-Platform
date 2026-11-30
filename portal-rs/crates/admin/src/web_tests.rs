@@ -70,6 +70,16 @@ async fn request(app: Router, path: &str, host: &str) -> Response {
     .unwrap()
 }
 #[tokio::test]
+async fn native_login_status_requires_staff_sign_in() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://localhost:1/unreachable")
+        .unwrap();
+    let response = request(app(pool, None, true), "/admin/native-login", "staff.test").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/login");
+}
+#[tokio::test]
 async fn host_flag_session_and_mfa_boundaries() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let pool = PgPoolOptions::new()
@@ -102,7 +112,12 @@ async fn host_flag_session_and_mfa_boundaries() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    let response = request(app(pool.clone(), None, true), "/admin", "staff.test").await;
+    let response = request(
+        app(pool.clone(), None, true).layer(Extension(AccountReadStatus { configured: true })),
+        "/admin",
+        "staff.test",
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()[header::LOCATION], "/login");
     let response = request(
@@ -128,13 +143,63 @@ async fn host_flag_session_and_mfa_boundaries() {
     .unwrap();
     assert!(body.contains("wieloskładnikowe"));
 }
+#[tokio::test]
+async fn client_build_qualification_uses_the_staff_session() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let response = request(app(pool, None, true), "/admin/client-build", "staff.test").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/login");
+}
+
 #[test]
 fn localized_responsive_labelled_template() {
     for lang in ["pl", "en"] {
-        let html = Page {
+        let mut page = Page {
             lang,
             title: text(lang, "title"),
             roles_label: text(lang, "roles"),
+            reports_label: text(lang, "reports"),
+            world_catalog_link: Some((
+                text(lang, "downloads-catalog"),
+                text(lang, "world-catalog"),
+            )),
+            moderate_reports: true,
+            mail_link: None,
+            client_build_link: Some(text(lang, "build-title")),
+            world_daily_link: Some(text(lang, "world-daily")),
+            character_cases_link: Some(text(lang, "character-case-title")),
+            projections_link: None,
+            operations_link: Some(text(lang, "ops-title")),
+            native_login_link: None,
+            pages_link: Some(text(lang, "pages-link")),
+            account_reads: Some(AccountReadStatus {
+                configured: lang == "en",
+            }),
+            optional_consents: lang == "pl",
+            closure_link: Some(text(lang, "account-closure-status")),
+            incidents_link: Some(text(lang, "incident-title")),
+            operational_mail_link: Some(text(lang, "operational-mail-title")),
+            players_label: text(lang, "players"),
+            players: true,
+            registration_policy_label: Some(text(lang, "registration-title")),
+            errors_label: None,
+            system_label: None,
+            status_label: Some(crate::status::text(lang, "staff-title")),
+            charts_label: crate::charts::nav_label(lang),
+            can_view_charts: true,
+            newsletter_label: None,
+            forum_label: Some(text(lang, "forum")),
+            editorial_links: vec![("/admin/news", text(lang, "cms-news"))],
+            section_links: Vec::new(),
+            privileged_grants: None,
+            grant_viewer: Uuid::nil(),
+            next_grant: None,
+            enforcement_link: Some("Enforcement".into()),
+            audit_link: Some(text(lang, "audit-link")),
+            downloads_link: None,
+            audit_evidence_link: Some(text(lang, "audit-evidence-title")),
             account_label: text(lang, "account"),
             role_label: text(lang, "role"),
             grant: text(lang, "grant"),
@@ -143,18 +208,169 @@ fn localized_responsive_labelled_template() {
             roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
             manage: true,
             next: None,
-        }
-        .render()
-        .unwrap();
+            invitations_label: None,
+            hireling_status: None,
+            translations: messages(lang).unwrap(),
+        };
+        let html = page.render().unwrap();
         assert!(html.contains("width=device-width"));
         assert!(html.contains("op-input"));
+        assert!(html.contains("href=\"/admin/operational-mail\""));
+        assert!(html.contains("href=\"/admin/moderation/reports\""));
+        assert!(html.contains(&format!("href=\"/admin/console/audit?lang={lang}\"")));
+        assert!(html.contains(if lang == "pl" {
+            "Moderacja zgłoszeń"
+        } else {
+            "Report moderation"
+        }));
+        assert!(html.contains("href=\"/admin/players\""));
+        assert!(html.contains(&format!(r#"href="/admin/status?lang={lang}""#)));
+        assert!(html.contains(&format!("href=\"/admin/today?lang={lang}\"")));
+        assert!(html.contains(&text(lang, "world-daily")));
+        assert!(html.contains("href=\"/admin/character-cases\""));
+        assert!(html.contains(&text(lang, "character-case-title")));
+        assert!(html.contains("href=\"/admin/world-operations\""));
+        assert!(html.contains("href=\"/admin/world\""));
+        assert_eq!(html.matches("href=\"/admin/world\"").count(), 1);
+        assert!(html.contains(&text(lang, "downloads-catalog")));
+        assert!(html.contains(if lang == "pl" {
+            "Katalog świata"
+        } else {
+            "World catalog"
+        }));
+        assert!(html.contains("href=\"/admin/audit-evidence\""));
+        assert!(html.contains(if lang == "pl" {
+            "href=\"/admin/pages\">Strony"
+        } else {
+            "href=\"/admin/pages\">Pages"
+        }));
+        for key in [
+            "account-read-status-heading",
+            "account-read-journal-pending",
+            "account-read-coins-off",
+            if lang == "en" {
+                "account-read-configured"
+            } else {
+                "account-read-unconfigured"
+            },
+            if lang == "pl" {
+                "account-read-consents-enabled"
+            } else {
+                "account-read-consents-disabled"
+            },
+        ] {
+            let value = text(lang, key);
+            assert!(!value.is_empty());
+            assert!(html.contains(&value));
+        }
+        assert!(html.contains("href=\"/admin/account-closure\""));
+        assert!(html.contains(if lang == "pl" {
+            "Stan zamknięcia konta"
+        } else {
+            "Account closure status"
+        }));
         assert!(html.contains("for=\"account\""));
         assert!(html.contains("for=\"role\""));
+        assert!(html.contains(&format!("/admin/forum?lang={lang}")));
+        assert!(html.contains(&format!(r#"href="/admin/referrals?lang={lang}""#)));
+        assert!(html.contains(&format!(
+            "href=\"/admin/news\">{}</a>",
+            text(lang, "cms-news")
+        )));
         assert!(!html.contains("<unsafe>"));
+        assert!(html.contains("href=\"/admin/news\""));
+        page.pages_link = None;
+        let html = page.render().unwrap();
+        assert!(!html.contains("href=\"/admin/pages\""));
         std::fs::write(format!("/tmp/t10b-{lang}.html"), &html).unwrap();
         assert!(!text(lang, "mfa").is_empty());
     }
 }
+async fn exercise_client_build(pool: &PgPool, identity: Option<StaffIdentity>, role: Uuid) {
+    let path = "/admin/client-build";
+    assert_eq!(
+        request(app(pool.clone(), identity, true), path, "staff.test")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'downloads.manage')")
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let channel = Uuid::now_v7();
+    let publication = Uuid::now_v7();
+    sqlx::query("INSERT INTO client_channels(id,name) VALUES ($1,'stable')")
+        .bind(channel)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO client_releases(
+            id,channel_id,policy_revision,release_id,release_sequence,version_display,
+            policy,policy_file,metadata,versions,artifacts,expires_at,published_by)
+         VALUES ($1,$2,1,'rel-a',1,'1.0.0',$3,'policy-v1.json',
+                 '{}','{}','{}',now()+interval '1 day',$4)",
+    )
+    .bind(publication)
+    .bind(channel)
+    .bind(
+        include_bytes!("../../downloads/tests/fixtures/origin-v1/stable/policy-v1.json").as_slice(),
+    )
+    .bind(identity.unwrap().account)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE client_channels SET active_publication_id=$1 WHERE id=$2")
+        .bind(publication)
+        .bind(channel)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    for (query, status, result) in [
+        ("lang=en", StatusCode::OK, "<html lang=\"en\">"),
+        (
+            "channel=stable&release=rel-a&sequence=1",
+            StatusCode::OK,
+            "data-preview-result=\"build-eligible\"",
+        ),
+        (
+            "channel=stable&release=rel-a&sequence=1&minimum=2",
+            StatusCode::OK,
+            "NATIVE_LOGIN_CLIENT_UPDATE_REQUIRED",
+        ),
+        (
+            "channel=stable&release=rel-a&sequence=2",
+            StatusCode::OK,
+            "data-preview-result=\"build-unverified\"",
+        ),
+        (
+            "channel=beta&release=rel-a&sequence=1",
+            StatusCode::OK,
+            "data-preview-result=\"build-unavailable\"",
+        ),
+        (
+            "channel=stable&release=rel-a&sequence=0",
+            StatusCode::BAD_REQUEST,
+            "Sprawdź kanał",
+        ),
+    ] {
+        let response = request(
+            app(pool.clone(), identity, true),
+            &format!("{path}?{query}"),
+            "staff.test",
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(result));
+    }
+}
+
 #[tokio::test]
 async fn database_navigation_authorization_csrf_and_owner() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -221,6 +437,32 @@ async fn database_navigation_authorization_csrf_and_owner() {
     )
     .unwrap();
     assert!(!body.contains("href=\"/admin/roles\""));
+    assert!(!body.contains("href=\"/admin/client-build\""));
+    assert!(!body.contains("href=\"/admin/account-closure\""));
+    let status_path = "/admin/native-login";
+    assert!(!body.contains(status_path));
+    assert_eq!(
+        request(app(pool.clone(), identity, true), status_path, "staff.test")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'audit.view')")
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = request(app(pool.clone(), identity, true), "/admin", "staff.test").await;
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains(status_path));
+    let response = request(app(pool.clone(), identity, true), status_path, "staff.test").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("data-state=\"blocked\""));
+    assert!(body.contains("data-state=\"unavailable\""));
+    assert!(!body.contains("id=\"hireling-status\""));
     assert_eq!(
         request(
             app(pool.clone(), identity, true),
@@ -238,7 +480,212 @@ async fn database_navigation_authorization_csrf_and_owner() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
+    let review = guarded_with_permissions(
+        Router::new().route("/admin/feature", get(|| async { "feature" })),
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(identity),
+        Identity(identity),
+        &[
+            Permission::ViewPortalErrors,
+            Permission::ResolvePortalErrors,
+        ],
+    );
+    for (permission, expected) in [
+        (Permission::ResolvePortalErrors, StatusCode::FORBIDDEN),
+        (Permission::ViewPortalErrors, StatusCode::OK),
+    ] {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,$2)")
+            .bind(role)
+            .bind(permission.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            request(review.clone(), "/admin/feature", "staff.test")
+                .await
+                .status(),
+            expected
+        );
+    }
+    for path in ["/admin/system", "/admin/system/data"] {
+        assert_eq!(
+            request(app(pool.clone(), identity, true), path, "staff.test")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.system.view')")
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for path in ["/admin/system", "/admin/system/data"] {
+        assert_eq!(
+            request(app(pool.clone(), identity, true), path, "public.test")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let response = request(app(pool.clone(), identity, true), path, "staff.test").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    assert!(!body.contains("href=\"/admin/charts"));
+    let charts_actor = Uuid::now_v7();
+    let charts_identity = Some(StaffIdentity {
+        account: charts_actor,
+        mfa_satisfied: true,
+    });
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(charts_actor)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let panel = app(pool.clone(), charts_identity, true);
+    assert_eq!(
+        request(panel.clone(), "/admin/charts", "wrong.test")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for path in ["/admin/charts", "/admin/charts/tickets-opened.csv"] {
+        assert_eq!(
+            request(panel.clone(), path, "staff.test").await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let platform_role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(charts_actor)
+        .bind(platform_role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(
+            panel.clone(),
+            "/admin/charts/tickets-opened.csv",
+            "staff.test"
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    sqlx::query(
+        "DELETE FROM role_permissions WHERE role_id=$1 AND permission='admin.analytics.export'",
+    )
+    .bind(platform_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        request(
+            panel.clone(),
+            "/admin/charts/tickets-opened.csv",
+            "staff.test"
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let css = request(panel.clone(), crate::charts::STYLESHEET, "staff.test").await;
+    assert_eq!(css.status(), StatusCode::OK);
+    assert_eq!(
+        css.headers()[header::CONTENT_TYPE],
+        "text/css; charset=utf-8"
+    );
+    assert_eq!(css.headers()[header::CACHE_CONTROL], "no-store");
+    let page = request(panel, "/admin/charts", "staff.test").await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = to_bytes(page.into_body(), 100_000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(!html.contains(" download href="));
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.analytics.export')",
+    )
+    .bind(platform_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(charts_actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let navigation_actor = Uuid::now_v7();
+    let navigation_identity = Some(StaffIdentity {
+        account: navigation_actor,
+        mfa_satisfied: true,
+    });
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(navigation_actor)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let navigation =
+        app(pool.clone(), navigation_identity, true).layer(Extension(PortalNavigation {
+            reports_enabled: false,
+            console_enabled: true,
+            tickets_enabled: true,
+            commerce_enabled: true,
+        }));
+    let links = [
+        ("/console/dashboard", Permission::GameOpsRead),
+        ("/admin/support/tickets", Permission::ManageSupportTickets),
+        ("/admin/commerce", Permission::ReconcilePayments),
+    ];
+    let html = |response: Response| async {
+        let bytes = to_bytes(response.into_body(), 100_000).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    let body = html(request(navigation.clone(), "/admin?lang=en", "staff.test").await).await;
+    for (href, _) in links {
+        assert!(!body.contains(&format!("href=\"{href}\"")));
+    }
+    for (_, permission) in links {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,$2)")
+            .bind(role)
+            .bind(permission.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let body = html(
+        request(
+            app(pool.clone(), navigation_identity, true),
+            "/admin?lang=en",
+            "staff.test",
+        )
+        .await,
+    )
+    .await;
+    for (href, _) in links {
+        assert!(!body.contains(&format!("href=\"{href}\"")));
+    }
+    let body = html(request(navigation, "/admin?lang=en", "staff.test").await).await;
+    for (href, _) in links {
+        assert!(body.contains(&format!("href=\"{href}\"")), "missing {href}");
+    }
+    for (_, permission) in links {
+        sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission=$2")
+            .bind(role)
+            .bind(permission.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    exercise_client_build(&pool, identity, role).await;
     // Feature routes require their own permission on top of panel access.
     assert_eq!(
         request(
@@ -420,7 +867,8 @@ async fn database_navigation_authorization_csrf_and_owner() {
     };
     let panel = Panel {
         config: PanelConfig::default(),
-        required: None,
+        required: Vec::new(),
+        players_enabled: false,
         identity: Identity(identity),
         auth: Arc::new(Authorizer::new(pool.clone(), Identity(identity))),
         pool: pool.clone(),

@@ -1,4 +1,4 @@
-//! Private player, content and guild reporting. No commands are sent to the game.
+//! Private reporting and moderation for player, content, guild and Atlas reports.
 //!
 //! Behavioural reference: app/Support/Actions/ManagePlayerReport.php and
 //! app/Support/Http/Requests/PlayerReportRequest.php. The plan additionally requires
@@ -8,10 +8,10 @@
 
 use oteryn_identity::AccountId;
 use serde::Deserialize;
-use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-mod web;
+pub(crate) mod web;
 pub use web::{configured_router, router};
 
 /// Deployment policy. Defaults retain the reference's stricter pending limit.
@@ -73,16 +73,19 @@ pub fn categories(report_type: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+const MAX_TARGET_CHARS: usize = 160;
+const MAX_EVIDENCE_CHARS: usize = 4000;
+
 impl Submission {
     fn validate(&self) -> Result<(), Error> {
         if self.request_key.is_nil()
             || !categories(&self.report_type).contains(&self.category.as_str())
             || self.target_reference.trim().is_empty()
-            || self.target_reference.chars().count() > 160
+            || self.target_reference.chars().count() > MAX_TARGET_CHARS
             || self
                 .evidence_summary
                 .as_ref()
-                .is_some_and(|v| v.chars().count() > 4000)
+                .is_some_and(|v| v.chars().count() > MAX_EVIDENCE_CHARS)
             || self.target_reference.contains('\0')
             || self
                 .evidence_summary
@@ -115,6 +118,16 @@ impl std::fmt::Debug for Report {
     }
 }
 const PROJECTION: &str = "id, report_type, category, target_reference, evidence_summary, status, public_outcome, created_at";
+const PAGE_SIZE: usize = 20;
+const MAX_PAGE: u32 = 10_000;
+
+fn status_key<'a>(report_type: &str, status: &'a str) -> &'a str {
+    if report_type == "atlas" && status == "actioned" {
+        "resolved"
+    } else {
+        status
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -169,72 +182,161 @@ impl Reports {
         self.available()?;
         let mut tx = self.pool.begin().await?;
         Self::account(&mut tx, owner).await?;
+        let result = self.submit_in(&mut tx, owner, input, None).await;
+        if !matches!(result, Err(Error::Storage(_))) {
+            tx.commit().await?;
+        }
+        result
+    }
+
+    /// File a forum post report within the caller's visibility/ownership transaction.
+    /// The caller must hold the reporting account and thread locks and verify the post.
+    pub async fn submit_forum_in(
+        &self,
+        db: &mut PgConnection,
+        owner: AccountId,
+        post: Uuid,
+        category: String,
+        evidence: String,
+    ) -> Result<Report, Error> {
+        self.available()?;
+        self.submit_in(
+            db,
+            owner,
+            Submission {
+                request_key: oteryn_core::new_id(),
+                report_type: "content".into(),
+                category,
+                target_reference: format!("forum:{post}"),
+                evidence_summary: Some(evidence),
+            },
+            Some(post),
+        )
+        .await
+    }
+
+    async fn submit_in(
+        &self,
+        db: &mut PgConnection,
+        owner: AccountId,
+        input: Submission,
+        forum_post: Option<Uuid>,
+    ) -> Result<Report, Error> {
+        let (column, key) = match forum_post {
+            Some(post) => ("forum_post_id", post),
+            None => ("request_key", input.request_key),
+        };
+        let existing = sqlx::query_as::<_, Report>(AssertSqlSafe(format!(
+            "SELECT {PROJECTION} FROM player_reports WHERE reporter_account_id=$1 AND {column}=$2"
+        )))
+        .bind(owner)
+        .bind(key)
+        .fetch_optional(&mut *db)
+        .await?;
+        let validated = input.validate().and_then(|()| {
+            if forum_post.is_some()
+                && input.evidence_summary.as_deref().is_none_or(|evidence| {
+                    evidence.trim().is_empty()
+                        || evidence
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                })
+            {
+                return Err(Error::Invalid);
+            }
+            Ok(())
+        });
+        let evidence = input
+            .evidence_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let same_submission = |report: &Report| {
+            report.report_type == input.report_type
+                && report.category == input.category
+                && report.target_reference == input.target_reference.trim()
+                && report.evidence_summary.as_deref() == evidence
+        };
+        let existing = match existing {
+            Some(report)
+                if forum_post.is_some() && validated.is_ok() && same_submission(&report) =>
+            {
+                return Ok(report);
+            }
+            other => other,
+        };
         let allowed = sqlx::query_scalar::<_, i32>("INSERT INTO player_report_submission_limits (account_id, attempts) VALUES ($1,1) ON CONFLICT (account_id) DO UPDATE SET attempts=CASE WHEN player_report_submission_limits.window_started_at <= now()-interval '1 minute' THEN 1 ELSE player_report_submission_limits.attempts+1 END, window_started_at=CASE WHEN player_report_submission_limits.window_started_at <= now()-interval '1 minute' THEN now() ELSE player_report_submission_limits.window_started_at END, updated_at=now() WHERE player_report_submission_limits.window_started_at <= now()-interval '1 minute' OR player_report_submission_limits.attempts < 3 RETURNING attempts")
-            .bind(owner).fetch_optional(&mut *tx).await?;
+            .bind(owner).fetch_optional(&mut *db).await?;
         if allowed.is_none() {
             return Err(Error::RateLimited);
         }
-        if let Err(error) = input.validate() {
-            tx.commit().await?;
-            return Err(error);
-        }
-        let existing = sqlx::query_as::<_, Report>(AssertSqlSafe(format!("SELECT {PROJECTION} FROM player_reports WHERE reporter_account_id=$1 AND request_key=$2")))
-            .bind(owner).bind(input.request_key).fetch_optional(&mut *tx).await?;
-        // Retries return the original report even when the account has reached its quota.
+        validated?;
         if let Some(report) = existing {
-            if report.report_type != input.report_type
-                || report.category != input.category
-                || report.target_reference != input.target_reference.trim()
-                || report.evidence_summary.as_deref()
-                    != input
-                        .evidence_summary
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-            {
-                tx.commit().await?;
-                return Err(Error::Conflict);
-            }
-            tx.commit().await?;
-            return Ok(report);
+            return same_submission(&report)
+                .then_some(report)
+                .ok_or(Error::Conflict);
         }
         let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM player_reports WHERE reporter_account_id=$1 AND rejected_at >= now()-interval '30 days'")
-            .bind(owner).fetch_one(&mut *tx).await?;
+            .bind(owner).fetch_one(&mut *db).await?;
         if rejected >= i64::from(self.policy.unjustified_limit) {
-            tx.commit().await?;
             return Err(Error::UnjustifiedLimit);
         }
         let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM player_reports WHERE reporter_account_id=$1 AND status IN ('submitted','reviewing')")
-            .bind(owner).fetch_one(&mut *tx).await?;
+            .bind(owner).fetch_one(&mut *db).await?;
         if pending >= i64::from(self.policy.pending_limit) {
-            tx.commit().await?;
             return Err(Error::PendingLimit);
         }
-        let report = sqlx::query_as::<_, Report>(AssertSqlSafe(format!("INSERT INTO player_reports (id,reporter_account_id,request_key,report_type,category,target_reference,evidence_summary) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING {PROJECTION}")))
-            .bind(oteryn_core::new_id()).bind(owner).bind(input.request_key).bind(input.report_type).bind(input.category)
-            .bind(input.target_reference.trim()).bind(input.evidence_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(report)
+        let (column, value, conflict) = if forum_post.is_some() {
+            (
+                ",forum_post_id",
+                ",$8",
+                "ON CONFLICT (reporter_account_id,forum_post_id) WHERE forum_post_id IS NOT NULL DO NOTHING",
+            )
+        } else {
+            ("", "", "")
+        };
+        let query = sqlx::query_as::<_, Report>(AssertSqlSafe(format!(
+            "INSERT INTO player_reports (id,reporter_account_id,request_key,report_type,category,target_reference,evidence_summary{column})
+             VALUES ($1,$2,$3,$4,$5,$6,$7{value}) {conflict} RETURNING {PROJECTION}"
+        ))).bind(oteryn_core::new_id()).bind(owner).bind(input.request_key).bind(input.report_type).bind(input.category)
+            .bind(input.target_reference.trim()).bind(evidence);
+        let query = if let Some(id) = forum_post {
+            query.bind(id)
+        } else {
+            query
+        };
+        let report = query.fetch_optional(db).await?;
+        report.ok_or(Error::Conflict)
     }
     pub async fn list(&self, owner: AccountId, page: u32) -> Result<Vec<Report>, Error> {
+        self.history_page(owner, page)
+            .await
+            .map(|(reports, _)| reports)
+    }
+    async fn history_page(
+        &self,
+        owner: AccountId,
+        page: u32,
+    ) -> Result<(Vec<Report>, bool), Error> {
         self.available()?;
-        if page == 0 {
+        if !(1..=MAX_PAGE).contains(&page) {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
         Self::account(&mut tx, owner).await?;
-        let rows = sqlx::query_as(AssertSqlSafe(format!("SELECT {PROJECTION} FROM player_reports WHERE reporter_account_id=$1 AND created_at >= now()-interval '30 days' ORDER BY created_at DESC,id DESC LIMIT 20 OFFSET $2")))
-            .bind(owner).bind(i64::from(page-1)*20).fetch_all(&mut *tx).await?;
+        let mut rows = sqlx::query_as(AssertSqlSafe(format!("SELECT {PROJECTION} FROM support_report_queue WHERE reporter_account_id=$1 AND (created_at >= now()-interval '30 days' OR (report_type='atlas' AND processed_at >= now()-interval '30 days')) ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3")))
+            .bind(owner).bind((PAGE_SIZE + 1) as i64).bind(i64::from(page-1) * PAGE_SIZE as i64).fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        Ok(rows)
+        let has_next = rows.len() > PAGE_SIZE && page < MAX_PAGE;
+        rows.truncate(PAGE_SIZE);
+        Ok((rows, has_next))
     }
     pub async fn get(&self, owner: AccountId, id: Uuid) -> Result<Report, Error> {
         self.available()?;
         let mut tx = self.pool.begin().await?;
         Self::account(&mut tx, owner).await?;
         let report = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {PROJECTION} FROM player_reports WHERE reporter_account_id=$1 AND id=$2"
+            "SELECT {PROJECTION} FROM support_report_queue WHERE reporter_account_id=$1 AND id=$2"
         )))
         .bind(owner)
         .bind(id)
@@ -251,7 +353,7 @@ mod tests;
 
 impl Reports {
     /// Staff domain mutation in the caller's authorization/audit transaction.
-    pub async fn staff_apply(
+    pub(crate) async fn staff_apply(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         actor: Uuid,
@@ -260,7 +362,6 @@ impl Reports {
         notifications: &oteryn_notify::Notifications,
     ) -> Result<(serde_json::Value, serde_json::Value), oteryn_admin::support::Error> {
         use oteryn_admin::support::{Command, Error as StaffError};
-        self.available().map_err(|_| StaffError::NotFound)?;
         let Command::Moderate {
             status,
             public_outcome,
@@ -272,8 +373,9 @@ impl Reports {
         command.validate()?;
         let (id, version) = binding;
         let owner: Uuid =
-            sqlx::query_scalar("SELECT reporter_account_id FROM player_reports WHERE id=$1")
+            sqlx::query_scalar("SELECT q.reporter_account_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)")
                 .bind(id)
+                .bind(self.available().is_ok())
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(|_| StaffError::Unavailable)?
@@ -292,27 +394,58 @@ impl Reports {
         ) {
             return Err(StaffError::Denied);
         }
-        let row: (String, i64) =
-            sqlx::query_as("SELECT status,lock_version FROM player_reports WHERE id=$1 FOR UPDATE")
-                .bind(id)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|_| StaffError::Unavailable)?;
-        if row.1 != version {
+        // The adapter locks the underlying report in prepare before authorization.
+        let (current, current_version, report_type): (String, i64, String) = sqlx::query_as(
+            "SELECT status,lock_version,report_type FROM support_report_queue WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?
+        .ok_or(StaffError::NotFound)?;
+        if current_version != version {
             return Err(StaffError::Conflict);
         }
-        command.transition(&row.0)?;
-        sqlx::query("UPDATE player_reports SET status=$2,public_outcome=nullif(btrim($3),''),moderator_notes=nullif(btrim($4),''),assigned_to=$5,lock_version=lock_version+1,processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,updated_at=clock_timestamp() WHERE id=$1")
-            .bind(id).bind(status).bind(public_outcome).bind(moderator_notes).bind(actor).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
-        crate::tickets::staff::notify(
-            tx,
-            notifications,
-            owner,
-            format!("{status}: {}", public_outcome.trim()),
-        )
+        command.transition(&current)?;
+        let update = if report_type == "atlas" {
+            "UPDATE atlas_map_reports SET
+                status=CASE $2 WHEN 'actioned' THEN 'resolved' WHEN 'rejected' THEN 'rejected' ELSE status END,
+                moderation_phase=CASE WHEN $2 IN ('reviewing','closed') THEN $2 END,
+                public_outcome=nullif(btrim($3),''),moderator_notes=nullif(btrim($4),''),assigned_to=$5,lock_version=lock_version+1,
+                processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
+                updated_at=clock_timestamp()
+              WHERE id=$1"
+        } else {
+            "UPDATE player_reports SET
+                status=$2,public_outcome=nullif(btrim($3),''),moderator_notes=nullif(btrim($4),''),assigned_to=$5,lock_version=lock_version+1,
+                processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
+                updated_at=clock_timestamp()
+              WHERE id=$1"
+        };
+        let updated = sqlx::query(AssertSqlSafe(update))
+            .bind(id)
+            .bind(status)
+            .bind(public_outcome)
+            .bind(moderator_notes)
+            .bind(actor)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+        if updated.rows_affected() != 1 {
+            return Err(StaffError::NotFound);
+        }
+        crate::tickets::staff::notify(tx, notifications, owner, |locale| {
+            let label = web::Locale::from(locale).text(status_key(&report_type, status));
+            let outcome = public_outcome.trim();
+            if outcome.is_empty() {
+                label
+            } else {
+                format!("{label}: {outcome}")
+            }
+        })
         .await?;
         Ok((
-            serde_json::json!({"status":row.0,"lock_version":version}),
+            serde_json::json!({"status":current,"lock_version":version}),
             serde_json::json!({"status":status,"lock_version":version+1}),
         ))
     }

@@ -5,6 +5,7 @@ use sqlx::postgres::PgPoolOptions;
 use time::Month;
 struct Source {
     hidden: Option<Uuid>,
+    names: Option<[Uuid; 2]>,
 }
 impl Current for Source {
     fn character(&self, id: Uuid) -> CurrentFuture<'_> {
@@ -22,6 +23,23 @@ impl Current for Source {
             })
         })
     }
+    fn by_name<'a>(&'a self, name: &'a str) -> NamedFuture<'a> {
+        Box::pin(async move {
+            let Some([first, second]) = self.names else {
+                return Err(Error::Unavailable);
+            };
+            let id = match name {
+                "Aldric" => first,
+                "Carina" => second,
+                _ => return Err(Error::NotFound),
+            };
+            if self.hidden == Some(id) {
+                return Err(Error::NotFound);
+            }
+            Ok((id, "<Public>".into()))
+        })
+    }
+
     fn experience_at_level(&self, _: Uuid, _: u32) -> Option<u64> {
         Some(1000)
     }
@@ -78,7 +96,10 @@ async fn disabled_hidden_and_bad_input_refuse_before_database() {
     let mut service = Characters {
         db,
         enabled: false,
-        current: Arc::new(Source { hidden: Some(id) }),
+        current: Arc::new(Source {
+            hidden: Some(id),
+            names: None,
+        }),
     };
     assert!(matches!(
         service.load(id, day(), day(), None).await,
@@ -169,7 +190,10 @@ async fn postgres_character_history_privacy_and_comparison()
     let mut service = Characters {
         db: db.clone(),
         enabled: true,
-        current: Arc::new(Source { hidden: None }),
+        current: Arc::new(Source {
+            hidden: None,
+            names: Some([a, b]),
+        }),
     };
     let report = service
         .load(a, day(), day() + Duration::days(2), None)
@@ -233,6 +257,30 @@ async fn postgres_character_history_privacy_and_comparison()
         assert!(!body.contains("never render"));
         assert!(body.contains("viewBox"));
     }
+    let named_uri = "/en/stats/compare?first=Aldric&second=Carina&start=2026-11-01&end=2026-11-03&metric=experience";
+    let named = app
+        .clone()
+        .oneshot(Request::get(named_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(named.status(), StatusCode::OK);
+    let body = to_bytes(named.into_body(), 1_000_000).await?;
+    assert!(String::from_utf8_lossy(&body).contains("<td>300</td>"));
+
+    let hidden = http::router(Characters {
+        current: Arc::new(Source {
+            hidden: Some(b),
+            names: Some([a, b]),
+        }),
+        ..service.clone()
+    })
+    .oneshot(Request::get(named_uri).body(Body::empty())?)
+    .await?;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(
+        !String::from_utf8_lossy(&to_bytes(hidden.into_body(), 1_000_000).await?)
+            .contains("<td>300</td>")
+    );
+
     let response=app.clone().oneshot(Request::builder().uri(format!("/en/stats/compare?ids={a},{b}&start=2026-11-01&end=2026-11-03&metric=sword_level")).body(Body::empty())?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let response = app
@@ -256,7 +304,10 @@ async fn postgres_character_history_privacy_and_comparison()
     let body = String::from_utf8(to_bytes(deaths.into_body(), 1_000_000).await?.to_vec())?;
     assert!(body.contains("Death"));
     assert!(!body.contains("never render"));
-    service.current = Arc::new(Source { hidden: Some(b) });
+    service.current = Arc::new(Source {
+        hidden: Some(b),
+        names: Some([a, b]),
+    });
     assert!(matches!(
         service.compare(&[a, b], day(), day()).await,
         Err(Error::NotFound)
@@ -380,5 +431,184 @@ async fn postgres_comparison_rejects_revoked_disclosures() -> Result<(), Box<dyn
         .execute(&db)
         .await?;
     db.close().await;
+    Ok(())
+}
+
+#[test]
+fn postgres_configured_character_evidence() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
+    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+        eprintln!(
+            "Skipping configured character PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset"
+        );
+        return Ok(());
+    }
+    const CHILD: &str = "OTERYN_STATS_CONFIGURED_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(configured_character_evidence());
+    }
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "character::tests::postgres_configured_character_evidence",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("OTERYN_ENV", "testing")
+        .env("APP_ENV", "testing")
+        .env("PORTAL_STAGING_SAMPLE_DATA", "false")
+        .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+        .env("OTERYN_LCFA_ENABLED", "true")
+        .env("OTERYN_LCFA_SOURCE_AUTHORITY", "test:lcfa")
+        .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+        .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", "test:game")
+        .env("PORTAL_PUBLIC_PROFILES_ENABLED", "true")
+        .env("PORTAL_CHARACTER_STATS_ENABLED", "true")
+        .env("PORTAL_G4_SKILLS_SERVING_ENABLED", "true")
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+async fn get(
+    app: &axum::Router,
+    path: &str,
+) -> Result<(u16, String), Box<dyn std::error::Error + Send + Sync>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(path).body(Body::empty())?)
+        .await?;
+    let status = response.status().as_u16();
+    let body = String::from_utf8(to_bytes(response.into_body(), 65_536).await?.to_vec())?;
+    Ok((status, body))
+}
+
+async fn configured_character_evidence() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let admin = PgPoolOptions::new().connect(&url).await?;
+    let schema = format!("configured_stats_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let options = admin
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema.as_str())]);
+    let db = PgPoolOptions::new().connect_with(options).await?;
+    let test_db = db.clone();
+    let result = tokio::spawn(async move { configured_requests(&test_db).await }).await;
+    db.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    result?
+}
+
+async fn configured_requests(db: &PgPool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    oteryn_db::migrate(db).await?;
+    let now = time::OffsetDateTime::now_utc();
+    let observed = now.unix_timestamp();
+    let today = now.date();
+    let world = Uuid::now_v7();
+    let ids = [Uuid::now_v7(), Uuid::now_v7()];
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=1")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='test:lcfa',complete_through=$1,observed_at=$1").bind(observed).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload) VALUES ('character_profile','',true,1,1,$1,'null')").bind(observed).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO public_character_families_v2_watermarks VALUES ('character_skills','test:game',1,$1)").bind(observed).execute(&mut *tx).await?;
+    store::partitions(&mut tx, today - Duration::days(7)).await?;
+    for (id, name, skill) in [(ids[0], "Aldric", 113), (ids[1], "Carina", 227)] {
+        let account = Uuid::now_v7();
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$1::text||'@example.test','x','active','en',now())").bind(account).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'test:lcfa','1','1',$2,decode(repeat('00',32),'hex'))").bind(account).bind(observed).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,$4,'AVAILABLE')").bind(account).bind(id).bind(world).bind(name).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO character_profiles(account_id,character_id,hidden,show_skills) VALUES($1,$2,false,true)").bind(account).bind(id).execute(&mut *tx).await?;
+        let profile = json!({"profile":[{"world_id":world,"name":name,"level":"412","vocation":4,"guild_visible":false,"guild":[]}]});
+        sqlx::query("INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload) VALUES('character_profile',$1,1,1,$2,$3)").bind(id.to_string()).bind(observed).bind(profile).execute(&mut *tx).await?;
+        let skills = json!([{"world_id":world,"character_revision":"19","level":"412","total_experience":"11400000000","magic_level":12,"fist_level":10,"club_level":10,"sword_level":skill,"axe_level":10,"distance_level":90,"shielding_level":50,"fishing_level":10}]);
+        sqlx::query("INSERT INTO public_character_families_v2 VALUES ('character_skills',$1,'test:game',1,1,$2,$3)").bind(id).bind(observed).bind(skills).execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO stats_character_daily(character_ref,day,level,experience,skills,name,world,observed_at) SELECT $1,$2::date-n,10,77777777-n,'{\"sword_level\":999}','Old Copy',$3,$4-n*86400 FROM generate_series(0,7) n")
+        .bind(ids[0]).bind(today).bind(world).bind(observed).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let app = http::configured_router(db.clone());
+    let detail = format!("/en/stats/characters/{}/experience?target=450", ids[0]);
+    let progress = format!("/en/stats/characters/{}/progress", ids[0]);
+    let compare = "/en/stats/compare?first=Aldric&second=Carina&metric=sword_level";
+    let fresh = get(&app, &detail).await?;
+    let progress_page = get(&app, &progress).await?;
+    let comparison = get(&app, compare).await?;
+
+    sqlx::query("UPDATE character_profiles SET show_skills=false WHERE character_id=$1")
+        .bind(ids[0])
+        .execute(db)
+        .await?;
+    let no_skills = get(&app, compare).await?;
+    let no_xp = get(&app, &detail).await?;
+    sqlx::query("UPDATE character_profiles SET hidden=true WHERE character_id=$1")
+        .bind(ids[1])
+        .execute(db)
+        .await?;
+    let hidden = get(&app, compare).await?;
+    sqlx::query("UPDATE character_profiles SET hidden=false,show_skills=true")
+        .execute(db)
+        .await?;
+    sqlx::query("UPDATE public_character_families_v2_watermarks SET complete_through=$1")
+        .bind(observed - 31)
+        .execute(db)
+        .await?;
+    let stale_skills = get(&app, compare).await?;
+    let stale_xp = get(&app, &detail).await?;
+    let level = get(
+        &app,
+        "/en/stats/compare?first=Aldric&second=Carina&metric=level",
+    )
+    .await?;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=2")
+        .execute(db)
+        .await?;
+    let stale_profile = get(&app, &detail).await?;
+    let stale_comparison = get(&app, compare).await?;
+
+    assert_eq!(fresh.0, 200);
+    assert!(fresh.1.contains(">11400000000</td>"));
+    assert!(
+        fresh
+            .1
+            .contains("Estimated target date</th><td>Unavailable</td>")
+    );
+    assert!(!fresh.1.contains("77777777"));
+    assert_eq!(progress_page.0, 200);
+    assert!(progress_page.1.contains(">113</td>"));
+    assert_eq!(comparison.0, 200);
+    assert!(comparison.1.contains(">113</td>") && comparison.1.contains(">227</td>"));
+    assert_eq!(no_skills.0, 200);
+    assert!(!no_skills.1.contains(">113</td>") && no_skills.1.contains(">227</td>"));
+    assert_eq!(no_xp.0, 200);
+    assert!(!no_xp.1.contains("11400000000") && !no_xp.1.contains("77777777"));
+    assert_eq!(hidden.0, 404);
+    assert!(!hidden.1.contains(">113</td>") && !hidden.1.contains(">227</td>"));
+    assert_eq!(stale_skills.0, 200);
+    assert!(!stale_skills.1.contains(">113</td>") && !stale_skills.1.contains(">227</td>"));
+    assert_eq!(stale_xp.0, 200);
+    assert!(!stale_xp.1.contains("11400000000") && !stale_xp.1.contains("77777777"));
+    assert_eq!(level.0, 200);
+    assert_eq!(level.1.matches(">412</td>").count(), ids.len());
+    assert_eq!(stale_profile.0, 503);
+    assert!(!stale_profile.1.contains("Aldric") && !stale_profile.1.contains("77777777"));
+    assert_eq!(stale_comparison.0, 503);
+    assert!(!stale_comparison.1.contains("Aldric") && !stale_comparison.1.contains("Carina"));
     Ok(())
 }

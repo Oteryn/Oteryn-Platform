@@ -4,6 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -131,6 +132,10 @@ async fn wrong_purpose_transport_and_bounds() {
     }
 }
 async fn database() -> Option<(PgPool, PgPool, String)> {
+    database_at(i64::MAX).await
+}
+
+async fn database_at(version: i64) -> Option<(PgPool, PgPool, String)> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL").ok()?;
     let root = PgPool::connect(&url).await.unwrap();
     let name = format!("analytics_test_{}", Uuid::now_v7().simple());
@@ -144,7 +149,10 @@ async fn database() -> Option<(PgPool, PgPool, String)> {
         .connect_with(options.database(&name))
         .await
         .unwrap();
-    for migration in oteryn_db::MIGRATOR.iter() {
+    for migration in oteryn_db::MIGRATOR
+        .iter()
+        .take_while(|migration| migration.version <= version)
+    {
         if migration.migration_type.is_down_migration() {
             continue;
         }
@@ -415,7 +423,7 @@ async fn postgres_audit_before_read_outage_and_rbac_denials() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(after, before + 3 * i64::from(actor.is_some()));
+        assert_eq!(after, before + 3);
     }
     for path in [
         "/admin/analytics",
@@ -530,14 +538,7 @@ async fn postgres_audit_before_read_outage_and_rbac_denials() {
         .execute(&pool).await.unwrap();
     for actor in [Some(admin), None] {
         let response = get(panel(pool.clone(), actor, true), "/admin/analytics/data").await;
-        assert_eq!(
-            response.status(),
-            if actor.is_some() {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::FORBIDDEN
-            }
-        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             to_bytes(response.into_body(), 100000)
                 .await
@@ -588,6 +589,39 @@ async fn postgres_retention_privacy_watermark_and_baseline_gates() {
     let response = get(panel(pool.clone(), Some(admin), true), &path).await;
     let body = to_bytes(response.into_body(), 100000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("\"visible\""));
+    let game_viewer = staff(&pool, "game_viewer").await;
+    for path in [&path, &path.replacen("/data?", "?", 1)] {
+        let response = get(panel(pool.clone(), Some(game_viewer), true), path).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            to_bytes(response.into_body(), 100000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_analytics_audit_commit() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'test audit commit failure'; END $$;
+         CREATE CONSTRAINT TRIGGER analytics_audit_commit_failure AFTER INSERT ON audit_log
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.action = 'admin.analytics.read')
+         EXECUTE FUNCTION reject_analytics_audit_commit()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = get(panel(pool.clone(), Some(admin), true), &path).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        to_bytes(response.into_body(), 100000)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("DROP TRIGGER analytics_audit_commit_failure ON audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE admin_analytics.watermarks SET observed=$1::text::numeric,cut=$1::text::numeric",
     )
@@ -743,19 +777,63 @@ async fn postgres_host_gate_refuses_before_session_and_audit() {
         0
     );
     let support = staff(&pool, "support").await;
+    let request_id = Uuid::now_v7();
+    let response = get(
+        panel(pool.clone(), Some(support), true).layer(axum::Extension(
+            oteryn_web::observability::RequestId(request_id),
+        )),
+        "/admin/analytics",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        get(panel(pool.clone(), Some(support), true), "/admin/analytics")
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
+        response.headers()["x-request-id"].to_str().unwrap(),
+        request_id.to_string()
     );
-    let denied: (Option<Uuid>, String) = sqlx::query_as("SELECT actor,action FROM audit_log")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let denied: (Option<Uuid>, String, Uuid) =
+        sqlx::query_as("SELECT actor,action,request_id FROM audit_log")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(
         denied,
-        (Some(support.account), "admin.analytics.denied".into())
+        (
+            Some(support.account),
+            "admin.analytics.denied".into(),
+            request_id
+        )
+    );
+    let anonymous_id = Uuid::now_v7();
+    let app = panel(pool.clone(), None, true).layer(axum::Extension(
+        oteryn_web::observability::RequestId(anonymous_id),
+    ));
+    let unknown_path = format!("/admin/analytics/{}", "x".repeat(256));
+    assert_eq!(
+        get(app.clone(), &unknown_path).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = get(app, "/admin/analytics/economy/data?filter=discard-me").await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.headers()["x-request-id"].to_str().unwrap(),
+        anonymous_id.to_string()
+    );
+    let denied: Vec<(Option<Uuid>, String, String, Value, Value)> = sqlx::query_as(
+        "SELECT actor,action,target,before,after FROM audit_log WHERE request_id=$1",
+    )
+    .bind(anonymous_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        denied,
+        vec![(
+            None,
+            "admin.analytics.denied".into(),
+            "/admin/analytics/economy/data".into(),
+            Value::Null,
+            serde_json::json!({"result":"denied"})
+        )]
     );
     clean(pool, root, name).await;
 }
@@ -824,6 +902,19 @@ async fn postgres_refused_messages_preserve_epoch_and_active_generation() {
         .execute(&pool)
         .await
         .unwrap();
+    let mut limited = s.clone();
+    limited.rate = 1;
+    assert!(matches!(
+        apply(&limited, &commit(&higher)).await,
+        Err(store::Error::Unavailable)
+    ));
+    let limited_result = apply(&limited, &commit(&higher)).await;
+    sqlx::query("UPDATE admin_analytics.fence SET rate_count=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(limited_result, Err(store::Error::Rate)));
+
     // A dependency/capacity refusal must roll back the tentative fence too.
     assert!(matches!(
         apply(&s, &commit(&higher)).await,
@@ -854,16 +945,10 @@ async fn postgres_refused_messages_preserve_epoch_and_active_generation() {
 #[tokio::test]
 async fn postgres_reversible_analytics_migration_preserves_role_catalog() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some((pool, root, name)) = database().await else {
+    let Some((pool, root, name)) = database_at(20261107140001).await else {
         eprintln!("PORTAL_TEST_DATABASE_URL unset");
         return;
     };
-    // The historical down migration predates later permissions; remove their
-    // grants first so the head schema returns to the analytics-era catalog.
-    sqlx::query("DELETE FROM role_permissions WHERE permission IN ('account.security.kick','payments.coin_hold.release','store.catalog.import','store.catalog.activate','store.codes.generate')")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::raw_sql(include_str!(
         "../../../../migrations/20261107140001_admin_analytics.down.sql"
     ))
@@ -1172,7 +1257,7 @@ async fn economy_watermark(s: &store::Store, p: &wire::Page) {
         world_id: p.world_id.clone(),
         analytics_epoch: p.analytics_epoch.clone(),
         privacy_policy_revision: p.privacy_policy_revision.clone(),
-        complete_through: current.to_string(),
+        complete_through: p.bucket_end.clone(),
         observed_at: current.to_string(),
     };
     let raw = serde_json::to_vec(&w).unwrap();
@@ -1242,6 +1327,17 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     }
     assert!(!body.contains("/characters/"));
     assert!(!body.contains("/journal"));
+    let game_viewer = staff(&pool, "game_viewer").await;
+    for path in [&path, &path.replacen("economy?", "economy/data?", 1)] {
+        let response = get(panel(pool.clone(), Some(game_viewer), true), path).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            to_bytes(response.into_body(), 200000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let audit:i64=sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='admin.analytics.read' AND target='/admin/analytics/economy'").fetch_one(&pool).await.unwrap();
     assert_eq!(audit, 1);
     for query in [
@@ -1318,7 +1414,8 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(before, after);
+    assert_eq!(after, (before.0, before.1, before.2 + 1, before.3));
+    let before = after;
     // Every malformed page must fail HTTP before it can affect the fence.
     let identities = Arc::new(
         guard::IdentityMap::new(vec![guard::Binding {
@@ -1788,4 +1885,70 @@ async fn committed_pages_release_staging_budget() {
         "next page returned {outcome:?}"
     );
     clean(pool, root, name).await;
+}
+
+#[tokio::test]
+async fn backlog_analytics_empty_page_matches_data_state() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, root, name) = database().await.expect("PostgreSQL required");
+    let s = store(pool.clone()).await;
+    let admin = staff(&pool, "platform_admin").await;
+    let mut p = page();
+    let current = now();
+    let end = (current / 86400 - 2) * 86400;
+    p.bucket_start = (end - 86400).to_string();
+    p.bucket_end = end.to_string();
+    p.source_observed_at = (end + 86400).to_string();
+    p.rows.clear();
+    let raw = serde_json::to_vec(&p).unwrap();
+    s.ingest(wire::parse("page", &raw, current).unwrap(), &raw, current)
+        .await
+        .unwrap();
+    let raw = serde_json::to_vec(&commit(&p)).unwrap();
+    s.ingest(wire::parse("commit", &raw, current).unwrap(), &raw, current)
+        .await
+        .unwrap();
+    accept_test_baseline(&pool).await;
+    let w = wire::Watermark {
+        contract_version: 1,
+        operation: "PublishAdminAnalyticsWatermarkV1".into(),
+        source_authority: p.source_authority.clone(),
+        family: p.family,
+        world_id: p.world_id.clone(),
+        analytics_epoch: p.analytics_epoch.clone(),
+        privacy_policy_revision: p.privacy_policy_revision.clone(),
+        complete_through: current.to_string(),
+        observed_at: current.to_string(),
+    };
+    let raw = serde_json::to_vec(&w).unwrap();
+    s.ingest(
+        wire::parse("watermark", &raw, current).unwrap(),
+        &raw,
+        current,
+    )
+    .await
+    .unwrap();
+    let query = format!(
+        "?world={}&family=creature_kills_daily&start={}&end={}",
+        p.world_id, p.bucket_start, p.bucket_end
+    );
+    let app = panel(pool.clone(), Some(admin), true);
+    let response = get(
+        app.clone(),
+        &format!("/admin/analytics/creatures/data{query}"),
+    )
+    .await;
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200000).await.unwrap()).unwrap();
+    assert_eq!(data, serde_json::json!({"state":"available","cells":[]}));
+    let response = get(app, &format!("/admin/analytics/creatures{query}")).await;
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 200000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    clean(pool, root, name).await;
+    assert!(html.contains("role=\"status\" data-state=\"available\""));
 }

@@ -12,7 +12,7 @@ use oteryn_identity::{
     verify,
 };
 use sha1::{Digest, Sha1};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use tower::ServiceExt;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Database {
@@ -116,6 +116,98 @@ async fn create(db: &Database) -> Result<uuid::Uuid> {
     .await?
     .ok_or("account missing")?)
 }
+
+const HANDOFF_KIND: &str = "registration.test_handoff";
+
+async fn enqueue_handoff(
+    tx: &mut Transaction<'_, Postgres>,
+    account: uuid::Uuid,
+) -> std::result::Result<(), sqlx::Error> {
+    oteryn_db::outbox::enqueue(
+        tx,
+        HANDOFF_KIND,
+        &serde_json::json!({ "account_id": account }).to_string(),
+        &account.to_string(),
+        sqlx::types::time::OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registration_handoff_commits_once_for_a_new_account() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let config = ConsentConfig::default();
+    let mut calls = 0;
+    let account = register::register_with(&db.pool, input(), &config, "en", None, |tx, account| {
+        calls += 1;
+        Box::pin(async move {
+            enqueue_handoff(tx, account).await?;
+            Ok::<_, register::Error>(())
+        })
+    })
+    .await?
+    .ok_or("account missing")?;
+    assert_eq!(calls, 1);
+
+    let mut duplicate = input();
+    duplicate.email.make_ascii_lowercase();
+    let mut duplicate_called = false;
+    let duplicate = register::register_with(&db.pool, duplicate, &config, "en", None, |_, _| {
+        duplicate_called = true;
+        Box::pin(async { Ok::<_, register::Error>(()) })
+    })
+    .await?;
+    assert_eq!(duplicate, None);
+    assert!(!duplicate_called);
+
+    let handoffs: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM outbox o JOIN accounts a ON a.id=(o.payload->>'account_id')::uuid
+         WHERE o.kind=$1 AND a.status='pending_verification'",
+    )
+    .bind(HANDOFF_KIND)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(handoffs, [account]);
+    db.close().await
+}
+
+#[derive(Debug, thiserror::Error)]
+enum HandoffError {
+    #[error(transparent)]
+    Registration(#[from] register::Error),
+    #[error("handoff refused")]
+    Refused,
+}
+
+#[tokio::test]
+async fn registration_handoff_failure_rolls_back_signup_and_handoff() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let config = ConsentConfig::default();
+    let result = register::register_with(&db.pool, input(), &config, "en", None, |tx, account| {
+        Box::pin(async move {
+            enqueue_handoff(tx, account)
+                .await
+                .map_err(register::Error::from)?;
+            Err(HandoffError::Refused)
+        })
+    })
+    .await;
+    assert!(matches!(result, Err(HandoffError::Refused)));
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM account_consents),
+                (SELECT count(*) FROM account_email_tokens),
+                (SELECT count(*) FROM outbox WHERE kind IN ('email.verify', $1))",
+    )
+    .bind(HANDOFF_KIND)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (0, 0, 0, 0));
+    create(&db).await?;
+    db.close().await
+}
+
 async fn token(db: &Database) -> Result<String> {
     Ok(sqlx::query_scalar("SELECT payload->>'token' FROM outbox WHERE kind='email.verify' ORDER BY created_at DESC,id DESC LIMIT 1").fetch_one(&db.pool).await?)
 }
@@ -758,12 +850,14 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
         load(app.clone(), "en").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let mut legal_pages = Vec::new();
     for slug in ["terms-of-service", "privacy-policy"] {
         let page: uuid::Uuid =
             sqlx::query_scalar("INSERT INTO pages(id,slug) VALUES(uuidv7(),$1) RETURNING id")
                 .bind(slug)
                 .fetch_one(&db.pool)
                 .await?;
+        legal_pages.push(page);
         let source: i64 = sqlx::query_scalar(
             "INSERT INTO editorial_pages(page_id,locale,title,body,legal_version,legal_effective_date,published_at)
              VALUES($1,'en',$2,'Draft policy',$3,'2026-11-22',now()) RETURNING revision",
@@ -793,8 +887,9 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
         "INSERT INTO page_legal_versions(page_id,locale,version,content)
          SELECT page_id,locale,legal_version,jsonb_build_object(
              'title',title,'body',body,'effective',legal_effective_date::text)
-         FROM editorial_pages",
+         FROM editorial_pages WHERE page_id=ANY($1)",
     )
+    .bind(&legal_pages)
     .execute(&db.pool)
     .await?;
     assert_eq!(load(app.clone(), "pl").await?.status(), StatusCode::OK);
@@ -870,16 +965,18 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
     );
     sqlx::query(
         "UPDATE editorial_pages SET legal_version='relabeled-v1', body='KRS 0000000000'
-         WHERE locale='en'",
+         WHERE locale='en' AND page_id=ANY($1)",
     )
+    .bind(&legal_pages)
     .execute(&db.pool)
     .await?;
     sqlx::query(
         "INSERT INTO page_legal_versions(page_id,locale,version,content)
          SELECT page_id,locale,legal_version,jsonb_build_object(
              'title',title,'body',body,'effective',legal_effective_date::text,'final_approved',true)
-         FROM editorial_pages WHERE locale='en'",
+         FROM editorial_pages WHERE locale='en' AND page_id=ANY($1)",
     )
+    .bind(&legal_pages)
     .execute(&db.pool)
     .await?;
     let relabeled = db.app().layer(axum::Extension(ConsentConfig::published(
@@ -894,25 +991,47 @@ async fn registration_requires_current_localized_legal_versions_and_refuses_live
 
     let final_config = ConsentConfig::published("final-v1".into(), "final-v1".into(), false);
     let live = db.app().layer(axum::Extension(final_config.clone()));
-    sqlx::query(
-        "UPDATE editorial_pages SET legal_version='final-v1',body='Approved legal text'
-         WHERE locale='en'",
-    )
-    .execute(&db.pool)
-    .await?;
-    assert_eq!(
-        load(live.clone(), "en").await?.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    sqlx::query(
-        "INSERT INTO page_legal_versions(page_id,locale,version,content)
-         SELECT page_id,locale,legal_version,jsonb_build_object(
-             'title',title,'body',body,'effective',legal_effective_date::text,'final_approved',true)
-         FROM editorial_pages WHERE locale='en'",
-    )
-    .execute(&db.pool)
-    .await?;
-    assert_eq!(load(live, "en").await?.status(), StatusCode::OK);
+    for locale in ["en", "pl"] {
+        sqlx::query(
+            "UPDATE editorial_pages edition
+             SET legal_version='final-v1',body=$2,source_revision=source.revision
+             FROM editorial_pages source
+             WHERE edition.page_id=source.page_id AND source.locale='en' AND edition.locale=$1
+               AND edition.page_id=ANY($3)",
+        )
+        .bind(locale)
+        .bind(if locale == "en" {
+            "Approved legal text"
+        } else {
+            "Zatwierdzony tekst"
+        })
+        .bind(&legal_pages)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            load(live.clone(), locale).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query(
+            "INSERT INTO page_legal_versions(page_id,locale,version,content)
+             SELECT page_id,locale,legal_version,jsonb_build_object(
+                 'title',title,'body',body,'effective',legal_effective_date::text,'final_approved',true)
+             FROM editorial_pages WHERE locale=$1 AND page_id=ANY($2)",
+        )
+        .bind(locale)
+        .bind(&legal_pages)
+        .execute(&db.pool)
+        .await?;
+        if locale == "en" {
+            assert_eq!(
+                load(live.clone(), locale).await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+    for locale in ["en", "pl"] {
+        assert_eq!(load(live.clone(), locale).await?.status(), StatusCode::OK);
+    }
     let mut final_input = input();
     final_input.email = "Final@Example.test".into();
     final_input.terms = Some("final-v1".into());
@@ -982,13 +1101,183 @@ async fn registration_abuse_failure_is_distinct_from_legal_unavailability() -> R
         .await?;
     assert!(matches!(
         register::register(&db.pool, input(), &ConsentConfig::default(), "en", None).await,
-        Err(register::Error::Backend(sqlx::Error::Protocol(_)))
+        Err(register::Error::Closed)
     ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM accounts")
             .fetch_one(&db.pool)
             .await?,
         0
+    );
+    db.close().await
+}
+
+#[test]
+fn registration_refuses_addresses_that_verification_cannot_mail() {
+    let config = ConsentConfig::default();
+    let mut registration = input();
+    assert!(register::validate(&registration, &config).is_empty());
+    for address in [
+        r#""has space"@example.test"#,
+        "Display Name <valid@example.test>",
+        "invalid",
+    ] {
+        registration.email = address.into();
+        assert!(
+            register::validate(&registration, &config).contains(&("email", "register-email-error")),
+            "{address}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resend_queues_fresh_link_when_existing_link_is_near_expiry() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = create(&db).await?;
+    let original = token(&db).await?;
+    sqlx::query("UPDATE account_email_tokens SET expires_at=clock_timestamp()+interval '10 minutes',updated_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    assert!(verify::resend(&db.pool, id).await?);
+    let replacement = token(&db).await?;
+    assert_ne!(replacement, original);
+    assert!(verify::available(&db.pool, &original).await?);
+    assert!(verify::available(&db.pool, &replacement).await?);
+    assert!(!verify::resend(&db.pool, id).await?);
+    assert_eq!(verify::consume(&db.pool, &replacement).await?, Some(id));
+    assert_eq!(verify::consume(&db.pool, &original).await?, None);
+    db.close().await
+}
+
+#[tokio::test]
+async fn duplicate_signup_does_not_queue_mail_for_a_closed_account() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = create(&db).await?;
+    // Historical closures can still have a deliverable primary address.
+    sqlx::query("UPDATE accounts SET status='closed',email_verified_at=NULL WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let refused =
+        register::register(&db.pool, input(), &ConsentConfig::default(), "en", None).await?;
+    assert_eq!(refused, None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM outbox WHERE kind='email.account_exists'"
+        )
+        .fetch_one(&db.pool)
+        .await?,
+        0
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn duplicate_signup_holds_the_recipient_row_until_commit() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recipient = create(&db).await?;
+    let mut signup = db.pool.begin().await?;
+    assert!(
+        Accounts::create(&mut signup, &input().email, "unused", "en")
+            .await?
+            .is_none()
+    );
+    let Err(conflict) = sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE NOWAIT")
+        .bind(recipient)
+        .execute(&db.pool)
+        .await
+    else {
+        return Err("Duplicate signup released the recipient row before commit".into());
+    };
+    assert_eq!(
+        conflict
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("55P03")
+    );
+    signup.rollback().await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn disposal_removes_queued_and_terminal_mail_from_duplicate_signup() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    const WORLD: &str = "01934f10-7c02-7001-805b-3b1122334401";
+    sqlx::query("INSERT INTO world_status(id,name) VALUES($1::text::uuid,'Test World')")
+        .bind(WORLD)
+        .execute(&db.pool)
+        .await?;
+    let app = oteryn_web::register::configured(db.app());
+    let fields = [
+        ("character_name", "aldric"),
+        ("world", WORLD),
+        ("sex", "Female"),
+        ("vocation", "Monk"),
+    ];
+    for _ in 0..3 {
+        let (cookie, csrf, _) = credentials(&app).await?;
+        assert_eq!(
+            submit(&app, &cookie, &csrf, &fields).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    let account: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)='new@example.test'")
+            .fetch_one(&db.pool)
+            .await?;
+    let character_signup =
+        std::env::var("OTERYN_CHARACTER_CREATE_WEB_ENABLED").as_deref() == Ok("true");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?,
+        i64::from(character_signup)
+    );
+    let jobs: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM outbox WHERE kind='email.account_exists' AND payload->>'account_id'=$1::uuid::text ORDER BY id",
+    )
+    .bind(account)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(jobs.len(), 2);
+    sqlx::query("UPDATE outbox SET state='done' WHERE id=$1")
+        .bind(jobs[0])
+        .execute(&db.pool)
+        .await?;
+
+    let mut closure = db.pool.begin().await?;
+    sqlx::query("UPDATE accounts SET status='closed',email='terminated+'||id,email_verified_at=NULL WHERE id=$1")
+        .bind(account)
+        .execute(&mut *closure)
+        .await?;
+    let closure_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+         VALUES($1,now()-interval '46 days',now()-interval '31 days',now()-interval '31 days')
+         RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&mut *closure)
+    .await?;
+    closure.commit().await?;
+
+    oteryn_identity::termination::retention::Retention(db.pool.clone())
+        .run(10)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE id=ANY($1)")
+            .bind(&jobs)
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposed_at IS NOT NULL FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure_id)
+        .fetch_one(&db.pool)
+        .await?
     );
     db.close().await
 }

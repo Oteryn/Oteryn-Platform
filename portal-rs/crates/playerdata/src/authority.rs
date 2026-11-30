@@ -108,16 +108,19 @@ async fn restore_generation(tx: &mut PgConnection) -> Result<u64> {
     }
 }
 
-/// The account must exist and not be closed; locked against closure.
+/// The account must exist and permit journal use; locked against closure and opt-out.
 async fn account(tx: &mut PgConnection, account: Uuid) -> Result<()> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM accounts WHERE id=$1 FOR SHARE")
+    let state: Option<(String, bool)> =
+        sqlx::query_as("SELECT status,journal_opted_out FROM accounts WHERE id=$1 FOR SHARE")
             .bind(account)
             .fetch_optional(&mut *tx)
             .await?;
-    match status.as_deref() {
-        Some("active" | "suspended") => Ok(()),
-        Some("closed") => Err(Error::Conflict),
+    match state
+        .as_ref()
+        .map(|(status, opted_out)| (status.as_str(), *opted_out))
+    {
+        Some(("active" | "suspended", false)) => Ok(()),
+        Some(("closed", _) | (_, true)) => Err(Error::Conflict),
         _ => Err(Error::Unavailable),
     }
 }
@@ -453,7 +456,7 @@ pub async fn admit(tx: &mut PgConnection, scope: &Scope) -> Result<Admission> {
             .fetch_one(&mut *tx)
             .await?;
             return if closed {
-                Ok(Admission::Transferred)
+                Ok(Admission::ClosedOwnershipPeriod)
             } else {
                 Err(Error::Unavailable)
             };
@@ -479,7 +482,7 @@ pub async fn admit(tx: &mut PgConnection, scope: &Scope) -> Result<Admission> {
     {
         // A closed ownership period remains transferred after reacquisition.
         // First deliveries consume their revision; previously accepted replays conflict.
-        return Ok(Admission::Transferred);
+        return Ok(Admission::ClosedOwnershipPeriod);
     }
     if opt_uuid(scope.world.as_deref())? != cut.world {
         return Err(Error::Conflict);
@@ -612,3 +615,5 @@ pub(crate) async fn session_fence(tx: &mut PgConnection, subject: Uuid) -> Resul
     shared_fences(tx).await?;
     restore_generation(tx).await
 }
+
+pub(crate) mod progress_read;
