@@ -399,7 +399,7 @@ impl Runtime {
                 && row.ends_at > now
                 && (row.currency != Currency::Coins
                     || actor.is_some_and(|actor| {
-                        crate::proxy_bid(&row, actor, oteryn_wallet::MAX_BALANCE).is_ok()
+                        crate::funded_proxy_bid(&row, actor, oteryn_wallet::MAX_BALANCE).is_ok()
                     }));
             if !visible && !owner && !buyer {
                 continue;

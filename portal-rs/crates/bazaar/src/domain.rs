@@ -162,11 +162,6 @@ pub fn proxy_bid(listing: &Listing, bidder: Uuid, maximum: i64) -> Result<(Uuid,
     if maximum <= 0 || bidder.is_nil() {
         return Err(Error::InvalidInput);
     }
-    if listing.currency == Currency::Coins
-        && maximum.max(listing.price) > oteryn_wallet::MAX_BALANCE
-    {
-        return Err(Error::InvalidInput);
-    }
     if listing.form != Form::Auction || bidder == listing.owner {
         return Err(Error::IllegalTransition);
     }
@@ -198,16 +193,28 @@ pub fn proxy_bid(listing: &Listing, bidder: Uuid, maximum: i64) -> Result<(Uuid,
             let price =
                 i128::from(loser_max) + i128::from(listing.currency.increment(listing.price)?);
             let price = price.min(i128::from(winner_max));
-            // A historical maximum can predate the coin ceiling.
-            let price = if listing.currency == Currency::Coins {
-                price.min(i128::from(oteryn_wallet::MAX_BALANCE))
-            } else {
-                price
-            };
             Ok((winner, i64::try_from(price).map_err(|_| Error::Overflow)?))
         }
         _ => Err(Error::InvalidInput),
     }
+}
+
+/// Wallet-backed admissions apply the coin ceiling to both new inputs and
+/// the price produced by a historical leader maximum.
+pub(crate) fn funded_proxy_bid(
+    listing: &Listing,
+    bidder: Uuid,
+    maximum: i64,
+) -> Result<(Uuid, i64), Error> {
+    if listing.currency != Currency::Coins {
+        return proxy_bid(listing, bidder, maximum);
+    }
+    let ceiling = oteryn_wallet::MAX_BALANCE;
+    if maximum.max(listing.price) > ceiling {
+        return Err(Error::InvalidInput);
+    }
+    let (leader, price) = proxy_bid(listing, bidder, maximum)?;
+    Ok((leader, price.min(ceiling)))
 }
 
 pub(crate) fn validate_key(key: &str) -> Result<(), Error> {

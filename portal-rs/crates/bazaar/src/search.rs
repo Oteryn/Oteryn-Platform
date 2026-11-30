@@ -473,7 +473,7 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
             sqlx::query(
                 "DELETE FROM bazaar_watches w USING bazaar_listings l
                  WHERE w.account=$1 AND w.listing_id=l.id AND w.listing_id<>$2
-                   AND l.state IN ('completed','cancelled','expired','annulled')",
+                   AND l.state::text IN ('completed','cancelled','expired','annulled')",
             )
             .bind(actor)
             .bind(listing)
