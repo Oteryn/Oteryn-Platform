@@ -2,6 +2,7 @@
 use crate::login_http::{
     TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
 };
+use crate::staff_host::{self, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -167,7 +168,14 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
         && matches!(path, "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login")
     {
         // The MFA password entry is an alias of the protected browser login.
-        return Redirect::temporary(&path.replace("/mfa/login", "/login")).into_response();
+        let mut login = path.replace("/mfa/login", "/login");
+        if request.extensions().get::<StaffHost>().is_some()
+            && let Some(query) = request.uri().query()
+        {
+            login.push('?');
+            login.push_str(query);
+        }
+        return Redirect::temporary(&login).into_response();
     }
     let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
         && !recovery_enabled(request.extensions().get::<FeatureFlags>());
@@ -234,6 +242,7 @@ fn unavailable(_: sqlx::Error) -> StatusCode {
 struct Page {
     lang: &'static str,
     language: Language,
+    staff: bool,
     csrf: String,
     mode: &'static str,
     failed: bool,
@@ -246,6 +255,33 @@ struct Page {
     turnstile: Widget,
 }
 impl Page {
+    fn new(language: Language, mode: &'static str, staff: bool) -> Self {
+        Self {
+            lang: language.code(),
+            language,
+            staff,
+            csrf: String::new(),
+            mode,
+            failed: false,
+            recovery_notice: String::new(),
+            passkeys_enabled: false,
+            recovery_enabled: false,
+            secret: String::new(),
+            codes: vec![],
+            devices: vec![],
+            turnstile: Widget::default(),
+        }
+    }
+
+    fn title(&self) -> String {
+        match self.mode {
+            "login" | "challenge" if self.staff => staff_host::title(self.language),
+            "login" => self.text("shell-login"),
+            "disable" => self.text("mfa-disable-title"),
+            _ => self.text("mfa-title"),
+        }
+    }
+
     fn overview_enabled(&self) -> bool {
         oteryn_identity::navigation::overview_enabled()
     }
@@ -273,34 +309,6 @@ impl Page {
             .format_pattern(pattern, None, &mut Vec::new())
             .into_owned()
     }
-}
-async fn page(
-    language: Language,
-    session: &BrowserSession,
-    mode: &'static str,
-    failed: bool,
-    secret: String,
-    codes: Vec<String>,
-    devices: Vec<String>,
-) -> Result<Response, StatusCode> {
-    render_page(
-        Page {
-            lang: language.code(),
-            language,
-            csrf: String::new(),
-            mode,
-            failed,
-            recovery_notice: String::new(),
-            passkeys_enabled: false,
-            recovery_enabled: false,
-            secret,
-            codes,
-            devices,
-            turnstile: Widget::default(),
-        },
-        session,
-    )
-    .await
 }
 async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Response, StatusCode> {
     let failed_key = match page.mode {
@@ -336,31 +344,32 @@ async fn show_login(
     flags: Option<Extension<FeatureFlags>>,
     headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     let rejected = rejection.is_some();
+    if !rejected && let Some(staff) = &staff {
+        staff.remember_return(&session).await?;
+        if session.account_id().await.is_some() {
+            return staff_host::return_after_login(&session).await;
+        }
+    }
     render_page(
         Page {
-            lang: language.code(),
-            language,
-            csrf: String::new(),
-            mode: "login",
-            failed: false,
             recovery_notice: if rejected {
                 String::new()
             } else {
                 crate::login_http::take_recovery_notice(&session, language).await?
             },
-            passkeys_enabled: crate::passkeys_http::sign_in_available(&uri, &headers),
+            passkeys_enabled: staff.is_none()
+                && crate::passkeys_http::sign_in_available(&uri, &headers),
             recovery_enabled: recovery_enabled(flags.as_deref()),
-            secret: String::new(),
-            codes: vec![],
-            devices: vec![],
             turnstile: Widget::new(
                 verifier.as_deref(),
                 Some(&nonce.0),
                 rejected,
                 language.code(),
             ),
+            ..Page::new(language, "login", staff.is_some())
         },
         &session,
     )
@@ -387,20 +396,12 @@ fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
 async fn show_disable(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/mfa"));
     }
-    page(
-        language,
-        &session,
-        "disable",
-        false,
-        String::new(),
-        vec![],
-        vec![],
-    )
-    .await
+    render_page(Page::new(language, "disable", staff.is_some()), &session).await
 }
 
 #[derive(Deserialize)]
@@ -472,6 +473,7 @@ async fn show_challenge(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/"));
@@ -479,16 +481,7 @@ async fn show_challenge(
     if pending(&context, &session).await?.is_none() {
         return Ok(redirect(language, "/login"));
     }
-    page(
-        language,
-        &session,
-        "challenge",
-        false,
-        String::new(),
-        vec![],
-        vec![],
-    )
-    .await
+    render_page(Page::new(language, "challenge", staff.is_some()), &session).await
 }
 async fn charge(
     limiter: &RateLimiter,
@@ -557,6 +550,7 @@ async fn establish(
     language: Language,
     session: &BrowserSession,
     auth: Authenticated,
+    staff: bool,
 ) -> Result<Response, StatusCode> {
     let authorization = context
         .mfa
@@ -582,7 +576,11 @@ async fn establish(
     }
     validate_rotated_session(context, session, &authorization).await?;
     crate::sessions_http::complete_login(&context.mfa.pool(), session, auth.account).await?;
-    let mut response = home_or_return(language, session).await?;
+    let mut response = if staff {
+        staff_host::return_after_login(session).await?
+    } else {
+        home_or_return(language, session).await?
+    };
     if let Some(device) = auth.trusted {
         let value = HeaderValue::from_str(&format!(
             "{TRUSTED}={device}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
@@ -601,7 +599,11 @@ async fn login(
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
     (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
-    (turnstile, admitted): (TurnstileForm, Option<Extension<TurnstileAdmission>>),
+    (turnstile, admitted, staff): (
+        TurnstileForm,
+        Option<Extension<TurnstileAdmission>>,
+        Option<Extension<StaffHost>>,
+    ),
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
@@ -612,6 +614,7 @@ async fn login(
             flags,
             headers,
             turnstile,
+            staff,
         )
         .await;
     }
@@ -634,6 +637,9 @@ async fn login(
     }
     if session.account_id().await.is_some() {
         record_password_submission(&pool, source, None).await?;
+        if staff.is_some() {
+            return staff_host::return_after_login(&session).await;
+        }
         return Ok(redirect(language, "/"));
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
@@ -653,9 +659,12 @@ async fn login(
     if let Some(challenge) = challenge.map_err(unavailable)? {
         // The logout rotation drops the session; the challenge session keeps
         // a valid post-login target so `establish` can return to it.
-        let target = crate::login_http::pending_return(&session)
-            .await
-            .map_err(unavailable)?;
+        let target = if staff.is_some() {
+            staff_host::pending_return(&session).await
+        } else {
+            crate::login_http::pending_return(&session).await
+        }
+        .map_err(unavailable)?;
         let referral = if session.account_id().await.is_none() {
             session.get(REFERRAL).await.map_err(unavailable)?
         } else {
@@ -667,9 +676,12 @@ async fn login(
         if let Some(code) = referral {
             session.set(REFERRAL, &code).await.map_err(unavailable)?;
         }
-        crate::login_http::keep_return(&session, target)
-            .await
-            .map_err(unavailable)?;
+        if staff.is_some() {
+            staff_host::keep_return(&session, target).await
+        } else {
+            crate::login_http::keep_return(&session, target).await
+        }
+        .map_err(unavailable)?;
         session
             .set(GRANT, &String::new())
             .await
@@ -685,7 +697,7 @@ async fn login(
                 .await
                 .map_err(unavailable)?
         {
-            return establish(&context, language, &session, auth).await;
+            return establish(&context, language, &session, auth, staff.is_some()).await;
         }
         return Ok(redirect(language, CHALLENGE_PATH));
     }
@@ -713,6 +725,9 @@ async fn login(
         .map_err(unavailable)?;
         validate_rotated_session(&context, &session, &authorization).await?;
         crate::sessions_http::complete_login(&context.mfa.pool(), &session, account).await?;
+        if staff.is_some() {
+            return staff_host::return_after_login(&session).await;
+        }
         return home_or_return(language, &session).await;
     }
     refusal(language, &session, "/login").await
@@ -730,7 +745,10 @@ async fn challenge(
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    (staff, peer): (
+        Option<Extension<StaffHost>>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+    ),
     headers: HeaderMap,
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -787,7 +805,7 @@ async fn challenge(
         .await
         .map_err(unavailable)?
     {
-        return establish(&context, language, &session, auth).await;
+        return establish(&context, language, &session, auth, staff.is_some()).await;
     }
     crate::login_http::record_failure(&context.mfa.pool()).await;
     refusal(language, &session, CHALLENGE_PATH).await
@@ -848,20 +866,7 @@ async fn email(
     let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
         return Ok(redirect(language, "/login"));
     };
-    let text = Page {
-        lang: language.code(),
-        language,
-        csrf: String::new(),
-        mode: "",
-        failed: false,
-        recovery_notice: String::new(),
-        passkeys_enabled: false,
-        recovery_enabled: false,
-        secret: String::new(),
-        codes: vec![],
-        devices: vec![],
-        turnstile: Widget::default(),
-    };
+    let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");
     let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
     send_email(&host, &from, &to, subject, body).await?;
@@ -910,6 +915,7 @@ async fn settings(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     let Some(id) = session.account_id().await else {
         return Ok(redirect(language, "/login"));
@@ -919,14 +925,16 @@ async fn settings(
     } else {
         vec![]
     };
-    page(
-        language,
+    render_page(
+        Page {
+            devices,
+            ..Page::new(
+                language,
+                settings_mode(&context.mfa, id).await?,
+                staff.is_some(),
+            )
+        },
         &session,
-        settings_mode(&context.mfa, id).await?,
-        false,
-        String::new(),
-        vec![],
-        devices,
     )
     .await
 }
@@ -935,7 +943,10 @@ async fn enroll(
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    (staff, peer): (
+        Option<Extension<StaffHost>>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+    ),
     headers: HeaderMap,
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -973,14 +984,12 @@ async fn enroll(
         .await
         .map_err(unavailable)?
     {
-        return page(
-            language,
+        return render_page(
+            Page {
+                secret: enrollment.secret,
+                ..Page::new(language, "enrollment", staff.is_some())
+            },
             &session,
-            "enrollment",
-            false,
-            enrollment.secret,
-            vec![],
-            vec![],
         )
         .await;
     }
@@ -991,7 +1000,10 @@ async fn confirm(
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    (staff, peer): (
+        Option<Extension<StaffHost>>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+    ),
     headers: HeaderMap,
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -1033,18 +1045,8 @@ async fn confirm(
         // Confirmation already revoked the session in the transaction. The
         // one-time recovery codes must reach the browser without a second write.
         let mut response = oteryn_web::render(&Page {
-            lang: language.code(),
-            language,
-            csrf: String::new(),
-            mode: "codes",
-            failed: false,
-            recovery_notice: String::new(),
-            passkeys_enabled: false,
-            recovery_enabled: false,
-            secret: String::new(),
             codes,
-            devices: vec![],
-            turnstile: Widget::default(),
+            ..Page::new(language, "codes", staff.is_some())
         });
         response.headers_mut().append(
             header::SET_COOKIE,
@@ -1106,6 +1108,10 @@ async fn remove_device(
     }
     Ok(redirect(language, "/mfa#remembered-devices"))
 }
+#[cfg(test)]
+#[path = "mfa_test_db.rs"]
+pub(crate) mod test_db;
+
 #[cfg(test)]
 #[path = "mfa_http_tests.rs"]
 mod tests;

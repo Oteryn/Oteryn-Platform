@@ -28,6 +28,17 @@ Bootstrap grants `platform_admin` and records a system audit event in the same
 transaction. An existing staff role assignment or a recorded bootstrap closes
 the command. After a successful grant, sign in again with MFA.
 
+When `OTERYN_ADMIN_PANEL=true`, the dedicated `OTERYN_ADMIN_HOST` (for example
+`staff.example.test`) redirects browser home requests to `/admin` with HTTP 303.
+Public content on that host returns 404. The console, existing localized admin
+routes and static assets remain available. The identity feature flags still
+control sign-in, sign-out, MFA and recovery. Password reset email links use
+the configured public origin.
+
+Staff sign in with a password and MFA on the dedicated host. The sign-in flow
+returns to `/admin` by default and preserves a requested same-host path under
+`/admin` through MFA. The public host continues to serve the player portal.
+
 ## Native login protocol 3 and recovery (contract §19, testing only)
 
 Gateway login contract §19 (N4P-4) runs only behind these default-off flags. Protocol 3 needs `OTERYN_ENV` `testing` or `preprod`; recovery handles also need `OTERYN_ENV=testing` (owner decision U21). Production stays refused.

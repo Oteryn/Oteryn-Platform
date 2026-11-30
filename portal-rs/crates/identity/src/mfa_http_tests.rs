@@ -1,6 +1,4 @@
-#[path = "mfa_test_db.rs"]
-mod database;
-use super::*;
+use super::{test_db as database, *};
 use tower::ServiceExt;
 
 #[test]
@@ -12,6 +10,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
         let mut page = Page {
             lang: language.code(),
             language,
+            staff: false,
             csrf: String::new(),
             mode: "challenge",
             failed: true,

@@ -1,7 +1,8 @@
 {% extends "account/register_base.html" %}
-{% block title %}{{ self.text("shell-login") }}{% endblock %}
+{% block title %}{{ self.title() }}{% endblock %}
+{% block account_header %}{% if !staff %}{{ super() }}{% endif %}{% endblock %}
 {% block content %}
-<h1>{{ self.text("shell-login") }}</h1>
+<h1>{{ self.title() }}</h1>
 {% if failed %}<p class="op-error" role="alert" id="login-error" tabindex="-1" autofocus>{{ self.text("login-error") }}</p>{% endif %}
 
 <form class="op-stack" method="post" action="/{{ lang }}/login">
@@ -11,5 +12,5 @@
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary" type="submit">{{ self.text("login-submit") }}</button>
 </form>
 {% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys">{{ self.text("login-passkey") }}</a></p>{% endif %}
-<p>{{ self.text("login-no-account") }} <a class="op-button" href="/{{ lang }}/register">{{ self.text("register-title") }}</a></p>
+{% if !staff %}<p>{{ self.text("login-no-account") }} <a class="op-button" href="/{{ lang }}/register">{{ self.text("register-title") }}</a></p>{% endif %}
 {% endblock %}
