@@ -111,6 +111,10 @@ const viewer = `game.ops.read game.ops.logs.read game.world.read game.node.read 
   game.sanction.read game.analytics.read game.audit.read`;
 const operator = `game.world.ops game.world.config game.node.ops game.db.backup game.ops.write`;
 const gameSupport = `game.player.read game.player.moderate game.sanction.write`;
+const newsletter = `newsletter.view newsletter.compose newsletter.test`;
+const forumModeration = `forum.moderate forum.post.create forum.post.delete forum.post.edit forum.post.restore
+  forum.profile.edit forum.subscription.edit forum.thread.create forum.thread.delete forum.thread.edit
+  forum.thread.lock forum.thread.move forum.thread.pin forum.thread.restore`;
 
 export const builtInPermissions = {
   platform_admin: `admin.analytics.view admin.analytics.export admin.rate_limits.view admin.flags.view admin.health.view admin.access admin.roles.manage admin.roles.grant audit.view cms.news.manage
@@ -121,13 +125,21 @@ export const builtInPermissions = {
     game_catalog.snapshots.activate game_catalog.profiles.manage game_catalog.translations.manage
     game_catalog.overrides.manage wiki.access wiki.articles.manage wiki.categories.manage wiki.publish
     account.security.kick payments.coin_hold.release store.catalog.import store.catalog.activate
-    store.codes.generate account.email.edit account.status.edit account.flags.edit puzzles.publish`,
+    store.codes.generate account.email.edit account.status.edit account.flags.edit puzzles.publish
+    admin.errors.view admin.errors.resolve admin.errors.ignore admin.system.view
+    admin.staff_invites.list admin.staff_invites.create admin.staff_invites.revoke
+    forum.board.create forum.board.edit ${forumModeration}
+    mail.outbox.view mail.outbox.retry mail.outbox.retry_batch mail.outbox.cancel
+    ${newsletter} newsletter.send players.account.edit.email players.account.edit.display-name
+    players.account.edit.locale players.account.edit.public-account-association players.account.edit.public-status-visible
+    players.account.edit.character-profiles-hidden registration.policy.view registration.policy.manage
+    status.view status.incident.create status.incident.update status.incident.resolve status.maintenance.schedule`,
   security_admin: `admin.access admin.roles.manage admin.roles.grant audit.view`,
   content_editor: `cms.news.manage cms.pages.manage media.manage portal.announcements.manage events.manage events.publish
     support.content.manage wiki.access wiki.articles.manage wiki.categories.manage wiki.publish admin.access
-    portal.access`,
+    portal.access ${newsletter}`,
   support: `admin.access support.tickets.manage support.reports.manage`,
-  moderator: `admin.access support.enforcement.manage marketplace.manage account.security.kick support.reports.review`,
+  moderator: `admin.access support.enforcement.manage marketplace.manage account.security.kick support.reports.review ${forumModeration}`,
   operations: `admin.access downloads.manage portal.access portal.settings.manage game_catalog.access
     game_catalog.snapshots.view game_catalog.snapshots.import game_catalog.snapshots.activate
     game_catalog.profiles.manage game_catalog.translations.manage game_catalog.overrides.manage`,
@@ -144,6 +156,7 @@ export const builtInPermissions = {
   game_release: `admin.access game.node.deploy`,
 };
 
-export const permissionCatalog = [...new Set(
-  Object.values(builtInPermissions).flatMap(value => value.split(/\s+/)),
-)].sort();
+export const permissionCatalog = [...new Set([
+  ...Object.values(builtInPermissions).flatMap(value => value.split(/\s+/)),
+  'mail.outbox.recipient', 'support.character-cases.review', 'mail.operational.compose', 'mail.operational.review',
+])].sort();
