@@ -139,7 +139,8 @@ export async function run({ config, args, portalOptions = {}, harnessEnv = {}, b
     })]);
     const databaseURL = JSON.parse(fs.readFileSync(path.join(output, 'secrets', 'env.json'))).OTERYN_DATABASE_URL;
     const ca = path.join(output, 'certs', 'ca.pem');
-    releaseCa = trustHarnessCa(ca);
+    // The browser listener presents the shared certificate already trusted by run.mjs.
+    if (!browser) releaseCa = trustHarnessCa(ca);
     if (exercise) {
       await Promise.race([interruption, exercise({ origin: publicOrigin, databaseURL, account: steps[0].args })]);
       return;
