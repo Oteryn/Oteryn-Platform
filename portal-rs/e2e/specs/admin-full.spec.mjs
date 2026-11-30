@@ -1,5 +1,6 @@
 import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
+import { uuid7 } from '../game-sim-helpers.mjs';
 import { csrfRejected, login, submit } from '../helpers.mjs';
 import { confirmStaffPassword, loginWithRecoveryCode, query, rolePage } from '../staff-rbac-helpers.mjs';
 import { withSoleRoleHolder } from '../staff-fixture-database.mjs';
@@ -223,7 +224,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
     };
     const routes = [
       ['/admin/roles', managesRoles],
-      ['/admin/control/step-up', true],
+      [`/admin/control/step-up?request_id=${uuid7()}`, true],
       ['/admin/players', ['platform_admin', 'support'].includes(key)],
       ['/admin/support/tickets', has('support.tickets.manage')],
       ['/admin/moderation/reports', has('support.reports.manage') || has('support.reports.review')],
@@ -590,7 +591,8 @@ test('control step-up validates request binding and consumes a fresh TOTP', asyn
   const path = '/admin/control/step-up';
   const request = (await query('SELECT uuidv7() AS id'))[0].id;
   const scoped = `${path}?request_id=${request}`;
-  await staff.goto(path);
+  expect((await staff.request.get(path)).status()).toBe(422);
+  expect((await staff.goto(scoped)).status()).toBe(200);
   await expect(staff.getByRole('heading', { level: 1 })).toHaveText(polish
     ? 'Potwierdź nowym kodem TOTP' : 'Confirm with a new TOTP code');
   const codeLabel = polish ? 'Sześciocyfrowy kod z aplikacji uwierzytelniającej' : 'Six-digit authenticator code';

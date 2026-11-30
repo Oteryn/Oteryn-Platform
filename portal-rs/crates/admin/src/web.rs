@@ -779,11 +779,26 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
     };
     let any = request.extensions().get::<AnyStaffPermission>();
     let (permissions, any) = any.map_or((permissions, false), |configured| (&configured.0, true));
-    let context =
-        match request_staff_context(&s, session, lang, (path, permissions, any), deadline).await {
-            Ok(context) => context,
-            Err(error) => return error.into_response(),
-        };
+    let context = match request_staff_context(&s, session, lang, (path, permissions, any), deadline)
+        .await
+    {
+        Ok(context) => context,
+        Err(StaffGuardError::Login) if request.method() == Method::GET && path == "/admin" => {
+            return Redirect::to(oteryn_web::staff_host::DASHBOARD_LOGIN_PATH).into_response();
+        }
+        Err(StaffGuardError::Status(StatusCode::FORBIDDEN)) => {
+            let fallback =
+                oteryn_ui::Registry::default().chrome(lang, path, oteryn_ui::Account::Anonymous);
+            return oteryn_ui::error(
+                request
+                    .extensions()
+                    .get::<oteryn_ui::Chrome>()
+                    .unwrap_or(&fallback),
+                StatusCode::FORBIDDEN,
+            );
+        }
+        Err(error) => return error.into_response(),
+    };
     if configured_permissions.is_empty() && request.uri().path() == crate::charts::PAGE {
         let export = s
             .auth
