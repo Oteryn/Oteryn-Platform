@@ -3,6 +3,8 @@ modules:
     prober: http
     timeout: 5s
     http:
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: false
       valid_status_codes: [200]
       follow_redirects: false
 
@@ -10,6 +12,8 @@ modules:
     prober: tcp
     timeout: 5s
     tcp:
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: false
       query_response:
         - expect: '^220 '
         - send: "EHLO monitoring.invalid\r"
@@ -22,6 +26,8 @@ modules:
     prober: tcp
     timeout: 5s
     tcp:
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: false
       tls: true
       query_response:
         - expect: '^220 '
