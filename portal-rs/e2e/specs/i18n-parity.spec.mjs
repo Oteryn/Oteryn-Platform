@@ -160,6 +160,20 @@ const shellCopy = {
   "shell-sudo": ["Potwierdź hasło", "Confirm your password"],
   "shell-email": ["Zmień adres e-mail", "Change email address"],
   "shell-export": ["Pobierz dane konta", "Download account data"],
+  "shell-export-start": ["Przygotuj eksport danych konta", "Prepare an account data export"],
+  "shell-account-badges": ["Odznaki profilu", "Profile badges"],
+  "shell-account-consents": ["Zgody opcjonalne", "Optional consents"],
+  "shell-account-dashboard": ["Pulpit konta", "Account dashboard"],
+  "shell-account-display": ["Ustawienia wyświetlania konta", "Account display settings"],
+  "shell-account-native-devices": ["Zapamiętane urządzenia klienta gry", "Native remembered devices"],
+  "shell-account-remembered-devices": ["Zapamiętane urządzenia", "Remembered devices"],
+  "shell-items-journal": ["Przedmioty i historia", "Inventory and history"],
+  "shell-player-journal": ["Dziennik gracza", "Player journal"],
+  "shell-referrals": ["Polecenia", "Referrals"],
+  "shell-sanctions": ["Historia kar", "Sanction history"],
+  "shell-sandbox-coin-checkout": ["Testowy zakup coinów", "Sandbox coin checkout"],
+  "shell-stats-watch-access": ["Dostęp do API obserwacji", "Watch API access"],
+  "shell-weekly-notes": ["Prywatne notatki tygodniowe", "Private weekly notes"],
   "shell-termination": ["Zamknij konto", "Close account"],
   "shell-appeals": ["Odwołania od sankcji", "Sanction appeals"],
   "home-link": ["Strona główna", "Home"],
@@ -270,11 +284,24 @@ for (const [path, key] of Object.entries({
   '/account/sudo': 'shell-sudo',
   '/account/security/email': 'shell-email',
   '/account/privacy/export': 'shell-export',
+  '/account/privacy/export?start=true': 'shell-export-start',
   '/account/privacy/delete': 'shell-termination',
+  '/account/badges': 'shell-account-badges',
+  '/account/consents': 'shell-account-consents',
+  '/account/dashboard': 'shell-account-dashboard',
+  '/account/display': 'shell-account-display',
   '/account/game-logins': 'thais-account-game-logins',
+  '/account/journal': 'shell-player-journal',
+  '/account/journal/items': 'shell-items-journal',
+  '/account/journal/reports/weekly-note': 'shell-weekly-notes',
+  '/account/referrals': 'shell-referrals',
+  '/account/sanctions': 'shell-sanctions',
+  '/account/security/native-devices': 'shell-account-native-devices',
+  '/account/stats-watches': 'shell-stats-watch-access',
   '/admin': 'panel-admin',
   '/help': 'shell-support',
   '/password/change': 'thais-account-password',
+  '/panel/payments/coin-checkout': 'shell-sandbox-coin-checkout',
   '/rankings/experience': 'thais-nav-experience',
   '/support/appeals': 'shell-appeals',
   '/support/report-a-bug': 'thais-foot-report',
@@ -285,6 +312,7 @@ const shellFragmentKeys = new Map([
   ['#bestiariusz', 'thais-nav-bestiary'],
   ['#jak-zaczac', 'thais-nav-start'],
   ['#profesje', 'thais-nav-professions'],
+  ['#remembered-devices', 'shell-account-remembered-devices'],
   ['#status', 'worlds-title'],
 ]);
 
@@ -310,8 +338,8 @@ const shellControls = [
   ['#account-heading, header#portal-header .om-fallback-account > summary', 'stage-my-account'],
   ['#podglad-konta .account-close', 'thais-account-close', 'aria-label'],
   ['#podglad-konta .account-grid, header#portal-header .account-grid', 'thais-account-nav', 'aria-label'],
-  [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/account/characters/new', '/panel/hirelings', '/account/hunts', '/account/journal/reports', '/account/bazaar'], 'h3'), 'thais-account-play'],
-  [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/password/change', '/account/security/wizard', '/account/passkeys', '/account/recovery-key', '/account/sessions', '/account/game-logins'], 'h3'), 'thais-account-security'],
+  [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/account/characters/new', '/panel/hirelings', '/account/hunts', '/account/journal/reports', '/account/bazaar', '/account/game-logins'], 'h3'), 'thais-account-play'],
+  [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/password/change', '/account/security/wizard', '/account/passkeys', '/account/recovery-key', '/account/sessions'], 'h3'), 'thais-account-security'],
   [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/account/privacy', '/account/notifications', '/panel/premium', '/panel/payments'], 'h3'), 'thais-account-settings'],
   [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/support/tickets', '/support/reports'], 'h3'), 'thais-account-requests'],
   ['#podglad-konta form[action$="/logout"] button, header#portal-header form[action$="/logout"] button', 'shell-logout'],
@@ -368,7 +396,7 @@ async function assertShellCopy(page, locale, target, actor) {
       [...document.querySelectorAll(selector)].map((node) =>
         [key, attribute ? node.getAttribute(attribute) : node.textContent]));
     const links = [...document.querySelectorAll('header#portal-header a[href], #podglad-konta a[href], footer.foot a[href]')].map((link) => {
-      const { pathname, hash } = new URL(link.href);
+      const { pathname, search, hash } = new URL(link.href);
       let key;
       let text = link.textContent;
       if (link.matches('.brand')) {
@@ -378,7 +406,7 @@ async function assertShellCopy(page, locale, target, actor) {
       else if (link.matches('.om-login')) key = link.hasAttribute('data-account-link') ? 'stage-my-account' : 'shell-login';
       else if (link.matches('.om-mobile-only')) key = 'worlds-title';
       else if (link.closest('.foot-social')) key = 'thais-foot-twitch';
-      return { pathname, hash, key, text, language: link.getAttribute('hreflang'), legal: Boolean(link.closest('footer.foot .foot-legal')) };
+      return { pathname, search, hash, key, text, language: link.getAttribute('hreflang'), legal: Boolean(link.closest('footer.foot .foot-legal')) };
     });
     return { missing, captions, links };
   }, { controls: shellControls, home, mobile, signedIn: actor !== 'anonymous', interiorWorld, interiorCommunity });
@@ -390,11 +418,12 @@ async function assertShellCopy(page, locale, target, actor) {
   };
   for (const [key, text] of shell.captions) compare(key, text, caption(key));
   const legalLinks = new Set();
-  for (const { pathname, hash, key, text, language, legal } of shell.links) {
+  for (const { pathname, search, hash, key, text, language, legal } of shell.links) {
     const route = pathname.replace(/^\/(?:pl|en)(?=\/|$)/u, '');
-    const label = key ?? (hash ? shellFragmentKeys.get(hash) : shellLinkKeys.get(route));
+    const link = route === '/account/privacy/export' ? route + search : route;
+    const label = key ?? (hash ? shellFragmentKeys.get(hash) : shellLinkKeys.get(link));
     const expected = language?.toUpperCase() ?? (label === 'home-link' ? 'Oteryn · ' + caption(label) : caption(label));
-    compare(pathname + hash, text, expected);
+    compare(pathname + search + hash, text, expected);
     if (legal) legalLinks.add(route);
   }
   expect.soft([...legalLinks].sort(), target + ': shared legal links').toEqual(['/legal/privacy', '/legal/terms']);
@@ -753,7 +782,7 @@ async function refusedForm(page, locale, form, fields, status, message) {
 async function assertPasswordRefusal(page, locale, actor) {
   await submit(page, 'main form', { current_password: 'Incorrect local password!' });
   await expect(page.locator('main [role=alert]')).toHaveText(
-    catalogText(`crates/identity/src/credentials_${locale}.ftl`, 'refused'),
+    catalogText(`crates/identity/src/credentials_${locale}.ftl`, 'sudo-refused'),
   );
   await assertDocument(page, locale, 'password confirmation refusal', actor);
 }
@@ -989,32 +1018,26 @@ async function ensureFreshOwnership() {
   expect((await ownershipWatermark()).fresh, `ownership watermark after ${reply.result}`).toBe(true);
 }
 
-async function seedCheckout(page, email) {
-  const db = pool();
-  try {
-    // Persist the same quote and awaiting-payment order shape as the native API
-    // in the disposable database. The browser GET binds the real sandbox intent.
-    const { rows: [order] } = await db.query(`
-      WITH quote AS (
-        INSERT INTO coin_purchase_quotes
-          (id, payer_account_id, package_id, coins, minor_units, currency, exponent, environment, expires_at, consumed_at)
-        SELECT uuidv7(), id, uuidv7(), 12, 1000, 'PLN', 2, 'testing', now() + interval '5 minutes', now()
-        FROM accounts WHERE email = $1
-        RETURNING id, payer_account_id, package_id, coins, minor_units, currency, exponent, environment
-      ), fixture AS (SELECT *, uuidv7() AS order_id FROM quote)
-      INSERT INTO coin_purchase_orders
-        (id, payer_account_id, request_id, quote_id, package_id, coins, minor_units, currency, exponent,
-         environment, payment_intent_id, state, checkout_url, code)
-      SELECT order_id, payer_account_id, uuidv7(), id, package_id, coins, minor_units, currency, exponent,
-        environment, uuidv7(), 'awaiting_payment', $2 || order_id, 'COIN_ORDER_AWAITING_PAYMENT'
-      FROM fixture
-      RETURNING id, payer_account_id
-    `, [email, new URL(checkoutPrefix, page.url()).href]);
-    expect(order, 'disposable order belongs to the registered player').toBeDefined();
-    return order;
-  } finally {
-    await db.end();
-  }
+async function seedCheckout(page, locale, email) {
+  const path = `/${locale}/panel/payments/coin-checkout`;
+  await assertRouteResponse(await page.goto(path), path);
+  const quoteForm = page.locator('main form:has([name=action][value=quote])');
+  await expect(quoteForm).toHaveCount(1);
+  const [quote] = await Promise.all([page.waitForNavigation(), quoteForm.getByRole('button').click()]);
+  await assertRouteResponse(quote, path);
+  const orderForm = page.locator('main form:has([name=action][value=order])');
+  const [checkout] = await Promise.all([page.waitForNavigation(), orderForm.getByRole('button').click()]);
+  const checkoutPath = new URL(checkout.url()).pathname;
+  expect(checkoutPath).toMatch(/^\/native-account\/coin-checkout\/[a-f0-9-]+$/u);
+  await assertRouteResponse(checkout, checkoutPath);
+  const id = checkoutPath.split('/').at(-1);
+  const [order] = await query(`
+    SELECT o.id, o.payer_account_id FROM coin_purchase_orders o
+    JOIN accounts a ON a.id = o.payer_account_id
+    WHERE o.id = $1 AND a.email = $2 AND o.state = 'awaiting_payment'
+  `, [id, email]);
+  expect(order, 'disposable order belongs to the registered player').toBeDefined();
+  return order;
 }
 
 const checkoutCopy = {
@@ -1052,7 +1075,7 @@ async function assertCheckout(page, locale, state) {
   await expect(page.locator('main h1')).toHaveText(copy('title'));
   await expect(page.locator('main dt')).toHaveText(['order', 'coins', 'price', 'status'].map(copy));
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('price')}$`, 'u') }).locator('+ dd'))
-    .toHaveText(locale === 'pl' ? '10,00 PLN' : '10.00 PLN');
+    .toHaveText(locale === 'pl' ? '4,99 PLN' : '4.99 PLN');
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('status')}$`, 'u') }).locator('+ dd'))
     .toHaveText(copy(state));
   if (state === 'awaiting_payment') {
@@ -1210,7 +1233,7 @@ for (const { actor, group } of crawls) {
       const account = await register(page, locale);
       await login(page, locale, account);
       if (group === 'commerce') {
-        const order = await seedCheckout(page, account.email);
+        const order = await seedCheckout(page, locale, account.email);
         checkout = checkoutPrefix + order.id;
       }
       if (group === 'account') await publishOwnership(account.email);
