@@ -477,6 +477,7 @@ downloads-limited = Zbyt wiele prób publikacji. Poczekaj chwilę i spróbuj pon
 downloads-unavailable = Publikacja niedostępna.
 downloads-script = Włącz JavaScript, aby wybrać i przesłać podpisane pliki.
 
+db-console-link = Baza danych
 audit-evidence-title = Dowody audytowe
 audit-evidence-description = Zweryfikuj i pobierz dzienny łańcuch audytu Platformy. Dostępnych jest 90 ostatnich zakończonych dni UTC. Eksport zawiera wrażliwe dane o działaniach zespołu.
 audit-evidence-day = Data dowodów (UTC)
