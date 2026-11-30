@@ -2306,6 +2306,25 @@ impl BrowserFixture {
     pub(super) async fn new() -> Self {
         Self::deposited_item(true).await
     }
+    pub(super) async fn seed_unwatched_listings(&self, listing: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "WITH listings AS (
+                 INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
+                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at,state
+                 FROM bazaar_listings CROSS JOIN generate_series(1,10000) WHERE id=$1
+                 RETURNING id
+             ) INSERT INTO bazaar_authority_assets
+                 (listing_id,request_id,world_id,seller_character_id,asset_id,
+                  expected_revision,session_hash,quantity,publication_consent,input_binding)
+             SELECT l.id,l.id,a.world_id,a.seller_character_id,l.id,a.expected_revision,
+                    a.session_hash,a.quantity,true,a.input_binding
+             FROM listings l CROSS JOIN bazaar_authority_assets a WHERE a.listing_id=$1",
+        )
+        .bind(listing)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
     pub(super) async fn deposited_item(active: bool) -> Self {
         Self::item_fixture(active, true).await
     }

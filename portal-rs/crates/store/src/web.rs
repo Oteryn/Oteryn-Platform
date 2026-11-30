@@ -911,13 +911,19 @@ async fn mutation(
         return Err(Box::new(failure(l, Error::Unavailable)));
     }
     let a = account(s, session, l).await?;
+    limit_mutation(s, a)
+        .await
+        .map_err(|error| Box::new(failure(l, error)))?;
+    Ok((a, l))
+}
+async fn limit_mutation(s: &Shop, actor: Uuid) -> Result<(), Error> {
     // Shared PostgreSQL limiter, keyed by the authenticated account, independent of rollback.
     let attempts: i32 = sqlx::query_scalar("INSERT INTO store_wire_limits(scope,subject,attempts) VALUES('purchase',$1,1) ON CONFLICT(scope,subject) DO UPDATE SET window_start=CASE WHEN store_wire_limits.window_start<=clock_timestamp()-interval '60 seconds' THEN clock_timestamp() ELSE store_wire_limits.window_start END, attempts=CASE WHEN store_wire_limits.window_start<=clock_timestamp()-interval '60 seconds' THEN 1 ELSE LEAST(store_wire_limits.attempts+1,11) END, updated_at=clock_timestamp() RETURNING attempts")
-        .bind(format!("web:{a}")).fetch_one(&s.pool).await.map_err(|_| Box::new(failure(l, Error::Unavailable)))?;
+        .bind(format!("web:{actor}")).fetch_one(&s.pool).await.map_err(|_| Error::Unavailable)?;
     if attempts > 10 {
-        return Err(Box::new(failure(l, Error::Limited(60))));
+        return Err(Error::Limited(60));
     }
-    Ok((a, l))
+    Ok(())
 }
 async fn parse<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Error> {
     if request
@@ -1051,17 +1057,22 @@ async fn authorize_auction(
     request: Request,
 ) -> Response {
     let scoped_enabled = op_auth::enabled();
-    let (actor, locale) = match mutation(&shop, &session, &lang, true).await {
-        Ok(values) => values,
+    let locale = match Locale::parse(&lang) {
+        Ok(locale) => locale,
+        Err(status) => return status.into_response(),
+    };
+    let actor = match account(&shop, &session, locale).await {
+        Ok(actor) => actor,
         Err(response) => return *response,
     };
-    let form: AuctionAuthorizationForm = match parse(request).await {
-        Ok(form) if uuid7(listing) => form,
+    if scoped_enabled && let Err(error) = limit_mutation(&shop, actor).await {
+        return failure(locale, error);
+    }
+    let form = match parse::<AuctionAuthorizationForm>(request).await {
+        Ok(form) if uuid7(listing) && uuid7(form.request_id) => form,
+        _ if !scoped_enabled => return StatusCode::NOT_FOUND.into_response(),
         _ => return failure(locale, Error::Invalid),
     };
-    if !uuid7(form.request_id) {
-        return failure(locale, Error::Invalid);
-    }
     let Some(hash) = session.identity_hash().await else {
         return failure(locale, Error::Denied);
     };
@@ -1139,6 +1150,10 @@ async fn authorize_auction(
             }
             _ => return failure(locale, Error::Invalid),
         };
+    // A rollback keeps only existing scoped payment windows available.
+    if !scoped_enabled && let Err(error) = limit_mutation(&shop, actor).await {
+        return failure(locale, error);
+    }
     let binding = Binding {
         operation: form.request_id,
         effect,

@@ -2328,19 +2328,7 @@ mod catalogue_tests {
         let listing = uid("20");
         let buyer = uid("13");
         db.runtime.discovery()?.watch(buyer, listing, true).await?;
-        sqlx::query(
-            "WITH listings AS (
-                 INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
-                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at,state
-                 FROM bazaar_listings CROSS JOIN generate_series(1,10000) WHERE id=$1
-                 RETURNING id
-             ) INSERT INTO bazaar_authority_assets
-                 (listing_id,request_id,world_id,seller_character_id,asset_id,
-                  expected_revision,session_hash,quantity,publication_consent,input_binding)
-             SELECT l.id,l.id,a.world_id,a.seller_character_id,l.id,a.expected_revision,
-                    a.session_hash,a.quantity,true,a.input_binding
-             FROM listings l CROSS JOIN bazaar_authority_assets a WHERE a.listing_id=$1",
-        ).bind(listing).execute(&db.pool).await?;
+        db.seed_unwatched_listings(listing).await?;
         let cookie = discovery_cookie(&db, buyer, &"b".repeat(64), &"c".repeat(64)).await?;
         let (status, body) = discovery_request(&db, "?tab=watched", Some(&cookie), None).await?;
         assert_eq!(status, StatusCode::OK);
