@@ -8,6 +8,12 @@ export const challenge = 'main form[action$="/mfa/challenge"]';
 export const route = (lang, path) => new RegExp(`/${lang}/${path}$`);
 
 export async function registerAndVerify(page, lang) {
+  const { account, fields } = await prepareRegistration(page, lang);
+  await submit(page, 'main form', fields);
+  return verifyRegistration(page, lang, account);
+}
+
+export async function prepareRegistration(page, lang) {
   const account = { email: `lifecycle-${randomUUID()}@local.test`, password: password() };
   await seedPasswordRange(account.password);
   await page.goto(`/${lang}/register`);
@@ -17,10 +23,14 @@ export async function registerAndVerify(page, lang) {
   await page.locator('main [name=world]').selectOption({ label: 'Local Bazaar World' });
   await page.locator('main [name=sex]').selectOption('Female');
   await page.locator('main [name=vocation]').selectOption('Monk');
-  await submit(page, 'main form', {
+  const fields = {
     ...account, character_name: `Aldric ${surname}`,
     password_confirmation: account.password, terms: true, privacy: true,
-  });
+  };
+  return { account, fields };
+}
+
+export async function verifyRegistration(page, lang, account) {
   await expect(page).toHaveURL(route(lang, 'register/check-inbox'), { timeout: 90_000 });
 
   const state = () => query(
@@ -95,6 +105,10 @@ export async function waitForAccountLoginBudget(email, needed) {
 export async function requestReset(page, lang, account) {
   await page.goto(`/${lang}/forgot-password`);
   await submit(page, 'main form', { email: account.email });
+  return expectResetMail(page, lang, account);
+}
+
+export async function expectResetMail(page, lang, account) {
   await expect(page.locator('main [role=status]')).toHaveText(lang === 'pl'
     ? 'Jeśli konto z tym adresem istnieje, wysłaliśmy link do zresetowania hasła.'
     : 'If an account exists for that email, a password reset link has been sent.');
@@ -124,6 +138,14 @@ export async function resetState(account) {
 }
 
 export const passwordFields = value => ({ password: value, password_confirmation: value });
+
+export async function createAccountTicket(page, lang, subject, body) {
+  await page.goto(`/${lang}/support/tickets/create`);
+  await submit(page, 'main form', { subject, body });
+  await expect(page).toHaveURL(route(lang, 'support/tickets/[a-f0-9-]+'));
+  await expect(page.locator('main')).toContainText(body);
+  return new URL(page.url()).pathname.split('/').at(-1);
+}
 
 export async function enableSudo(page, lang, account) {
   await page.goto(`/${lang}/account/sudo`);
