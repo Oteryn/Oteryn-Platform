@@ -559,6 +559,8 @@ fn register_security_notifications(
     }
     Ok(())
 }
+const STATS_WATCHES_JOB: &str = "stats.watches";
+
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
     let mut registry = Registry::default();
     let lookup = |key: &str| std::env::var(key).ok();
@@ -649,7 +651,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         Arc::new(oteryn_playerdata::logins::Retention(pool.clone())),
     )?;
     register_playerdata_jobs(&mut registry, &pool)?;
-    oteryn_stats::watch::register(&pool, |job| registry.cleanup("stats.watches", 1, job))?;
+    oteryn_stats::watch::register(&pool, |job| registry.cleanup(STATS_WATCHES_JOB, 1, job))?;
     crate::reset_delivery::register(&mut registry, pool.clone())?;
     crate::registration_delivery::register(&mut registry, pool.clone())?;
     if std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true") {
@@ -839,6 +841,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         ENFORCEMENT_ALARM_JOB,
         "referrals.process",
         "stats.poll",
+        STATS_WATCHES_JOB,
         ENFORCEMENT_OVERDUE_JOB,
     ] {
         if !registry.handlers.contains_key(kind) {
@@ -901,6 +904,71 @@ impl Registry {
 mod tests {
     include!("worker_tests.rs");
     include!("flag_boundary_tests.rs");
+
+    #[test]
+    fn postgres_stats_watches_pending_slot_survives_disable_and_resume() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_STATS_WATCHES_PHASE";
+        const JOB: &str = "stats.watches";
+        if let Ok(phase) = std::env::var(CHILD) {
+            return tokio::runtime::Runtime::new()?.block_on(async {
+                let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+                let schema = std::env::var("PORTAL_TEST_STATS_WATCHES_SCHEMA")?;
+                let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+                let pool = outbox::PgPoolOptions::new()
+                    .connect_with(options.options([("search_path", schema)]))
+                    .await?;
+                let mut registry = configured(pool.clone()).await?;
+                assert_eq!(registry.handlers.contains_key(JOB), phase != "off");
+                assert_eq!(registry.schedules.contains_key(JOB), phase != "off");
+                if phase == "schedule" {
+                    registry.schedules.retain(|kind, _| kind == JOB);
+                    registry.schedule(&pool).await?;
+                } else {
+                    assert_eq!(registry.batch(&pool).await?, usize::from(phase == "resume"));
+                }
+                Ok(())
+            });
+        }
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let db = Database::new().await?.ok_or("PostgreSQL required")?;
+            let mut slot = None;
+            for (phase, state) in [("schedule", "pending"), ("off", "pending"), ("resume", "done")] {
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "worker::tests::postgres_stats_watches_pending_slot_survives_disable_and_resume", "--nocapture"])
+                    .env(CHILD, phase)
+                    .env("PORTAL_TEST_STATS_WATCHES_SCHEMA", &db.schema)
+                    .env("APP_ENV", "testing")
+                    .env("OTERYN_ENV", "testing")
+                    .env("PORTAL_STATS_WATCHES_ENABLED", "true")
+                    .env("PORTAL_STATS_WATCHES_G4_QUALIFIED", "true")
+                    .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+                    .env("PORTAL_DEATHS_V2_INGEST_ENABLED", if phase == "off" { "false" } else { "true" })
+                    .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+                    .env("OTERYN_LCFA_ENABLED", "true")
+                    .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", "game-fixture")
+                    .env("OTERYN_LCFA_SOURCE_AUTHORITY", "ownership-fixture")
+                    .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "u".repeat(32))
+                    .env("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://portal.example.test/unsubscribe")
+                    .output()?;
+                assert!(
+                    result.status.success(),
+                    "{phase}: {}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let (id, actual, attempts): (Uuid, String, i32) = outbox::query_as(
+                    "SELECT id,state,attempts FROM outbox WHERE kind=$1",
+                )
+                .bind(JOB)
+                .fetch_one(&db.pool)
+                .await?;
+                assert_eq!(actual, state, "{phase}");
+                assert_eq!(attempts, i32::from(phase == "resume"), "{phase}");
+                assert_eq!(*slot.get_or_insert(id), id);
+            }
+            db.close().await
+        })
+    }
 
     #[test]
     fn configured_money_events_queue_and_deliver_notices_only_when_enabled() -> TestResult {

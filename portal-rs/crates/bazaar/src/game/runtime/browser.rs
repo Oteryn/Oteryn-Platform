@@ -2,8 +2,8 @@ use super::*;
 use crate::{
     Evidence, State,
     search::{
-        BazaarSearch, MAX_SEARCH_CANDIDATES, PAGE_SIZE, SearchCandidate, SearchField, SearchFlags,
-        SearchListing, SearchProjection, SearchQuery, SearchSort, SearchTab,
+        BazaarSearch, PAGE_SIZE, SearchCandidate, SearchField, SearchFlags, SearchListing,
+        SearchQuery, SearchSort, SearchTab, WatchProjection, matches_query,
     },
 };
 use askama::Template;
@@ -788,6 +788,8 @@ struct DiscoveryQuery {
     tab: SearchTab,
     sort: SearchSort,
     page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<Uuid>,
 }
 
 impl DiscoveryQuery {
@@ -802,6 +804,7 @@ impl DiscoveryQuery {
         }
         if !matches!(self.tab, SearchTab::Current | SearchTab::Watched)
             || matches!(self.sort, SearchSort::SkillAsc | SearchSort::SkillDesc)
+            || self.after.is_some_and(|id| id.is_nil() || self.page == 0)
         {
             return Err(Error::Invalid);
         }
@@ -856,6 +859,7 @@ impl DiscoveryQuery {
             tab: query.tab,
             sort: query.sort,
             page: 0,
+            after: None,
         };
         let mut normalized = query.clone();
         normalized.page = 0;
@@ -909,181 +913,415 @@ impl Runtime {
 
 struct DiscoveryProjection<'a>(&'a Authority);
 
+const DISCOVERY_BATCH: usize = PAGE_SIZE + 1;
+
+struct DiscoveryPageRows {
+    listings: Vec<SearchListing>,
+    has_more: bool,
+}
+
+impl BazaarSearch<PlatformAccounts, DiscoveryProjection<'_>> {
+    async fn discovery_page(
+        &self,
+        actor: Option<Uuid>,
+        query: &SearchQuery,
+        after: Option<Uuid>,
+    ) -> Result<DiscoveryPageRows, crate::Error> {
+        let mut tx = self.begin_search(actor, query).await?;
+        let result = self
+            .projection
+            .page(&mut tx, actor, query, after)
+            .await
+            .map_err(discovery_error)?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct DiscoveryRow {
+    #[sqlx(flatten)]
+    candidate: Candidate,
+    search_level: Option<i64>,
+}
+
 impl DiscoveryProjection<'_> {
-    async fn current(
+    async fn watermark(
         &self,
         db: &mut PgConnection,
-        listing: Option<Uuid>,
-        watched_by: Option<Uuid>,
-        query: Option<&SearchQuery>,
-    ) -> Result<Vec<SearchCandidate>, Error> {
-        use crate::{characters::CharacterEvidence, items::ItemAuthority};
-
-        let authority = self.0;
-        if !authority.fresh(db).await? {
-            return Ok(Vec::new());
+    ) -> Result<Option<(OffsetDateTime, OffsetDateTime)>, Error> {
+        if !self.0.fresh(db).await? {
+            return Ok(None);
         }
-        let Some(watermark) = authority.projection(db, "WATERMARK", Uuid::nil()).await? else {
-            return Ok(Vec::new());
+        let Some(watermark) = self.0.projection(db, "WATERMARK", Uuid::nil()).await? else {
+            return Ok(None);
         };
         let timestamp = |key| {
             let seconds = i64::try_from(number(&watermark, key)?).map_err(|_| Error::Invalid)?;
             OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| Error::Invalid)
         };
-        let complete_through = timestamp("complete_through")?;
-        let observed_at = timestamp("observed_at")?;
-        // Filter on inexpensive stored facts before signature and custody checks.
-        // Non-ASCII names still pass through to the Rust matcher, which implements
-        // the public search's Unicode case conversion.
-        let text = query.map_or("", |q| q.text.trim());
-        let ascii_text = if text.is_ascii() {
-            text.to_ascii_lowercase()
-        } else {
-            String::new()
-        };
-        let rows: Vec<Candidate> = sqlx::query_as(
-            "SELECT l.* FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
-             WHERE l.state='active' AND l.form='auction' AND l.ends_at>statement_timestamp()
-               AND a.publication_consent AND a.refusal_code IS NULL AND NOT a.cancel_requested
-               AND NOT EXISTS (SELECT FROM bazaar_moderation_holds h WHERE h.listing_id=l.id)
-               AND ($1::uuid IS NULL OR l.id=$1)
-               AND ($2::uuid IS NULL OR EXISTS (
-                   SELECT FROM bazaar_watches w WHERE w.account=$2 AND w.listing_id=l.id))
-               AND ($3::bazaar_kind IS NULL OR l.kind=$3)
-               AND ($4::bazaar_currency IS NULL OR l.currency=$4)
-               AND ($5::bigint IS NULL OR l.price >= $5)
-               AND ($6::bigint IS NULL OR l.price <= $6)
-               AND (NOT $7 OR l.leader IS NOT NULL)
-               AND ($8='' OR CASE WHEN l.kind='item' THEN EXISTS (
-                   SELECT FROM bazaar_item_details d WHERE d.id=l.id AND (
-                       octet_length(d.definition_key)<>length(d.definition_key)
-                       OR strpos(lower(d.definition_key COLLATE \"C\"),$8)>0))
-                 ELSE EXISTS (
-                   SELECT FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
-                   CROSS JOIN LATERAL (SELECT r.receipt::jsonb #>>
-                       '{result_data,signed_snapshot,snapshot,name}' AS name) snapshot
-                   WHERE o.listing_id=l.id AND o.command='LockBazaarCharacter'
-                     AND r.recovery_generation=$9::text::numeric AND r.outcome='COMMITTED'
-                     AND (octet_length(snapshot.name)<>length(snapshot.name)
-                          OR strpos(lower(snapshot.name COLLATE \"C\"),$8)>0))
-                 END)
-             ORDER BY l.ends_at,l.id LIMIT $10",
-        )
-        .bind(listing)
-        .bind(watched_by)
-        .bind(query.and_then(|q| q.kind.as_deref()).map(|kind| if kind == "item" { Kind::Item } else { Kind::Character }))
-        .bind(query.and_then(|q| q.currency.as_deref()).map(|currency| if currency == "coins" { Currency::Coins } else { Currency::Gold }))
-        .bind(query.and_then(|q| q.price_min))
-        .bind(query.and_then(|q| q.price_max))
-        .bind(query.is_some_and(|q| q.with_bids))
-        .bind(ascii_text)
-        .bind(authority.fence.recovery_generation.to_string())
-        .bind(MAX_SEARCH_CANDIDATES as i64 + 1)
-        .fetch_all(&mut *db)
-        .await?;
-        if rows.len() > MAX_SEARCH_CANDIDATES {
-            return Err(Error::Backlog);
-        }
-        let mut candidates = Vec::new();
-        for candidate in rows {
-            let row = candidate.row;
-            let mut facets = std::collections::BTreeMap::new();
-            let (kind, name, level) = match row.kind {
-                Kind::Character => {
-                    let Some(snapshot) = authority.approved(db, &row).await.map_err(core_error)?
-                    else {
-                        continue;
-                    };
-                    facets.insert(SearchField::World, vec![snapshot.world]);
-                    (
-                        "character",
-                        snapshot.name,
-                        i64::try_from(snapshot.level).ok(),
-                    )
-                }
-                Kind::Item => {
-                    let Some(publication) =
-                        authority.publication(db, &row).await.map_err(core_error)?
-                    else {
-                        continue;
-                    };
-                    ("item", publication.name, None)
-                }
-            };
-            candidates.push(SearchCandidate {
-                listing: SearchListing {
-                    id: row.id,
-                    name,
-                    kind: kind.into(),
-                    form: "auction".into(),
-                    currency: match row.currency {
-                        Currency::Coins => "coins",
-                        Currency::Gold => "gold",
-                    }
-                    .into(),
-                    price: Some(row.price),
-                    level,
-                    achievement_points: None,
-                    skills: Default::default(),
-                    facets,
-                    has_bids: row.leader.is_some(),
-                    rare_name: None,
-                    created_at: candidate.created_at,
-                    ends_at: row.ends_at,
-                    ended: false,
-                    sale_price: None,
-                },
-                // Consent and refusal are checked above. The authority checks
-                // current custody, policy, and the resynced epoch and watermark.
-                publication_authorized: true,
-                privacy_current: true,
-                clock_safe: true,
-                projection_epoch: authority.fence.projection_epoch,
-                highest_epoch: authority.fence.projection_epoch,
-                complete_through,
-                observed_at,
-                mine: false,
-                my_bid: false,
-            });
-        }
-        Ok(candidates)
-    }
-}
-
-impl SearchProjection for DiscoveryProjection<'_> {
-    async fn candidates(
-        &self,
-        db: &mut PgConnection,
-        _actor: Option<Uuid>,
-    ) -> Result<Vec<SearchCandidate>, crate::Error> {
-        self.current(db, None, None, None)
-            .await
-            .map_err(discovery_error)
+        Ok(Some((
+            timestamp("complete_through")?,
+            timestamp("observed_at")?,
+        )))
     }
 
-    async fn candidates_for(
+    async fn page(
         &self,
         db: &mut PgConnection,
         actor: Option<Uuid>,
         query: &SearchQuery,
-    ) -> Result<Vec<SearchCandidate>, crate::Error> {
-        let watched_by = actor.filter(|_| query.tab == SearchTab::Watched);
-        self.current(db, None, watched_by, Some(query))
-            .await
-            .map_err(discovery_error)
+        anchor: Option<Uuid>,
+    ) -> Result<DiscoveryPageRows, Error> {
+        let mut page = DiscoveryPageRows {
+            listings: Vec::with_capacity(PAGE_SIZE),
+            has_more: false,
+        };
+        let Some(watermark) = self.watermark(db).await? else {
+            return Ok(page);
+        };
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *db)
+            .await?;
+        let watched_by = if query.tab == SearchTab::Watched {
+            Some(actor.ok_or(Error::Denied)?)
+        } else {
+            None
+        };
+        let mut after = None;
+        if let Some(anchor) = anchor
+            && let Some(row) = self
+                .rows(db, query, watched_by, Some(anchor), None, as_of)
+                .await?
+                .pop()
+            && let Some(approved) = self.approved(db, &row.candidate, watermark).await?
+            && approved.visible(as_of)
+            && matches_query(&approved.listing, query)
+        {
+            after = Some(row);
+        }
+        // An anchor can disappear when an auction expires or is withdrawn.
+        // Fall back to the numeric page in that case.
+        let mut skip = if after.is_some() {
+            0
+        } else {
+            query.page as usize * PAGE_SIZE
+        };
+        loop {
+            let rows = self
+                .rows(db, query, watched_by, None, after.as_ref(), as_of)
+                .await?;
+            let exhausted = rows.len() < DISCOVERY_BATCH;
+            for row in &rows {
+                // SQL provides an ordered shortlist. Only current publication
+                // proof can make a row count toward the page or the lookahead.
+                let Some(candidate) = self.approved(db, &row.candidate, watermark).await? else {
+                    continue;
+                };
+                if !candidate.visible(as_of) || !matches_query(&candidate.listing, query) {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                } else if page.listings.len() == PAGE_SIZE {
+                    page.has_more = true;
+                    return Ok(page);
+                } else {
+                    page.listings.push(candidate.listing);
+                }
+            }
+            if exhausted {
+                return Ok(page);
+            }
+            after = rows.into_iter().last();
+        }
     }
 
-    async fn watch_candidate(
+    async fn rows(
+        &self,
+        db: &mut PgConnection,
+        query: &SearchQuery,
+        watched_by: Option<Uuid>,
+        listing: Option<Uuid>,
+        after: Option<&DiscoveryRow>,
+        as_of: OffsetDateTime,
+    ) -> Result<Vec<DiscoveryRow>, Error> {
+        let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT l.*, ");
+        let text = query.text.trim();
+        let by_level = matches!(query.sort, SearchSort::LevelAsc | SearchSort::LevelDesc);
+        let needs_level = by_level || query.level_min.is_some() || query.level_max.is_some();
+        let needs_name = !text.is_empty() && text.is_ascii();
+        let world = query.facets.get(&SearchField::World);
+        sql.push(if needs_level {
+            "snapshot.level"
+        } else {
+            "NULL::bigint"
+        })
+        .push(" AS search_level FROM ");
+        if let Some(actor) = watched_by {
+            sql.push("bazaar_watches w JOIN bazaar_discovery_auctions l ON l.id=w.listing_id AND w.account=")
+                .push_bind(actor);
+        } else {
+            sql.push("bazaar_discovery_auctions l");
+        }
+        sql.push(
+            " JOIN bazaar_game_projections p ON p.kind='STATUS' AND p.subject=l.id
+                   AND p.source_authority=",
+        )
+        .push_bind(&self.0.config.projection_authority)
+        .push(" AND p.projection_epoch=")
+        .push_bind(self.0.fence.projection_epoch.to_string())
+        .push("::text::numeric");
+        if needs_name {
+            sql.push(" LEFT JOIN bazaar_item_details item ON l.kind='item' AND item.id=l.id");
+        }
+        if needs_name || needs_level || world.is_some() {
+            // Use the same latest committed lock as the character proof.
+            sql.push(" LEFT JOIN LATERAL (
+                    SELECT CASE WHEN r.receipt IS JSON OBJECT THEN r.receipt::jsonb #>
+                        '{result_data,signed_snapshot,snapshot}' END AS data
+                    FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
+                    WHERE o.listing_id=l.id AND l.kind='character' AND o.command='LockBazaarCharacter'
+                      AND r.outcome='COMMITTED'
+                      AND r.recovery_generation=")
+                .push_bind(self.0.fence.recovery_generation.to_string())
+                .push("::text::numeric ORDER BY o.source_revision DESC LIMIT 1
+                ) evidence ON true");
+        }
+        if needs_level {
+            sql.push(
+                " CROSS JOIN LATERAL (
+                SELECT CASE WHEN evidence.data->>'level' ~ '^[0-9]{1,19}$' THEN
+                    CASE WHEN (evidence.data->>'level')::numeric <= 9223372036854775807
+                         THEN (evidence.data->>'level')::bigint END
+                    END AS level
+                ) snapshot",
+            );
+        }
+        sql.push(" WHERE l.ends_at>").push_bind(as_of)
+            .push(" AND CASE WHEN p.canonical_body IS JSON OBJECT THEN
+                        p.canonical_body::jsonb->>'state'=CASE l.kind
+                            WHEN 'item' THEN 'ESCROWED' ELSE 'locked' END
+                        ELSE false END
+                    AND NOT EXISTS (SELECT FROM bazaar_game_quarantine q
+                        WHERE q.source_authority=p.source_authority AND q.kind=p.kind AND q.subject=p.subject)");
+        if let Some(id) = listing {
+            sql.push(" AND l.id=").push_bind(id);
+        }
+        if let Some(kind) = &query.kind {
+            sql.push(" AND l.kind=").push_bind(if kind == "item" {
+                Kind::Item
+            } else {
+                Kind::Character
+            });
+        }
+        if let Some(currency) = &query.currency {
+            sql.push(" AND l.currency=")
+                .push_bind(if currency == "coins" {
+                    Currency::Coins
+                } else {
+                    Currency::Gold
+                });
+        }
+        if let Some(min) = query.price_min {
+            sql.push(" AND l.price>=").push_bind(min);
+        }
+        if let Some(max) = query.price_max {
+            sql.push(" AND l.price<=").push_bind(max);
+        }
+        if query.with_bids {
+            sql.push(" AND l.leader IS NOT NULL");
+        }
+        if let Some(world) = world {
+            sql.push(" AND evidence.data->>'world_id'=")
+                .push_bind(world);
+        }
+        if needs_name {
+            // Leave Unicode matching to the Rust matcher to preserve its case folding.
+            sql.push(
+                " AND (octet_length(coalesce(item.definition_key,evidence.data->>'name'))
+                            <> length(coalesce(item.definition_key,evidence.data->>'name'))
+                            OR strpos(lower(coalesce(item.definition_key,evidence.data->>'name')
+                                          COLLATE \"C\"),",
+            )
+            .push_bind(text.to_ascii_lowercase())
+            .push(")>0)");
+        }
+        if by_level {
+            sql.push(" AND snapshot.level IS NOT NULL");
+        }
+        if let Some(min) = query.level_min {
+            sql.push(" AND snapshot.level>=").push_bind(min);
+        }
+        if let Some(max) = query.level_max {
+            sql.push(" AND snapshot.level<=").push_bind(max);
+        }
+
+        let (key, descending) = match query.sort {
+            SearchSort::Ending => ("l.ends_at", false),
+            SearchSort::EndingDesc => ("l.ends_at", true),
+            SearchSort::Newest => ("l.created_at", true),
+            SearchSort::Oldest => ("l.created_at", false),
+            SearchSort::PriceAsc => ("l.price", false),
+            SearchSort::PriceDesc => ("l.price", true),
+            SearchSort::LevelAsc => ("snapshot.level", false),
+            SearchSort::LevelDesc => ("snapshot.level", true),
+            SearchSort::SkillAsc | SearchSort::SkillDesc => return Err(Error::Invalid),
+        };
+        if let Some(row) = after {
+            // In ascending order use a row comparison so PostgreSQL can seek
+            // through the matching btree. Reverse only the primary sort key.
+            if descending {
+                sql.push(" AND (").push(key).push("<");
+                bind_discovery_key(&mut sql, query.sort, row);
+                sql.push(" OR (").push(key).push("=");
+                bind_discovery_key(&mut sql, query.sort, row);
+                sql.push(" AND (l.ends_at,l.id)>(")
+                    .push_bind(row.candidate.ends_at)
+                    .push(",")
+                    .push_bind(row.candidate.id)
+                    .push(")))");
+            } else if key == "l.ends_at" {
+                sql.push(" AND (l.ends_at,l.id)>(")
+                    .push_bind(row.candidate.ends_at)
+                    .push(",")
+                    .push_bind(row.candidate.id)
+                    .push(")");
+            } else {
+                sql.push(" AND (").push(key).push(",l.ends_at,l.id)>(");
+                bind_discovery_key(&mut sql, query.sort, row);
+                sql.push(",")
+                    .push_bind(row.candidate.ends_at)
+                    .push(",")
+                    .push_bind(row.candidate.id)
+                    .push(")");
+            }
+        }
+        sql.push(" ORDER BY ")
+            .push(key)
+            .push(if descending { " DESC" } else { " ASC" });
+        if key != "l.ends_at" {
+            sql.push(",l.ends_at");
+        }
+        sql.push(",l.id LIMIT ").push_bind(if listing.is_some() {
+            1
+        } else {
+            DISCOVERY_BATCH as i64
+        });
+        Ok(sql.build_query_as().fetch_all(db).await?)
+    }
+
+    async fn approved(
+        &self,
+        db: &mut PgConnection,
+        candidate: &Candidate,
+        (complete_through, observed_at): (OffsetDateTime, OffsetDateTime),
+    ) -> Result<Option<SearchCandidate>, Error> {
+        use crate::{characters::CharacterEvidence, items::ItemAuthority};
+
+        let row = &candidate.row;
+        let mut facets = std::collections::BTreeMap::new();
+        let (kind, name, level) = match row.kind {
+            Kind::Character => {
+                let Some(snapshot) = self.0.approved(db, row).await.map_err(core_error)? else {
+                    return Ok(None);
+                };
+                facets.insert(SearchField::World, vec![snapshot.world]);
+                (
+                    "character",
+                    snapshot.name,
+                    i64::try_from(snapshot.level).ok(),
+                )
+            }
+            Kind::Item => {
+                let Some(publication) = self.0.publication(db, row).await.map_err(core_error)?
+                else {
+                    return Ok(None);
+                };
+                ("item", publication.name, None)
+            }
+        };
+        Ok(Some(SearchCandidate {
+            listing: SearchListing {
+                id: row.id,
+                name,
+                kind: kind.into(),
+                form: "auction".into(),
+                currency: match row.currency {
+                    Currency::Coins => "coins",
+                    Currency::Gold => "gold",
+                }
+                .into(),
+                price: Some(row.price),
+                level,
+                achievement_points: None,
+                skills: Default::default(),
+                facets,
+                has_bids: row.leader.is_some(),
+                rare_name: None,
+                created_at: candidate.created_at,
+                ends_at: row.ends_at,
+                ended: false,
+                sale_price: None,
+            },
+            publication_authorized: true,
+            privacy_current: true,
+            clock_safe: true,
+            projection_epoch: self.0.fence.projection_epoch,
+            highest_epoch: self.0.fence.projection_epoch,
+            complete_through,
+            observed_at,
+            mine: false,
+            my_bid: false,
+        }))
+    }
+}
+
+fn bind_discovery_key(
+    sql: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    sort: SearchSort,
+    row: &DiscoveryRow,
+) {
+    match sort {
+        SearchSort::Ending | SearchSort::EndingDesc => sql.push_bind(row.candidate.ends_at),
+        SearchSort::Newest | SearchSort::Oldest => sql.push_bind(row.candidate.created_at),
+        SearchSort::PriceAsc | SearchSort::PriceDesc => sql.push_bind(row.candidate.price),
+        SearchSort::LevelAsc | SearchSort::LevelDesc => sql.push_bind(row.search_level),
+        SearchSort::SkillAsc | SearchSort::SkillDesc => unreachable!("browser validates sort"),
+    };
+}
+
+impl WatchProjection for DiscoveryProjection<'_> {
+    async fn current_watch_candidate(
         &self,
         db: &mut PgConnection,
         _actor: Uuid,
         listing: Uuid,
     ) -> Result<Option<SearchCandidate>, crate::Error> {
-        Ok(self
-            .current(db, Some(listing), None, None)
+        let Some(watermark) = self.watermark(db).await.map_err(discovery_error)? else {
+            return Ok(None);
+        };
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *db)
+            .await?;
+        let rows = self
+            .rows(
+                db,
+                &SearchQuery::default(),
+                None,
+                Some(listing),
+                None,
+                as_of,
+            )
             .await
-            .map_err(discovery_error)?
-            .pop())
+            .map_err(discovery_error)?;
+        match rows.first() {
+            Some(row) => self
+                .approved(db, &row.candidate, watermark)
+                .await
+                .map_err(discovery_error),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1133,7 +1371,7 @@ async fn render_discovery(
     // Bound total scan time while the authority issuer lock is held.
     let results = tokio::time::timeout(
         Duration::seconds(2).unsigned_abs(),
-        search.search(actor, &query),
+        search.discovery_page(actor, &query, input.after),
     )
     .await
     .map_err(|_| Error::Unavailable)?
@@ -1146,19 +1384,25 @@ async fn render_discovery(
             SearchTab::Watched
         },
         page: 0,
+        after: None,
         ..input.clone()
     }
     .url(lang)?;
-    let page_url = |page| {
+    let page_url = |page, after| {
         DiscoveryQuery {
             page,
+            after,
             ..input.clone()
         }
         .url(lang)
     };
-    let previous = input.page.checked_sub(1).map(page_url).transpose()?;
-    let next = ((input.page as usize + 1) * PAGE_SIZE < results.total)
-        .then(|| page_url(input.page + 1))
+    let previous = input
+        .page
+        .checked_sub(1)
+        .map(|page| page_url(page, None))
+        .transpose()?;
+    let next = (results.has_more && input.page < 10_000)
+        .then(|| page_url(input.page + 1, results.listings.last().map(|row| row.id)))
         .transpose()?;
     DiscoveryPage {
         lang,
@@ -1936,7 +2180,7 @@ mod catalogue_tests {
         let request = tokio::spawn(async move {
             runtime
                 .discovery()?
-                .search(None, &SearchQuery::default())
+                .discovery_page(None, &SearchQuery::default(), None)
                 .await
                 .map_err(core_error)
         });
@@ -1951,7 +2195,9 @@ mod catalogue_tests {
             }
         }).await??;
         staff.commit().await?;
-        assert_eq!(request.await??.total, 0);
+        let result = request.await??;
+        assert!(result.listings.is_empty());
+        assert!(!result.has_more);
         db.end().await;
         Ok(())
     }
@@ -2026,6 +2272,70 @@ mod catalogue_tests {
         let (status, body) = discovery_request(&db, "?text=fixture-sword", None, None).await?;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("fixture-sword"));
+        let (status, body) = discovery_request(&db, "", None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches("fixture-sword").count(), 1);
+        let (status, body) = discovery_request(&db, "?page=1", None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("fixture-sword"));
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_discovery_pages_published_auctions_with_stable_ties()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let mut expected = db.publish_items(PAGE_SIZE + 1).await?;
+        expected.push(uid("20"));
+        let first = "?sort=price_desc&price_min=10000";
+        let (status, body) = discovery_request(&db, first, None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches("fixture-sword").count(), PAGE_SIZE);
+        for id in &expected[..PAGE_SIZE] {
+            assert!(body.contains(&id.to_string()));
+        }
+        let anchor = expected[PAGE_SIZE - 1];
+        assert!(body.contains(&format!("after={anchor}")));
+        for suffix in [String::new(), format!("&after={anchor}")] {
+            let (status, body) =
+                discovery_request(&db, &format!("{first}&page=1{suffix}"), None, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.matches("fixture-sword").count(), 2);
+            for id in &expected[PAGE_SIZE..] {
+                assert!(body.contains(&id.to_string()));
+            }
+            for id in &expected[..PAGE_SIZE] {
+                assert!(!body.contains(&id.to_string()));
+            }
+        }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_history_cascades_have_sale_leading_indexes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        for table in ["bazaar_history_watches", "bazaar_history_dismissals"] {
+            let indexed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM pg_index i JOIN pg_attribute a
+                      ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+                    WHERE i.indrelid=to_regclass($1) AND a.attname='sale'
+                      AND i.indisvalid AND i.indisready AND i.indpred IS NULL
+                 )",
+            )
+            .bind(table)
+            .fetch_one(&db.pool)
+            .await?;
+            assert!(
+                indexed,
+                "{table} needs a sale-leading index for cascading deletes"
+            );
+        }
         db.end().await;
         Ok(())
     }

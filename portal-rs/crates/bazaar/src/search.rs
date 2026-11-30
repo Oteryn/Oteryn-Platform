@@ -7,7 +7,7 @@
 use std::{collections::BTreeMap, future::Future};
 
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -189,7 +189,7 @@ pub struct SearchCandidate {
 }
 
 impl SearchCandidate {
-    fn visible(&self, now: OffsetDateTime) -> bool {
+    pub(crate) fn visible(&self, now: OffsetDateTime) -> bool {
         !self.listing.id.is_nil()
             && matches!(self.listing.kind.as_str(), "character" | "item")
             && matches!(
@@ -255,13 +255,34 @@ pub trait SearchProjection: Send + Sync {
     }
 }
 
+/// Resolve one listing's current visibility when enabling a watch.
+pub trait WatchProjection: Send + Sync {
+    fn current_watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> impl Future<Output = Result<Option<SearchCandidate>, Error>> + Send;
+}
+
+impl<P: SearchProjection> WatchProjection for P {
+    async fn current_watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> Result<Option<SearchCandidate>, Error> {
+        self.watch_candidate(db, actor, listing).await
+    }
+}
+
 #[derive(Debug)]
 pub struct SearchPage {
     pub listings: Vec<SearchListing>,
     pub total: usize,
 }
 
-fn matches_query(row: &SearchListing, q: &SearchQuery) -> bool {
+pub(crate) fn matches_query(row: &SearchListing, q: &SearchQuery) -> bool {
     fn within(value: Option<i64>, low: Option<i64>, high: Option<i64>) -> bool {
         (low.is_none() && high.is_none())
             || value.is_some_and(|v| low.is_none_or(|l| v >= l) && high.is_none_or(|h| v <= h))
@@ -301,11 +322,11 @@ fn matches_query(row: &SearchListing, q: &SearchQuery) -> bool {
 pub struct BazaarSearch<A, P> {
     pool: PgPool,
     accounts: A,
-    projection: P,
+    pub(crate) projection: P,
     flags: SearchFlags,
 }
 
-impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
+impl<A: Accounts, P> BazaarSearch<A, P> {
     pub fn new(pool: PgPool, accounts: A, projection: P, flags: SearchFlags) -> Self {
         Self {
             pool,
@@ -339,11 +360,11 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         Ok(())
     }
 
-    pub async fn search(
+    pub(crate) async fn begin_search(
         &self,
         actor: Option<Uuid>,
         query: &SearchQuery,
-    ) -> Result<SearchPage, Error> {
+    ) -> Result<Transaction<'_, Postgres>, Error> {
         self.enabled()?;
         query.validate()?;
         if actor.is_none() && !matches!(query.tab, SearchTab::Current | SearchTab::Ended) {
@@ -359,6 +380,18 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
         if let Some(actor) = actor {
             self.authorize(&mut tx, actor).await?;
         }
+        Ok(tx)
+    }
+
+    pub async fn search(
+        &self,
+        actor: Option<Uuid>,
+        query: &SearchQuery,
+    ) -> Result<SearchPage, Error>
+    where
+        P: SearchProjection,
+    {
+        let mut tx = self.begin_search(actor, query).await?;
         let candidates = self
             .projection
             .candidates_for(&mut tx, actor, query)
@@ -434,7 +467,10 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
 
     /// Idempotent set/remove, scoped to the authenticated account. Removing a hidden
     /// listing remains possible; adding one requires current public evidence.
-    pub async fn watch(&self, actor: Uuid, listing: Uuid, enabled: bool) -> Result<(), Error> {
+    pub async fn watch(&self, actor: Uuid, listing: Uuid, enabled: bool) -> Result<(), Error>
+    where
+        P: WatchProjection,
+    {
         self.enabled()?;
         if listing.is_nil() {
             return Err(Error::InvalidInput);
@@ -453,7 +489,7 @@ impl<A: Accounts, P: SearchProjection> BazaarSearch<A, P> {
             .ok_or(Error::NotFound)?;
             let candidate = self
                 .projection
-                .watch_candidate(&mut tx, actor, listing)
+                .current_watch_candidate(&mut tx, actor, listing)
                 .await?;
             let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&mut *tx)

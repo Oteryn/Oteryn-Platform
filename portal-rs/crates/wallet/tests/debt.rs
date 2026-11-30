@@ -35,6 +35,10 @@ struct Database {
 }
 impl Database {
     async fn open() -> Option<Self> {
+        Self::open_at(None).await
+    }
+
+    async fn open_at(version: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL wallet debt test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -49,7 +53,14 @@ impl Database {
         // Migrations run without the statement timeout: they wait on the
         // migrator's database-wide lock while other schemas migrate.
         let migrator = Self::pool(&url, &schema, 1, false).await;
-        oteryn_db::migrate(&migrator).await.unwrap();
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR
+                .run_to(version, &migrator)
+                .await
+                .unwrap();
+        } else {
+            oteryn_db::migrate(&migrator).await.unwrap();
+        }
         migrator.close().await;
         let pool = Self::pool(&url, &schema, 25, true).await;
         Some(Self {
@@ -60,6 +71,7 @@ impl Database {
     }
     async fn pool(url: &str, schema: &str, size: u32, timeout: bool) -> PgPool {
         let search_path = format!("SET search_path TO {schema}, pg_catalog");
+        let configured = oteryn_db::lazy_pool(url).expect("test pool options");
         PgPoolOptions::new()
             .max_connections(size)
             .after_connect(move |conn, _| {
@@ -76,7 +88,7 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(url)
+            .connect_with((*configured.connect_options()).clone())
             .await
             .unwrap()
     }
@@ -948,6 +960,177 @@ async fn browser_transfer_combines_maturity_and_recovery_under_the_wallet_lock()
     assert_eq!(replay.available_after, first.available_after);
     assert_eq!(replay.occurred_at, first.occurred_at);
     assert_eq!(db.available(recipient).await, 31);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_credential_holds_keep_their_write_time_deadlines()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PORTAL_TEST_CREDENTIAL_HOLD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "postgres_credential_holds_keep_their_write_time_deadlines",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_WALLET_SENSITIVE_HOLD_HOURS", "1")
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let sender = create_account(&db).await?;
+    let recipient = create_account(&db).await?;
+    ledger.adjust(id(), sender, 50, recipient, "Funds").await?;
+
+    let mut write = db.pool.begin().await?;
+    sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','24',true)")
+        .execute(&mut *write)
+        .await?;
+    sqlx::query("UPDATE accounts SET native_security_generation=2 WHERE id=$1")
+        .bind(sender)
+        .execute(&mut *write)
+        .await?;
+    let changed_at: time::OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         VALUES ($1,'identity.password_reset_completed','password-reset','{}','{}',
+                 uuidv7(),now()-interval '2 hours') RETURNING created_at",
+    )
+    .bind(sender)
+    .fetch_one(&mut *write)
+    .await?;
+    write.commit().await?;
+
+    let until = changed_at + time::Duration::hours(24);
+    refused(
+        ledger.browser_transfer(id(), sender, recipient, 10).await,
+        Refusal::SensitiveHold { until },
+    );
+    let mut view = db.pool.begin().await?;
+    let snapshot = admin_view::read_in(&mut view, sender, None)
+        .await?
+        .ok_or("Wallet snapshot")?;
+    assert!(snapshot.recovery_hold_active);
+    assert_eq!(snapshot.recovery_hold_until, Some(until));
+    let reviewed = recovery_events_in(&mut view, sender).await?;
+    assert_eq!(reviewed.len(), 1);
+    view.commit().await?;
+
+    let mut write = db.pool.begin().await?;
+    sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','0',true)")
+        .execute(&mut *write)
+        .await?;
+    sqlx::query("UPDATE accounts SET native_security_generation=3 WHERE id=$1")
+        .bind(sender)
+        .execute(&mut *write)
+        .await?;
+    sqlx::query("INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')")
+        .bind(sender)
+        .execute(&mut *write)
+        .await?;
+    write.commit().await?;
+    let generations: Vec<(i64, Option<time::OffsetDateTime>)> = sqlx::query_as(
+        "SELECT security_generation,hold_until FROM wallet_credential_changes
+         WHERE account_id=$1 ORDER BY security_generation",
+    )
+    .bind(sender)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(generations, [(2, Some(until)), (3, None)]);
+    refused(
+        ledger.browser_transfer(id(), sender, recipient, 10).await,
+        Refusal::SensitiveHold { until },
+    );
+    let lift_request = id();
+    for _ in 0..2 {
+        let mut lift = db.pool.begin().await?;
+        lift_recovery_hold_in(
+            &mut lift,
+            lift_request,
+            sender,
+            recipient,
+            "Reviewed reset",
+            &reviewed,
+        )
+        .await?;
+        lift.commit().await?;
+    }
+    ledger.browser_transfer(id(), sender, recipient, 10).await?;
+    assert_eq!(db.available(sender).await, 40);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='wallet.recovery_hold_lifted'",
+    )
+    .bind(lift_request)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(audits, 1);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_at(Some(20261201060000))
+        .await
+        .ok_or("PostgreSQL required")?;
+    let account = create_account(&db).await?;
+    let prior_lift: String = sqlx::query_scalar(
+        "INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')
+         RETURNING 'recovery-key:' || id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO wallet_lifted_credential_events VALUES ($1,$2)")
+        .bind(account)
+        .bind(&prior_lift)
+        .execute(&db.pool)
+        .await?;
+    let changed: time::OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_recovery_key_events(account_id,kind,created_at)
+         VALUES ($1,'used',now()-interval '1 hour') RETURNING created_at",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+
+    let mut migrator = db.pool.acquire().await?;
+    sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','12',false)")
+        .execute(&mut *migrator)
+        .await?;
+    oteryn_db::MIGRATOR.run(&mut *migrator).await?;
+    drop(migrator);
+
+    let mut view = db.pool.begin().await?;
+    let snapshot = admin_view::read_in(&mut view, account, None)
+        .await?
+        .ok_or("Wallet snapshot")?;
+    assert_eq!(
+        snapshot.recovery_hold_until,
+        Some(changed + time::Duration::hours(12))
+    );
+    let review = recovery_events_in(&mut view, account).await?;
+    assert_eq!(review.len(), 1);
+    assert_ne!(review[0], prior_lift);
+    let generation: Option<i64> =
+        sqlx::query_scalar("SELECT security_generation FROM wallet_credential_changes WHERE event_key=$1 AND account_id=$2")
+            .bind(&review[0])
+            .bind(account)
+            .fetch_one(&mut *view)
+            .await?;
+    assert_eq!(generation, None);
+    view.commit().await?;
     db.close().await;
     Ok(())
 }
