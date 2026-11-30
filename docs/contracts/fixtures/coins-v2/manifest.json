@@ -15,6 +15,16 @@
       "file": "receipt.json",
       "size": 344,
       "sha256": "ffed8b1cc27953235842fbc1ab9caab69acd67b97af35a948ce14308da9342b4"
+    },
+    {
+      "file": "unavailable.json",
+      "size": 24,
+      "sha256": "beabaa6c436d94a325a297d152f81267a57d4fa4c11b63378956fc57f9799b0e"
+    },
+    {
+      "file": "indeterminate.json",
+      "size": 80,
+      "sha256": "968073599760f725071171b33a4ca65c8dad97bd88aaeffb5df8929cb333889e"
     }
   ]
 }
