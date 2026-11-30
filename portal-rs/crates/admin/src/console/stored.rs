@@ -161,6 +161,9 @@ impl StoredChannel {
         operation: Operation,
         target: Option<&str>,
     ) -> Result<control::Target, Error> {
+        if control::catalog::GLOBAL_READS.contains(&operation.name()) {
+            return Ok(control::Target::default());
+        }
         let (world_id, node_id) = match (operation, target) {
             (Operation::World, Some(id)) if owner.served_worlds.iter().any(|world| world == id) => {
                 (Some(id.to_owned()), None)
@@ -168,6 +171,10 @@ impl StoredChannel {
             (Operation::Node, Some(id)) if owner.served_nodes.iter().any(|node| node == id) => {
                 (None, Some(id.to_owned()))
             }
+            (Operation::Worlds, None) => match owner.served_worlds.as_slice() {
+                [world] => (Some(world.clone()), None),
+                _ => return Err(Error::Unavailable),
+            },
             (Operation::World | Operation::Node, _) => return Err(Error::Unavailable),
             _ => return Self::target(owner, target, None),
         };
@@ -178,6 +185,14 @@ impl StoredChannel {
             account_ref: None,
         })
     }
+
+    fn ops_params(operation: Operation) -> Value {
+        match operation {
+            Operation::Worlds | Operation::Nodes | Operation::Migrations => json!({"limit":100}),
+            _ => json!({}),
+        }
+    }
+
     async fn submit_query(
         &self,
         actor: CheckContext,
@@ -715,16 +730,31 @@ impl Channel for StoredChannel {
             .owner(&mut tx, Some(agent), operation.name(), target)
             .await?;
         let scope = Self::ops_target(&owner, operation, target)?;
+        let params = Self::ops_params(operation);
         let selected = Self::authorized_request(
             &mut tx,
             actor,
             &owner,
             operation.name(),
             &scope,
-            &json!({}),
+            &params,
             request,
         )
         .await?;
+        let selected = if selected.is_none() && params != json!({}) {
+            Self::authorized_request(
+                &mut tx,
+                actor,
+                &owner,
+                operation.name(),
+                &scope,
+                &json!({}),
+                request,
+            )
+            .await?
+        } else {
+            selected
+        };
         let status = selected.as_ref().map_or(QueryStatus::Pending, |request| {
             use control::Status;
             match request.status {
@@ -805,7 +835,7 @@ impl Channel for StoredChannel {
                 operation: operation.name(),
                 permission: operation.permission(),
                 target: scope,
-                params: json!({}),
+                params: Self::ops_params(operation),
                 risk: control::RiskClass::R0,
                 retry: None,
             },
