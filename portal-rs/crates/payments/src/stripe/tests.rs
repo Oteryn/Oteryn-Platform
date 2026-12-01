@@ -3640,6 +3640,15 @@ async fn bind_qualified_order(h: &Harness, order: &CoinOrder, live: bool) -> Tes
 
 #[tokio::test]
 async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit() -> TestResult {
+    staff_pre_credit_refund_after_dispute(false).await
+}
+
+#[tokio::test]
+async fn postgres_staff_pre_credit_refund_restores_from_provider_readback() -> TestResult {
+    staff_pre_credit_refund_after_dispute(true).await
+}
+
+async fn staff_pre_credit_refund_after_dispute(restored: bool) -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let remote = Arc::new(QualifiedRemote::default());
     let (h, provider) = Harness::qualified(remote.clone()).await?;
@@ -3650,13 +3659,9 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
         .bind(h.payer)
         .execute(&h.pool)
         .await?;
+    let now = webhook::now()?;
     h.deliver(
-        &charge_capture(
-            &order,
-            "staff_precredit",
-            webhook::now()?,
-            authenticated_card(),
-        ),
+        &charge_capture(&order, "staff_precredit", now - 10, authenticated_card()),
         StatusCode::OK,
     )
     .await?;
@@ -3671,11 +3676,51 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
     let dispatch = crate::refund_policy::Dispatch::for_checkout(
         h.pool.clone(),
         provider.environment.clone(),
-        Some(provider),
+        Some(provider.clone()),
     );
-    let mut tx = h.pool.begin().await?;
     let request = Uuid::now_v7();
     let actor = Uuid::now_v7();
+    for (dispute_id, initial, terminal, timestamp) in [
+        ("dp_staff_open", "needs_response", "prevented", now - 8),
+        (
+            "dp_staff_inquiry",
+            "warning_needs_response",
+            "withdrawn",
+            now - 6,
+        ),
+    ] {
+        let mut opened = qualified_dispute(&order, dispute_id, initial, timestamp);
+        opened["type"] = json!("charge.dispute.created");
+        opened["data"]["object"]["id"] = json!(dispute_id);
+        h.deliver(&opened, StatusCode::OK).await?;
+        let mut tx = h.pool.begin().await?;
+        assert_eq!(
+            dispatch.preview_in(&mut tx, intent, None).await,
+            Err(crate::refund_policy::Refusal::UnavailablePurchase)
+        );
+        assert_eq!(
+            dispatch
+                .queue_in(&mut tx, intent, request, None, actor, None)
+                .await,
+            Err(crate::refund_policy::Refusal::UnavailablePurchase)
+        );
+        tx.rollback().await?;
+        let mut closed = qualified_dispute(
+            &order,
+            &format!("{dispute_id}_closed"),
+            terminal,
+            timestamp + 1,
+        );
+        closed["data"]["object"]["id"] = json!(dispute_id);
+        h.deliver(&closed, StatusCode::OK).await?;
+        assert_eq!(h.deliver(&opened, StatusCode::OK).await?["replay"], true);
+    }
+    let mut superseded = partial_reversal(&order, "staff_old_loss", true, now - 8, true);
+    superseded["data"]["object"]["id"] = json!("dp_staff_open");
+    h.deliver(&superseded, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_staff_old_loss").await?, "ignored");
+    let mut tx = h.pool.begin().await?;
     let quote = dispatch.preview_in(&mut tx, intent, None).await?;
     assert_eq!((quote.coins, quote.amount.minor_units), (0, 499));
     assert!(
@@ -3694,6 +3739,12 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
         .queue_in(&mut tx, intent, request, None, actor, None)
         .await?;
     tx.commit().await?;
+    let mut tx = h.pool.begin().await?;
+    let replay = dispatch
+        .queue_in(&mut tx, intent, request, None, actor, None)
+        .await?;
+    assert_eq!(replay.request_id, request);
+    tx.commit().await?;
     sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
         .bind(h.payer)
         .execute(&h.pool)
@@ -3702,11 +3753,98 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
         h.coins.reconcile(h.payer, order.request_id).await,
         Err(CoinError::Conflict)
     ));
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let panel = crate::account::router(
+        h.pool.clone(),
+        crate::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+    let history = async |lang: &str, label: &str| -> TestResult {
+        let response = panel
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/panel/payments"))
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(label));
+        assert!(!html.contains("/payments/receipts/"));
+        assert!(!html.contains(&checkout_path(order.order_id)));
+        Ok(())
+    };
+    history("en", "Refund queued").await?;
+    history("pl", "Zwrot oczekuje na realizację").await?;
     let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
     assert_eq!(jobs.len(), 1);
-    dispatch.deliver(&jobs[0]).await?;
-    dispatch.deliver(&jobs[0]).await?;
+    drop(dispatch);
+    let worker = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider.clone()),
+    );
+    let intervening =
+        qualified_dispute(&order, "staff_intervening_open", "needs_response", now - 2);
+    h.deliver(&intervening, StatusCode::OK).await?;
+    assert!(matches!(
+        worker.deliver(&jobs[0]).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        0
+    );
+    let closed = qualified_dispute(&order, "staff_intervening_closed", "prevented", now - 1);
+    h.deliver(&closed, StatusCode::OK).await?;
+    assert!(oteryn_db::outbox::finish(&h.pool, &jobs[0], Some("dispute open"), false).await?);
+    sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(jobs[0].id)
+        .execute(&h.pool)
+        .await?;
+    let retry = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(retry.len(), 1);
+    assert_eq!(
+        (retry[0].id, retry[0].attempts),
+        (jobs[0].id, jobs[0].attempts + 1)
+    );
+    if restored {
+        // The database snapshot has the booking but predates the POST. Stripe
+        // still knows the tagged payout that occurred after the snapshot.
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .successful_refund = Some(json!({
+            "id":"re_precredit_restore","status":"succeeded","amount":499,"currency":"pln",
+            "payment_intent":pi(&order),"metadata":{"oteryn_refund":request}
+        }));
+    }
+    drop(worker);
+    let restarted = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    );
+    restarted.deliver(&retry[0]).await?;
+    restarted.deliver(&retry[0]).await?;
+    assert!(oteryn_db::outbox::finish(&h.pool, &retry[0], None, false).await?);
     h.assert_state(&order, OrderState::Refunded, 0).await?;
+    let settled = [h.coins.order(h.payer, order.request_id).await?];
+    assert_eq!(h.coins.browser_orders(h.payer).await?, settled);
+    assert_eq!(
+        h.coins.catalogue(h.payer, None).await?.recent_orders,
+        settled
+    );
+    history("en", "Refunded").await?;
+    history("pl", "Zwrócona").await?;
     let recorded: (String, bool, Option<Uuid>) = sqlx::query_as(
         "SELECT i.state,o.review_required,o.receipt_id
          FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id
@@ -3723,8 +3861,73 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
             .map_err(|_| "remote fixture lock")?
             .refunds
             .len(),
-        1
+        usize::from(!restored)
     );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_staff_pre_credit_refund_refuses_retained_dispute_loss_after_closure() -> TestResult
+{
+    use crate::refund_policy::{Dispatch, Refusal};
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "precredit_loss_capture",
+            now - 4,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let mut lost = partial_reversal(&order, "precredit_loss", true, now - 3, true);
+    lost["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_precredit_loss","currency":"pln","reporting_category":"dispute","amount":-125
+    }]);
+    h.deliver(&lost, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    let current = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(current.state, OrderState::Processing);
+    assert!(current.review_required && current.receipt_id.is_none());
+    let mut withdrawn = qualified_dispute(&order, "precredit_loss_closed", "withdrawn", now - 1);
+    withdrawn["data"]["object"]["amount"] = json!(125);
+    h.deliver(&withdrawn, StatusCode::OK).await?;
+    let (intent, retained): (Uuid, i64) = sqlx::query_as(
+        "SELECT payment_intent_id,
+                (SELECT sum(minor_units)::bigint FROM coin_capture_reversals
+                 WHERE order_id=o.id AND phase='lost')
+         FROM coin_purchase_orders o WHERE id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(retained, 125);
+
+    let dispatch =
+        Dispatch::for_checkout(h.pool.clone(), provider.environment.clone(), Some(provider));
+    let mut tx = h.pool.begin().await?;
+    assert_eq!(
+        dispatch.preview_in(&mut tx, intent, None).await,
+        Err(Refusal::UnavailablePurchase)
+    );
+    assert_eq!(
+        dispatch
+            .queue_in(&mut tx, intent, Uuid::now_v7(), None, Uuid::now_v7(), None)
+            .await,
+        Err(Refusal::UnavailablePurchase)
+    );
+    tx.commit().await?;
+    assert!(oteryn_db::outbox::claim(&h.pool, 5, 60).await?.is_empty());
     h.close().await
 }
 

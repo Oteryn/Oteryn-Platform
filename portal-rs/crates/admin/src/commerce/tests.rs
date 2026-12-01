@@ -3931,3 +3931,229 @@ async fn postgres_configured_commerce_refunds_verified_uncredited_sandbox_orders
     assert_eq!(h.count("coin_purchase_reversals").await, 0);
     h.close().await;
 }
+
+#[tokio::test]
+async fn postgres_staff_full_refund_after_stripe_dispute_withdrawal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let custody = std::env::temp_dir().join(format!("staff-refund-{}", Uuid::now_v7()));
+    std::fs::create_dir(&custody)?;
+    let key = custody.join("key");
+    let webhook = custody.join("webhook");
+    std::fs::write(&key, "sk_test_staff_refund_fixture")?;
+    std::fs::write(&webhook, "whsec_staff_refund_fixture")?;
+    let dispatch = oteryn_payments::refund_policy::Dispatch::configured(h.pool.clone(), |name| {
+        Some(match name {
+            "OTERYN_REFUNDS_ENABLED" | "OTERYN_STRIPE_ENABLED" => "true".into(),
+            "OTERYN_ENV" => "testing".into(),
+            "OTERYN_PUBLIC_ORIGIN" => "https://staff.test".into(),
+            "OTERYN_STRIPE_MERCHANT_ACCOUNT" => "acct_staff".into(),
+            "OTERYN_STRIPE_SECRET_KEY_FILE" => key.to_str()?.into(),
+            "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => webhook.to_str()?.into(),
+            _ => return None,
+        })
+    });
+    std::fs::remove_dir_all(custody)?;
+    let dispatch = dispatch.ok_or("Stripe refund fixture must be enabled")?;
+
+    let intent = Uuid::now_v7();
+    let order = Uuid::now_v7();
+    sqlx::query(
+        "WITH intent AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES($1,$2,'stripe','cs_staff',499,'PLN','succeeded') RETURNING id
+         ), verified AS (
+             INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+             SELECT uuidv7(),'stripe','evt_staff_capture',id,'succeeded' FROM intent
+         ), quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+             VALUES(uuidv7(),$2,uuidv7(),100,499,'PLN',2,'stripe:testing',now()) RETURNING id,package_id
+         )
+         INSERT INTO coin_purchase_orders
+             (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,
+              environment,payment_intent_id,state,code,review_required)
+         SELECT $3,$2,uuidv7(),id,package_id,100,499,'PLN',2,'stripe:testing',$1,
+                'processing','COIN_ORDER_PROCESSING',true FROM quote",
+    )
+    .bind(intent).bind(h.target).bind(order).execute(&h.pool).await?;
+    let mut tx = h.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+                 VALUES($1,'cs_staff','pi_staff',now())",
+    )
+    .bind(order)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO stripe_checkout_requests
+                    (order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+                 VALUES($1,'stripe:testing','acct_staff',uuidv7(),499,'PLN','{}','bound')")
+        .bind(order).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO stripe_capture_evidence
+                    (order_id,environment,merchant,capture_id,payment_intent,captured_at,
+                     method,market,authentication,minor_units,currency)
+                 VALUES($1,'stripe:testing','acct_staff','ch_staff','pi_staff',now(),
+                        'card','PL','3ds_authenticated',499,'PLN')",
+    )
+    .bind(order)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let record_dispute = async |event: &str, kind: &str, status: &str, age: i32| {
+        sqlx::query(
+            "WITH verified AS (
+                 INSERT INTO stripe_verified_events(environment,merchant,event_id,kind,body_sha256,outcome)
+                 VALUES('stripe:testing','acct_staff',$1,$2,decode(repeat('00',32),'hex'),'ignored')
+                 RETURNING environment,merchant,event_id
+             )
+             INSERT INTO stripe_dispute_revisions(environment,merchant,event_id,dispute_id,order_id,
+                         payer,capture_id,provider_time,status,reason,minor_units,currency)
+             SELECT environment,merchant,event_id,'dp_staff',$3,$4,'ch_staff',
+                    now()-make_interval(secs => $6::int),$5,'fraudulent',499,'PLN'
+             FROM verified",
+        )
+        .bind(event).bind(kind).bind(order).bind(h.target).bind(status).bind(age)
+        .execute(&h.pool).await
+    };
+    record_dispute("evt_staff_open", "charge.dispute.created", "open", 3600).await?;
+    let command = request(intent, Command::Refund);
+    let submit = async |enabled,
+                        language: &str,
+                        title: &str,
+                        expected,
+                        message: Option<&str>|
+           -> Result<(), Box<dyn std::error::Error>> {
+        let flags = Flags {
+            refunds: enabled,
+            ..flags()
+        };
+        let mut effects = domain_effects(h.pool.clone(), flags, None);
+        effects.payments.coin_refunds = enabled.then(|| dispatch.clone());
+        let app = router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(h.actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            effects,
+            flags,
+        );
+        let page = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("/admin/commerce?lang={language}"))
+                    .header("host", "staff.test")
+                    .header("accept-language", language)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let cookie = page.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let html = String::from_utf8(to_bytes(page.into_body(), 200_000).await?.to_vec())?;
+        assert!(html.contains("action=\"/admin/commerce/reconcile\""));
+        assert_eq!(html.contains(title), enabled);
+        assert_eq!(html.contains("action=\"/admin/commerce/refund\""), enabled);
+        let token = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let post = |token: &str| {
+            HttpRequest::post("/admin/commerce/refund")
+                .header("host", "staff.test")
+                .header("accept-language", language)
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={token}&request_id={}&target={intent}&reason=Reviewed+support+request",
+                    command.request_id
+                )))
+        };
+        assert_eq!(
+            app.clone().oneshot(post("invalid")?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = app.oneshot(post(token)?).await?;
+        assert_eq!(response.status(), expected, "{language}");
+        if let Some(message) = message {
+            assert!(
+                String::from_utf8(to_bytes(response.into_body(), 200_000).await?.to_vec())?
+                    .contains(message)
+            );
+        }
+        assert_eq!(h.count("outbox").await, 0);
+        Ok(())
+    };
+    let locales = [
+        (
+            "en",
+            "Request full refund",
+            "This purchase is unavailable for refund.",
+        ),
+        (
+            "pl",
+            "Zleć pełny zwrot",
+            "Ten zakup nie kwalifikuje się do zwrotu.",
+        ),
+    ];
+    for (language, title, refusal) in locales {
+        submit(true, language, title, StatusCode::CONFLICT, Some(refusal)).await?;
+    }
+    record_dispute(
+        "evt_staff_withdrawn",
+        "charge.dispute.closed",
+        "withdrawn",
+        0,
+    )
+    .await?;
+    for (language, title, _) in locales {
+        submit(false, language, title, StatusCode::NOT_FOUND, None).await?;
+    }
+    for (language, title, _) in locales {
+        submit(true, language, title, StatusCode::SEE_OTHER, None).await?;
+    }
+
+    let mut effects = domain_effects(h.pool.clone(), flags(), None);
+    effects.payments.coin_refunds = Some(dispatch);
+    let staff = Commerce::new(h.pool.clone(), Authority(h.pool.clone()), effects, flags());
+    let first = context(&h.pool, h.actor).await;
+    let second = context(&h.pool, h.second).await;
+    assert!(matches!(
+        staff.approve(first, command.request_id).await,
+        Err(Error::Denied)
+    ));
+    assert!(!staff.approve(second, command.request_id).await?.pending);
+    assert!(staff.approve(second, command.request_id).await?.replayed);
+    let jobs = oteryn_db::outbox::claim(&h.pool, 2, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected one durable Stripe refund job".into());
+    };
+    assert_eq!(job.kind, oteryn_payments::refund_policy::JOB_KIND);
+    let booking: oteryn_payments::refund_policy::Refund = serde_json::from_str(&job.payload)?;
+    assert_eq!(
+        (
+            booking.order,
+            booking.request_id,
+            booking.coins,
+            booking.amount.minor_units
+        ),
+        (order, command.request_id, 0, 499)
+    );
+    assert_eq!(h.count("stripe_pre_credit_refunds").await, 1);
+    assert_eq!(h.count("wallet_operations").await, 0);
+    h.close().await;
+    Ok(())
+}
