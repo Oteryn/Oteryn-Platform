@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-stack">
+  <h1>{{ title }}</h1>
+  <p>{{ start_date }} – {{ end_date }} UTC</p>
+  <p><a href="reports/weekly-note?week={{ start }}">{{ weekly_notes }}</a></p>
+  <dl>
+    <dt>{{ sessions }}</dt><dd>{{ count }}</dd>
+    <dt>{{ duration }}</dt><dd>{{ seconds }}</dd>
+    <dt>{{ gained }}</dt><dd>{{ gain }}</dd>
+    <dt>{{ lost }}</dt><dd>{{ loss }}</dd>
+  </dl>
+  <nav aria-label="{{ title }}">
+    <a href="?week={{ start }}&amp;format=json">JSON</a>
+    <a href="?week={{ start }}&amp;format=csv&amp;dataset=sessions">CSV ({{ sessions }})</a>
+    <a href="?week={{ start }}&amp;format=csv&amp;dataset=drops">CSV ({{ drops }})</a>
+  </nav>
+  <ul>
+    {% for session in report.sessions %}
+    <li>{{ session.id }} <a href="reports/notes?kind=session&amp;id={{ session.id }}">{{ note_label }}</a>
+    <a href="reports/notes?kind=character&amp;id={{ session.character_id }}">{{ character_note }}</a></li>
+    {% endfor %}
+  </ul>
+  {% include "playerdata/reports/email.html" %}
+</main>
+</body>
+</html>

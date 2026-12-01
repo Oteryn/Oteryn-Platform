@@ -1,32 +1,32 @@
 # Weekly reports and private annotations
 
-`Reports` is the T82 service. `http::router` accepts an explicitly supplied service;
-`http::configured_router` defaults to disabled and uses `DenySource`. No public
-character projection, browser account ID or direct Game database can supply authority.
-The binary mounts the configured router. `OTERYN_JOURNAL_REPORTS_ENABLED=true`
-only enables the surface: it cannot enable the missing source adapter.
+`Reports` is the T82 service. The configured router enables gameplay reports
+only with `OTERYN_JOURNAL_REPORTS_ENABLED=true`. It reads the private G-9 journal
+for `PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY`, under the current ownership,
+restore, erasure and retention fences. Source outages and missing coverage show
+the unavailable page and its link to private weekly notes.
 
-## Dependency integration
+## Weekly email
 
-T73 was not present at implementation time. Its adapter must implement
-`JournalSource` from accepted, private, complete journal projections. `snapshot`
-must establish current account privacy, authoritative transfer cut, restore
-fences, accepted retention and contiguous coverage of the requested interval,
-including known-empty intervals. It must fence response publication at an
-ownership/privacy change; a boolean copied from a historical row is insufficient.
-`authorize` applies the same requirements to a session or character annotation.
-Unknown source evidence denies access. A source outage is unavailable, not empty.
-The default source denies every operation. No ingest wire is invented here;
-G-9/G-10/G-11 ingestion belongs to the upstream private journal boundary.
+Set `OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp` to run the weekly email worker
+with the Reports flag enabled. It requires report opt-in and News email consent.
+Owners can manage report consent even when coverage is unavailable. The worker
+reserves the account/week with its reference-only job, checks coverage, and
+rechecks both consents before committing the SMTP handoff. Pre-handoff
+availability failures defer the job. The worker skips expired reports and
+accounts without active consent.
 
-T36 is used through its public `Notifications` API. A worker with a qualified
-source can invoke `email_week` once a completed week is ready. The operation
-requires both default-off flags, a report opt-in and the existing optional News
-email preference. It deduplicates account/week in the same transaction as the
-notification outbox. Mail contains a sign-in link only, never counts, drops or
-notes. Report opt-out prevents new enqueues; already queued links remain governed
-by T36's delivery-time account and News consent checks. An independent journal
-mail category and scheduling registration require the notification owner.
+Stop older weekly workers before applying migration `20261215001440`. Keep
+weekly email disabled if rolling back to an older worker.
+The migration preserves never-claimed jobs and marks older handoffs of unknown
+outcome as uncertain. The worker persists uncertainty before contacting SMTP
+and records confirmed acceptance after SMTP replies. A process failure between
+those writes can leave the email unsent or unconfirmed. A retry does not send it
+again. After restoring a PostgreSQL snapshot that could predate handoff records,
+keep weekly email disabled until the affected reservations have been reconciled
+with the mail system.
+
+## Private exports
 
 T09 has no section-provider registry. `export_notes` is the composition seam for
 its owner-scoped export; `weekly` provides retained session/drop projections.
@@ -42,7 +42,10 @@ this task does not edit identity implementation files.
 - Reports select sessions by durable end time in a completed UTC Monday-to-Monday
   week. A session is never split between reports. Drops are selected through those
   sessions, including occurrences before the week boundary. Drop quantities are
-  not added to loot a second time. Incomplete sessions deny the whole report.
+  not added to loot a second time. Reports include solo sessions only, and omit
+  party and mixed sessions as a whole. An unresolved session that could belong
+  to the selected week makes the report unavailable. Unseen stream revisions
+  remain a coverage gap because G-9 has no event-time watermark.
 - G-9's proposed 90-day bound is stricter than the plan's 365-day detail retention;
   out-of-window requests deny. The adapter must apply record-level expiry, deletion
   and replay fences. An unknown transfer cut denies both possible owners.
@@ -56,8 +59,9 @@ this task does not edit identity implementation files.
 
 ## Browser surface
 
-Both `pl` and `en` expose `/account/journal/reports` with a required `week` Unix
-second timestamp. `format=json` downloads the report; `format=csv` with
+Both `pl` and `en` expose `/account/journal/reports` with an optional `week` Unix
+second timestamp that defaults to the last closed week. `format=json` downloads
+the report. `format=csv` with
 `dataset=sessions` or `dataset=drops` selects a CSV. Unknown formats deny.
 `reports/notes?kind=session|character&id=<uuid7>` reads or updates a plain-text
 annotation; POST requires the current session CSRF token, and empty text deletes.
@@ -68,5 +72,4 @@ Foreign targets return 404 and malformed or excessive notes return 422.
 
 The annotation tables cascade on account erasure. A journal adapter must suppress
 expired/deleted targets immediately and coordinate annotation payload purging with
-its retention job before activation. No upstream ingestion or mail scheduler is
-activated by this task.
+its retention job before activation.

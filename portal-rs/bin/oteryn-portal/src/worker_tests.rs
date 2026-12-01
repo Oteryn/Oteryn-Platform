@@ -2679,6 +2679,231 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
             )
         );
     }
+    let (job, state, _, smtp) = weekly_job(&db.pool, accounts["send"]).await?;
+    assert_eq!((state.as_str(), smtp.as_deref()), ("done", Some("sent")));
+    query("UPDATE outbox SET state='pending',run_after=now() WHERE id=$1").bind(job).execute(&db.pool).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert_eq!(capture.emails.lock().map_err(|e| e.to_string())?.len(), 1);
+    db.close().await
+}
+
+const WEEKLY_ORIGIN: &str = "https://portal.example.test";
+
+fn weekly_registry(
+    pool: &PgPool,
+    sender: Arc<dyn oteryn_notify::EmailSender>,
+    unavailable: Vec<Uuid>,
+) -> Result<Registry, String> {
+    let mut registry = Registry::default();
+    register_weekly_reports(
+        &mut registry,
+        reports::Reports {
+            pool: pool.clone(),
+            source: Arc::new(WeeklyTestSource { unavailable }),
+            flags: reports::Flags { enabled: true, weekly_email: true },
+        },
+        sender,
+        oteryn_notify::Unsubscribe::new(vec![42; 32], format!("{WEEKLY_ORIGIN}/unsubscribe"))
+            .map_err(|e| e.to_string())?,
+        WEEKLY_ORIGIN.into(),
+    )?;
+    Ok(registry)
+}
+
+async fn weekly_subscriber(pool: &PgPool, email: &str, lang: &str) -> Result<Uuid, outbox::Error> {
+    let account: Uuid = query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,'x','active',$2,now()) RETURNING id",
+    )
+    .bind(email).bind(lang).fetch_one(pool).await?;
+    query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)")
+        .bind(account).execute(pool).await?;
+    query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+        .bind(account).execute(pool).await?;
+    Ok(account)
+}
+
+async fn queue_weekly_reports(db: &Database) -> TestResult {
+    let mut scheduler = weekly_registry(&db.pool, Arc::new(oteryn_notify::CaptureSender::default()), vec![])?;
+    scheduler.disabled.push(weekly::DELIVERY_JOB.into());
+    db.enqueue(weekly::SCHEDULE_JOB, "weekly", 5).await?;
+    assert_eq!(scheduler.batch(&db.pool).await?, 1);
+    Ok(())
+}
+
+async fn weekly_job(pool: &PgPool, account: Uuid) -> Result<(Uuid, String, i32, Option<String>), outbox::Error> {
+    outbox::query_as(
+        "SELECT j.id,j.state,j.attempts,d.smtp_state FROM pd_report_deliveries d
+         JOIN outbox j ON j.kind=$2 AND j.idempotency_key=d.account_id::text || ':' || d.week_start::text
+         WHERE d.account_id=$1",
+    ).bind(account).bind(weekly::DELIVERY_JOB).fetch_one(pool).await
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_defers_source_and_database_outages_until_recovery() -> TestResult {
+    let Some(db) = Database::new().await? else { return Ok(()); };
+    let account = weekly_subscriber(&db.pool, "retry@example.test", "pl").await?;
+    queue_weekly_reports(&db).await?;
+    let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let unavailable = weekly_registry(&db.pool, capture.clone(), vec![account])?;
+    for _ in 0..6 {
+        assert_eq!(unavailable.batch(&db.pool).await?, 1);
+        let (job, state, attempts, smtp) = weekly_job(&db.pool, account).await?;
+        assert_eq!((state.as_str(), attempts, smtp), ("pending", 0, None));
+        query("UPDATE outbox SET run_after=now() WHERE id=$1").bind(job).execute(&db.pool).await?;
+    }
+    let recovered = weekly_registry(&db.pool, capture.clone(), vec![])?;
+    let mut stalled = db.pool.begin().await?;
+    query("LOCK TABLE pd_report_preferences IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *stalled).await?;
+    assert_eq!(recovered.batch(&db.pool).await?, 1);
+    stalled.rollback().await?;
+    let (job, state, attempts, smtp) = weekly_job(&db.pool, account).await?;
+    assert_eq!((state.as_str(), attempts, smtp), ("pending", 0, None));
+    query("UPDATE outbox SET run_after=now() WHERE id=$1").bind(job).execute(&db.pool).await?;
+    query("ALTER TABLE pd_report_preferences RENAME TO unavailable_report_preferences").execute(&db.pool).await?;
+    assert_eq!(recovered.batch(&db.pool).await?, 1);
+    query("ALTER TABLE unavailable_report_preferences RENAME TO pd_report_preferences").execute(&db.pool).await?;
+    let (job, state, attempts, smtp) = weekly_job(&db.pool, account).await?;
+    assert_eq!((state.as_str(), attempts, smtp), ("pending", 0, None));
+    assert!(capture.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    query("UPDATE outbox SET run_after=now() WHERE id=$1").bind(job).execute(&db.pool).await?;
+    assert_eq!(recovered.batch(&db.pool).await?, 1);
+    let (_, state, _, smtp) = weekly_job(&db.pool, account).await?;
+    assert_eq!((state.as_str(), smtp.as_deref()), ("done", Some("sent")));
+    {
+        let emails = capture.emails.lock().map_err(|e| e.to_string())?;
+        assert_eq!(emails.len(), 1);
+        assert!(emails[0].text.contains("/pl/account/journal/reports?week="));
+    }
+    db.close().await
+}
+
+#[derive(Debug, Default)]
+struct LostWeeklyAcknowledgement {
+    calls: AtomicUsize,
+    accepted: tokio::sync::Notify,
+    block_after_acceptance: bool,
+}
+
+impl oteryn_notify::EmailSender for LostWeeklyAcknowledgement {
+    fn send<'a>(&'a self, _: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.accepted.notify_one();
+            if self.block_after_acceptance {
+                std::future::pending::<()>().await;
+            }
+            Err(std::io::Error::other("SMTP final response was lost").into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_does_not_replay_an_uncertain_smtp_handoff() -> TestResult {
+    let Some(db) = Database::new().await? else { return Ok(()); };
+    let account = weekly_subscriber(&db.pool, "uncertain@example.test", "en").await?;
+    queue_weekly_reports(&db).await?;
+    let sender = Arc::new(LostWeeklyAcknowledgement::default());
+    let registry = weekly_registry(&db.pool, sender.clone(), vec![])?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let (job, state, _, smtp) = weekly_job(&db.pool, account).await?;
+    assert_eq!((state.as_str(), smtp.as_deref()), ("done", Some("uncertain")));
+
+    query("UPDATE outbox SET state='pending',run_after=now() WHERE id=$1").bind(job).execute(&db.pool).await?;
+    let restarted = weekly_registry(&db.pool, sender.clone(), vec![])?;
+    assert_eq!(restarted.batch(&db.pool).await?, 1);
+    assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(weekly_job(&db.pool, account).await?.1, "done");
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_expired_lease_cannot_resend_an_in_flight_handoff() -> TestResult {
+    let Some(db) = Database::new().await? else { return Ok(()); };
+    let first = weekly_subscriber(&db.pool, "in-flight@example.test", "en").await?;
+    queue_weekly_reports(&db).await?;
+    let sender = Arc::new(LostWeeklyAcknowledgement {
+        block_after_acceptance: true,
+        ..LostWeeklyAcknowledgement::default()
+    });
+    let registry = weekly_registry(&db.pool, sender.clone(), vec![])?;
+    let stale = outbox::claim(&db.pool, 1, 60).await?.pop().ok_or("missing claim")?;
+    query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(stale.id).execute(&db.pool).await?;
+    let handler = registry.handlers.get(weekly::DELIVERY_JOB).cloned();
+    assert!(execute(&db.pool, &db.pool, stale, handler, Duration::from_secs(10)).await.is_err());
+    assert_eq!(sender.calls.load(Ordering::SeqCst), 0);
+    let pool = db.pool.clone();
+    let crashed = tokio::spawn(async move { registry.batch(&pool).await.map_err(|e| e.to_string()) });
+    tokio::time::timeout(Duration::from_secs(10), sender.accepted.notified()).await?;
+    crashed.abort();
+    assert!(crashed.await.is_err());
+    let (job, state, attempts, smtp) = weekly_job(&db.pool, first).await?;
+    assert_eq!((state.as_str(), attempts, smtp.as_deref()), ("running", 2, Some("uncertain")));
+    query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1").bind(job).execute(&db.pool).await?;
+    let restarted = weekly_registry(&db.pool, sender.clone(), vec![])?;
+    assert_eq!(restarted.batch(&db.pool).await?, 1);
+    assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(weekly_job(&db.pool, first).await?.1, "done");
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_schedule_rolls_back_reservation_when_outbox_rejects_insert() -> TestResult {
+    let Some(db) = Database::new().await? else { return Ok(()); };
+    let account = weekly_subscriber(&db.pool, "rollback@example.test", "en").await?;
+    query("ALTER TABLE outbox ADD CONSTRAINT reject_weekly_delivery CHECK (kind<>'journal.weekly-email.deliver')")
+        .execute(&db.pool).await?;
+    let schedule = db.enqueue(weekly::SCHEDULE_JOB, "rollback", 5).await?;
+    let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let mut registry = weekly_registry(&db.pool, capture, vec![])?;
+    registry.disabled.push(weekly::DELIVERY_JOB.into());
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let reserved: i64 = query_scalar("SELECT count(*) FROM pd_report_deliveries").fetch_one(&db.pool).await?;
+    assert_eq!(reserved, 0);
+    let state: String = query_scalar("SELECT state FROM outbox WHERE id=$1").bind(schedule).fetch_one(&db.pool).await?;
+    assert_eq!(state, "pending");
+    query("ALTER TABLE outbox DROP CONSTRAINT reject_weekly_delivery").execute(&db.pool).await?;
+    query("UPDATE outbox SET run_after=now() WHERE id=$1").bind(schedule).execute(&db.pool).await?;
+    let mut restarted = weekly_registry(&db.pool, Arc::new(oteryn_notify::CaptureSender::default()), vec![])?;
+    restarted.disabled.push(weekly::DELIVERY_JOB.into());
+    assert_eq!(restarted.batch(&db.pool).await?, 1);
+    assert_eq!(weekly_job(&db.pool, account).await?.1, "pending");
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_handoff_migration_preserves_never_claimed_jobs_and_fences_older_attempts() -> TestResult {
+    let Some(db) = Database::new().await? else { return Ok(()); };
+    let unclaimed = weekly_subscriber(&db.pool, "unclaimed@example.test", "en").await?;
+    let attempted = weekly_subscriber(&db.pool, "attempted@example.test", "en").await?;
+    let finished = weekly_subscriber(&db.pool, "finished@example.test", "en").await?;
+    let orphaned = weekly_subscriber(&db.pool, "orphaned@example.test", "en").await?;
+    queue_weekly_reports(&db).await?;
+    let attempted_job = weekly_job(&db.pool, attempted).await?.0;
+    let finished_job = weekly_job(&db.pool, finished).await?.0;
+    let orphaned_job = weekly_job(&db.pool, orphaned).await?.0;
+    let mut tx = db.pool.begin().await?;
+    query("ALTER TABLE pd_report_deliveries DROP COLUMN smtp_state").execute(&mut *tx).await?;
+    query("UPDATE outbox SET attempts=1 WHERE id=$1").bind(attempted_job).execute(&mut *tx).await?;
+    query("UPDATE outbox SET state='done',attempts=1 WHERE id=$1").bind(finished_job).execute(&mut *tx).await?;
+    query("DELETE FROM outbox WHERE id=$1").bind(orphaned_job).execute(&mut *tx).await?;
+    sqlx::raw_sql(include_str!("../../../migrations/20261215001440_weekly_report_smtp_handoff.sql"))
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert_eq!(weekly_job(&db.pool, unclaimed).await?.3, None);
+    for account in [attempted, finished, orphaned] {
+        let state: String = query_scalar("SELECT smtp_state FROM pd_report_deliveries WHERE account_id=$1")
+            .bind(account).fetch_one(&db.pool).await?;
+        assert_eq!(state, "uncertain");
+    }
+    let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let registry = weekly_registry(&db.pool, capture.clone(), vec![])?;
+    assert_eq!(registry.batch(&db.pool).await?, 2);
+    let sent: Vec<_> = capture.emails.lock().map_err(|e| e.to_string())?
+        .iter().map(|email| email.recipient.clone()).collect();
+    assert_eq!(sent, ["unclaimed@example.test"]);
     db.close().await
 }
 

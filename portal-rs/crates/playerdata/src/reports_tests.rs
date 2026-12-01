@@ -129,11 +129,11 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
-        assert!(!render::weekly(locale, &report, "token", true, false)?.contains("604800"));
+        assert!(!render::weekly(locale, &report, None)?.contains("604800"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
             std::fs::write(
                 format!("{directory}/week-{}.html", locale.code()),
-                render::weekly(locale, &report, "token", true, false)?,
+                render::weekly(locale, &report, None)?,
             )?;
         }
     }
@@ -501,7 +501,14 @@ async fn postgres_optional_email_deduplicates_and_denies_unknown_owner() -> Test
             .email_week(id(1), START, NOW, Locale::En, &notify)
             .await?
     );
-    service.email_preference(id(1), true).await?;
+    assert!(matches!(
+        service.email_preference(id(1), true).await,
+        Err(Error::NewsRequired)
+    ));
+    sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
     assert!(
         !service
             .email_week(id(1), START, NOW, Locale::En, &notify)
@@ -562,8 +569,9 @@ async fn postgres_email_week_real_account_adapter_one_connection() -> TestResult
         .await?;
     let (mut service, _) = db.service();
     service.pool = pool.clone();
-    service.email_preference(id(1), true).await?;
+
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'news',true,false)").bind(id(1)).execute(&pool).await?;
+    service.email_preference(id(1), true).await?;
     let notify = oteryn_notify::Notifications {
         pool: pool.clone(),
         accounts: Arc::new(oteryn_identity::sessions::NotificationAccounts(
@@ -620,6 +628,8 @@ async fn postgres_weekly_note_browser_round_trip() -> TestResult {
         .oneshot(request("GET", path, "a").body(Body::empty())?)
         .await?;
     assert_eq!(page.status(), StatusCode::OK);
+    let html = to_bytes(page.into_body(), 65536).await?;
+    assert!(!std::str::from_utf8(&html)?.contains(r#"href="../reports"#));
     for (token, body, expected) in [
         ("wrong".to_owned(), "test".to_owned(), StatusCode::FORBIDDEN),
         (
@@ -642,6 +652,10 @@ async fn postgres_weekly_note_browser_round_trip() -> TestResult {
             )
             .await?;
         assert_eq!(response.status(), expected);
+        if expected == StatusCode::UNPROCESSABLE_ENTITY {
+            let html = to_bytes(response.into_body(), 65536).await?;
+            assert!(!std::str::from_utf8(&html)?.contains(r#"href="../reports"#));
+        }
     }
     let saved = app
         .clone()
@@ -770,41 +784,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         id(5)
     );
     let export = "/en/account/journal/reports/notes/export";
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
-        .bind(now).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$3,decode(repeat('00',32),'hex')),($2,'fixture','1','1',$3,decode(repeat('00',32),'hex'))")
-        .bind(id(1)).bind(id(2)).bind(now).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Report Fixture','AVAILABLE')")
-        .bind(id(1)).bind(id(5)).bind(id(6)).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,to_timestamp($4))")
-        .bind(id(5)).bind(id(1)).bind(id(6)).bind(week).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,highest_seen,stored_through,applied_through) VALUES('game.test',$1,$2,true,2,2,2)")
-        .bind(id(1)).bind(id(9)).execute(&db.pool).await?;
-    let contract = include_str!(
-        "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
-    );
-    use sha2::{Digest, Sha256};
-    for (idx, kind) in ["HUNT_SEGMENT", "RARE_DROP"].into_iter().enumerate() {
-        let bytes = contract
-            .lines()
-            .find(|line| {
-                line.starts_with('{') && line.contains(&format!("\"record_kind\":\"{kind}\""))
-            })
-            .ok_or("missing G-9 golden record")?
-            .replace(&id(2).to_string(), &id(1).to_string())
-            .replacen(&id(1).to_string(), &id(9).to_string(), 1)
-            .replace("1793836800", &(week + 10).to_string())
-            .replace("1793836830", &(week + 40).to_string())
-            .replace("1793836860", &(week + 70).to_string())
-            .into_bytes();
-        let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let business_id = if idx == 0 { id(4) } else { id(8) };
-        sqlx::query("INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at) VALUES('game.test',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13)")
-            .bind(id(1)).bind(id(9)).bind(idx as i64 + 1).bind(kind).bind(id(3)).bind(id(4))
-            .bind(business_id).bind((idx == 0).then_some(0_i32)).bind(id(5))
-            .bind(Sha256::digest(&bytes).to_vec()).bind(bytes).bind(&envelope["record"])
-            .bind(week + 70 + 90 * 86400).execute(&db.pool).await?;
-    }
+    seed_report_journal(&db.pool, week, now).await?;
 
     let disabled = http::configured_router_from(db.pool.clone(), |_| None);
     assert_eq!(
@@ -833,11 +813,15 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             assert!(body.contains(expected));
         }
     }
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(id(2)).execute(&db.pool).await?;
     let (status, foreign) =
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
     assert!(!foreign.contains("item:ruby"));
 
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+        .bind(id(1)).execute(&db.pool).await?;
     let (service, _) = db.service();
     let csrf = format!("_csrf={}", "c".repeat(64));
     let opt_in = format!("{csrf}&enabled=true");
@@ -1061,6 +1045,401 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         .execute(&db.pool)
         .await?;
     refuse().await?;
+    db.close().await
+}
+
+async fn seed_report_journal(pool: &PgPool, week: i64, now: i64) -> TestResult {
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$3,decode(repeat('00',32),'hex')),($2,'fixture','1','1',$3,decode(repeat('00',32),'hex'))")
+        .bind(id(1)).bind(id(2)).bind(now).execute(pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Report Fixture','AVAILABLE')")
+        .bind(id(1)).bind(id(5)).bind(id(6)).execute(pool).await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,to_timestamp($4))")
+        .bind(id(5)).bind(id(1)).bind(id(6)).bind(week).execute(pool).await?;
+    sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,highest_seen,stored_through,applied_through) VALUES('game.test',$1,$2,true,2,2,2)")
+        .bind(id(1)).bind(id(9)).execute(pool).await?;
+    let contract = include_str!(
+        "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
+    );
+    use sha2::{Digest, Sha256};
+    for (idx, kind) in ["HUNT_SEGMENT", "RARE_DROP"].into_iter().enumerate() {
+        let bytes = contract
+            .lines()
+            .find(|line| {
+                line.starts_with('{') && line.contains(&format!("\"record_kind\":\"{kind}\""))
+            })
+            .ok_or("missing G-9 golden record")?
+            .replace(&id(2).to_string(), &id(1).to_string())
+            .replacen(&id(1).to_string(), &id(9).to_string(), 1)
+            .replace("1793836800", &(week + 10).to_string())
+            .replace("1793836830", &(week + 40).to_string())
+            .replace("1793836860", &(week + 70).to_string())
+            .into_bytes();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let business_id = if idx == 0 { id(4) } else { id(8) };
+        sqlx::query("INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at) VALUES('game.test',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13)")
+            .bind(id(1)).bind(id(9)).bind(idx as i64 + 1).bind(kind).bind(id(3)).bind(id(4))
+            .bind(business_id).bind((idx == 0).then_some(0_i32)).bind(id(5))
+            .bind(Sha256::digest(&bytes).to_vec()).bind(bytes).bind(&envelope["record"])
+            .bind(week + 70 + 90 * 86400).execute(pool).await?;
+    }
+    Ok(())
+}
+
+fn recent_week() -> i64 {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    now - (now - 345600).rem_euclid(604800) - 604800
+}
+
+fn configured_reports(pool: &PgPool, delivery: bool) -> axum::Router {
+    http::configured_router_from(pool.clone(), |key| match key {
+        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+        weekly::DELIVERY_MODE_ENV if delivery => Some("smtp".into()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn postgres_report_interval_keeps_unrelated_pending_and_party_sessions_out() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let week = recent_week();
+    let end = week + 604800;
+    seed_report_journal(
+        &db.pool,
+        week,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    )
+    .await?;
+    let app = configured_reports(&db.pool, false);
+    let party: serde_json::Value = serde_json::from_str(
+        r#"{"party_id":"019a5000-0000-7000-8000-000000000010","members":[{"member_slot":0,"is_subject":true,"active_seconds":"60"},{"member_slot":1,"is_subject":false,"active_seconds":"60"}],"loot":[{"member_slot":0,"item_key":"item:ruby","quantity":"1"}]}"#,
+    )?;
+    // Retained, complete party session plus a newer, unresolved session.
+    for (revision, session, segment, start, party, resolved) in [
+        (3_i64, id(11), id(12), week + 10, party, true),
+        (4, id(13), id(14), end, serde_json::Value::Null, false),
+    ] {
+        sqlx::query(
+            "INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at)
+             SELECT source_authority,account_id,stream_generation,$1,record_kind,$2,$3,$3,segment_index,character_id,digest,canonical_bytes,
+                    record || jsonb_build_object('session_id',$2::uuid,'segment_id',$3::uuid,'started_at',$4::bigint::text,'ended_at',($4::bigint+60)::text,'rare_drop_count',0,'party',$5::jsonb),$6,expires_at
+             FROM pd_g9_records WHERE source_revision=1",
+        )
+        .bind(revision).bind(session).bind(segment).bind(start).bind(party).bind(resolved)
+        .execute(&db.pool).await?;
+    }
+    sqlx::query("UPDATE pd_g9_streams SET highest_seen=4,stored_through=4,applied_through=3")
+        .execute(&db.pool)
+        .await?;
+    for lang in ["pl", "en"] {
+        for format in ["html", "json", "csv&dataset=sessions", "csv&dataset=drops"] {
+            let path = format!("/{lang}/account/journal/reports?week={week}&format={format}");
+            let (status, body) = journal_request(&app, &path, "a", None).await?;
+            assert_eq!(status, StatusCode::OK, "{lang} {format}");
+            assert!(!body.contains(&id(11).to_string()));
+            assert!(!body.contains(&id(13).to_string()));
+            assert!(body.contains(&id(3).to_string()));
+        }
+        let path = format!(
+            "/{lang}/account/journal/reports/notes?kind=session&id={}",
+            id(11)
+        );
+        for form in [None, Some(format!("_csrf={}&body=party", "c".repeat(64)))] {
+            assert_eq!(
+                journal_request(&app, &path, "a", form.as_deref()).await?.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    let path = format!("/en/account/journal/reports?week={week}&format=json");
+    // The newer unresolved session may have been stored before this week's
+    // sealed drop. A fully stored prefix still proves the selected session.
+    sqlx::query("UPDATE pd_g9_records SET source_revision=5 WHERE source_revision=2")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE pd_g9_streams SET highest_seen=5,stored_through=5")
+        .execute(&db.pool)
+        .await?;
+    // Fill revision 2 with a second, resolved segment of the out-of-scope party
+    // session. Make it solo to prove that a mixed session is omitted as a whole.
+    sqlx::query(
+        "INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at)
+         SELECT source_authority,account_id,stream_generation,2,record_kind,session_id,$1,$1,1,character_id,digest,canonical_bytes,
+                record || jsonb_build_object('segment_id',$1::uuid,'segment_index',1,'started_at',($2::bigint+70)::text,'ended_at',($2::bigint+130)::text,'party',NULL),true,expires_at
+         FROM pd_g9_records WHERE source_revision=3",
+    )
+    .bind(id(15)).bind(week).execute(&db.pool).await?;
+    sqlx::query("UPDATE pd_g9_records SET record=record || jsonb_build_object('final_segment',false) WHERE source_revision=3")
+        .execute(&db.pool).await?;
+    let (status, json) = journal_request(&app, &path, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json)?["session_count"],
+        1
+    );
+    let note = format!(
+        "/en/account/journal/reports/notes?kind=session&id={}",
+        id(3)
+    );
+    assert_eq!(
+        journal_request(&app, &note, "a", None).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        journal_request(&app, &note, "b", None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    sqlx::query("UPDATE pd_g9_streams SET highest_seen=6")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        journal_request(&app, &path, "a", None).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("UPDATE pd_g9_streams SET highest_seen=5")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE pd_g9_records SET record=record || jsonb_build_object('started_at',$1::bigint::text,'ended_at',($1::bigint+60)::text,'final_segment',false) WHERE source_revision=4")
+        .bind(week+100).execute(&db.pool).await?;
+    assert_eq!(
+        journal_request(&app, &path, "a", None).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("DELETE FROM pd_g9_records WHERE source_revision=4")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE pd_g9_records SET source_revision=4 WHERE source_revision=5")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE pd_g9_streams SET highest_seen=4,stored_through=4,applied_through=4")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE pd_g9_records SET record=record || jsonb_build_object('experience_gained','01') WHERE source_revision=1")
+        .execute(&db.pool).await?;
+    assert_eq!(
+        journal_request(&app, &path, "a", None).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        journal_request(&app, "/en/account/journal/reports?week=1", "a", None)
+            .await?
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_missing_admission_renders_localized_weekly_notes_link() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let app = configured_reports(&db.pool, false);
+    let week = recent_week();
+    for (lang, unavailable, notes) in [
+        (
+            "en",
+            "Weekly gameplay data is unavailable.",
+            "Private weekly notes",
+        ),
+        (
+            "pl",
+            "Tygodniowe dane z gry są niedostępne.",
+            "Prywatne notatki tygodniowe",
+        ),
+    ] {
+        let path = format!("/{lang}/account/journal/reports");
+        let (status, body) =
+            journal_request(&app, &format!("{path}?week={week}"), "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains(unavailable));
+        assert!(body.contains(notes));
+        assert!(body.contains(&format!("reports/weekly-note?week={week}")));
+        for format in ["json", "csv", "csv&dataset=drops"] {
+            let (status, body) = journal_request(
+                &app,
+                &format!("{path}?week={week}&format={format}"),
+                "a",
+                None,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(body.is_empty());
+        }
+        let note = format!("{path}/weekly-note?week={week}");
+        let (status, body) = journal_request(&app, &note, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#"href="../reports""#));
+        assert_eq!(
+            journal_request(&app, &format!("{path}?week={week}"), "f", None)
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_report_consent_without_coverage_requires_news_and_can_be_revoked() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let app = configured_reports(&db.pool, true);
+    let off = configured_reports(&db.pool, false);
+    let week = recent_week();
+    let csrf = format!("_csrf={}&week={week}", "c".repeat(64));
+    let enable = format!("{csrf}&enabled=true");
+    let pool = &db.pool;
+    let enabled = |account| async move {
+        sqlx::query_scalar::<_, Option<bool>>(
+            "SELECT (SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1)",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await
+    };
+    for (lang, hint, active, stop) in [
+        (
+            "en",
+            "Turn on News emails",
+            "Weekly report emails are enabled.",
+            "Stop weekly report emails",
+        ),
+        (
+            "pl",
+            "Włącz e-maile z aktualnościami",
+            "E-maile z raportem tygodniowym są włączone.",
+            "Zrezygnuj z e-maili z raportem tygodniowym",
+        ),
+    ] {
+        sqlx::query("DELETE FROM account_notification_prefs")
+            .execute(&db.pool)
+            .await?;
+        let path = format!("/{lang}/account/journal/reports");
+        let page = format!("{path}?week={week}");
+        let email = format!("{path}/email");
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(html.contains(hint));
+        assert!(html.contains(r#"href="../notifications""#));
+        assert!(!html.contains(r#"name="enabled""#));
+        let (status, body) = journal_request(&app, &email, "a", Some(&enable)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains(hint));
+        assert!(!enabled(id(1)).await?.unwrap_or(false));
+
+        sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+            .bind(id(1)).execute(&db.pool).await?;
+        assert_eq!(
+            journal_request(&app, &email, "a", Some(&enable)).await?.0,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(enabled(id(1)).await?, Some(true));
+        assert!(
+            journal_request(&app, &page, "a", None)
+                .await?
+                .1
+                .contains(active)
+        );
+        for body in [
+            format!("_csrf=wrong&week={week}"),
+            format!("{csrf}&enabled=invalid"),
+        ] {
+            let status = journal_request(&app, &email, "a", Some(&body)).await?.0;
+            assert!(matches!(
+                status,
+                StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+            ));
+        }
+        assert_eq!(enabled(id(1)).await?, Some(true));
+        assert_ne!(enabled(id(2)).await?, Some(true));
+
+        sqlx::query("UPDATE account_notification_prefs SET email_enabled=false")
+            .execute(&db.pool)
+            .await?;
+        assert!(
+            journal_request(&app, &page, "a", None)
+                .await?
+                .1
+                .contains(stop)
+        );
+        assert!(
+            journal_request(&off, &page, "a", None)
+                .await?
+                .1
+                .contains(stop)
+        );
+        assert_eq!(
+            journal_request(&off, &email, "a", Some(&csrf)).await?.0,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(enabled(id(1)).await?, Some(false));
+        assert!(
+            !journal_request(&off, &page, "a", None)
+                .await?
+                .1
+                .contains("reports/email")
+        );
+    }
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("INSERT INTO pd_report_deliveries(account_id,week_start) VALUES($1,$2)")
+        .bind(id(1))
+        .bind(week)
+        .execute(&mut *tx)
+        .await?;
+    oteryn_db::outbox::enqueue(
+        &mut tx,
+        weekly::DELIVERY_JOB,
+        "{}",
+        &format!("{}:{week}", id(1)),
+        time::OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    tx.commit().await?;
+    for (state, en, pl) in [
+        (
+            None,
+            "This week’s email is queued.",
+            "E-mail za ten tydzień oczekuje na wysłanie.",
+        ),
+        (
+            Some("uncertain"),
+            "Delivery of this week’s email could not be confirmed.",
+            "Nie udało się potwierdzić dostarczenia e-maila za ten tydzień.",
+        ),
+        (
+            Some("sent"),
+            "The mail server accepted this week’s email.",
+            "Serwer pocztowy przyjął e-mail za ten tydzień.",
+        ),
+    ] {
+        sqlx::query("UPDATE pd_report_deliveries SET smtp_state=$1 WHERE account_id=$2")
+            .bind(state)
+            .bind(id(1))
+            .execute(&db.pool)
+            .await?;
+        for (lang, text) in [("en", en), ("pl", pl)] {
+            let uri = format!("/{lang}/account/journal/reports?week={week}");
+            assert!(
+                journal_request(&app, &uri, "a", None)
+                    .await?
+                    .1
+                    .contains(text)
+            );
+            assert!(
+                !journal_request(&app, &uri, "b", None)
+                    .await?
+                    .1
+                    .contains(text)
+            );
+        }
+    }
     db.close().await
 }
 

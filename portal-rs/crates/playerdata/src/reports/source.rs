@@ -93,24 +93,36 @@ impl SessionSource {
         crate::store::lock_account(tx, &account.to_string())
             .await
             .map_err(|_| Error::Unavailable)?;
-        let (generation, stream_recovery, contiguous): (Uuid, String, bool) = sqlx::query_as(
-            "SELECT stream_generation, recovery_generation::text,
-                    applied_through = stored_through AND stored_through = highest_seen
-             FROM pd_g9_streams WHERE source_authority=$1 AND account_id=$2 AND admitted
-               AND NOT blocked AND NOT conflicted AND retention_floor<=applied_through FOR SHARE",
-        )
-        .bind(&self.authority)
-        .bind(account)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Error::Denied)?;
+        let no_coverage = match selection {
+            Selection::Week(_) => Error::Unavailable,
+            Selection::Note(_) => Error::Denied,
+        };
+        let (generation, stream_recovery, can_scope_application): (Uuid, String, bool) =
+            sqlx::query_as(
+                "SELECT s.stream_generation, s.recovery_generation::text,
+                    s.stored_through=s.highest_seen AND (
+                        s.applied_through=s.stored_through OR EXISTS (
+                            SELECT 1 FROM pd_g9_records r
+                            WHERE r.source_authority=s.source_authority AND r.account_id=s.account_id
+                              AND r.stream_generation=s.stream_generation
+                              AND r.source_revision=s.applied_through+1 AND NOT r.resolved
+                        )
+                    )
+             FROM pd_g9_streams s WHERE s.source_authority=$1 AND s.account_id=$2 AND s.admitted
+               AND NOT s.blocked AND NOT s.conflicted AND s.retention_floor<=s.applied_through FOR SHARE",
+            )
+            .bind(&self.authority)
+            .bind(account)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(no_coverage)?;
 
         let recovery = authority::session_fence(tx, account)
             .await
             .map_err(|_| Error::Unavailable)?;
         let stream_recovery: u64 = stream_recovery.parse().map_err(|_| Error::Unavailable)?;
         if stream_recovery < recovery.max(1) {
-            return Err(Error::Denied);
+            return Err(no_coverage);
         }
         let active: bool = sqlx::query_scalar(
             "SELECT status='active' AND email_verified_at IS NOT NULL FROM accounts WHERE id=$1",
@@ -126,7 +138,9 @@ impl SessionSource {
             .map_err(|_| Error::Unavailable)?;
 
         let (week, session, character) = match selection {
-            Selection::Week(week) if contiguous => (Some(week), None, None),
+            // Unseen revisions have no event-time proof. With a fully stored
+            // prefix and a known application blocker, qualify each selected session.
+            Selection::Week(week) if can_scope_application => (Some(week), None, None),
             Selection::Week(_) => return Err(Error::Unavailable),
             Selection::Note(Target {
                 kind: TargetKind::Session,
@@ -146,23 +160,45 @@ impl SessionSource {
         }
 
         // Read all members of selected sessions in one statement so expiry and
-        // retention cannot produce a partial session between queries.
+        // retention cannot produce a partial session between queries. A party
+        // segment excludes the entire session before applying the solo read limit.
         let rows = sqlx::query(
             "WITH candidates AS (
-                SELECT session_id FROM pd_g9_records
-                WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3
-                  AND record_kind='HUNT_SEGMENT' AND (record->>'final_segment')::boolean
-                  AND ($4::bigint IS NULL OR (record->>'ended_at')::bigint >= $4)
-                  AND ($5::bigint IS NULL OR (record->>'ended_at')::bigint < $5)
-                  AND ($6::uuid IS NULL OR session_id=$6)
-                  AND ($7::uuid IS NULL OR character_id=$7)
-                  AND (record->>'ended_at')::bigint <= $8
-                  AND expires_at>$8
+                SELECT DISTINCT c.session_id FROM pd_g9_records c
+                WHERE c.source_authority=$1 AND c.account_id=$2 AND c.stream_generation=$3
+                  AND ($6::uuid IS NULL OR c.session_id=$6)
+                  AND ($7::uuid IS NULL OR c.character_id=$7)
+                  AND c.expires_at>$8
+                  AND (
+                    (c.record_kind='HUNT_SEGMENT' AND (c.record->>'final_segment')::boolean
+                     AND ($4::bigint IS NULL OR (c.record->>'ended_at')::bigint >= $4)
+                     AND ($5::bigint IS NULL OR (c.record->>'ended_at')::bigint < $5)
+                     AND (c.record->>'ended_at')::bigint <= $8)
+                    OR
+                    ($5::bigint IS NOT NULL AND NOT c.resolved
+                     AND COALESCE(c.record->>'ended_at', c.record->>'occurred_at')::bigint < $5
+                     AND NOT EXISTS (
+                         SELECT 1 FROM pd_g9_records known
+                         WHERE known.source_authority=$1 AND known.account_id=$2
+                           AND known.stream_generation=$3 AND known.session_id=c.session_id
+                           AND known.record_kind='HUNT_SEGMENT'
+                           AND ((known.record->>'final_segment')::boolean
+                                OR (known.record->>'ended_at')::bigint >= $5)
+                     ))
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM pd_g9_records party
+                    WHERE party.source_authority=$1 AND party.account_id=$2
+                      AND party.stream_generation=$3 AND party.session_id=c.session_id
+                      AND party.record_kind='HUNT_SEGMENT'
+                      AND jsonb_typeof(party.record->'party')='object'
+                  )
                 LIMIT 10001
             )
             SELECT r.session_id,r.segment_id,r.segment_index,r.character_id,r.business_id,
                    r.resolved AND r.source_revision>s.retention_floor
-                       AND r.source_revision<=s.applied_through AND r.expires_at>$8
+                       AND (r.source_revision<=s.applied_through OR ($9 AND r.source_revision<=s.stored_through))
+                       AND r.expires_at>$8
                        AND r.record IS NOT NULL AND r.purged_at IS NULL AS ready,
                    r.record->>'character_revision' AS revision,
                    (r.record->>'final_segment')::boolean AS final_segment,
@@ -175,7 +211,7 @@ impl SessionSource {
                    (r.record->>'rare_drop_count')::integer AS sealed_drops,
                    (r.record->>'occurred_at')::bigint AS occurred_at,
                    r.record->>'item_key' AS item_key,r.record->>'quantity' AS quantity,
-                   r.record->'party' = 'null'::jsonb AS solo
+                   jsonb_typeof(r.record->'party') AS party_type
             FROM pd_g9_records r
             JOIN pd_g9_streams s USING(source_authority,account_id,stream_generation)
             WHERE r.source_authority=$1 AND r.account_id=$2 AND r.stream_generation=$3
@@ -191,6 +227,7 @@ impl SessionSource {
         .bind(session)
         .bind(character)
         .bind(now)
+        .bind(can_scope_application)
         .fetch_all(&mut **tx)
         .await?;
         if rows.len() > 60000 {
@@ -310,7 +347,7 @@ fn project(
                 || index as usize != sealed.len()
                 || start < session.ended_at
                 || row.try_get::<Uuid, _>("world")? != cut.world
-                || !row.try_get::<bool, _>("solo")?
+                || row.try_get::<Option<String>, _>("party_type")?.as_deref() != Some("null")
             {
                 return Err(Error::Denied);
             }

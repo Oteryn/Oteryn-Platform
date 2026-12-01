@@ -3,7 +3,10 @@ use super::{Error, Locale, Reports, Result, Week, render};
 use oteryn_db::outbox::{self, Job, OffsetDateTime};
 use oteryn_notify::{Category, Email, EmailSender, EmailTemplate, Unsubscribe};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
@@ -108,10 +111,7 @@ impl WeeklyEmail {
 
     async fn enqueue(&self, reference: Reference) -> Result<()> {
         let mut tx = self.reports.pool.begin().await?;
-        if recipient(&mut *tx, reference.account_id, None)
-            .await?
-            .is_none()
-        {
+        if recipient(&mut *tx, reference.account_id).await?.is_none() {
             return Ok(());
         }
         let inserted = sqlx::query(
@@ -151,24 +151,80 @@ impl WeeklyEmail {
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if self
+        match Week::new(reference.week_start, now) {
+            Ok(_) => {}
+            Err(Error::Denied) => return Ok(()), // The report has aged out.
+            Err(error) => return Err(error),
+        }
+        // Leave time for the worker to defer the claim when the source or
+        // database stalls. A timed-out preparation never calls SMTP.
+        let email = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.prepare_handoff(job, &reference, now),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)??;
+        let Some(email) = email else {
+            return Ok(());
+        };
+        self.sender
+            .send(&email)
+            .await
+            .map_err(|_| Error::HandoffUncertain)?;
+        sqlx::query(
+            "UPDATE pd_report_deliveries SET smtp_state='sent'
+             WHERE account_id=$1 AND week_start=$2 AND smtp_state='uncertain'",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&self.reports.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn prepare_handoff(
+        &self,
+        job: &Job,
+        reference: &Reference,
+        now: i64,
+    ) -> Result<Option<Email>> {
+        let key = format!("{}:{}", reference.account_id, reference.week_start);
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pd_report_deliveries d JOIN outbox j
+                  ON j.kind=$3 AND j.idempotency_key=$4
+                WHERE d.account_id=$1 AND d.week_start=$2 AND d.smtp_state IS NULL AND j.id=$5
+             )",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .bind(DELIVERY_JOB)
+        .bind(&key)
+        .bind(job.id)
+        .fetch_one(&self.reports.pool)
+        .await?;
+        if !pending
+            || recipient(&self.reports.pool, reference.account_id)
+                .await?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        match self
             .reports
             .weekly(reference.account_id, reference.week_start, now)
             .await
-            .is_err()
         {
-            return Ok(());
+            Ok(_) => {}
+            Err(Error::Denied) => return Ok(None),
+            Err(error) => return Err(error),
         }
-        // Resolve the current verified address and both consents after the source
-        // check, immediately before rendering/sending. Queue payloads carry neither.
-        let Some((address, locale)) = recipient(
-            &self.reports.pool,
-            reference.account_id,
-            Some(reference.week_start),
-        )
-        .await?
-        else {
-            return Ok(());
+
+        // Lock the current recipient and both consents until the handoff decision commits.
+        // This is also the point after which a consent change cannot retract the handoff.
+        let mut tx = self.reports.pool.begin().await?;
+        let Some((address, locale)) = recipient(&mut *tx, reference.account_id).await? else {
+            return Ok(None);
         };
         let (locale, notify_locale) = match locale.as_str() {
             "en" => (Locale::En, oteryn_notify::Locale::En),
@@ -190,18 +246,39 @@ impl WeeklyEmail {
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
-        // The job ID is the SMTP Message-ID on every retry.
-        self.sender
-            .send(&Email {
-                id: job.id,
-                recipient: address,
-                subject: rendered.subject,
-                text: rendered.text,
-                html: rendered.html,
-                unsubscribe: Some(unsubscribe),
-            })
-            .await
-            .map_err(|_| Error::Unavailable)
+        let claimed = sqlx::query(
+            "WITH lease AS (
+                SELECT id FROM outbox WHERE id=$1 AND kind=$2 AND idempotency_key=$3
+                  AND attempts=$4 AND state='running' AND leased_until>clock_timestamp()
+                FOR UPDATE
+             )
+             UPDATE pd_report_deliveries SET smtp_state='uncertain'
+             WHERE account_id=$5 AND week_start=$6 AND smtp_state IS NULL
+               AND EXISTS (SELECT 1 FROM lease)",
+        )
+        .bind(job.id)
+        .bind(DELIVERY_JOB)
+        .bind(key)
+        .bind(job.attempts)
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            return Ok(None);
+        }
+        // SMTP offers no idempotency guarantee. Persist uncertainty before the
+        // network call so a timeout, lost reply or crash cannot trigger a resend.
+        tx.commit().await?;
+        Ok(Some(Email {
+            id: job.id,
+            recipient: address,
+            subject: rendered.subject,
+            text: rendered.text,
+            html: rendered.html,
+            unsubscribe: Some(unsubscribe),
+        }))
     }
 }
 
@@ -214,7 +291,6 @@ impl outbox::Cleanup for WeeklyEmail {
 async fn recipient<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     account: Uuid,
-    queued_week: Option<i64>,
 ) -> Result<Option<(String, String)>> {
     Ok(sqlx::query_as(
         "SELECT a.email,a.locale FROM accounts a
@@ -222,13 +298,9 @@ async fn recipient<'e>(
          JOIN account_notification_prefs n ON n.account_id=a.id
          WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
            AND r.email_enabled AND n.category='news' AND n.email_enabled
-           AND ($2::bigint IS NULL OR EXISTS (
-               SELECT 1 FROM pd_report_deliveries d WHERE d.account_id=a.id AND d.week_start=$2
-           ))
          FOR SHARE OF a,r,n",
     )
     .bind(account)
-    .bind(queued_week)
     .fetch_optional(executor)
     .await?)
 }

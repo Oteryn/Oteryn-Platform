@@ -1,0 +1,20 @@
+{% if let Some(panel) = email %}
+<section class="op-stack">
+  <h2>{{ panel.title }}</h2>
+  <p role="status">{{ panel.status }}</p>
+  {% if let Some(delivery) = panel.delivery %}<p>{{ delivery }}</p>{% endif %}
+  {% if panel.show_news %}<a href="../notifications">{{ panel.news_label }}</a>{% endif %}
+  {% if panel.can_enable || panel.subscribed %}
+  <form class="op-stack" method="post" action="reports/email">
+    <input type="hidden" name="_csrf" value="{{ panel.csrf }}">
+    <input type="hidden" name="week" value="{{ panel.week }}">
+    {% if panel.can_enable %}
+    <label><input type="checkbox" name="enabled" value="true"{% if panel.subscribed %} checked{% endif %}>{{ panel.optin }}</label>
+    <button class="op-button" type="submit">{{ panel.preferences }}</button>
+    {% else %}
+    <button class="op-button" type="submit">{{ panel.optout }}</button>
+    {% endif %}
+  </form>
+  {% endif %}
+</section>
+{% endif %}

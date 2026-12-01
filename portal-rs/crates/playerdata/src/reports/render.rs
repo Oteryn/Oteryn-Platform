@@ -46,16 +46,69 @@ pub fn message(locale: Locale, key: &str) -> Result<String> {
     }
     Ok(text)
 }
+pub(super) struct EmailPanel<'a> {
+    title: String,
+    status: String,
+    delivery: Option<String>,
+    show_news: bool,
+    news_label: String,
+    subscribed: bool,
+    can_enable: bool,
+    csrf: &'a str,
+    week: i64,
+    optin: String,
+    preferences: String,
+    optout: String,
+}
+
+pub(super) fn email_panel(
+    locale: Locale,
+    csrf: &str,
+    week: i64,
+    weekly_email: bool,
+    state: super::EmailStatus,
+) -> Result<Option<EmailPanel<'_>>> {
+    if !weekly_email && !state.subscribed {
+        return Ok(None);
+    }
+    let status = match (weekly_email, state.news, state.subscribed) {
+        (false, _, _) => "delivery-disabled",
+        (true, false, _) => "news-required",
+        (true, true, true) => "delivery-enabled",
+        (true, true, false) => "delivery-opted-out",
+    };
+    let delivery = match state.delivery.as_deref() {
+        Some("sent") => Some("delivery-sent"),
+        Some("uncertain") => Some("delivery-uncertain"),
+        Some("running" | "pending") => Some("delivery-queued"),
+        Some("dead" | "done") => Some("delivery-skipped"),
+        _ => None,
+    };
+    Ok(Some(EmailPanel {
+        title: message(locale, "email-title")?,
+        status: message(locale, status)?,
+        delivery: delivery.map(|key| message(locale, key)).transpose()?,
+        show_news: weekly_email && !state.news,
+        news_label: message(locale, "news-settings")?,
+        subscribed: state.subscribed,
+        can_enable: weekly_email && state.news,
+        csrf,
+        week,
+        optin: message(locale, "optin")?,
+        preferences: message(locale, "preferences")?,
+        optout: message(locale, "optout")?,
+    }))
+}
+
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul>{% if weekly_email || email_enabled %}<form class=\"op-stack\" method=\"post\" action=\"reports/email\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if weekly_email %}<label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label><button class=\"op-button\">{{ preferences }}</button>{% else %}<button class=\"op-button\">{{ optout }}</button>{% endif %}</form>{% endif %}</main></body></html>",
-    ext = "html"
+    path = "playerdata/reports/weekly.html",
+    config = "src/hunts.askama.toml"
 )]
 struct Weekly<'a> {
     report: &'a Report,
     weekly_notes: String,
-    weekly_email: bool,
-    email_enabled: bool,
+    email: Option<EmailPanel<'a>>,
     note_label: String,
     character_note: String,
     lang: &'a str,
@@ -72,23 +125,16 @@ struct Weekly<'a> {
     seconds: &'a str,
     gain: &'a str,
     loss: &'a str,
-    csrf: &'a str,
-    optin: String,
-    preferences: String,
-    optout: String,
 }
-pub fn weekly(
+pub(super) fn weekly(
     locale: Locale,
     report: &Report,
-    csrf: &str,
-    weekly_email: bool,
-    email_enabled: bool,
+    email: Option<EmailPanel<'_>>,
 ) -> Result<String> {
     Weekly {
         report,
         weekly_notes: message(locale, "weekly-notes")?,
-        weekly_email,
-        email_enabled,
+        email,
         note_label: message(locale, "notes")?,
         character_note: message(locale, "character-note")?,
         lang: locale.code(),
@@ -111,10 +157,6 @@ pub fn weekly(
         seconds: &report.duration_seconds,
         gain: &report.experience_gained,
         loss: &report.experience_lost,
-        csrf,
-        optin: message(locale, "optin")?,
-        preferences: message(locale, "preferences")?,
-        optout: message(locale, "optout")?,
     }
     .render()
     .map_err(|_| Error::Unavailable)
@@ -150,7 +192,8 @@ pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
     path = "playerdata/reports/unavailable.html",
     config = "src/hunts.askama.toml"
 )]
-struct Unavailable {
+struct Unavailable<'a> {
+    email: Option<EmailPanel<'a>>,
     lang: &'static str,
     title: String,
     unavailable: String,
@@ -158,8 +201,13 @@ struct Unavailable {
     week: i64,
 }
 
-pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
+pub(super) fn unavailable(
+    locale: Locale,
+    week: i64,
+    email: Option<EmailPanel<'_>>,
+) -> Result<String> {
     Unavailable {
+        email,
         lang: locale.code(),
         title: message(locale, "title")?,
         unavailable: message(locale, "report-unavailable")?,
@@ -178,7 +226,7 @@ pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
 struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
-    reports: String,
+    reports: Option<String>,
     label: String,
     hint: String,
     save: String,
@@ -203,6 +251,7 @@ pub fn weekly_note(
     csrf: &str,
     body: &str,
     invalid: bool,
+    reports_enabled: bool,
 ) -> Result<String> {
     let date = |seconds| {
         time::OffsetDateTime::from_unix_timestamp(seconds)
@@ -212,7 +261,9 @@ pub fn weekly_note(
     WeeklyNote {
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
-        reports: message(locale, "title")?,
+        reports: reports_enabled
+            .then(|| message(locale, "title"))
+            .transpose()?,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,

@@ -23,6 +23,8 @@ pub enum Error {
     Denied,
     Invalid,
     Unavailable,
+    NewsRequired,
+    HandoffUncertain,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -199,14 +201,16 @@ fn session_experience(value: &str) -> Result<u128> {
     Ok(amount)
 }
 fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
-    if data.account_id != account
-        || !data.complete
+    if data.account_id != account {
+        return Err(Error::Denied);
+    }
+    if !data.complete
         || data.covered_start > week.start
         || data.covered_end < week.end
         || data.sessions.len() > 10000
         || data.drops.len() > 50000
     {
-        return Err(Error::Denied);
+        return Err(Error::Unavailable);
     }
     let mut times = std::collections::HashMap::new();
     let mut duration = 0_u128;
@@ -273,6 +277,12 @@ fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
 }
 
+struct EmailStatus {
+    subscribed: bool,
+    news: bool,
+    delivery: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Reports {
     pub pool: PgPool,
@@ -306,7 +316,16 @@ impl Reports {
     pub async fn weekly(&self, account: Uuid, start: i64, now: i64) -> Result<Report> {
         self.enabled()?;
         let week = Week::new(start, now)?;
-        build(account, week, self.source.snapshot(account, week).await?)
+        // The request is already validated. Invalid source evidence is an
+        // availability failure, while a mismatched owner still denies access.
+        self.source
+            .snapshot(account, week)
+            .await
+            .and_then(|data| build(account, week, data))
+            .map_err(|error| match error {
+                Error::Invalid => Error::Unavailable,
+                other => other,
+            })
     }
     pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
         self.enabled()?;
@@ -345,13 +364,63 @@ impl Reports {
         .await?;
         Ok(value == Some(true))
     }
+
+    async fn email_status(&self, account: Uuid, week: i64) -> Result<EmailStatus> {
+        let (subscribed, news, delivery) = sqlx::query_as(
+            "SELECT coalesce(r.email_enabled,false), coalesce(n.email_enabled,false),
+                    coalesce(d.smtp_state, j.state)
+             FROM accounts a
+             LEFT JOIN pd_report_preferences r ON r.account_id=a.id
+             LEFT JOIN account_notification_prefs n ON n.account_id=a.id AND n.category='news'
+             LEFT JOIN pd_report_deliveries d ON d.account_id=a.id AND d.week_start=$2
+             LEFT JOIN outbox j ON j.kind=$3 AND j.idempotency_key=d.account_id::text || ':' || d.week_start::text
+             WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL",
+        )
+        .bind(account)
+        .bind(week)
+        .bind(weekly::DELIVERY_JOB)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Denied)?;
+        Ok(EmailStatus {
+            subscribed,
+            news,
+            delivery,
+        })
+    }
+
     pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
         self.enabled()?;
         if enabled && !self.flags.weekly_email {
             return Err(Error::Disabled);
         }
+        let mut tx = self.pool.begin().await?;
+        let active: Option<bool> = sqlx::query_scalar(
+            "SELECT status='active' AND email_verified_at IS NOT NULL
+             FROM accounts WHERE id=$1 FOR SHARE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active != Some(true) {
+            return Err(Error::Denied);
+        }
+        // Take the preference locks in the same order as weekly delivery.
         sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
-            .bind(account).bind(enabled).execute(&self.pool).await?;
+            .bind(account).bind(enabled).execute(&mut *tx).await?;
+        if enabled {
+            let news: Option<bool> = sqlx::query_scalar(
+                "SELECT email_enabled FROM account_notification_prefs
+                 WHERE account_id=$1 AND category='news' FOR SHARE",
+            )
+            .bind(account)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if news != Some(true) {
+                return Err(Error::NewsRequired);
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
     /// T09 composition seam: caller supplies the authenticated owner. Reauthorize

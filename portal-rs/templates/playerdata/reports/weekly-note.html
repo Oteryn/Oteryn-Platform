@@ -9,7 +9,7 @@
 </head>
 <body class="op-theme">
 <main class="op-stack">
-  <a href="../reports">{{ reports }}</a>
+  {% if let Some(label) = reports %}<a href="../reports">{{ label }}</a>{% endif %}
   <h1>{{ title }}</h1>
   <p>{{ start }} – {{ end }} UTC</p>
   <nav aria-label="{{ weeks }}">

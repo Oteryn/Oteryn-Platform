@@ -38,14 +38,15 @@ struct PreferenceForm {
     #[serde(rename = "_csrf", alias = "csrf")]
     csrf: String,
     enabled: Option<String>,
+    week: Option<i64>,
 }
 
 fn status(error: Error) -> StatusCode {
     match error {
         Error::Disabled => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::NOT_FOUND,
-        Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Invalid | Error::NewsRequired => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::Unavailable | Error::HandoffUncertain => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 fn cookie(headers: &HeaderMap) -> Option<&str> {
@@ -117,7 +118,17 @@ async fn report(
         Err(Error::Unavailable) if format == "html" => {
             return Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
+                Html(
+                    render::unavailable(
+                        locale,
+                        query.week,
+                        email_panel(&service, locale, account, &token, query.week)
+                            .await
+                            .ok()
+                            .flatten(),
+                    )
+                    .map_err(status)?,
+                ),
             )
                 .into_response());
         }
@@ -128,9 +139,7 @@ async fn report(
             render::weekly(
                 locale,
                 &report,
-                &token,
-                service.flags.weekly_email,
-                service.email_enabled(account).await.map_err(status)?,
+                email_panel(&service, locale, account, &token, query.week).await?,
             )
             .map_err(status)?,
         )
@@ -204,12 +213,44 @@ async fn preference(
     if form.enabled.as_deref().is_some_and(|v| v != "true") {
         return preference_error(locale);
     }
-    service
+    if let Some(week) = form.week {
+        Week::closed(week, now()?).map_err(status)?;
+    }
+    match service
         .email_preference(account, form.enabled.is_some())
         .await
-        .map_err(status)?;
+    {
+        Ok(()) => {}
+        Err(Error::NewsRequired) => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                render::message(locale, "news-required").map_err(status)?,
+            )
+                .into_response());
+        }
+        Err(error) => return Err(status(error)),
+    }
+    if let Some(week) = form.week {
+        return Ok(Redirect::to(&format!(
+            "/{}/account/journal/reports?week={week}",
+            locale.code()
+        ))
+        .into_response());
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+async fn email_panel<'a>(
+    service: &Reports,
+    locale: Locale,
+    account: Uuid,
+    csrf: &'a str,
+    week: i64,
+) -> std::result::Result<Option<render::EmailPanel<'a>>, StatusCode> {
+    let state = service.email_status(account, week).await.map_err(status)?;
+    render::email_panel(locale, csrf, week, service.flags.weekly_email, state).map_err(status)
+}
+
 async fn notes_export(
     State(service): State<Reports>,
     Path(lang): Path<String>,
@@ -260,6 +301,7 @@ async fn weekly_note(
             &token,
             note.as_ref().map_or("", |note| &note.body),
             false,
+            service.flags.enabled,
         )
         .map_err(status)?,
     ))
@@ -283,8 +325,16 @@ async fn save_weekly_note(
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service.save_weekly_note(account, week, &body).await {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                true,
+                service.flags.enabled,
+            )
+            .map_err(status)?;
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, Html(html)).into_response());
         }
         return Err(status(error));
