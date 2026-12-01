@@ -143,7 +143,14 @@ export async function logout(page,lang) {
  if (!await form.count()) return;
  const menu = page.locator('#portal-menu-toggle');
  if (await menu.isVisible()) await menu.click();
- if (!await form.isVisible()) await page.locator('[data-account-link]').click();
+ if (!await form.isVisible()) {
+  // The account link opens a dialog, or navigates to the account page where no dialog exists;
+  // let either finish so a cancelled navigation cannot replace the session cookie later.
+  await page.locator('[data-account-link]').click();
+  await page.waitForLoadState('load');
+  if (!await form.isVisible() && await menu.isVisible()) await menu.click();
+  await expect(form).toBeVisible();
+ }
  // Wait until the server has ended the session; a later page load would otherwise race the rotation.
  const ended = page.waitForResponse(response => response.request().method() === 'POST'
   && new URL(response.url()).pathname.endsWith('/logout') && response.status() < 400);

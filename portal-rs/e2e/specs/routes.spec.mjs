@@ -5,6 +5,8 @@ import {assertShell} from '../shell.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
 const rows=JSON.parse(fs.readFileSync(new URL('../route-expectations.json',import.meta.url),'utf8'));
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
+// One test per route: let the shards split this file by test, not as one block.
+test.describe.configure({mode:'parallel'});
 let cookies,account,staffCookies;
 test.beforeAll(async({browser},info)=>{
  const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
@@ -28,8 +30,9 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
  if (row.route==='/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}') {
    target=`/atlas/tiles/${'0'.repeat(40)}/7/1/0/0.webp`;
  }
- if (row.route.endsWith('/account/characters/{name}/profile')) {
-   // Keep the ownership feed current with a portfolio on a separate fixture account.
+ if (row.route.endsWith('/account/characters/{name}/profile') || row.route.includes('/collection/{character}')) {
+   // Keep the ownership feed current with a portfolio on a separate fixture account;
+   // a shard may run this file before any other spec publishes one.
    const owner = await seededAccount(lang);
    const [portfolio] = await query(
      "SELECT uuidv7() AS character_id, id AS world_id FROM world_status WHERE name='Local Bazaar World'",

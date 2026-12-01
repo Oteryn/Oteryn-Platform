@@ -4,9 +4,24 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import {pool,csrfRejected,submit,register,login,password,waitForLoginBudget} from './helpers.mjs';
 export const unique=()=>`staff_rbac_${crypto.randomBytes(10).toString('hex')}`;
-export async function staff(browser,info){const context=await browser.newContext({storageState:path.join(process.env.PORTAL_E2E_AUTH_DIRECTORY,`staff-${info.project.name}.json`),baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',ignoreHTTPSErrors:true,locale:info.project.metadata.locale});return {context,page:await context.newPage()};}
+// admin.spec writes this state; a shard without it signs in a seeded staff account instead.
+export async function staffState(browser,info){
+ const file=path.join(process.env.PORTAL_E2E_AUTH_DIRECTORY,`staff-${info.project.name}.json`);
+ if(fs.existsSync(file))return file;
+ const lang=info.project.metadata.locale;
+ const account=await seededMfaAccount(lang);
+ await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'",[account.id]);
+ const context=await browser.newContext({baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',ignoreHTTPSErrors:true,locale:lang});
+ try{
+  await seededLogin(await context.newPage(),lang,account);
+  fs.writeFileSync(file,JSON.stringify(await context.storageState()),{mode:0o600});
+ }finally{await context.close();}
+ return file;
+}
+export async function staff(browser,info){const context=await browser.newContext({storageState:await staffState(browser,info),baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',ignoreHTTPSErrors:true,locale:info.project.metadata.locale});return {context,page:await context.newPage()};}
 export async function query(sql,args=[],databaseURL){const db=pool(databaseURL);try{return (await db.query(sql,args)).rows;}finally{await db.end();}}
 export async function player(page,lang){const account=await register(page,lang);await login(page,lang,account);return {...account,id:(await query('SELECT id FROM accounts WHERE email=$1',[account.email]))[0].id};}
 // roles.html has select controls and named submit buttons; submit() cannot fill selects.
