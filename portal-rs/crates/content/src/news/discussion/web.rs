@@ -97,6 +97,7 @@ struct Discussion<'a> {
     article: String,
     replies: Vec<Reply>,
     signed_in: bool,
+    login_mounted: bool,
     csrf: Option<String>,
     page: i64,
     pages: Pages,
@@ -116,6 +117,7 @@ async fn show(
     Extension(session): Extension<BrowserSession>,
     Path((lang, slug)): Path<(String, String)>,
     Query(query): Query<Options>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Result<Html<String>, Error> {
     let offset = query.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
     let account = session.account_id().await;
@@ -150,6 +152,9 @@ async fn show(
         article: article.title,
         replies: replies.into_iter().take(PAGE_SIZE as usize).collect(),
         signed_in: account.is_some(),
+        login_mounted: chrome.map_or_else(oteryn_identity::login::enabled, |chrome| {
+            chrome.login_mounted
+        }),
         csrf,
         page: query.page.unwrap_or(1),
         pages,

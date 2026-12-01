@@ -1,2 +1,3 @@
 {% extends "wiki/layout.html" %}
+{% block language_links %}<a href="{{ alternate }}" lang="{{ other }}" hreflang="{{ other }}">{% if other == "pl" %}Polski{% else %}English{% endif %}</a>{% endblock %}
 {% block content %}<article class="op-stack"><h1>{{ value.title }}</h1><p>{{ value.summary }}</p><div class="op-table-wrap">{{ rendered|safe }}</div></article>{% endblock %}

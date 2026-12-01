@@ -145,6 +145,17 @@ impl Definition {
         }
         Ok(())
     }
+    fn validate_publication(&self) -> Result<(), Error> {
+        self.validate()?;
+        let mut sources = std::collections::HashSet::new();
+        for choice in &self.choices {
+            let kind = oteryn_world::canonical_kind(&choice.source.kind);
+            if !sources.insert((kind, &choice.source.key)) {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

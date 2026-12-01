@@ -62,6 +62,10 @@ impl EntityState {
         state.delivery = oteryn_atlas::delivery::wiki_map_links_enabled();
         state
     }
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
         match &self.catalog {
             Some(c) => c

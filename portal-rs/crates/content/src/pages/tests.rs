@@ -70,6 +70,7 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
     let app = router_with_actions(
         pool.clone(),
         PublicActions {
+            login: true,
             tickets: true,
             worlds: true,
             password_reset: true,
@@ -407,6 +408,7 @@ Updated English source",
     let app = router_with_actions(
         pool.clone(),
         PublicActions {
+            login: true,
             tickets: true,
             worlds: true,
             password_reset: true,
@@ -1512,6 +1514,7 @@ async fn onboarding_actions_follow_the_mounted_features() -> Result<(), Box<dyn 
     let enabled = router_with_actions(
         pool.clone(),
         PublicActions {
+            login: true,
             tickets: true,
             worlds: true,
             password_reset: true,
@@ -1534,6 +1537,7 @@ async fn onboarding_actions_follow_the_mounted_features() -> Result<(), Box<dyn 
             ("support/report-a-bug", "support/tickets/create", "support"),
             ("server-information", "worlds", "start"),
             ("faq/ticket-replies", "support/tickets", "faq"),
+            ("start", "login", "news"),
         ] {
             let path = format!("/{lang}/{route}");
             let action = format!("href=\"/{lang}/{action}\"");
@@ -1543,6 +1547,22 @@ async fn onboarding_actions_follow_the_mounted_features() -> Result<(), Box<dyn 
             assert!(html.contains(&safe));
             assert!(get(&enabled, &path).await?.contains(&action));
         }
+        let start = get(&disabled, &format!("/{lang}/start")).await?;
+        assert!(!start.contains(&format!("href=\"/{lang}/register\"")));
+        assert!(start.contains(&format!("href=\"/{lang}/server-information\"")));
+        let server = get(&disabled, &format!("/{lang}/server-information")).await?;
+        assert!(server.contains(&format!("href=\"/{lang}/news\"")));
+        let account_faq = format!("/{lang}/faq/account-access");
+        let account = get(&disabled, &account_faq).await?;
+        assert!(!account.contains(&format!("href=\"/{lang}/forgot-password\"")));
+        assert!(account.contains(&text(lang, "faq-mfa-recovery")));
+        assert!(
+            get(&enabled, &account_faq)
+                .await?
+                .contains(&text(lang, "faq-mfa-recovery"))
+        );
+        let tickets = get(&disabled, &format!("/{lang}/faq/ticket-replies")).await?;
+        assert!(tickets.contains(&text(lang, "faq-tickets-unavailable")));
         let support = get(&disabled, &format!("/{lang}/support")).await?;
         assert!(!support.contains(&format!("/{lang}/support/tickets")));
         assert!(!support.contains(&format!("/{lang}/forgot-password")));
@@ -1696,6 +1716,74 @@ async fn seeded_editorial_editions_can_be_restored_as_drafts()
         assert_eq!((title, body), (seed_title, seed_body));
         assert!(!published);
     }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_backfill_staff_edits_preserve_the_seed_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_schema().await?.ok_or("PostgreSQL required")?;
+    let before_backfill = sqlx::migrate::Migrator::with_migrations(
+        oteryn_db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 20261203130000)
+            .cloned()
+            .collect(),
+    );
+    before_backfill.run(&pool).await?;
+    let slug = "getting-started";
+    let originals: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT e.locale,to_jsonb(e) FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+         WHERE p.slug=$1 ORDER BY e.locale",
+    )
+    .bind(slug)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(originals.len(), 2);
+    let actor = legal_operator(&pool, "content_editor").await?;
+    let context = oteryn_admin::rbac::CheckContext {
+        mfa_verified: true,
+        session_proof: Some(crate::test_staff::proof(&pool, actor).await?),
+        ..oteryn_admin::rbac::CheckContext::new(actor)
+    };
+    let auth = oteryn_admin::rbac::MutationAuthorization::new(std::sync::Arc::new(
+        oteryn_admin::rbac::Authorizer::new(
+            pool.clone(),
+            oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        ),
+    ));
+    let replacement = PageForm {
+        title: "Replacement".into(),
+        body: "Replacement body".into(),
+        action: "save".into(),
+        ..Default::default()
+    };
+    for (locale, _) in &originals {
+        persist_current(&pool, &auth, context, slug, locale, &replacement).await?;
+    }
+    let baselines = || async {
+        sqlx::query_as::<_, (String, serde_json::Value)>(
+            "SELECT locale,snapshot FROM editorial_revisions
+             WHERE kind='page' AND object_key=$1 AND baseline ORDER BY locale",
+        )
+        .bind(slug)
+        .fetch_all(&pool)
+        .await
+    };
+    oteryn_db::MIGRATOR.run_to(20261203130000, &pool).await?;
+    assert!(baselines().await?.is_empty());
+    oteryn_db::migrate(&pool).await?;
+    assert_eq!(baselines().await?, originals);
+    let still_live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM editorial_pages e JOIN pages p ON e.page_id=p.id
+         WHERE p.slug=$1 AND e.body='Replacement body'",
+    )
+    .bind(slug)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(still_live, 2);
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }

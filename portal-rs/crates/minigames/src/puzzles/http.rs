@@ -80,7 +80,7 @@ async fn protect(
         return StatusCode::NOT_FOUND.into_response();
     }
     if session.account_id().await.is_none() {
-        return Redirect::to(&format!("/{lang}/login")).into_response();
+        return crate::browser::require_login(lang, request.extensions().get());
     }
     next.run(request).await
 }

@@ -390,11 +390,32 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     )
     .await
     .unwrap();
+    let linked = http::with_static(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        None,
+        true,
+    )
+    .oneshot(
+        Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(linked.status(), 200);
+    let linked = to_bytes(linked.into_body(), 1_000_000).await.unwrap();
+    let linked = std::str::from_utf8(&linked).unwrap();
+    assert!(linked.contains(r#"<h2><a href="/en/wiki/creatures/creature%3Arat">creature:rat</a>"#));
     cleanup(pool, schema).await;
 
     assert_eq!(response.status(), 200);
     let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
     let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains("<h2>creature:rat</h2>"));
+    assert!(!body.contains("href=\"/en/wiki/creatures/"));
     let label = "Estimated kills (expected, P50, P80, P95)";
     let estimate = body
         .split_once(label)
@@ -476,6 +497,7 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         Some(directory.path().into()),
+        false,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -669,6 +691,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
+        false,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,

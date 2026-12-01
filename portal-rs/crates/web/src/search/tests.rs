@@ -272,6 +272,15 @@ async fn postgres_http_success_refusal_bad_input_and_escaping() -> TestResult {
         "{html}"
     );
     assert!(!html.contains("<script>"));
+    assert!(!html.contains(r#"<option value="world""#));
+    let world = routes(SearchState {
+        pool: db.pool.clone(),
+        world: Some(Arc::new(|_, _, _| Box::pin(async { Ok(Vec::new()) }))),
+        characters: None,
+    });
+    let (status, html) = get(world, "/pl/search?q=smok&kind=world").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"<option value="world" selected"#));
     assert_eq!(
         get(app.clone(), "/en/search?q=x").await?.0,
         StatusCode::UNPROCESSABLE_ENTITY

@@ -3,7 +3,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Path, Query, Request, State},
-    http::{Method, StatusCode, Uri, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
@@ -191,7 +191,7 @@ fn decode_segment(segment: &str) -> Option<Cow<'_, str>> {
     String::from_utf8(decoded).ok().map(Cow::Owned)
 }
 
-fn editorial_path(uri: &Uri) -> Option<EditorialPath> {
+fn editorial_path(uri: &Uri, headers: &HeaderMap) -> Option<EditorialPath> {
     let path = uri.path();
     let detail = |kind, lang, segment| {
         let slug = decode_segment(segment)?;
@@ -204,13 +204,11 @@ fn editorial_path(uri: &Uri) -> Option<EditorialPath> {
             })
     };
     if let Some(segment) = path.strip_prefix("/news/") {
-        let lang = if Query::<RequestedLanguage>::try_from_uri(uri)
-            .is_ok_and(|q| q.lang.as_deref() == Some("en"))
-        {
-            "en"
-        } else {
-            "pl"
-        };
+        let query = Query::<RequestedLanguage>::try_from_uri(uri).ok();
+        let lang = crate::news::public_language(
+            query.as_ref().and_then(|query| query.lang.as_deref()),
+            headers,
+        );
         return detail("news", lang, segment);
     }
 
@@ -364,7 +362,9 @@ pub async fn shell(State(shell): State<Shell>, mut request: Request, next: Next)
         };
     }
 
-    let target = readable.then(|| editorial_path(request.uri())).flatten();
+    let target = readable
+        .then(|| editorial_path(request.uri(), request.headers()))
+        .flatten();
     let metadata = if let Some(target) = &target {
         best_effort(metadata(pool, target)).await.flatten()
     } else {

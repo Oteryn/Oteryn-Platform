@@ -300,6 +300,8 @@ async fn index(
 #[template(path = "wiki/article.html", config = "wiki_askama.toml")]
 struct Article<'a> {
     lang: &'a str,
+    other: &'a str,
+    alternate: &'a str,
     value: Translation,
     rendered: String,
 }
@@ -316,16 +318,18 @@ async fn article(
     match repo.article_with_alternate(lang, slug).await {
         Ok((value, alternate_slug)) => {
             let rendered = domain::render(&value.markdown);
-            let mut response = page(Article {
-                lang,
-                value,
-                rendered,
-            });
             let other = if lang == "en" { "pl" } else { "en" };
             let alternate = match alternate_slug.filter(|slug| domain::slug(slug)) {
                 Some(slug) => format!("/{other}/wiki/articles/{slug}"),
                 None => format!("/{other}/wiki"),
             };
+            let mut response = page(Article {
+                lang,
+                value,
+                rendered,
+                other,
+                alternate: &alternate,
+            });
             response
                 .extensions_mut()
                 .insert(oteryn_web::chrome::AlternateUrl(alternate));
@@ -708,8 +712,11 @@ async fn preview<A: AccountStateReader>(
         Ok((_, values)) => match values.into_iter().find(|v| v.locale == locale) {
             Some(value) => {
                 let rendered = domain::render(&value.markdown);
+                let other = if locale == "en" { "pl" } else { "en" };
                 page(Article {
                     lang: &locale,
+                    other,
+                    alternate: &format!("/{other}/wiki"),
                     value,
                     rendered,
                 })

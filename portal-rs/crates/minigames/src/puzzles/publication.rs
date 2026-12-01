@@ -192,7 +192,7 @@ async fn publish_request<A: PublicationAuthority>(
     )
     .map_err(|_| StatusCode::BAD_REQUEST)?;
     let definition = input.definition;
-    definition.validate().map_err(status)?;
+    definition.validate_publication().map_err(status)?;
     let kind = input
         .media
         .as_ref()

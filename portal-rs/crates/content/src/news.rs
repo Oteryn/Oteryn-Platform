@@ -6,7 +6,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -107,6 +107,7 @@ impl Options {
             "pl"
         }
     }
+
     fn staff_lang(&self, chrome: Option<&oteryn_ui::Chrome>, headers: &HeaderMap) -> &'static str {
         match self.lang.as_deref() {
             Some("pl") => "pl",
@@ -309,12 +310,29 @@ fn excerpt(body: &str, limit: usize) -> String {
     let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
     format!("{}…", cut.trim_end_matches([',', '.', ';', ':', '-', '–']))
 }
+pub(crate) fn public_language(explicit: Option<&str>, headers: &HeaderMap) -> &'static str {
+    match explicit {
+        Some("en") => "en",
+        Some("pl") => "pl",
+        _ => oteryn_web::Language::negotiate(headers).code(),
+    }
+}
+
 async fn show(
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
     Query(q): Query<Options>,
-) -> Result<Html<String>, StatusCode> {
-    article(&pool, q.lang(), &slug).await
+    headers: HeaderMap,
+) -> Response {
+    let lang = public_language(q.lang.as_deref(), &headers);
+    (
+        [
+            (header::CONTENT_LANGUAGE, lang),
+            (header::VARY, "Accept-Language, Cookie"),
+        ],
+        article(&pool, lang, &slug).await,
+    )
+        .into_response()
 }
 async fn local_show(
     State(pool): State<PgPool>,

@@ -136,7 +136,12 @@ impl Registry {
             .iter()
             .filter(|entry| {
                 !matches!(account, Account::Anonymous)
-                    || !matches!(entry.section, "pass" | "places")
+                    || (!matches!(entry.section, "pass" | "places")
+                        && (self.login
+                            || !matches!(
+                                entry.section,
+                                "puzzles" | "collection" | "collection-pvp"
+                            )))
             })
             .filter(|entry| {
                 entry.section != "account-passkeys"
@@ -573,6 +578,30 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn private_minigame_links_follow_login_for_anonymous_players() {
+        let mut registry = Registry::default();
+        for section in ["puzzles", "collection", "collection-pvp"] {
+            registry.section(true, section, "shell-puzzles", section, Group::Play, false);
+        }
+        assert!(
+            registry
+                .chrome("en", "/", Account::Anonymous)
+                .entries
+                .is_empty()
+        );
+        let signed_in = Account::SignedIn {
+            csrf: "token".into(),
+            passkeys_eligible: false,
+        };
+        assert_eq!(registry.chrome("en", "/", signed_in).entries.len(), 3);
+        registry.login = true;
+        assert_eq!(
+            registry.chrome("en", "/", Account::Anonymous).entries.len(),
+            3
+        );
+    }
+
     #[test]
     fn only_the_most_specific_navigation_section_is_current() {
         let mut registry = registry();

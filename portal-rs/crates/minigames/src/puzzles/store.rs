@@ -37,6 +37,9 @@ impl Puzzles {
     }
     async fn visible(&self, definition: &Definition) -> Result<(), Error> {
         definition.validate()?;
+        // The published definition is pinned, but every source must still be
+        // approved and present together in the current world projection.
+        let mut active_version = None;
         for choice in &definition.choices {
             let entity = self
                 .world
@@ -44,9 +47,10 @@ impl Puzzles {
                 .await
                 .map_err(|_| Error::Unavailable)?
                 .ok_or(Error::Unavailable)?;
-            if entity.version_id != definition.world_version {
+            if active_version.is_some_and(|version| version != entity.version_id) {
                 return Err(Error::Unavailable);
             }
+            active_version = Some(entity.version_id);
         }
         Ok(())
     }
@@ -54,8 +58,8 @@ impl Puzzles {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         definition: &Definition,
+        publication_version: Option<Uuid>,
     ) -> Result<(), Error> {
-        definition.validate()?;
         for choice in &definition.choices {
             oteryn_db::mutation_budget(tx).await?;
             let entity = self
@@ -64,7 +68,7 @@ impl Puzzles {
                 .await
                 .map_err(|_| Error::Unavailable)?
                 .ok_or(Error::Unavailable)?;
-            if entity.version_id != definition.world_version {
+            if publication_version.is_some_and(|version| version != entity.version_id) {
                 return Err(Error::Unavailable);
             }
         }
@@ -79,7 +83,7 @@ impl Puzzles {
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
         self.enabled()?;
-        self.visible(&definition).await?;
+        definition.validate_publication()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         let id = self
             .insert_publication(&mut tx, day, &definition, media)
@@ -106,7 +110,9 @@ impl Puzzles {
         definition: &Definition,
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
-        self.visible_locked(tx, definition).await?;
+        definition.validate_publication()?;
+        self.visible_locked(tx, definition, Some(definition.world_version))
+            .await?;
         match (&media, definition.kind) {
             (None, Kind::Quiz) => {}
             (Some(media), Kind::Monster | Kind::Atlas) if media.kind == definition.kind => {
@@ -204,7 +210,7 @@ impl Puzzles {
             return Err(Error::Forbidden);
         }
 
-        self.visible_locked(&mut tx, &definition).await?;
+        self.visible_locked(&mut tx, &definition, None).await?;
 
         // Serialize all three kinds for an account, including first-use races.
         sqlx::query("INSERT INTO puzzles_streaks (account_id) VALUES ($1) ON CONFLICT DO NOTHING")

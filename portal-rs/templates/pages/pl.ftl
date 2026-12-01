@@ -70,3 +70,8 @@ privacy-policy = Polityka prywatności
 en = Angielski
 pl = Polski
 next = Następna strona
+
+start-without-login = Przed wyborem świata sprawdź [informacje o serwerach](/pl/server-information). Ogłoszeń o wydaniach klienta szukaj w [Aktualnościach](/pl/news).
+server-without-worlds = Informacje o planowanych przerwach i ogłoszenia znajdziesz w [Aktualnościach](/pl/news).
+faq-mfa-recovery = Jeśli korzystasz z uwierzytelniania dwuskładnikowego i nie masz już dostępu do aplikacji uwierzytelniającej, użyj jednego z kodów zapisanych podczas konfiguracji.
+faq-tickets-unavailable = Zgłoszenia do pomocy są obecnie niedostępne w portalu.

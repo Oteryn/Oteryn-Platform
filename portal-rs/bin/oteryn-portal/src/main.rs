@@ -375,10 +375,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
             let app = app.merge(reset_http::configured_router(db.clone()));
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
-            let app = oteryn_wiki::entities::mount(
-                app,
-                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
-            );
+            let wiki_entities =
+                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
+            let wiki_entities_enabled = wiki_entities.enabled();
+            let app = oteryn_wiki::entities::mount(app, wiki_entities);
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let app = app.merge(credentials_http::configured_router(
                 db.clone(),
@@ -447,19 +447,14 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 oteryn_web::search::SearchState {
                     pool: db.clone(),
                     characters: oteryn_community::profiles::configured_search(db.clone()),
-                    world: Some(std::sync::Arc::new({
+                    world: wiki_entities_enabled.then(|| -> oteryn_web::search::Provider {
                         let pool = db.clone();
                         let catalog = oteryn_world::catalog::publication_enabled().then(||
                             oteryn_world::catalog::CatalogStore::configured(pool.clone(), catalog_ready.clone()));
-                        move |lang, query, page| {
+                        std::sync::Arc::new(move |lang, query, page| {
                             let pool = pool.clone();
                             let catalog = catalog.clone();
                             Box::pin(async move {
-                                if std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref()
-                                    != Ok("true")
-                                {
-                                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-                                }
                                 let world = oteryn_world::WorldStore::new(
                                     pool.clone(),
                                     oteryn_world::WorldOptions { enabled: true },
@@ -508,8 +503,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                                 )
                                 .await
                             })
-                        }
-                    })),
+                        })
+                    }),
                 },
             ));
             let app = app.merge(oteryn_bazaar::moderation::web::configured_router(
@@ -533,7 +528,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
             let listener = tokio::net::TcpListener::bind(config.bind).await?;
             tracing::info!(bind = %config.bind, environment = ?config.environment, "serving");
-            let app = app.merge(oteryn_atlas::delivery::configured_router(db.clone()));
+            let app = app.merge(oteryn_atlas::delivery::configured_router(
+                db.clone(),
+                wiki_entities_enabled,
+            ));
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
             navigation.login = oteryn_identity::login::enabled();

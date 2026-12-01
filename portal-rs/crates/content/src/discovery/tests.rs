@@ -183,6 +183,7 @@ async fn editorial_discovery_lifecycle() -> crate::last_wait_tests::TestResult {
             .fetch_all(&db.pool)
             .await?;
     assert_eq!(paths, ["/en/news/calendar"]);
+    assert_news_alias(&db.pool, db.context.account).await?;
     sqlx::query("UPDATE news SET published_at=now()-interval '2 days', translation_published_at=now()-interval '2 days', expires_at=now()-interval '1 day' WHERE id=$1")
         .bind(published)
         .execute(&db.pool)
@@ -213,6 +214,74 @@ async fn editorial_discovery_lifecycle() -> crate::last_wait_tests::TestResult {
             .await?;
     assert!(!retained);
     db.close().await
+}
+
+async fn assert_news_alias(pool: &sqlx::PgPool, actor: Uuid) -> crate::last_wait_tests::TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+        middleware::from_fn_with_state,
+    };
+    use oteryn_web::{chrome::Shell, session::SessionLayer};
+    use tower::ServiceExt;
+
+    sqlx::query(
+        "INSERT INTO announcements(publication_state,severity,starts_at,title,body,title_pl,body_pl,
+                                   translation_published_at,translation_source_updated_at,created_by,updated_by)
+         VALUES ('published','info',now()-interval '1 minute','English ticker','Service notice',
+                 'Polski pasek','Ogłoszenie',now(),now(),$1,$1)"
+    ).bind(actor).execute(pool).await?;
+    let app = |login| {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = login;
+        crate::news::public_router(pool.clone())
+            .layer(from_fn_with_state(
+                pool.clone(),
+                crate::announcements::banner,
+            ))
+            .layer(from_fn_with_state(
+                Shell {
+                    registry,
+                    sessions: SessionLayer::new(pool.clone()),
+                },
+                super::shell,
+            ))
+    };
+    let get = async |login, path: &str, cookie: &str, accept: &str| {
+        let response = app(login)
+            .oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, cookie)
+                    .header(header::ACCEPT_LANGUAGE, accept)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let (parts, body) = response.into_parts();
+        let html = String::from_utf8(to_bytes(body, 200_000).await?.to_vec())?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((parts, html))
+    };
+    for (cookie, accept) in [("portal_language=en", "pl"), ("", "en-GB")] {
+        let (parts, html) = get(false, "/news/calendar", cookie, accept).await?;
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(parts.headers[header::CONTENT_LANGUAGE], "en");
+        assert!(html.contains("Editorial calendar"));
+        assert!(html.contains("English ticker"));
+        assert!(!html.contains("Polski pasek"));
+    }
+    let (parts, _) = get(false, "/news/calendar?lang=pl", "portal_language=en", "en").await?;
+    assert_eq!(parts.status, StatusCode::NOT_FOUND);
+    let (parts, html) = get(false, "/news/second?lang=pl", "portal_language=en", "en").await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers[header::CONTENT_LANGUAGE], "pl");
+    assert!(html.contains("Polski pasek"));
+    assert!(!html.contains("English ticker"));
+    for login in [false, true] {
+        let (parts, html) = get(login, "/en/news/calendar/discussion", "", "en").await?;
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(html.contains(r#"<p><a href="/en/login">"#), login);
+    }
+    Ok(())
 }
 
 #[tokio::test]

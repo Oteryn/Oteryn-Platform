@@ -1450,6 +1450,16 @@ async fn wiki_article_footer_follows_published_translation_slug() {
         let response = get(app.clone(), path).await;
         assert_eq!(response.status(), StatusCode::OK);
         let html = body(response).await;
+        let article_header = html
+            .split_once(r#"<header class="op-card">"#)
+            .unwrap()
+            .1
+            .split_once("</header>")
+            .unwrap()
+            .0;
+        assert!(article_header.contains(&format!(
+            r#"href="{alternate}" lang="{other}" hreflang="{other}""#
+        )));
         assert!(html.contains(&format!(
             r#"href="{alternate}" lang="{other}" hreflang="{other}""#
         )));

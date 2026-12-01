@@ -9,7 +9,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
-use oteryn_web::Language;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -322,11 +321,10 @@ pub(super) async fn index(
     headers: HeaderMap,
     query: Result<Query<Options>, QueryRejection>,
 ) -> Response {
-    let lang = match query.as_ref().ok().and_then(|q| q.lang.as_deref()) {
-        Some("en") => "en",
-        Some("pl") => "pl",
-        _ => Language::negotiate(&headers).code(),
-    };
+    let lang = super::public_language(
+        query.as_ref().ok().and_then(|q| q.lang.as_deref()),
+        &headers,
+    );
     archive_response(lang, Section::News, query, &pool).await
 }
 

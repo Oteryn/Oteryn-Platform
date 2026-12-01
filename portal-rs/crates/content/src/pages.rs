@@ -103,6 +103,7 @@ struct Page {
 }
 #[derive(Clone, Copy, Default)]
 struct PublicActions {
+    login: bool,
     tickets: bool,
     worlds: bool,
     password_reset: bool,
@@ -111,6 +112,7 @@ struct PublicActions {
 impl PublicActions {
     fn configured() -> Self {
         Self {
+            login: oteryn_identity::login::enabled(),
             password_reset: oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
             tickets: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
             worlds: std::env::var("PORTAL_WORLDS_ENABLED").as_deref() == Ok("true")
@@ -133,6 +135,8 @@ impl PublicActions {
             self.worlds
         } else if local == "forgot-password" {
             self.password_reset
+        } else if matches!(local, "login" | "register") {
+            self.login
         } else {
             true
         }
@@ -322,7 +326,16 @@ async fn show_page(
             let draft_notice = legal_notice(lang, slug, &version, &title, &body);
             let rendered = match slug {
                 "support" | "report-a-bug" | "server-information" | "faq-account-access"
-                | "faq-ticket-replies" => render_public_markdown(&body, state.actions),
+                | "faq-ticket-replies" | "getting-started" => {
+                    let fallback = match slug {
+                        "getting-started" if !state.actions.login => "start-without-login",
+                        "server-information" if !state.actions.worlds => "server-without-worlds",
+                        "faq-account-access" if !state.actions.password_reset => "faq-mfa-recovery",
+                        "faq-ticket-replies" if !state.actions.tickets => "faq-tickets-unavailable",
+                        _ => "",
+                    };
+                    render_public_markdown(&body, state.actions, &text(lang, fallback))
+                }
                 _ => render_markdown(&body),
             };
             (
@@ -434,11 +447,12 @@ fn render_markdown(markdown: &str) -> String {
 /// Omit instructions containing a disabled action at the paragraph or list
 /// item boundary. Keep the stored edition intact so enabling the route restores
 /// the same copy. Also strip disabled hrefs from sanitized inline HTML.
-fn render_public_markdown(markdown: &str, actions: PublicActions) -> String {
+fn render_public_markdown(markdown: &str, actions: PublicActions, fallback: &str) -> String {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
     let mut events = Vec::new();
     let mut blocks = Vec::new();
+    let mut omitted = false;
     for event in Parser::new(markdown) {
         match &event {
             Event::Start(Tag::Paragraph | Tag::Item) => {
@@ -452,6 +466,7 @@ fn render_public_markdown(markdown: &str, actions: PublicActions) -> String {
             Event::End(TagEnd::Paragraph | TagEnd::Item) => {
                 if let Some((start, true)) = blocks.pop() {
                     events.truncate(start);
+                    omitted = true;
                     continue;
                 }
             }
@@ -460,6 +475,9 @@ fn render_public_markdown(markdown: &str, actions: PublicActions) -> String {
         events.push(event);
     }
 
+    if omitted {
+        events.extend(Parser::new(fallback));
+    }
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, events.into_iter());
     ammonia::Builder::default()

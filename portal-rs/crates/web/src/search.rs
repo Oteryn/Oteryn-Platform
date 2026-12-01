@@ -108,6 +108,7 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 struct Page {
     lang: &'static str,
     filters: Filters,
+    world_enabled: bool,
     hits: Vec<Hit>,
     next: i64,
     more: bool,
@@ -265,6 +266,7 @@ async fn show(
     let mut response = crate::render(&Page {
         lang,
         filters,
+        world_enabled: state.world.is_some(),
         hits,
         next,
         more: more && next <= 1000,

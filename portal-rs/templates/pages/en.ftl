@@ -70,3 +70,8 @@ privacy-policy = Privacy policy
 en = English
 pl = Polish
 next = Next page
+
+start-without-login = Before choosing a world, check [server information](/en/server-information). Look for client release announcements in [News](/en/news).
+server-without-worlds = For planned maintenance and service announcements, see [News](/en/news).
+faq-mfa-recovery = If you use two-factor authentication and have lost your authenticator, use one of the recovery codes you saved when setting it up.
+faq-tickets-unavailable = Support tickets are currently unavailable in the portal.
