@@ -42,6 +42,9 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     ) -> Result<Vec<(Field, String)>, Error> {
         let mut fields = Vec::new();
         for field in Field::ALL {
+            if matches!(field, Field::Email) && self.edits.direct_email_origin_mismatch {
+                continue;
+            }
             match self.auth.check(context, permission(field)).await {
                 Ok(()) => fields.push(field),
                 Err(crate::rbac::Error::Denied) => continue,
@@ -80,6 +83,9 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         valid_text(reason, 500)?;
         let edit = staff_account::Edit::parse(field, value)?;
         self.target(id).await?;
+        if matches!(field, Field::Email) && self.edits.direct_email_origin_mismatch {
+            return Err(Error::Conflict);
+        }
         if matches!(field, Field::Email | Field::Locale) {
             self.admit(context.account, "staff.players.contact", 6)
                 .await?;

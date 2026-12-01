@@ -2039,6 +2039,211 @@ async fn staff_security_post(
 }
 
 #[tokio::test]
+async fn postgres_direct_email_edit_requires_matching_worker_origin() {
+    const HOST: &str = "staff.test";
+    const ORIGIN: &str = "https://portal.example.test";
+    const LOOPBACK: &str = "https://localhost:18443";
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+        VALUES($1,'admin@example.invalid','synthetic-hash','active','en',now()),
+              ($2,'player@example.invalid','synthetic-hash','active','en',now())",
+    )
+    .bind(db.approver)
+    .bind(db.target)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
+    let router = |players: bool, worker_origin: &str| {
+        http::configured_router_from(
+            db.pool.clone(),
+            &|name| match name {
+                "OTERYN_ADMIN_PLAYERS" => Some(players.to_string()),
+                "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some(HOST.into()),
+                "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+                "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+                "OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN" => Some(worker_origin.into()),
+                _ => None,
+            },
+            |_| None,
+        )
+        .unwrap()
+    };
+    let off = router(false, ORIGIN);
+    let path = format!("/admin/players/{}", db.target);
+    let response = off
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("host", HOST)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        staff_security_post(
+            &off,
+            &path,
+            HOST,
+            &cookie,
+            &"a".repeat(64),
+            "action=edit-email&value=next%40example.invalid&reason=ticket+review"
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    for (locale, worker_origin, status_label) in [
+        ("pl", LOOPBACK, "Aktywne"),
+        ("en", LOOPBACK, "Active"),
+        ("pl", ORIGIN, "Oczekuje na weryfikację"),
+        ("en", ORIGIN, "Pending verification"),
+    ] {
+        let ready = worker_origin == ORIGIN;
+        let id = Uuid::now_v7();
+        let email = format!("{id}@example.invalid");
+        let next_email = format!("next-{id}@example.invalid");
+        let edit =
+            format!("action=edit-email&value=next-{id}%40example.invalid&reason=ticket+review");
+        let path = format!("/admin/players/{id}");
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active',$3,now())")
+            .bind(id).bind(&email).bind(locale).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',repeat('a',64),1)")
+            .bind(oteryn_identity::mfa::digest(&id.to_string())).bind(id).execute(&db.pool).await.unwrap();
+
+        let app = router(true, worker_origin);
+        let get = |uri: String| {
+            app.clone().oneshot(
+                Request::get(uri)
+                    .header("host", HOST)
+                    .header("cookie", &cookie)
+                    .header("accept-language", locale)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let detail = get(path.clone()).await.unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let html = to_bytes(detail.into_body(), 100_000).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        let csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let post = |csrf, action| staff_security_post(&app, &path, HOST, &cookie, csrf, action);
+        assert_eq!(
+            post(csrf, "action=edit-email&value=bad&reason=ticket+review").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(post("bad-csrf", &edit).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post(csrf, &edit).await,
+            if ready {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::CONFLICT
+            },
+            "{locale} {worker_origin}"
+        );
+        assert_eq!(html.contains("value=\"edit-email\""), ready);
+        assert_eq!(
+            post(csrf, &edit).await,
+            if ready {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::CONFLICT
+            }
+        );
+        assert!(html.contains("value=\"edit-display-name\""));
+        assert_eq!(
+            post(
+                csrf,
+                "action=edit-display-name&value=Player&reason=ticket+review"
+            )
+            .await,
+            StatusCode::SEE_OTHER
+        );
+
+        let state: (String, String, bool, i64, bool) = sqlx::query_as(
+            "SELECT email,status,email_verified_at IS NOT NULL,native_security_generation,
+                EXISTS (SELECT FROM web_sessions WHERE account_id=$1)
+             FROM accounts WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM account_email_tokens WHERE account_id=$1 AND purpose='verify_email' AND used_at IS NULL),
+                (SELECT count(*) FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=$2),
+                (SELECT count(*) FROM audit_log WHERE target=$2 AND action='players.account.edited' AND after->>'field'='email')",
+        ).bind(id).bind(id.to_string()).fetch_one(&db.pool).await.unwrap();
+        if ready {
+            assert_eq!(
+                state,
+                (
+                    next_email.clone(),
+                    "pending_verification".into(),
+                    false,
+                    2,
+                    false
+                )
+            );
+            assert_eq!(counts, (1, 1, 1));
+            let (payload_locale, token): (String, String) = sqlx::query_as(
+                "SELECT payload->>'locale',payload->>'token' FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=$1",
+            ).bind(id.to_string()).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(payload_locale, locale);
+            assert!(
+                oteryn_identity::verify::available(&db.pool, &token)
+                    .await
+                    .unwrap()
+            );
+        } else {
+            assert_eq!(state, (email.clone(), "active".into(), true, 1, true));
+            assert_eq!(counts, (0, 0, 0));
+        }
+
+        for (address, found) in [(&email, !ready), (&next_email, ready)] {
+            let list = get(format!("/admin/players?field=email&q={address}"))
+                .await
+                .unwrap();
+            assert_eq!(list.status(), StatusCode::OK);
+            let html = to_bytes(list.into_body(), 100_000).await.unwrap();
+            assert_eq!(
+                std::str::from_utf8(&html)
+                    .unwrap()
+                    .contains(&format!("href=\"{path}\"")),
+                found
+            );
+        }
+        let detail = get(path.clone()).await.unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let html = to_bytes(detail.into_body(), 100_000).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(
+            html.contains(&format!("<dd>{status_label}</dd>")),
+            "{locale}"
+        );
+        assert_eq!(html.contains("<li>web · "), !ready);
+        if ready {
+            assert!(html.contains(&format!("value=\"{next_email}\"")));
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_staff_email_requires_worker_delivery() {
     const CASE: &str = "OTERYN_TEST_STAFF_EMAIL_CASE";
     const WORKER_SCHEMA: &str = "OTERYN_TEST_STAFF_EMAIL_WORKER_SCHEMA";

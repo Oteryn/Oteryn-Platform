@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub(super) struct Settings {
     pub status: bool,
     pub email_origin: Option<String>,
+    pub direct_email_origin_mismatch: bool,
 }
 
 impl Settings {
@@ -24,18 +25,21 @@ impl Settings {
     ) -> Self {
         let security_edits =
             lookup("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED").as_deref() == Some("true");
-        // Split-host deployments supply the actual worker's link origin. The
-        // worker compares it verbatim with the origin stored in the notice.
+        // Split-host deployments supply the actual worker's link origin. Direct
+        // edits queue verification mail whose links use that origin.
+        let worker_origin = lookup("OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN");
+        let direct_email_origin_mismatch = worker_origin.as_ref().is_some_and(|origin| {
+            origin.is_empty() || lookup("OTERYN_PUBLIC_ORIGIN").as_ref() != Some(origin)
+        });
+        // The owner-approval worker compares the origin in its notice verbatim.
         let email_origin = security_edits
             .then(delivery_origin)
             .flatten()
-            .filter(|origin| {
-                lookup("OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN")
-                    .is_none_or(|worker_origin| worker_origin == *origin)
-            });
+            .filter(|origin| worker_origin.as_ref().is_none_or(|worker| worker == origin));
         Self {
             status: security_edits,
             email_origin,
+            direct_email_origin_mismatch,
         }
     }
 }
@@ -334,6 +338,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_email_detects_split_worker_origin() {
+        const PUBLIC: &str = "https://portal.example.test";
+        const LOOPBACK: &str = "https://localhost:18443";
+        for (public, worker, mismatch) in [
+            (Some(PUBLIC), None, false),
+            (Some(PUBLIC), Some(PUBLIC), false),
+            (Some(LOOPBACK), Some(LOOPBACK), false),
+            (Some(PUBLIC), Some(LOOPBACK), true),
+            (
+                Some(PUBLIC),
+                Some("https://portal.example.test:18443"),
+                true,
+            ),
+            (Some(PUBLIC), Some(""), true),
+            (None, Some(PUBLIC), true),
+        ] {
+            let settings = Settings::configured(
+                &|name| match name {
+                    "OTERYN_PUBLIC_ORIGIN" => public.map(str::to_owned),
+                    "OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN" => worker.map(str::to_owned),
+                    _ => None,
+                },
+                || None,
+            );
+            assert_eq!(settings.direct_email_origin_mismatch, mismatch);
+        }
+    }
+
+    #[test]
     fn staff_email_requires_exact_worker_origin_when_configured() {
         let origin = "https://portal.example.test";
         for (worker_origin, available) in [
@@ -366,6 +399,7 @@ mod tests {
         let enabled = Settings {
             status: true,
             email_origin: Some("https://example.test".into()),
+            ..Settings::default()
         };
         assert!(matches!(
             Field::Status.validate("active", &disabled, None),
