@@ -3340,7 +3340,7 @@ async fn character_snapshot_browser_scenario(zero_magic: bool, blessings: &[&str
         assert!(body.contains("magic: 0"));
     }
     if recover {
-        recovery_tests::recover_character(&mut db).await;
+        recovery_tests::recover_character(&mut db, listing).await;
         let (status, catalogue) = db.get("/en/bazaar").await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert!(catalogue.contains("fixture-sword"));
@@ -5581,9 +5581,18 @@ async fn unresynced_deliver_pull_requires_expiry_plus_skew_and_allows_receipt_re
 
 #[tokio::test]
 async fn r2_gold_bid_uses_audited_funding_time_across_close() {
+    gold_bid_audit_time_across_close(false).await;
+}
+
+#[tokio::test]
+async fn r3_gold_bid_reattestation_preserves_first_audited_funding_time() {
+    gold_bid_audit_time_across_close(true).await;
+}
+
+async fn gold_bid_audit_time_across_close(reattested: bool) {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     for audit_before_close in [true, false] {
-        let db = BrowserFixture::new().await;
+        let mut db = BrowserFixture::new().await;
         let listing = uid("20");
         let buyer = uid("13");
         let request = Uuid::now_v7();
@@ -5625,6 +5634,9 @@ async fn r2_gold_bid_uses_audited_funding_time_across_close() {
             .execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
 
+        if reattested {
+            recovery_tests::recover(&mut db).await;
+        }
         db.runtime.tick().await.unwrap();
         let (leader, ends_at): (Option<Uuid>, time::OffsetDateTime) =
             sqlx::query_as("SELECT leader,ends_at FROM bazaar_listings WHERE id=$1")

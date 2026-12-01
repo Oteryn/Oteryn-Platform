@@ -374,6 +374,9 @@ impl Runtime {
         listing.validate(now).map_err(core_error)?;
         let listing_id = oteryn_core::new_id();
         let deposit = if kind == Kind::Character {
+            if !self.character_listings_available(&mut tx).await? {
+                return Err(Error::Unavailable);
+            }
             let amount = self.character_deposit_quote(&mut tx, actor).await?;
             if require_quote
                 && !super::listing_deposit::browser_quote_matches(
@@ -426,6 +429,15 @@ impl Runtime {
         tx.commit().await?;
         Ok(listing_id)
     }
+    async fn character_listings_available(&self, db: &mut PgConnection) -> Result<bool, Error> {
+        let Some(since) = self.config.fence.character_history_complete_since else {
+            return Ok(false);
+        };
+        Ok(self.config.escrow_account.is_some()
+            && since != 0
+            && since <= now(db).await?.saturating_sub(self.config.cooldown_seconds))
+    }
+
     async fn character_deposit_quote(
         &self,
         db: &mut PgConnection,
