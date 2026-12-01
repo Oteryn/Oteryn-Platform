@@ -19,11 +19,22 @@ use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 pub const MAIL_KIND: &str = "email.staff-invite";
+const DELIVERY_ATTEMPT_BUDGET: i32 = 5;
+// The outbox schema caps max_attempts at 100.
+const DELIVERY_ATTEMPT_LIMIT: i32 = 100;
 
 #[derive(Deserialize)]
 struct Delivery {
     invite: Uuid,
     ciphertext: Vec<u8>,
+}
+
+fn delivery_token(key: &DeliveryKey, payload: &str) -> Result<(Uuid, String), &'static str> {
+    let job: Delivery = serde_json::from_str(payload).map_err(|_| "invalid staff invite job")?;
+    let token = key
+        .open(&job.ciphertext)
+        .ok_or("invalid staff invite ciphertext")?;
+    Ok((job.invite, token))
 }
 
 pub enum DeliveryDecision {
@@ -102,10 +113,7 @@ pub async fn delivery(
     key: &DeliveryKey,
     payload: &str,
 ) -> Result<DeliveryDecision, &'static str> {
-    let job: Delivery = serde_json::from_str(payload).map_err(|_| "invalid staff invite job")?;
-    let token = key
-        .open(&job.ciphertext)
-        .ok_or("invalid staff invite ciphertext")?;
+    let (invite, token) = delivery_token(key, payload)?;
     let address: Option<(String, String, OffsetDateTime, bool, bool)> = sqlx::query_as(concat!(
         "SELECT i.email,i.locale,i.expires_at,",
         current_manager!("a.id=i.invited_by", "$3"),
@@ -115,7 +123,7 @@ pub async fn delivery(
         pending_invite!(),
         " AND i.id=$1 AND i.token_hash=$2"
     ))
-    .bind(job.invite)
+    .bind(invite)
     .bind(token_hash(&token))
     .bind(issue_permissions().as_slice())
     .fetch_optional(pool)
@@ -237,6 +245,8 @@ struct Listing {
     email: String,
     roles: Vec<String>,
     awaiting_approval: bool,
+    delivery_exhausted: bool,
+    retry_attempt: Option<i32>,
 }
 
 async fn pending_for(
@@ -246,9 +256,21 @@ async fn pending_for(
 ) -> Result<Vec<Listing>, sqlx::Error> {
     sqlx::query_as(concat!(
         "SELECT i.id,i.email,ARRAY(SELECT r.key FROM roles r WHERE r.id=ANY(i.role_ids) ORDER BY r.key) AS roles,
-         ", awaiting_approval!("$3"), " AS awaiting_approval FROM staff_invites i WHERE ",
+         ", awaiting_approval!("$3"), " AS awaiting_approval,
+         o.id IS NOT NULL AS delivery_exhausted,
+         CASE WHEN o.attempts<$5 AND ", current_manager!("a.id=i.invited_by", "$3"),
+        " THEN o.attempts END AS retry_attempt
+         FROM staff_invites i LEFT JOIN outbox o ON o.kind=$4 AND o.idempotency_key=i.id::text
+         AND o.state='dead' AND o.mail_cancelled_at IS NULL WHERE ",
         pending_invite!(), " AND i.invited_by=$1 AND ($2::uuid IS NULL OR i.id<$2) ORDER BY i.id DESC LIMIT 51",
-    )).bind(issuer).bind(before).bind(issue_permissions().as_slice()).fetch_all(pool).await
+    ))
+    .bind(issuer)
+    .bind(before)
+    .bind(issue_permissions().as_slice())
+    .bind(MAIL_KIND)
+    .bind(DELIVERY_ATTEMPT_LIMIT)
+    .fetch_all(pool)
+    .await
 }
 
 struct Invites<A> {
@@ -330,7 +352,7 @@ impl<A: AccountStateReader> Invites<A> {
             &json!({"invite":id,"ciphertext":ciphertext}).to_string(),
             &id.to_string(),
             if requires_approval { expires } else { created },
-            5,
+            DELIVERY_ATTEMPT_BUDGET,
         )
         .await?;
         record(
@@ -382,6 +404,82 @@ impl<A: AccountStateReader> Invites<A> {
             "staff.invite.approved",
             json!({"approved_by":invite.approved_by}),
             json!({"approved_by":actor.account,"roles":invite.role_ids,"reason":reason}),
+        )
+        .await?;
+        self.auth.session_in(&mut tx, actor).await?;
+        require_recent_password(&mut tx, actor).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn retry_delivery(
+        &self,
+        actor: CheckContext,
+        key: &DeliveryKey,
+        id: Uuid,
+        attempts: i32,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let reason = invite_reason(reason)?;
+        if !(0..=DELIVERY_ATTEMPT_LIMIT).contains(&attempts) {
+            return Err(Error::InvalidInput);
+        }
+        let mut tx = self.pool.begin().await?;
+        rbac::mutation_budget(&mut tx).await?;
+        let observed = Pending::by_id(&mut tx, id).await?;
+        if observed.invited_by != actor.account {
+            return Err(Error::Denied);
+        }
+        let approver: Vec<_> = observed.approved_by.into_iter().collect();
+        rbac::authorize_mutation(&mut tx, &approver, &self.auth, actor, &ISSUE).await?;
+        require_recent_password(&mut tx, actor).await?;
+
+        let digest: Vec<u8> =
+            sqlx::query_scalar("SELECT token_hash FROM staff_invites WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::Denied)?;
+        // The displayed attempt fences duplicate submissions even if the job dies again.
+        let (job, payload): (Uuid, String) = sqlx::query_as(
+            "SELECT id,payload::text FROM outbox WHERE kind=$1 AND idempotency_key=$2
+             AND state='dead' AND mail_cancelled_at IS NULL AND attempts=$3 AND attempts<$4 FOR UPDATE",
+        )
+        .bind(MAIL_KIND)
+        .bind(id.to_string())
+        .bind(attempts)
+        .bind(DELIVERY_ATTEMPT_LIMIT)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Conflict)?;
+        let invite = observed.recheck_locked(&mut tx).await?;
+        if invite.invited_by != actor.account || invite.awaiting_approval {
+            return Err(Error::Denied);
+        }
+        check_roles(&mut tx, actor.account, &invite.role_ids).await?;
+        let (payload_invite, token) = delivery_token(key, &payload).map_err(|_| Error::Conflict)?;
+        if payload_invite != id || token_hash(&token) != digest {
+            return Err(Error::Conflict);
+        }
+
+        // Keep the original encrypted payload and key. The next claim must advance
+        // the attempt number so acknowledgements from old worker claims stay fenced.
+        let max_attempts = (attempts + DELIVERY_ATTEMPT_BUDGET).min(DELIVERY_ATTEMPT_LIMIT);
+        sqlx::query(
+            "UPDATE outbox SET state='pending', max_attempts=$2, run_after=clock_timestamp(),
+             last_error=NULL, updated_at=clock_timestamp() WHERE id=$1",
+        )
+        .bind(job)
+        .bind(max_attempts)
+        .execute(&mut *tx)
+        .await?;
+        record(
+            &mut tx,
+            actor.account,
+            id,
+            "staff.invite.delivery_retried",
+            json!({"delivery":"dead","attempts":attempts}),
+            json!({"delivery":"pending","attempts":attempts,"max_attempts":max_attempts,"reason":reason}),
         )
         .await?;
         self.auth.session_in(&mut tx, actor).await?;
