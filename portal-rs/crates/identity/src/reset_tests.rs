@@ -53,6 +53,19 @@ fn input_and_ciphertext_refusals() -> Result<(), Box<dyn std::error::Error>> {
     assert!(DeliveryKey([18; 32]).open(&key().seal("secret")?).is_none());
     Ok(())
 }
+
+#[test]
+fn reissue_grant_is_stable_and_scoped_to_link_and_browser() {
+    let token = "a".repeat(64);
+    let browser = &[1; 32];
+    let grant = reissue_grant(&token, browser);
+    assert!(valid_token(&grant));
+    assert_ne!(grant, token);
+    assert_eq!(grant, reissue_grant(&token, browser));
+    assert_ne!(grant, reissue_grant(&token, &[2; 32]));
+    assert_ne!(grant, reissue_grant(&"b".repeat(64), browser));
+}
+
 #[tokio::test]
 async fn resend_preserves_delivered_live_reset_after_cooldown()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -912,5 +925,52 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(jobs, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn legacy_backup_reissue_grant_still_confirms() -> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let backup = "backup@example.test";
+    let browser = b"original browser";
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now())",
+    )
+    .bind(id)
+    .bind(backup)
+    .execute(&db.pool)
+    .await?;
+    request(&db.pool, backup, &key()).await?;
+    let raw = token(&db.pool).await?;
+    let grant = new_token()?;
+    let (candidate, digest) = recovery_key::generate_candidate().await?;
+    // Persist the same random-grant shape as a start committed before the upgrade.
+    sqlx::query(
+        "UPDATE account_password_resets SET used_at=now(),key_reissue_grant_hash=$2,
+            key_reissue_key_hash=$3,key_reissue_expires_at=now()+interval '10 minutes'
+         WHERE account_id=$1",
+    )
+    .bind(id)
+    .bind(reissue_grant_hash(&grant, browser))
+    .bind(&digest)
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await,
+        Err(Error::Rejected)
+    ));
+    assert_eq!(
+        complete(&db.pool, input(backup, &raw)).await?,
+        Completion::Refused
+    );
+    confirm_key_reissue(&db.pool, Enabled(true), &grant, &candidate, browser).await?;
+    let stored: String = sqlx::query_scalar(
+        "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, digest);
     db.close().await
 }

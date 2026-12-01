@@ -19,6 +19,12 @@
 <button class="op-button op-button--primary" type="submit">{{ self.text("reset-reissue-confirm") }}</button>
 </form>
 {% endif %}
-{% if !confirmed && requests_enabled %}<a href="/{{ lang }}/forgot-password">{{ self.text("reset-reissue-new-link") }}</a>{% endif %}
+{% if !confirmed %}
+<p>{{ self.text("reset-reissue-restart") }}</p>
+{% if requests_enabled %}
+<p>{{ self.text("reset-reissue-new-link-help") }}</p>
+<a href="/{{ lang }}/forgot-password">{{ self.text("reset-reissue-new-link") }}</a>
+{% endif %}
+{% endif %}
 {% if login_available %}<a href="/{{ lang }}/login">{{ self.text("reset-login") }}</a>{% endif %}
 {% endblock %}

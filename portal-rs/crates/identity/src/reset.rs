@@ -362,6 +362,16 @@ fn reissue_grant_hash(grant: &str, browser: &[u8]) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
+// Reconstruct the grant from the secret reset token and browser identity so
+// the same browser can restart without storing either credential in plaintext.
+fn reissue_grant(token: &str, browser: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"oteryn:backup-key-reissue-start:");
+    hash.update(browser);
+    hash.update(token);
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // Call under the account and address locks. The exact verification timestamp
 // distinguishes the binding that received the link from a later enrollment.
 async fn live_backup(
@@ -404,17 +414,24 @@ pub async fn issue_key_reissue(
         return Err(Error::InvalidInput);
     }
     let email = normalize_email(email);
+    let grant = reissue_grant(token, browser);
+    let grant_hash = reissue_grant_hash(&grant, browser);
     let token_hash = token_hash(token);
-    let preview: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT token_hash FROM account_password_resets
-         WHERE recovery_email=$1 AND backup_verified_at IS NOT NULL
-           AND used_at IS NULL AND expires_at>clock_timestamp() AND token_hash=$2",
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM account_password_resets
+             WHERE recovery_email=$1 AND backup_verified_at IS NOT NULL
+               AND expires_at>clock_timestamp() AND token_hash=$2
+               AND (used_at IS NULL OR
+                    (key_reissue_grant_hash=$3 AND key_reissue_expires_at>clock_timestamp()))
+         )",
     )
     .bind(&email)
     .bind(&token_hash)
-    .fetch_optional(pool)
+    .bind(&grant_hash)
+    .fetch_one(pool)
     .await?;
-    if preview.is_none() {
+    if !eligible {
         return Err(Error::Rejected);
     }
     let (recovery_key, digest) = recovery_key::generate_candidate().await?;
@@ -426,29 +443,32 @@ pub async fn issue_key_reissue(
     if !live_backup(&mut tx, id, &email).await? {
         return Err(Error::Rejected);
     }
-    let stored: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT token_hash FROM account_password_resets
-         WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp()",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT token_hash FROM account_password_resets WHERE account_id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if !stored.is_some_and(|stored| bool::from(stored.ct_eq(&token_hash))) {
         return Err(Error::Rejected);
     }
-    let grant = new_token()?;
-    let consumed = sqlx::query(
-        "UPDATE account_password_resets SET used_at=clock_timestamp(),updated_at=clock_timestamp(),
+    // Restart replaces only the candidate. The grant stays browser-bound and
+    // keeps its original deadline, and the link stays spent for password reset.
+    let issued = sqlx::query(
+        "UPDATE account_password_resets SET used_at=coalesce(used_at,clock_timestamp()),
+            updated_at=CASE WHEN used_at IS NULL THEN clock_timestamp() ELSE updated_at END,
             key_reissue_grant_hash=$2,key_reissue_key_hash=$3,
-            key_reissue_expires_at=LEAST(expires_at,clock_timestamp()+interval '10 minutes')
-         WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp()",
+            key_reissue_expires_at=coalesce(
+                key_reissue_expires_at,LEAST(expires_at,clock_timestamp()+interval '10 minutes'))
+         WHERE account_id=$1 AND expires_at>clock_timestamp()
+           AND (used_at IS NULL OR
+                (key_reissue_grant_hash=$2 AND key_reissue_expires_at>clock_timestamp()))",
     )
     .bind(id)
-    .bind(reissue_grant_hash(&grant, browser))
+    .bind(grant_hash)
     .bind(digest)
     .execute(&mut *tx)
     .await?;
-    if consumed.rows_affected() != 1 {
+    if issued.rows_affected() != 1 {
         return Err(Error::Rejected);
     }
     audit(&mut tx, Some(id), "identity.recovery_key_reissue_started").await?;

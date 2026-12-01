@@ -15,10 +15,12 @@ reset-reissue-title = Replace recovery key
 reset-reissue-help = To replace your recovery key, enter the verified backup email that received this link.
 reset-reissue-completed = Your new recovery key is active. Your previous key no longer works.
 reset-reissue-proof-error = Open a valid reset link sent to your verified backup email to replace your recovery key.
-reset-reissue-confirm-error = The key could not be confirmed. Check the key you saved or request a new link.
+reset-reissue-confirm-error = The key could not be confirmed. Check the key you saved.
 reset-reissue-save = Save this key somewhere safe. Enter it below to replace your previous key.
 reset-reissue-key = Recovery key
 reset-reissue-confirm = Confirm new key
+reset-reissue-restart = To start over, reopen the original link in the same browser and choose Replace recovery key again.
+reset-reissue-new-link-help = If you already started and can’t restart, wait ten minutes from your first attempt, then request a new link to your backup email.
 reset-reissue-new-link = Request a new link
 
 reset-completed = Your password has been reset.
