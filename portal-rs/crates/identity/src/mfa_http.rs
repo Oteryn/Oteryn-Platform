@@ -361,7 +361,7 @@ async fn show_login(
         return crate::login_http::signed_in_return(
             language,
             &session,
-            native.map(|attempt| attempt.target),
+            attempt.destination(native.map(|attempt| attempt.target)),
         )
         .await;
     }
@@ -374,7 +374,7 @@ async fn show_login(
     }
     render_page(
         Page {
-            native_query: crate::login_http::form_query(attempt, staff.as_deref()),
+            native_query: crate::login_http::form_query(&attempt, staff.as_deref()),
             registration_available: signup.is_some_and(|Extension(signup)| signup.0),
             recovery_notice: if rejected {
                 String::new()
@@ -666,7 +666,7 @@ async fn login(
     let attempt = LoginAttempt::parse(&uri.0, staff.is_some())?;
     let retry = format!(
         "/login{}",
-        crate::login_http::form_query(attempt, staff.as_deref())
+        crate::login_http::form_query(&attempt, staff.as_deref())
     );
     let limiter = supplied
         .map(|v| v.0)
@@ -697,7 +697,8 @@ async fn login(
         if step_up.is_some() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        return crate::login_http::signed_in_return(language, &session, native_target).await;
+        let target = attempt.destination(native_target);
+        return crate::login_http::signed_in_return(language, &session, target).await;
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
@@ -728,12 +729,13 @@ async fn login(
                 data.insert("identity.staff_return".into(), target.into());
             }
         } else {
-            let (target, key) = match native_target {
-                Some(target) => {
+            let (target, key) = match (attempt.checkout(), native_target) {
+                (Some(target), _) => (Some(target.to_owned()), None),
+                (_, Some(target)) => {
                     data.insert("mfa_native_return".into(), target.clone().into());
                     (Some(target), None)
                 }
-                None => crate::login_http::pending_return(&session)
+                _ => crate::login_http::pending_return(&session)
                     .await
                     .map_err(unavailable)?,
             };
@@ -804,7 +806,8 @@ async fn login(
         if let Some(staff) = &staff {
             return Ok(staff_host::login_destination(staff.destination()));
         }
-        return crate::login_http::complete_return(language, &session, native_target).await;
+        let target = attempt.destination(native_target);
+        return crate::login_http::complete_return(language, &session, target).await;
     }
     refusal(language, &session, &retry).await
 }

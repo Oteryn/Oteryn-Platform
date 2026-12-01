@@ -1417,3 +1417,219 @@ async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() ->
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_checkout_tabs_keep_order_and_locale_through_password_login() -> TestResult {
+    use oteryn_payments::coin::checkout_path;
+
+    const CHILD: &str = "OTERYN_CHECKOUT_PASSWORD_TEST";
+    const TEST: &str =
+        "login_http::tests::postgres_checkout_tabs_keep_order_and_locale_through_password_login";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
+            .env_remove("PORTAL_COIN_PACKAGES")
+            .env("OTERYN_REFUNDS_ENABLED", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env("OTERYN_ENV", "testing")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let buyer: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('checkout-buyer@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool)
+    .await?;
+    let orders: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH quotes AS (
+             INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,
+                 currency,exponent,environment,expires_at)
+             SELECT uuidv7(),$1,uuidv7(),100,499,'PLN',2,'testing',now()
+             FROM generate_series(1,2) RETURNING *
+         ), intents AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             SELECT id,$1,'test',id::text,minor_units,currency,'succeeded' FROM quotes RETURNING *
+         ), receipts AS (
+             INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+             SELECT uuidv7(),id,account_id,amount,currency FROM intents RETURNING *
+         )
+         INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
+             minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
+         SELECT uuidv7(),$1,uuidv7(),q.id,q.package_id,q.coins,q.minor_units,q.currency,q.exponent,
+             q.environment,i.intent_id,'paid','COIN_ORDER_PAID',i.id FROM quotes q
+         JOIN receipts i ON i.intent_id=q.id RETURNING id",
+    )
+    .bind(buyer)
+    .fetch_all(pool)
+    .await?;
+
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(buyer)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "WITH credits AS (
+             INSERT INTO wallet_operations(id,kind,account_id,amount)
+             SELECT payment_intent_id,'adjustment',payer_account_id,coins
+             FROM coin_purchase_orders WHERE payer_account_id=$1 RETURNING *
+         )
+         INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,
+             capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,
+             credited,remaining)
+         SELECT o.id,$1,c.id,'test',o.id::text,'test',true,now(),now(),0,'fixture',c.amount,c.amount
+         FROM credits c JOIN coin_purchase_orders o ON o.payment_intent_id=c.id",
+    )
+    .bind(buyer)
+    .execute(pool)
+    .await?;
+
+    let worker = || {
+        test_login_router(pool.clone())
+            .merge(crate::coin_purchases::configured_router(pool.clone()))
+    };
+    let app = worker();
+    let initial = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let expired = cookie(&initial)?;
+    sqlx::query("UPDATE web_sessions SET idle_expires_at=created_at")
+        .execute(pool)
+        .await?;
+
+    let mut tabs = Vec::new();
+    let mut browser_cookie = expired;
+    for (lang, order) in [("pl", orders[0]), ("en", orders[1])] {
+        let checkout = format!("{}?lang={lang}", checkout_path(order));
+        let response = app
+            .clone()
+            .oneshot(request("GET", &checkout, &browser_cookie, "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let login = response.headers()[header::LOCATION].to_str()?.to_owned();
+        if response.headers().contains_key(header::SET_COOKIE) {
+            browser_cookie = cookie(&response)?;
+        }
+        let form = app
+            .clone()
+            .oneshot(request("GET", &login, &browser_cookie, "")?)
+            .await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        if form.headers().contains_key(header::SET_COOKIE) {
+            browser_cookie = cookie(&form)?;
+        }
+        let html = body(form).await?;
+        assert!(html.contains(&format!("action=\"{login}\"")));
+        tabs.push((checkout, login, csrf(&html)?.to_owned()));
+    }
+    let (checkout_a, login_a, token) = &tabs[0];
+    let form = format!("_csrf={token}&email=checkout-buyer%40example.test");
+    let submit = |path: &str, password: &str| {
+        request(
+            "POST",
+            path,
+            &browser_cookie,
+            &format!("{form}&password={password}"),
+        )
+    };
+    let app = worker();
+    let forbidden = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            login_a,
+            &browser_cookie,
+            "password=test+password",
+        )?)
+        .await?;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let refusal = app.clone().oneshot(submit(login_a, "wrong")?).await?;
+    assert_eq!(refusal.status(), StatusCode::FOUND);
+    assert_eq!(refusal.headers()[header::LOCATION], login_a.as_str());
+    let login = app
+        .clone()
+        .oneshot(submit(login_a, "test+password")?)
+        .await?;
+    assert_eq!(login.status(), StatusCode::FOUND);
+    assert_eq!(login.headers()[header::LOCATION], checkout_a.as_str());
+    let authenticated = cookie(&login)?;
+    assert_ne!(authenticated, browser_cookie);
+
+    for suffix in [
+        "?checkout=%2F%2Fevil.example".to_owned(),
+        format!("?checkout={checkout_a}&checkout={checkout_a}"),
+        format!(
+            "?checkout={checkout_a}&native_login={}",
+            uuid::Uuid::now_v7()
+        ),
+    ] {
+        let invalid = format!("/pl/login{suffix}");
+        let response = app
+            .clone()
+            .oneshot(request("GET", &invalid, &authenticated, "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // A retry using the old token cannot create another authenticated session.
+    let replay = app
+        .clone()
+        .oneshot(submit(login_a, "test+password")?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'",
+    )
+    .bind(buyer)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(events, 1);
+    for ((lang, order), (checkout, login, _)) in ["pl", "en"].into_iter().zip(orders).zip(tabs) {
+        let resume = app
+            .clone()
+            .oneshot(request("GET", &login, &authenticated, "")?)
+            .await?;
+        assert_eq!(resume.headers()[header::LOCATION], checkout.as_str());
+        let response = app
+            .clone()
+            .oneshot(request("GET", &checkout, &authenticated, "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("<small>{order}</small>")));
+        assert!(html.contains("name=\"refund_request\""));
+    }
+
+    // Signing in through a saved link does not change the order or reserve a refund.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM coin_purchase_orders WHERE state='paid'"
+        )
+        .fetch_one(pool)
+        .await?,
+        2,
+    );
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind=$1")
+        .bind(oteryn_payments::refund_policy::JOB_KIND)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(jobs, 0);
+    db.close().await
+}

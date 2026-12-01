@@ -26,9 +26,17 @@ pub const REVERSAL_REVIEW_CODE: &str = "COIN_ORDER_REVERSAL_REVIEW_REQUIRED";
 pub const CHECKOUT_PATH: &str = "/native-account/coin-checkout/";
 
 /// Same-origin checkout path of one order: the only post-login return target
-/// the checkout page stores.
+/// the checkout page issues.
 pub fn checkout_path(order: Uuid) -> String {
     format!("{CHECKOUT_PATH}{order}")
+}
+
+/// Carry a checkout continuation through one sign-in page and its forms.
+pub fn checkout_login_query(target: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("checkout", target)
+        .finish();
+    format!("?{query}")
 }
 
 /// Validate a same-origin checkout continuation with only canonical query values.

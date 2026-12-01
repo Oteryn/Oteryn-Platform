@@ -224,7 +224,7 @@ async fn show(
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
-        form_query(attempt, staff.as_deref()),
+        form_query(&attempt, staff.as_deref()),
         (staff, signup),
     )
     .await
@@ -260,7 +260,7 @@ async fn submit(
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
-    let query = form_query(attempt, staff.as_deref());
+    let query = form_query(&attempt, staff.as_deref());
     if rejection.is_some() {
         attempt.target(&session).await?;
         return page(
@@ -269,7 +269,7 @@ async fn submit(
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
-            form_query(attempt, staff.as_deref()),
+            query,
             (staff, signup),
         )
         .await;
@@ -464,7 +464,7 @@ async fn establish(
         return refuse(
             language,
             session,
-            &form_query(LoginAttempt::default(), staff),
+            &form_query(&LoginAttempt::default(), staff),
         )
         .await;
     }
@@ -598,10 +598,11 @@ pub(crate) fn mfa_return(data: &serde_json::Value) -> (Option<String>, Option<&'
     }
     (None, None)
 }
-/// A selector issued by a validated native OAuth request and scoped to its browser.
-#[derive(Clone, Copy, Default, serde::Deserialize)]
+/// An explicit destination selected by this sign-in page.
+#[derive(Default, serde::Deserialize)]
 pub(crate) struct LoginAttempt {
     native_login: Option<uuid::Uuid>,
+    checkout: Option<String>,
 }
 
 impl LoginAttempt {
@@ -609,22 +610,35 @@ impl LoginAttempt {
         if staff {
             return Ok(Self::default());
         }
-        serde_urlencoded::from_str(uri.query().unwrap_or_default())
-            .map_err(|_| StatusCode::BAD_REQUEST)
+        let attempt: Self = serde_urlencoded::from_str(uri.query().unwrap_or_default())
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        // Checkout carries only a same-origin navigation hint. Its handler
+        // still checks the session, order ownership and refund capability.
+        if let Some(target) = &attempt.checkout
+            && (attempt.native_login.is_some()
+                || !oteryn_payments::coin::is_checkout_return(target))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(attempt)
     }
 
     pub(crate) async fn target(
-        self,
+        &self,
         session: &BrowserSession,
     ) -> Result<Option<String>, StatusCode> {
         match self.resolve(session).await? {
             Some(attempt) if attempt.step_up.is_some() => Err(StatusCode::SERVICE_UNAVAILABLE),
-            attempt => Ok(attempt.map(|attempt| attempt.target)),
+            native => Ok(self.destination(native.map(|attempt| attempt.target))),
         }
     }
 
+    pub(crate) fn destination(&self, native_target: Option<String>) -> Option<String> {
+        native_target.or_else(|| self.checkout.clone())
+    }
+
     pub(crate) async fn resolve(
-        self,
+        &self,
         session: &BrowserSession,
     ) -> Result<Option<session::NativeLogin>, StatusCode> {
         match self.native_login {
@@ -633,20 +647,29 @@ impl LoginAttempt {
         }
     }
 
-    pub(crate) fn query(self) -> String {
+    pub(crate) fn checkout(&self) -> Option<&str> {
+        self.checkout.as_deref()
+    }
+
+    pub(crate) fn query(&self) -> String {
+        if let Some(target) = self.checkout() {
+            return oteryn_payments::coin::checkout_login_query(target);
+        }
         self.native_login
             .map_or_else(String::new, |id| format!("?native_login={id}"))
     }
 }
 
-/// Resolve the native selection before considering a separate pending checkout.
+/// Prefer this attempt’s explicit destination over the legacy return slots.
 pub(crate) async fn selected_return(
     session: &BrowserSession,
     target: Option<String>,
 ) -> Result<Option<String>, sqlx::Error> {
     match target {
         Some(target) => {
-            session.clear_native_login_return(&target).await?;
+            if login::authorize_return(&target) {
+                session.clear_native_login_return(&target).await?;
+            }
             Ok(Some(target))
         }
         None => take_return(session).await,
@@ -680,7 +703,7 @@ pub(crate) async fn signed_in_return(
     Ok(login_destination(language, target))
 }
 
-pub(crate) fn form_query(attempt: LoginAttempt, staff: Option<&StaffHost>) -> String {
+pub(crate) fn form_query(attempt: &LoginAttempt, staff: Option<&StaffHost>) -> String {
     staff.map_or_else(|| attempt.query(), StaffHost::login_query)
 }
 

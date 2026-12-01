@@ -298,6 +298,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         shell,
     ));
     let app = configured(oteryn_web::register::configured(app))?;
+    let app = crate::registration_delivery::admission(app, true, true);
 
     let response = app
         .clone()
@@ -361,8 +362,9 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
     finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, path).await?;
+    let checkout = oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7());
     for rejected in ["/en/news", "https://outside.example.test/admin"] {
-        let query = serde_urlencoded::to_string([("next", rejected)])?;
+        let query = serde_urlencoded::to_string([("next", rejected), ("checkout", &checkout)])?;
         finish_mfa(
             &app,
             STAFF,

@@ -317,6 +317,7 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
 async fn finish_browser_login(
     db: &database::Database,
     native_checkout: Option<&str>,
+    selected_checkout: Option<&str>,
 ) -> (Uuid, serde_json::Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
@@ -396,16 +397,75 @@ async fn finish_browser_login(
             .unwrap();
         assert_eq!(bad.status(), StatusCode::FORBIDDEN);
     }
-    let uri = if native_checkout.is_some() {
+    let uri = if let Some(checkout) = selected_checkout {
+        let query = serde_urlencoded::to_string([("checkout", checkout)]).unwrap();
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/en/account/passkeys?{query}"))
+                    .header("cookie", format!("{}={COOKIE}", session::COOKIE_NAME))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let page = to_bytes(page.into_body(), 65536).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&page).contains(&format!("data-native-query=\"?{query}\""))
+        );
+        for (path, csrf) in [
+            (
+                "authenticate/finish?checkout=//evil.example".to_owned(),
+                CSRF,
+            ),
+            (format!("authenticate/finish?{query}"), "bad"),
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(request(&path, &finish, csrf, true))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
+        format!("authenticate/finish?{query}")
+    } else if native_checkout.is_some() {
         format!("authenticate/finish?native_login={attempt}")
     } else {
         "authenticate/finish".into()
     };
     let response = app
+        .clone()
         .oneshot(request(&uri, &finish, CSRF, true))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    if let Some(checkout) = selected_checkout {
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let query = serde_urlencoded::to_string([("checkout", checkout)]).unwrap();
+        let resumed = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/en/account/passkeys?{query}"))
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.status(), StatusCode::FOUND);
+        assert_eq!(resumed.headers()["location"], checkout);
+        let replay = app
+            .oneshot(request(&uri, &finish, CSRF, true))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
     (
         account,
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
@@ -420,7 +480,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db, None).await;
+    let (account, _) = finish_browser_login(&db, None, None).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -442,7 +502,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db, None).await;
+    let (account, result) = finish_browser_login(&db, None, None).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -461,7 +521,7 @@ async fn native_passkey_login_preserves_checkout_return() {
         .unwrap()
         .expect("PostgreSQL required");
     let checkout = oteryn_payments::coin::checkout_path(Uuid::now_v7());
-    let (account, result) = finish_browser_login(&db, Some(&checkout)).await;
+    let (account, result) = finish_browser_login(&db, Some(&checkout), None).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: String =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -470,6 +530,28 @@ async fn native_passkey_login_preserves_checkout_return() {
             .await
             .unwrap();
     assert_eq!(stored, checkout);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn passkey_login_returns_to_selected_checkout_without_consuming_legacy_return() {
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let checkout = format!(
+        "{}?lang=pl",
+        oteryn_payments::coin::checkout_path(Uuid::now_v7())
+    );
+    let (account, result) = finish_browser_login(&db, None, Some(&checkout)).await;
+    assert_eq!(result["location"], checkout);
+    let stored: String =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, RETURN_TARGET);
     db.close().await.unwrap();
 }
 

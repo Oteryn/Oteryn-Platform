@@ -158,6 +158,14 @@ async fn page(
     let account = session.account_id().await;
     let attempt = crate::login_http::LoginAttempt::parse(&uri, false)?;
     attempt.target(&session).await?;
+    if account.is_some()
+        && let Some(target) = attempt.checkout()
+    {
+        return Ok(crate::login_http::login_destination(
+            lang,
+            Some(target.to_owned()),
+        ));
+    }
     let ids = if let Some(id) = account {
         service.list(id).await.map_err(|error| match error {
             Error::Refused => StatusCode::FORBIDDEN,
@@ -357,7 +365,7 @@ async fn end_authenticate(
                 Error::Refused
             } else {
                 Error::Storage(sqlx::Error::Protocol(
-                    "native login continuation unavailable".into(),
+                    "login continuation unavailable".into(),
                 ))
             }
         })?;

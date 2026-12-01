@@ -364,7 +364,7 @@ fn refund_surface(pool: &PgPool, lookup: impl Fn(&str) -> Option<String>) -> Ref
     if sandbox.enabled {
         return Some((sandbox.environment, "test"));
     }
-    let (settings, _) = crate::stripe::StripeProvider::configured_checkout(pool.clone(), lookup)?;
+    let (settings, _) = crate::stripe::StripeProvider::configured_settlement(pool.clone(), lookup)?;
     Some((settings.environment, "stripe"))
 }
 

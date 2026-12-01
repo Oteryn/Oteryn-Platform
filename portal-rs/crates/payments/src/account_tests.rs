@@ -727,16 +727,48 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          SELECT $1,account_id,id,'stripe','ch_fixture','card',true,now(),now(),0,'fixture',amount,20
          FROM credit",
     ).bind(order).execute(&*pool).await?;
+    let dir = std::env::temp_dir().join(format!("stripe-history-{}", Uuid::now_v7()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("key");
+    let webhook = dir.join("webhook");
+    std::fs::write(&key, "sk_test_history_configuration_fixture")?;
+    std::fs::write(&webhook, "whsec_history_configuration_fixture")?;
+    let lookup = |name: &str| match name {
+        "OTERYN_PAYMENTS_ENABLED" | "OTERYN_STRIPE_ENABLED" | "OTERYN_REFUNDS_ENABLED" => {
+            Some("true".into())
+        }
+        "OTERYN_ENV" => Some("testing".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example.invalid".into()),
+        "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_history".into()),
+        "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+        "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+        _ => None,
+    };
+    let refund_off = refund_surface(&pool, |name| match name {
+        "OTERYN_REFUNDS_ENABLED" => Some("false".into()),
+        _ => lookup(name),
+    });
+    let settlement_off = refund_surface(&pool, |name| match name {
+        "OTERYN_STRIPE_ENABLED" => Some("false".into()),
+        _ => lookup(name),
+    });
+    let sales_off = refund_surface(&pool, |name| match name {
+        "OTERYN_PAYMENTS_ENABLED" => Some("false".into()),
+        _ => lookup(name),
+    });
+    let configured = refund_surface(&pool, lookup);
+    assert!(
+        crate::stripe::StripeProvider::configured_checkout(pool.pool.clone(), lookup).is_none()
+    );
+    let (settings, provider) =
+        crate::stripe::StripeProvider::configured_settlement(pool.pool.clone(), lookup)
+            .ok_or("Stripe settlement fixture")?;
+    std::fs::remove_dir_all(dir)?;
     let coins = || {
         crate::coin_store::CoinPurchases::with_stripe(
             pool.pool.clone(),
-            crate::coin::CoinSettings {
-                enabled: true,
-                origin: "https://portal.example.invalid".into(),
-                environment: "stripe:testing".into(),
-                packages: vec![],
-            },
-            crate::stripe::tests::provider_for_offer_fixture(pool.pool.clone()),
+            settings.clone(),
+            provider.clone(),
             std::sync::Arc::new(crate::property_tests::Host(pool.pool.clone())),
         )
     };
@@ -744,6 +776,11 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
         |coins| crate::coin_http::router(pool.pool.clone(), Some(std::sync::Arc::new(coins)));
     let checkout_off = checkout(coins().without_test_refunds());
     let checkout_on = checkout(coins().with_test_refunds("stripe:testing"));
+    let csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&*pool)
+            .await?;
     let get = async |app: Router, path: &str, cookie: &str| {
         let request = Request::get(path)
             .header(header::COOKIE, cookie)
@@ -754,6 +791,10 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
         let mut href = None;
         for (surface, cookie, visible) in [
             (surface.clone(), &own_cookie, true),
+            (configured.clone(), &own_cookie, true),
+            (sales_off.clone(), &own_cookie, true),
+            (refund_off.clone(), &own_cookie, false),
+            (settlement_off.clone(), &own_cookie, false),
             (None, &own_cookie, false),
             (Some(("testing".into(), "test")), &own_cookie, false),
             (
@@ -790,6 +831,20 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
         assert!(html.contains(&format!("<html lang=\"{lang}\">")));
         assert!(html.contains("name=\"refund_request\""));
         assert!(html.contains("max=\"20\""));
+
+        let rejected = checkout_off
+            .clone()
+            .oneshot(
+                Request::post(&href)
+                    .header(header::COOKIE, &own_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&action=refund&coins=1&refund_request={}",
+                        Uuid::now_v7()
+                    )))?,
+            )
+            .await?;
+        assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
 
         let response = get(checkout_off.clone(), &href, &own_cookie).await?;
         assert_eq!(response.status(), StatusCode::OK);

@@ -12,22 +12,21 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{any, get, post},
 };
-use oteryn_web::session::{BrowserSession, SessionKey, SessionLayer};
+use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::account::Locale;
 use crate::coin::{
-    CHECKOUT_PATH, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id, checkout_path,
+    CHECKOUT_PATH, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id,
+    checkout_login_query, checkout_path,
 };
 use crate::coin_store::{CoinError, CoinPurchases};
 
 pub(crate) mod browser;
 
 const API: &str = "/api/v1/native-account/coin-purchases";
-/// The session's post-login return target, shared with the OAuth authorize flow.
-const RETURN_KEY: SessionKey<Option<String>> = SessionKey::new("oauth_return");
 type Service = Option<Arc<CoinPurchases>>;
 
 pub fn router(pool: PgPool, service: Service) -> Router {
@@ -292,6 +291,21 @@ impl CheckoutQuery {
             .filter(|mode| stripe && matches!(*mode, "success" | "cancel"))
     }
 
+    fn sign_in(
+        &self,
+        order: Uuid,
+        locale: Locale,
+        stripe: bool,
+        login: LoginAvailable,
+    ) -> Response {
+        if !login.0 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let language = self.lang.as_deref().unwrap_or("pl");
+        let query = checkout_login_query(&self.login_target(order, locale, stripe));
+        Redirect::to(&format!("/{language}/login{query}")).into_response()
+    }
+
     fn login_target(&self, order: Uuid, locale: Locale, stripe: bool) -> String {
         let mut target = self.target(order, locale);
         if let Some(mode) = self.return_mode(stripe) {
@@ -318,15 +332,7 @@ async fn page(
     };
     let stripe = !service.sandbox_enabled();
     let Some(account) = session.account_id().await else {
-        if !login.0 {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        let target = Some(query.login_target(order, locale, stripe));
-        if session.set(RETURN_KEY, &target).await.is_err() {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
-            .into_response();
+        return query.sign_in(order, locale, stripe, login);
     };
     let returned = query.return_mode(stripe).is_some();
     let (order, same_environment) =
@@ -385,15 +391,11 @@ async fn act(
     let Ok(locale) = query.locale() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(account) = session.account_id().await else {
-        if !login.0 {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
-            .into_response();
-    };
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(account) = session.account_id().await else {
+        return query.sign_in(order, locale, !service.sandbox_enabled(), login);
     };
     if decision.action == "refund" {
         let (Some(request_id), Some(coins)) = (decision.refund_request, decision.coins) else {
@@ -581,17 +583,72 @@ mod qualification_tests {
                 .await?,
             0
         );
-        let enabled = router_with_login(pool.clone(), Some(service), true)
-            .oneshot(Request::get(format!("{path}?lang=en")).body(Body::empty())?)
+        let enabled = router_with_login(pool.clone(), Some(service), true);
+        let target = format!("{path}?lang=en");
+        let response = enabled
+            .clone()
+            .oneshot(Request::get(&target).body(Body::empty())?)
             .await?;
-        assert_eq!(enabled.status(), StatusCode::SEE_OTHER);
-        assert_eq!(enabled.headers()[header::LOCATION], "/en/login");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
-            sqlx::query_scalar::<_, String>("SELECT data->>'oauth_return' FROM web_sessions")
-                .fetch_one(&pool)
-                .await?,
-            format!("{path}?lang=en")
+            response.headers()[header::LOCATION],
+            format!("/en/login{}", checkout_login_query(&target))
         );
+        // A CSRF-admitted guest POST can only return to a fresh GET after login.
+        let guest = "a".repeat(64);
+        let token = "b".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash, user_agent_summary, csrf_token, idle_expires_at, absolute_expires_at)
+             VALUES (sha256($1::bytea), 'test', $2, now() + interval '1 hour', now() + interval '1 day')",
+        ).bind(guest.as_bytes()).bind(&token).execute(&pool).await?;
+        let response = enabled
+            .oneshot(
+                Request::post(&target)
+                    .header(
+                        header::COOKIE,
+                        format!("{}={guest}", oteryn_web::session::COOKIE_NAME),
+                    )
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={token}&action=refund&coins=1")))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/en/login{}", checkout_login_query(&target))
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT data->>'oauth_return' FROM web_sessions"
+            )
+            .fetch_one(&pool)
+            .await?,
+            None,
+        );
+        let stripe = crate::stripe::tests::provider_for_offer_fixture(pool.clone());
+        let service = CoinPurchases::with_stripe(
+            pool.clone(),
+            crate::coin::CoinSettings {
+                enabled: true,
+                environment: "stripe:production".into(),
+                ..Default::default()
+            },
+            stripe,
+            Arc::new(crate::property_tests::Host(pool.clone())),
+        );
+        let stripe = router_with_login(pool.clone(), Some(Arc::new(service)), true);
+        for (lang, mode) in [("en", "success"), ("pl", "cancel")] {
+            let target = format!("{path}?lang={lang}&stripe_return={mode}");
+            let response = stripe
+                .clone()
+                .oneshot(Request::get(&target).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/{lang}/login{}", checkout_login_query(&target))
+            );
+        }
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
@@ -603,17 +660,25 @@ mod qualification_tests {
     async fn qualification_checkout_refuses_when_disabled() -> Result<(), Box<dyn std::error::Error>>
     {
         let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
-        for method in ["GET", "POST"] {
-            let response = router(pool.clone(), None)
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri("/en/panel/payments/coin-checkout")
-                        .body(Body::empty())?,
-                )
-                .await?;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let hosted = checkout_path(Uuid::now_v7());
+        for path in [
+            hosted.as_str(),
+            "/en/panel/payments/coin-checkout",
+            "/pl/panel/payments/coin-checkout",
+        ] {
+            for method in ["GET", "POST"] {
+                let response = router(pool.clone(), None)
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!response.headers().contains_key(header::LOCATION));
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
         }
         Ok(())
     }
