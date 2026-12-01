@@ -11,6 +11,14 @@ fn gate(primary: Option<&str>, legacy: Option<&str>) -> bool {
         && legacy.is_none_or(|v| v == "1")
 }
 impl Flags {
+    pub fn viewer_enabled(self) -> bool {
+        self.viewer && self.world
+    }
+
+    pub fn delivery_enabled(self) -> bool {
+        self.delivery && self.world
+    }
+
     pub fn configured() -> Self {
         let read = |primary: &str, legacy: &str| {
             gate(

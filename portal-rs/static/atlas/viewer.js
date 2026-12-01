@@ -73,6 +73,7 @@
     if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
     else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
     url.searchParams.set('zoom',zoom);
+    url.searchParams.set('version',data.publication);
     shareUrl = url.href;
     if (historyTimer === undefined && shareUrl !== location.href) {
       // Coalesce pointer moves and tile callbacks below Safari's history update limit.
@@ -275,7 +276,16 @@ async function atlasSpawns(publication, redraw, install) {
       remove.setAttribute('aria-disabled', 'true');
       announce(outcome, '');
       try {
-        await mutate(`/atlas/private-markers/${marker.id}`,'DELETE');
+        const response=await mutate(`/atlas/private-markers/${marker.id}`,'DELETE');
+        // A lost response or another tab can leave an already-deleted marker in this list.
+        if (response.status === 404) {
+          const list=await fetch('/atlas/private-markers',{cache:'no-store'});
+          if (!list.ok || (await list.json()).markers.some(entry=>entry.id===marker.id)) {
+            throw new Error('unavailable');
+          }
+        } else if (!response.ok) {
+          throw new Error('unavailable');
+        }
         if (item.contains(document.activeElement)) {
           const neighbor=item.nextElementSibling || item.previousElementSibling;
           (neighbor?.querySelector('button') || privateTitle).focus();
@@ -293,10 +303,10 @@ async function atlasSpawns(publication, redraw, install) {
     item.append(waypoint,remove);
     privateList.append(item);
   }
-  async function mutate(url,method,body) {
-    const response=await fetch(url,{method,headers:{'Content-Type':'application/json','x-csrf-token':csrf},body:body ? JSON.stringify(body) : undefined});
-    if(!response.ok) throw new Error('unavailable');
-    return response;
+  async function mutate(url,method,body,key) {
+    const headers={'Content-Type':'application/json','x-csrf-token':csrf};
+    if (key) headers['Idempotency-Key']=key;
+    return fetch(url,{method,headers,body});
   }
   try {
     const response=await fetch('/atlas/private-markers',{cache:'no-store'});
@@ -317,14 +327,19 @@ async function atlasSpawns(publication, redraw, install) {
     const form=element('form'), label=element('label',text[key]), input=element('textarea');
     input.required=true; input.minLength=min; input.maxLength=max; label.append(input);
     const send=element('button',text[submit]); send.type='submit'; form.append(label,send);
+    let pending;
     form.onsubmit=async event=>{
       event.preventDefault();
       if (send.getAttribute('aria-disabled') === 'true') return;
       send.setAttribute('aria-disabled','true');
       announce(outcome, '');
       try {
-        const response = await mutate(url,'POST',{version:publication,x:state.x,y:state.y,floor:state.z,text:input.value});
+        const body=JSON.stringify({version:publication,x:state.x,y:state.y,floor:state.z,text:input.value});
+        if (pending?.body !== body) pending={body,key:crypto.randomUUID()};
+        const response = await mutate(url,'POST',pending.body,pending.key);
+        if (!response.ok) throw new Error('unavailable');
         if (onSaved) await onSaved(response);
+        pending=undefined;
         input.value='';
         announce(outcome, text.saved);
       } catch { announce(outcome, text.failed); } finally { send.removeAttribute('aria-disabled'); }
@@ -332,6 +347,7 @@ async function atlasSpawns(publication, redraw, install) {
   }
   form('label','save',1,80,'/atlas/private-markers',async response=>{
     const marker=await response.json();
+    if (privateMarkers.some(entry=>entry.id===marker.id)) return;
     privateMarkers.push(marker);
     appendPrivate(marker);
     redraw();

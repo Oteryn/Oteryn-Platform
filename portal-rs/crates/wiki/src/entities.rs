@@ -707,7 +707,14 @@ async fn detail(
         Ok([source]) => domain::render(source),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
-    // Recheck after editorial I/O, so a world switch or visibility denial cannot mix versions.
+    let map_link = if state.delivery {
+        oteryn_atlas::delivery::resolved_wiki_map_link(&state.world, lang, kind, key)
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    // Recheck after editorial and delivery I/O, so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {
         Ok(Some(current)) if current.version_id == entity.version_id => {}
         Ok(None) => return error(StatusCode::NOT_FOUND, lang),
@@ -721,11 +728,7 @@ async fn detail(
         key: key.into(),
         version: entity.version_id.to_string(),
         classification: scalar(body(&entity), "classification").into(),
-        map_link: if state.delivery {
-            oteryn_atlas::delivery::wiki_map_link(lang, kind, key).unwrap_or_default()
-        } else {
-            String::new()
-        },
+        map_link,
         facts,
         editorial,
     })

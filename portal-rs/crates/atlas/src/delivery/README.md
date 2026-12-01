@@ -31,11 +31,10 @@ Out-of-envelope, zero-progress and unsupported distributions never produce
 approximate probability thresholds. All displayed results describe generated
 drops, not personal acquisition or guaranteed loot.
 
-T84 and T14b branches were absent at task start. `Spawn`/`Snapshot` are the narrow
-spawn seam; `wiki_map_link` provides encoded item/creature entry links for wiki
-entity templates when those pages arrive. Creature entry links restrict the item
-selector to visible loot relations. Outgoing links use the plan's wiki and atlas
-routes. No wiki implementation is replaced or duplicated here.
+Wiki item and creature details offer a delivery link when the same key is
+approved in the active legacy delivery publication. The link carries that
+publication's UUID. Creature entry links restrict the item selector to visible
+loot relations.
 
 With `OTERYN_ATLAS_ENABLED=true` and `OTERYN_ATLAS_DIRECTORY` configured,
 selecting an item renders a floor overview for each available tile map with

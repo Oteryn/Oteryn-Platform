@@ -32,7 +32,7 @@ pub struct Viewer {
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
     let flags = crate::config::Flags::configured();
     router(Viewer {
-        enabled: flags.viewer,
+        enabled: flags.viewer_enabled(),
         directory: configured_directory(),
         world: WorldStore::new(
             pool,

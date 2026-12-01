@@ -631,23 +631,11 @@ async fn entity_refusals_are_localized_documents_with_unchanged_status() {
 // Synthetic input only; publication below calls the production API unchanged.
 #[tokio::test]
 async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200() {
-    use oteryn_world::catalog::{CatalogStore, Fence, Source};
+    use oteryn_world::catalog::CatalogStore;
     let Some(mut db) = Database::open().await else {
         return;
     };
-    let source = |fixture: &catalog_fixture::Fixture| {
-        Source::local(
-            std::path::PathBuf::from("test-only.json"),
-            Fence {
-                source_revision: fixture.text("source_revision"),
-                authority_epoch: fixture.text("authority_epoch"),
-                ruleset_id: fixture.text("ruleset_id"),
-                content_profile_id: fixture.text("content_profile_id"),
-                snapshot_id: fixture.text("snapshot_id"),
-            },
-            fixture.sha256(),
-        )
-    };
+    let source = catalog_source;
     let candidate = |fixture: &catalog_fixture::Fixture| {
         oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source(fixture).fence)
             .unwrap()
@@ -898,6 +886,21 @@ async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200()
     db.close().await;
 }
 
+fn catalog_source(fixture: &catalog_fixture::Fixture) -> oteryn_world::catalog::Source {
+    use oteryn_world::catalog::{Fence, Source};
+    Source::local(
+        std::path::PathBuf::from("test-only.json"),
+        Fence {
+            source_revision: fixture.text("source_revision"),
+            authority_epoch: fixture.text("authority_epoch"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+            snapshot_id: fixture.text("snapshot_id"),
+        },
+        fixture.sha256(),
+    )
+}
+
 #[path = "../../../world/tests/support/catalog.rs"]
 mod catalog_fixture;
 
@@ -979,13 +982,16 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 .to_vec(),
         )
         .unwrap();
-        let link = oteryn_atlas::delivery::wiki_map_link("en", kind, key).unwrap();
-        assert_eq!(link, format!("/en/atlas/delivery?{selector}={encoded_key}"));
+        let link = format!(
+            "/en/atlas/delivery?{selector}={encoded_key}&version={}",
+            db.version
+        );
         assert!(
-            html.contains(&format!("href=\"{link}\"")),
+            html.contains(&format!("href=\"{}\"", link.replace('&', "&#38;"))),
             "missing map action"
         );
         let response = app
+            .clone()
             .oneshot(Request::get(link).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -999,6 +1005,38 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
         .unwrap();
         assert!(html.contains(&format!("name=\"{selector}\"")));
         assert!(html.contains(&format!("value=\"{key}\"")));
+        // Legacy Wiki can still read a row when the delivery route refuses its publication.
+        sqlx::query("UPDATE world_versions SET status='failed' WHERE id=$1")
+            .bind(db.version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for lang in ["en", "pl"] {
+            let refused = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/wiki/{kind}/{encoded_key}"))
+                        .extension(ConnectInfo(
+                            "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::OK);
+            let html = to_bytes(refused.into_body(), 1_000_000).await.unwrap();
+            assert!(
+                !String::from_utf8(html.to_vec())
+                    .unwrap()
+                    .contains("/atlas/delivery?")
+            );
+        }
+        sqlx::query("UPDATE world_versions SET status='ready' WHERE id=$1")
+            .bind(db.version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
         // Default-off state does not expose a map action.
         let (_, html) = db.get(&uri, true).await;
         assert!(!html.contains("Show on map"));
@@ -1008,6 +1046,123 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
         "wiki_item_creature_map_actions_follow_delivery_selectors: {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn postgres_native_wiki_only_links_to_approved_delivery_publication() {
+    use oteryn_world::catalog::CatalogStore;
+
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let fixture = catalog_fixture::supported();
+    let source = catalog_source(&fixture);
+    let candidate =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence).unwrap();
+    candidate.persist_inactive(&db.pool).await.unwrap();
+    candidate.publish(&db.pool).await.unwrap();
+    let catalog = CatalogStore::new(db.pool.clone(), Some(source));
+    assert_ne!(catalog.active_version_id().await.unwrap(), Some(db.version));
+
+    let key = "oteryn:item.training_sword";
+    db.world().allow("Item", key).await.unwrap();
+    let app = |delivery, world| {
+        let mut state = EntityState::new(db.pool.clone(), true);
+        state.catalog = Some(catalog.clone());
+        state.delivery = delivery && world;
+        mount(crate::web::public_router(db.pool.clone()), state).merge(
+            oteryn_atlas::delivery::router(
+                db.pool.clone(),
+                oteryn_atlas::delivery::Options { enabled: delivery },
+                WorldOptions { enabled: world },
+            ),
+        )
+    };
+    let get = |app: Router, uri: String| async move {
+        let response = app
+            .oneshot(
+                Request::get(uri)
+                    .extension(ConnectInfo(
+                        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    };
+    for publishable in [None, Some(false), Some(true)] {
+        match publishable {
+            Some(false) => {
+                db.entity("items", key, json!({"name":"Legacy Sword"}), false, true)
+                    .await;
+            }
+            Some(true) => {
+                sqlx::query("UPDATE world_entities SET publishable=true WHERE version_id=$1 AND kind='Item' AND key=$2")
+                    .bind(db.version)
+                    .bind(key)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+            }
+            None => {}
+        }
+        for lang in ["en", "pl"] {
+            for (delivery, world) in [(true, true), (false, true), (true, false)] {
+                let uri = format!("/{lang}/wiki/items/{}", segment(key));
+                let (status, html) = get(app(delivery, world), uri).await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(html.contains("Training Sword"));
+                let link = format!("/{lang}/atlas/delivery?item={}", segment(key));
+                let pinned = format!("{link}&version={}", db.version);
+                let expected = publishable == Some(true) && delivery && world;
+                assert_eq!(html.contains(&link), expected);
+                if expected {
+                    assert!(html.contains(&pinned.replace('&', "&#38;")));
+                }
+                assert_eq!(
+                    get(app(delivery, world), pinned).await.0,
+                    if expected {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                );
+            }
+        }
+    }
+    let next = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES($1,$2,'ready')")
+        .bind(next)
+        .bind("b".repeat(40))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(next)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for lang in ["en", "pl"] {
+        let uri = format!("/{lang}/wiki/items/{}", segment(key));
+        let (status, html) = get(app(true, true), uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Training Sword"));
+        assert!(!html.contains("/atlas/delivery?"));
+        let old_link = format!(
+            "/{lang}/atlas/delivery?item={}&version={}",
+            segment(key),
+            db.version
+        );
+        assert_eq!(
+            get(app(true, true), old_link).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    db.close().await;
 }
 
 #[tokio::test]

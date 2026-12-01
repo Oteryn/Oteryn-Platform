@@ -56,6 +56,64 @@ async function huntingPlacesLayer(browser, page, origin) {
   console.log('Browser: huntingPlacesLayer passed');
 }
 
+async function publicationPinnedShareLinks(page, origin) {
+  for (const lang of ['en', 'pl']) {
+    for (const pathCoordinates of [false, true]) {
+      const path = pathCoordinates ? '/7/100/200?zoom=0' : '?x=100&y=200&z=7&zoom=0';
+      const response = await page.goto(`${origin}/${lang}/atlas${path}`);
+      assert.equal(response.status(), 200);
+      const map = page.locator('#atlas');
+      const publication = await map.evaluate(node => JSON.parse(node.dataset.map).publication);
+      await map.focus();
+      await page.keyboard.press('ArrowRight');
+      await page.waitForURL(url => pathCoordinates
+        ? url.pathname === `/${lang}/atlas/7/228/200`
+        : url.searchParams.get('x') === '228');
+      const shared = new URL(page.url());
+      assert.equal(shared.searchParams.get('version'), publication);
+      assert.equal(shared.searchParams.get('zoom'), '0');
+      assert.equal(await page.locator('.spawn-panel nav a').getAttribute('href'), shared.href);
+      assert.equal((await page.request.get(shared.href)).status(), 200);
+      console.log(`SHARE ${shared.pathname}${shared.search}`);
+    }
+  }
+}
+
+async function loseFirstSubmission(page, path) {
+  const pattern = `**${path}`;
+  const keys = [];
+  await page.route(pattern, async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    keys.push(route.request().headers()['idempotency-key']);
+    if (keys.length !== 1) return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 201);
+    await route.abort();
+  });
+  return async () => {
+    await page.unroute(pattern);
+    assert.equal(keys.length, 2);
+    assert.match(keys[0], /^[0-9a-f-]{36}$/);
+    assert.equal(keys[1], keys[0]);
+  };
+}
+
+async function reportFormRetriesLostResponse(page, origin) {
+  await page.goto(`${origin}/pl/atlas?x=100&y=200&z=7&zoom=0`);
+  const labels = await (await page.request.get(`${origin}/atlas/spawns-text/pl`)).json();
+  const input = page.getByRole('textbox', {name:labels.description});
+  const send = page.getByRole('button', {name:labels.send});
+  const assertRetried = await loseFirstSubmission(page, '/atlas/map-reports');
+  await input.fill('Browser report after lost response.');
+  await send.click();
+  await page.getByRole('status').filter({hasText:labels.failed}).waitFor();
+  assert.equal(await input.inputValue(), 'Browser report after lost response.');
+  await send.click();
+  await page.getByRole('status').filter({hasText:labels.saved}).waitFor();
+  assert.equal(await input.inputValue(), '');
+  await assertRetried();
+}
+
 (async()=>{
   const browser=await chromium.launch({headless:true,executablePath:process.env.PORTAL_ATLAS_CHROMIUM});
   try {
@@ -65,6 +123,7 @@ async function huntingPlacesLayer(browser, page, origin) {
     const page=await context.newPage(), errors=[];
     page.on('pageerror',error=>errors.push(error.message));
     await huntingPlacesLayer(browser, page, origin);
+    await publicationPinnedShareLinks(page, origin);
     const coordinates = await page.goto(`${origin}/en/atlas/7/100/200?zoom=0`);
     assert.equal(coordinates.status(), 200);
     assert.match(coordinates.headers()['content-security-policy'], /connect-src 'self'/);
@@ -154,14 +213,24 @@ async function huntingPlacesLayer(browser, page, origin) {
     assert.deepEqual(errors, []);
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     const markerInput = page.getByRole('textbox', {name:'Marker label (1–80 characters)'});
+    const assertMarkerRetried = await loseFirstSubmission(page, '/atlas/private-markers');
     await markerInput.focus();
     await page.keyboard.type('Browser marker');
     await page.keyboard.press('Tab');
     const save = page.getByRole('button',{name:'Save marker at map centre'});
     await focused(save);
     await page.keyboard.press('Enter');
-    await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
+    const failed = page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'});
+    await failed.waitFor();
+    assert.equal(await markerInput.inputValue(), 'Browser marker');
+    await page.keyboard.press('Enter');
+    const marker = page.getByRole('link',{name:'Browser marker',exact:true});
+    await marker.waitFor();
+    assert.equal(await marker.count(), 1);
+    await assertMarkerRetried();
     await focused(save);
+    await reportFormRetriesLostResponse(page, origin);
+    await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     // Hold the spawns load behind the report refusal: a late load must not erase the refusal.
     let release; const held=new Promise(resolve=>{release=resolve;});
     await page.route('**/atlas/spawns?*',async route=>{await held; await route.continue();});
@@ -171,7 +240,16 @@ async function huntingPlacesLayer(browser, page, origin) {
     const remove = item.getByRole('button',{name:'Delete marker'});
     assert.match(await remove.ariaSnapshot(), /Delete marker/);
     assert.equal(await remove.getAttribute('aria-describedby'), await item.getByRole('link').getAttribute('id'));
+    const deletePattern = '**/atlas/private-markers/*';
+    await page.route(deletePattern, async route => {
+      assert.equal(route.request().method(), 'DELETE');
+      assert.equal((await route.fetch()).status(), 204);
+      await route.abort();
+    });
     await remove.focus();
+    await page.keyboard.press('Enter');
+    await failed.waitFor();
+    await page.unroute(deletePattern);
     await page.keyboard.press('Enter');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor({state:'detached'});
     assert.equal(await page.evaluate(() => {

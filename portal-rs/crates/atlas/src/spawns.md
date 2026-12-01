@@ -7,8 +7,9 @@ Set `OTERYN_ATLAS_DIRECTORY` to the private tile directory used by the viewer
 and annotation writes. The viewer accepts either `/{lang}/atlas?x=…&y=…&z=…`
 or `/{lang}/atlas/{floor}/{x}/{y}`. Its `q` search ranks approved NPC marker
 names and keys by exact, prefix, then substring match, case-insensitively.
-Search results and browser tile and spawn requests retain the page's publication
-UUID so a reimport of the same commit cannot replace part of the open map.
+Search results, shared locations, and browser tile and spawn requests retain the
+page's publication UUID so a reimport of the same commit cannot replace part of
+the open map.
 
 The read-only Game reference is pinned at
 `857f15f376907c592bb28d854fccff18a15cdf87`. Import `Spawn.Source` records as
@@ -42,7 +43,13 @@ synchronizer CSRF token.
 - `POST /atlas/map-reports`: same location shape, description 10–2000 characters,
   201 after durable insertion into `atlas_map_reports`.
 
-Both POST routes require the current publication UUID as `version`. The
+The viewer sends a UUID in `Idempotency-Key` and keeps it when retrying the same
+submission after a lost response. Successful requests with a key have an
+account-scoped receipt. A repeat returns the original 201 outcome without
+consuming quota again. Reusing a key for a different payload or endpoint returns
+409. Clients without a key can still submit one-off requests.
+
+New POST submissions require the current publication UUID as `version`. The
 transaction checks that publication remains active until insertion commits.
 A stale UUID returns 409. A floor without a valid manifest or coordinates
 outside its bounds return 422. Coordinates are unsigned 16-bit, floor unsigned

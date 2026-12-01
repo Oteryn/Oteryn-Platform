@@ -277,15 +277,17 @@ async fn http_disabled_and_bad_filters() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://localhost/test")
         .unwrap();
-    for (enabled, path, status) in [
-        (false, "/en/atlas/delivery", 404),
-        (true, "/pl/atlas/delivery?count=no", 400),
-        (true, "/en/atlas/delivery?unknown=1", 400),
+    for (enabled, world, path, status) in [
+        (false, true, "/en/atlas/delivery", 404),
+        (true, false, "/en/atlas/delivery", 404),
+        (true, false, "/atlas/delivery.css", 404),
+        (true, true, "/pl/atlas/delivery?count=no", 400),
+        (true, true, "/en/atlas/delivery?unknown=1", 400),
     ] {
         let response = router(
             pool.clone(),
             Options { enabled },
-            oteryn_world::WorldOptions::default(),
+            oteryn_world::WorldOptions { enabled: world },
         )
         .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
         .await

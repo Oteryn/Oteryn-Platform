@@ -31,7 +31,7 @@ pub fn configured_router(pool: PgPool) -> Router {
         },
         std::env::var_os("OTERYN_STATIC_DIR").map_or_else(|| "static".into(), Into::into),
         std::env::var_os("OTERYN_ATLAS_DIRECTORY")
-            .filter(|directory| flags.viewer && !directory.is_empty())
+            .filter(|directory| flags.viewer_enabled() && !directory.is_empty())
             .map(PathBuf::from),
     )
 }
@@ -45,6 +45,9 @@ pub(super) fn with_static(
     static_dir: PathBuf,
     atlas_directory: Option<PathBuf>,
 ) -> Router {
+    let options = Options {
+        enabled: options.enabled && world.enabled,
+    };
     let mut app = Router::new().route("/{lang}/atlas/delivery", get(page));
     if options.enabled {
         app = app.route("/atlas/delivery.css", get(css));

@@ -507,10 +507,9 @@ pub fn encode(value: &str) -> String {
 /// Shared flag decision for wiki entry points and delivery routes.
 pub fn wiki_map_links_enabled() -> bool {
     let flags = crate::config::Flags::configured();
-    flags.delivery && flags.world
+    flags.delivery_enabled()
 }
-/// Wiki T14b can mount this stable item/creature link without depending on private internals.
-pub fn wiki_map_link(locale: &str, kind: &str, key: &str) -> Result<String, Error> {
+fn wiki_map_link(locale: &str, kind: &str, key: &str) -> Result<String, Error> {
     if !["pl", "en"].contains(&locale)
         || !["items", "creatures"].contains(&kind)
         || (kind == "items" && !item_key(key))
@@ -525,4 +524,19 @@ pub fn wiki_map_link(locale: &str, kind: &str, key: &str) -> Result<String, Erro
         if kind == "items" { "item" } else { "creature" },
         encode(key)
     ))
+}
+
+/// Resolve against the legacy publication used by the delivery route, independently
+/// of the publication serving the Wiki detail. Pin the result to that delivery cut.
+pub async fn resolved_wiki_map_link(
+    store: &WorldStore,
+    locale: &str,
+    kind: &str,
+    key: &str,
+) -> Option<String> {
+    let link = wiki_map_link(locale, kind, key).ok()?;
+    let family = if kind == "items" { "Item" } else { "Creature" };
+    let entity = store.get_entity(family, key).await.ok()??;
+    let (version, _) = crate::web::active_world(store).await.ok()?;
+    (entity.version_id == version).then(|| format!("{link}&version={version}"))
 }
