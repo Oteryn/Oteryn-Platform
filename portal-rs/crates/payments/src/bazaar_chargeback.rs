@@ -222,19 +222,10 @@ impl CoinPurchases {
         let Some(refunds) = &self.refunds else {
             return Ok(0);
         };
-        let environment = refunds.claim_scope().environment;
-        let coins = sqlx::query_scalar(
-            "SELECT remaining FROM refundable_coin_purchase_lots
-             WHERE order_id=$1 AND payer_account_id=$2 AND environment=$3 AND provider=$4",
-        )
-        .bind(order)
-        .bind(payer)
-        .bind(environment)
-        .bind(self.provider.name())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| CoinError::Unavailable)?;
-        Ok(coins.unwrap_or(0))
+        refunds
+            .refundable_coins(payer, order)
+            .await
+            .map_err(|_| CoinError::Unavailable)
     }
 
     pub async fn refund_order(

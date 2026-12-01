@@ -213,6 +213,33 @@ impl Dispatch {
         }
     }
 
+    pub(crate) async fn refundable_coins(&self, payer: Uuid, order: Uuid) -> Result<i64, Error> {
+        let mut db = self.pool.acquire().await?;
+        let lot: Option<(Uuid, i64)> = sqlx::query_as(
+            "SELECT o.payment_intent_id,l.remaining FROM refundable_coin_purchase_lots l
+             JOIN coin_purchase_orders o ON o.id=l.order_id
+             WHERE l.order_id=$1 AND l.payer_account_id=$2 AND l.environment=$3 AND l.provider=$4",
+        )
+        .bind(order)
+        .bind(payer)
+        .bind(&self.environment)
+        .bind(self.provider_name())
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some((intent, remaining)) = lot else {
+            return Ok(0);
+        };
+        if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant)
+            && self
+                .capture_binding(&mut db, order, intent, merchant)
+                .await?
+                .is_none()
+        {
+            return Ok(0);
+        }
+        Ok(remaining)
+    }
+
     /// Keep booked refunds for other provider environments off this worker.
     /// Use the order key and its stored intent, including for older jobs.
     /// Orphaned or malformed jobs still go through normal delivery validation.
@@ -393,7 +420,11 @@ impl Dispatch {
                 }
                 check_in(tx, purchase.payer_account_id, purchase.id, coins).await?;
                 if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant)
-                    && capture_dispute_open(tx, purchase.id, merchant).await?
+                    && (self
+                        .capture_binding(tx, purchase.id, intent, merchant)
+                        .await?
+                        .is_none()
+                        || capture_dispute_open(tx, purchase.id, merchant).await?)
                 {
                     return Err(Refusal::UnavailablePurchase);
                 }
@@ -583,6 +614,19 @@ impl Dispatch {
         stripe: &StripeProvider,
         refund: &Refund,
     ) -> Result<RefundReadback, Error> {
+        let merchant = stripe.merchant().ok_or(Error::Unavailable)?;
+        self.capture_binding(db, refund.order, refund.intent, merchant)
+            .await?
+            .ok_or(Error::Unavailable)
+    }
+
+    async fn capture_binding(
+        &self,
+        db: &mut PgConnection,
+        order: Uuid,
+        intent: Uuid,
+        merchant: &str,
+    ) -> Result<Option<RefundReadback>, sqlx::Error> {
         sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
              FROM stripe_capture_evidence c
@@ -595,13 +639,12 @@ impl Dispatch {
                AND i.account_id=o.payer_account_id AND i.currency=c.currency AND i.amount=c.minor_units
                AND s.captured_at IS NOT NULL",
         )
-        .bind(refund.order)
-        .bind(refund.intent)
+        .bind(order)
+        .bind(intent)
         .bind(&self.environment)
-        .bind(stripe.merchant())
+        .bind(merchant)
         .fetch_optional(db)
-        .await?
-        .ok_or(Error::Unavailable)
+        .await
     }
 
     async fn settle_stripe_readback(
@@ -1143,7 +1186,7 @@ pub(crate) async fn resolve_reversal_refund_in(
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
-            self.recover_dead(false)
+            self.recover_queued(false)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1154,7 +1197,7 @@ impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
             self.dispatch
-                .recover_dead(self.allow_initial_post)
+                .recover_queued(self.allow_initial_post)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1206,23 +1249,34 @@ impl Dispatch {
         .await?)
     }
 
-    async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
+    async fn recover_queued(&self, allow_initial_post: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
-        let job: Option<(Uuid, String, String)> = sqlx::query_as(
+        // Reserve a recovery slot independently of delivery claims. An attempt
+        // marker lets a read-only worker recover a paused job without consuming
+        // its delivery budget or promoting an unattempted booking.
+        let job: Option<(Uuid, String, String, i32, outbox::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 CROSS JOIN LATERAL (
+                     SELECT CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
+                                 THEN (j.payload->>'request_id')::uuid END AS request_id
+                 ) booking
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
                    AND j.payload->>'order'=j.idempotency_key
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
+                   AND (j.state='dead'
+                        OR (NOT $4
+                            AND (j.state='pending'
+                                 OR (j.state='running' AND j.leased_until<=clock_timestamp()))
+                            AND EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
+                                        AND a.request_id=booking.request_id
+                                        AND a.action='coin_purchase.refund_attempted')))
                    AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
-                               AND a.request_id=CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
-                                   THEN (j.payload->>'request_id')::uuid END
+                               AND a.request_id=booking.request_id
                                AND a.action IN ('coin_purchase.refund_dispatched',
                                    'coin_purchase.refund_refused','coin_purchase.refund_superseded'))
                         OR EXISTS (SELECT FROM wallet_incoming_capacity w
@@ -1233,14 +1287,16 @@ impl Dispatch {
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
+             FROM due WHERE j.id=due.id
+             RETURNING j.id,j.idempotency_key,j.payload::text,j.attempts,j.run_after",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
+        .bind(allow_initial_post)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, order_key, payload)) = job else {
+        let Some((job, order_key, payload, attempts, retry_at)) = job else {
             return Ok(());
         };
         let refund = Refund::from_payload(&payload)?;
@@ -1269,9 +1325,11 @@ impl Dispatch {
             let dispute_open = capture_dispute_open(&mut tx, refund.order, merchant).await?;
             let attempt: Option<bool> = sqlx::query_scalar(
                 "SELECT COALESCE((after->>'tagged')::bool,false)
-                 FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
+                 FROM audit_log WHERE request_id=$1 AND target=$2
+                   AND action='coin_purchase.refund_attempted'",
             )
             .bind(refund.request_id)
+            .bind(&order_key)
             .fetch_optional(&mut *tx)
             .await?;
             let tagged = match attempt {
@@ -1300,8 +1358,20 @@ impl Dispatch {
         } else {
             tx.commit().await?;
         }
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        // Settlement may overlap an enabled worker after a flag change.
+        // Only acknowledge the reserved slot while no newer delivery owns it.
+        sqlx::query(
+            "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
+             WHERE id=$1 AND attempts=$2 AND run_after=$3
+               AND (state='dead' OR (NOT $4 AND (state='pending'
+                    OR (state='running' AND leased_until<=clock_timestamp()))))",
+        )
+        .bind(job)
+        .bind(attempts)
+        .bind(retry_at)
+        .bind(allow_initial_post)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }
