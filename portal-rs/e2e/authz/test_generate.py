@@ -39,6 +39,39 @@ class AuthorizationInventory(unittest.TestCase):
         self.assertEqual(routes["POST", "/internal/v2/coins/intents"], {"kind": "mtls"})
         self.assertNotIn(("GET", "/internal/v2/coins/intents"), routes)
 
+    def test_staff_role_confirmation_inventory(self):
+        self.assert_confirmation_routes("/admin/roles/confirm", ("GrantRoles",))
+
+    def test_staff_enforcement_confirmation_inventory(self):
+        self.assert_confirmation_routes(
+            "/admin/moderation/enforcement/confirm",
+            ("ManageSupportEnforcement", "GameSanctionRead", "GameSanctionEnforce"),
+        )
+
+    def assert_confirmation_routes(self, suffix, required):
+        _, permissions = role_catalog()
+        routes = {
+            (row["listener"], row["method"], row["path"]): row["registrations"]
+            for row in inventory(dict(sources()), permissions)
+            if row["path"].endswith(suffix)
+        }
+        expected = {
+            ("public", method, f"/{lang}{suffix}")
+            for lang in ("pl", "en")
+            for method in ("GET", "HEAD", "POST")
+        }
+        self.assertEqual(routes.keys(), expected)
+        guard = {
+            "kind": "staff",
+            "all": [permissions[name] for name in ("Access", *required)],
+        }
+        for key, registrations in routes.items():
+            with self.subTest(route=key):
+                self.assertEqual(len(registrations), 1)
+                registration = registrations[0]
+                self.assertEqual(registration["guard"], guard)
+                self.assertEqual(registration.get("implicitFrom"), "GET" if key[1] == "HEAD" else None)
+
     def test_listener_and_guard_are_independent(self):
         _, permissions = role_catalog()
         routes = {
