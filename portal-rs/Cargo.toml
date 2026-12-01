@@ -47,6 +47,7 @@ oteryn-bazaar = { path = "crates/bazaar" }
 oteryn-hirelings = { path = "crates/hirelings" }
 oteryn-playerdata = { path = "crates/playerdata" }
 oteryn-minigames = { path = "crates/minigames" }
+oteryn-reference-content = { path = "crates/reference-content" }
 
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 serde_json_canonicalizer = "0.4.1"

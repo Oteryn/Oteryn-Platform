@@ -1,0 +1,25 @@
+[package]
+name = "oteryn-reference-content"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+hex = "0.4"
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_json_canonicalizer.workspace = true
+sha2 = "0.11"
+thiserror = "2"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[[bin]]
+name = "reference-content-extract"
+path = "src/main.rs"
