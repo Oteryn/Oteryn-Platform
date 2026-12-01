@@ -282,6 +282,15 @@ impl crate::web::Access for TestAccounts {
     fn target(&self, _: Uuid, _: Uuid, _: Uuid) -> crate::web::FutureResult<'_, bool> {
         Box::pin(async { Ok(true) })
     }
+    fn target_in<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> crate::web::FutureResult<'a, bool> {
+        self.target(account, character, world)
+    }
 }
 impl Accounts for TestAccounts {
     async fn state(&self, c: &mut PgConnection, id: Uuid) -> Result<AccountState, Error> {

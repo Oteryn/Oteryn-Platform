@@ -2499,9 +2499,39 @@ async fn postgres_early_partial_stripe_reversals_credit_only_net_principal() -> 
 
 #[tokio::test]
 async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservation() -> TestResult {
-    use oteryn_store::{catalog, purchase, web::Buy};
+    use oteryn_store::{
+        catalog, purchase,
+        web::{Access, Buy, FutureResult},
+    };
     use oteryn_wallet::{AdjustmentKind, Ledger, Refusal, WalletFlags};
     use sqlx::PgConnection;
+
+    struct BuyerTarget {
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    }
+    impl Access for BuyerTarget {
+        fn active(&self, account: Uuid) -> FutureResult<'_, bool> {
+            Box::pin(async move { Ok(account == self.account) })
+        }
+
+        fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
+            Box::pin(async move {
+                Ok(account == self.account && character == self.character && world == self.world)
+            })
+        }
+
+        fn target_in<'a>(
+            &'a self,
+            _: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+            account: Uuid,
+            character: Uuid,
+            world: Uuid,
+        ) -> FutureResult<'a, bool> {
+            self.target(account, character, world)
+        }
+    }
 
     struct CatalogAdmin;
     impl catalog::CatalogAccess for CatalogAdmin {
@@ -2569,14 +2599,19 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         },
         true,
     );
+    let target = BuyerTarget {
+        account: h.payer,
+        character: Uuid::now_v7(),
+        world: Uuid::now_v7(),
+    };
     let request = purchase::PurchaseRequest {
         contract_version: 1,
         operation: "PurchaseStoreOfferV1".into(),
         source_authority: "stripe-test".into(),
         purchase_request_id: Uuid::now_v7().to_string(),
         account_id: h.payer.to_string(),
-        character_id: Uuid::now_v7().to_string(),
-        world_id: Uuid::now_v7().to_string(),
+        character_id: target.character.to_string(),
+        world_id: target.world.to_string(),
         catalog_revision: revision,
         offer_key: "premium-time".into(),
         currency: "COINS".into(),
@@ -2584,7 +2619,7 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         quantity: 1,
     };
     assert_eq!(
-        store.buy(serde_json::to_vec(&request)?).await,
+        store.buy(serde_json::to_vec(&request)?, &target).await,
         Err(oteryn_store::web::Error::Denied)
     );
     let mut wire_request = request;

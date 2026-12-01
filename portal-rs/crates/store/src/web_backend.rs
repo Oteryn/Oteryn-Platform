@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{Error, FutureResult, Package, PurchaseForm};
@@ -14,16 +14,16 @@ use crate::{
 /// Implementations must resolve current account restrictions and ownership. Unknown denies.
 pub trait Access: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
+    /// Preliminary check for checkout confirmation.
     fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool>;
+    /// Prove ownership and hold its fence until the purchase transaction ends.
     fn target_in<'a>(
         &'a self,
-        _connection: &'a mut PgConnection,
+        tx: &'a mut Transaction<'_, Postgres>,
         account: Uuid,
         character: Uuid,
         world: Uuid,
-    ) -> FutureResult<'a, bool> {
-        self.target(account, character, world)
-    }
+    ) -> FutureResult<'a, bool>;
 }
 
 /// The caller binds a package to server-side pricing and conversion policy. Creation
@@ -386,22 +386,47 @@ impl Access for ReadAccounts {
     fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
         Box::pin(async move {
             let mut connection = self.pool.acquire().await.map_err(|_| Error::Unavailable)?;
-            self.target_in(&mut connection, account, character, world)
+            self.read_target(&mut connection, account, character, world)
                 .await
         })
     }
     fn target_in<'a>(
         &'a self,
-        connection: &'a mut PgConnection,
+        tx: &'a mut Transaction<'_, Postgres>,
         account: Uuid,
         character: Uuid,
         world: Uuid,
     ) -> FutureResult<'a, bool> {
         Box::pin(async move {
-            let Some(authority) = self.roster_authority.as_deref() else {
+            if self.roster_authority.is_none() {
                 return Ok(false);
-            };
-            sqlx::query_scalar(
+            }
+            // LCFA takes FOR UPDATE here before replacing any snapshot or
+            // advancing the feed. Read the roster in a separate statement so
+            // its snapshot and freshness clock include any wait for that writer.
+            let feed = sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if feed.is_none() {
+                return Ok(false);
+            }
+            self.read_target(tx, account, character, world).await
+        })
+    }
+}
+impl ReadAccounts {
+    async fn read_target(
+        &self,
+        connection: &mut PgConnection,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> Result<bool, Error> {
+        let Some(authority) = self.roster_authority.as_deref() else {
+            return Ok(false);
+        };
+        sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT FROM account_characters c
                     JOIN account_character_snapshots s USING (account_id)
@@ -429,7 +454,6 @@ impl Access for ReadAccounts {
             .fetch_one(connection)
             .await
             .map_err(|_| Error::Unavailable)
-        })
     }
 }
 async fn active(pool: &PgPool, account: Uuid) -> Result<bool, Error> {

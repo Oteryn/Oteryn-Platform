@@ -90,6 +90,15 @@ impl Access for Policy {
     fn target(&self, _: Uuid, _: Uuid, _: Uuid) -> FutureResult<'_, bool> {
         Box::pin(async { Ok(false) })
     }
+    fn target_in<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> FutureResult<'a, bool> {
+        self.target(account, character, world)
+    }
 }
 fn domain(pool: PgPool) -> Domain<Policy, Policy, Policy> {
     Domain {
@@ -421,6 +430,15 @@ impl Access for Target {
     fn target(&self, _: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
         Box::pin(async move { Ok(self.character == character && self.world == world) })
     }
+    fn target_in<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> FutureResult<'a, bool> {
+        self.target(account, character, world)
+    }
 }
 const CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"potion-pack-10","currency":"COINS","unit_price":"250","max_quantity":10,"purchasable":true,"units":[{"product_id":"oteryn.store.item_grant","product_version":"2","unit_kind":"ITEM","grant_key":"item:great_health_potion","grant_revision":"12","quantity":10}]}]}"#;
 async fn catalog(
@@ -430,6 +448,25 @@ async fn catalog(
     let revision = domain.catalog.import(CATALOG, actor, &Policy).await?;
     domain.catalog.activate(&revision, actor, &Policy).await?;
     Ok(revision)
+}
+
+async fn wait_for_purchase_blocked_by(connection: &mut sqlx::PgConnection) -> TestResult {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                                AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *connection)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -493,15 +530,19 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
             enabled_unit_kinds: kinds.then(|| "PREMIUM_TIME".into()).into_iter().collect(),
             ..Default::default()
         };
-        let app =
-            configured_router_with_topups_from(db.pool.clone(), None, settings, |key| match key {
-                "OTERYN_SHOP_ENABLED" => Some("true".into()),
-                "OTERYN_PREMIUM_ENABLED" => Some(premium.to_string()),
-                "OTERYN_LCFA_ENABLED" => Some(roster.to_string()),
-                "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster_source.into()),
-                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
-                _ => None,
-            });
+        let configured = || {
+            configured_router_with_topups_from(db.pool.clone(), None, settings.clone(), |key| {
+                match key {
+                    "OTERYN_SHOP_ENABLED" => Some("true".into()),
+                    "OTERYN_PREMIUM_ENABLED" => Some(premium.to_string()),
+                    "OTERYN_LCFA_ENABLED" => Some(roster.to_string()),
+                    "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster_source.into()),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                    _ => None,
+                }
+            })
+        };
+        let app = configured();
         let offered = purchase && delivery && kinds && premium && roster;
         for lang in ["en", "pl"] {
             let response = app
@@ -524,10 +565,32 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
         let form = format!(
             "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1",
         );
-        let response = app
-            .clone()
-            .oneshot(post_request("/en/shop", &cookie, form.clone())?)
-            .await?;
+        let request = post_request("/en/shop", &cookie, form.clone())?;
+        let response = if offered {
+            // Keep the purchase between ownership validation and its debit.
+            let mut catalog_writer = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM store_active_catalog WHERE id=1 FOR UPDATE")
+                .fetch_one(&mut *catalog_writer)
+                .await?;
+            let purchase = tokio::spawn(app.clone().oneshot(request));
+            wait_for_purchase_blocked_by(&mut catalog_writer).await?;
+
+            // The LCFA publisher must obtain this exclusive row lock before
+            // replacing a snapshot. It cannot acquire it while the buy waits.
+            let mut publisher = db.pool.begin().await?;
+            let blocked =
+                sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE NOWAIT")
+                    .fetch_one(&mut *publisher)
+                    .await;
+            assert!(
+                matches!(blocked, Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03"))
+            );
+            publisher.rollback().await?;
+            catalog_writer.commit().await?;
+            purchase.await??
+        } else {
+            app.clone().oneshot(request).await?
+        };
         assert_eq!(
             response.status(),
             if offered {
@@ -549,22 +612,53 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
             )
             .execute(&db.pool)
             .await?;
-            let retry = app
-                .clone()
+            let retry = configured()
                 .oneshot(post_request("/en/shop", &cookie, form.clone())?)
                 .await?;
             assert_eq!(retry.status(), StatusCode::SEE_OTHER);
             assert_eq!(retry.headers()[header::LOCATION], "/en/shop/history");
-
+            let expired = form.replace(&operation.to_string(), &Uuid::now_v7().to_string());
+            let response = app
+                .clone()
+                .oneshot(post_request("/en/shop", &cookie, expired)?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
             sqlx::query(
                 "UPDATE account_character_feed SET complete_through=observed_at WHERE id=1",
             )
             .execute(&db.pool)
             .await?;
+
+            // A separate publisher connection wins the fence before the next
+            // purchase. The buyer must see its committed removal after waiting.
+            let mut publisher = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
+                .fetch_one(&mut *publisher)
+                .await?;
+            sqlx::query("UPDATE account_character_snapshots SET projection_revision='2' WHERE account_id=$1")
+                .bind(buyer)
+                .execute(&mut *publisher)
+                .await?;
             sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
                 .bind(buyer)
-                .execute(&db.pool)
+                .execute(&mut *publisher)
                 .await?;
+            let fresh = Uuid::now_v7();
+            let request = post_request(
+                "/pl/shop",
+                &cookie,
+                form.replace(&operation.to_string(), &fresh.to_string()),
+            )?;
+            let purchase = tokio::spawn(app.clone().oneshot(request));
+            wait_for_purchase_blocked_by(&mut publisher).await?;
+            publisher.commit().await?;
+            assert_eq!(purchase.await??.status(), StatusCode::FORBIDDEN);
+            assert!(!sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM store_purchase_requests WHERE purchase_request_id=$1)",
+            )
+            .bind(fresh)
+            .fetch_one(&db.pool)
+            .await?);
             let other = Uuid::now_v7();
             sqlx::query(
                 "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
@@ -610,6 +704,25 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
                     .await?,
                 1
             );
+            for lang in ["en", "pl"] {
+                for (history_cookie, visible) in [(&cookie, true), (&other_cookie, false)] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            HttpRequest::get(format!("/{lang}/shop/history"))
+                                .header(header::COOKIE, history_cookie)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let html = body(response).await?;
+                    assert_eq!(
+                        html.contains(&format!("data-wallet-operation=\"{operation}\"")),
+                        visible
+                    );
+                    assert!(!html.contains(&fresh.to_string()));
+                }
+            }
         }
     }
     db.close().await

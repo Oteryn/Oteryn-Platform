@@ -191,8 +191,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
     }
     async fn begin(
         &self,
+        statement: &'static str,
     ) -> Result<Transaction<'_, Postgres>, oteryn_db::retry::TransactionError<Error>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with(statement).await?;
         sqlx::query("SET LOCAL lock_timeout='3s'")
             .execute(&mut *tx)
             .await?;
@@ -347,7 +348,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         key: Uuid,
         channel: &PurchaseChannel<'_>,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
-        let mut tx = self.begin().await?;
+        let browser = matches!(channel, PurchaseChannel::Browser(_));
+        // A publisher may commit while the browser waits for the LCFA lock.
+        // The roster read must get a new snapshot after that wait.
+        let begin = if browser {
+            "BEGIN ISOLATION LEVEL READ COMMITTED"
+        } else {
+            "BEGIN"
+        };
+        let mut tx = self.begin(begin).await?;
         native_intent::lock_operation_in(&mut tx, key).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
             .bind(format!("store-purchase:{key}"))
@@ -388,24 +397,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             tx.commit().await?;
             return Ok(answer);
         }
-        // Live roster evidence authorizes a fresh effect. Resolve the owner's
-        // exact stored decision first under the same operation locks.
-        if let PurchaseChannel::Browser(access) = channel {
-            if !self.settings.browser_delivery_available {
-                return Err(Error::Unavailable.into());
-            }
-            if !access
-                .target_in(
-                    &mut tx,
-                    account,
-                    uuid(&request.character_id)?,
-                    uuid(&request.world_id)?,
-                )
-                .await
-                .map_err(|_| Error::Unavailable)?
-            {
-                return Err(Error::Unauthorized.into());
-            }
+        if browser && !self.settings.browser_delivery_available {
+            return Err(Error::Unavailable.into());
         }
         // A retired catalog can replay an exact decision. Only the selected
         // capability may authorize a first decision.
@@ -422,7 +415,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .bind(key)
                 .fetch_one(&mut *tx)
                 .await?;
-        if reserved {
+        if reserved && !browser {
             return Err(Error::Conflict.into());
         }
         let referrals: bool =
@@ -434,6 +427,24 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .bind(account).execute(&mut *tx).await?;
         }
         let restricted = self.accounts.state(&mut tx, account).await? != AccountState::Active;
+        // Take the LCFA fence after the identity locks, in the same order as
+        // account closure and enforcement. Only a fresh decision needs it.
+        if let PurchaseChannel::Browser(access) = channel
+            && !access
+                .target_in(
+                    &mut tx,
+                    account,
+                    uuid(&request.character_id)?,
+                    uuid(&request.world_id)?,
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?
+        {
+            return Err(Error::Unauthorized.into());
+        }
+        if reserved {
+            return Err(Error::Conflict.into());
+        }
         if let Some(proof) = native
             && !proof.check(&mut tx, false).await.map_err(Error::from)?
         {
@@ -821,7 +832,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         )
         .await?;
         let account = uuid(&request.account_id)?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin("BEGIN").await?;
         match self.accounts.state(&mut tx, account).await? {
             AccountState::Missing => return Err(Error::UnknownAccount),
             AccountState::Unknown => return Err(Error::Unavailable),
