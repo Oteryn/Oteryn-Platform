@@ -125,7 +125,7 @@ def await_window():
         time.sleep(1)
 
 
-def edge_preflight(run):
+def edge_preflight(run, *, in_maintenance=False):
     command = ['docker', 'exec', EDGE]
     installed = json.loads(run(command + ['sh', '-ec', 'caddy adapt --config /etc/caddy/Caddyfile 2>/dev/null'],
                                output=True, timeout=15))
@@ -140,7 +140,8 @@ def edge_preflight(run):
     if not {'oteryn.com', 'www.oteryn.com', 'gateway.oteryn.com', 'login.oteryn.com',
             'api.oteryn.com'} <= hosts:
         raise ValueError('Caddy maintenance routes are missing')
-    run(command + ['sh', '-ec', 'test -w /config && test ! -e "$1"', 'sh', MARKER], timeout=15)
+    marker_check = 'test -f "$1"' if in_maintenance else 'test ! -e "$1"'
+    run(command + ['sh', '-ec', 'test -w /config && ' + marker_check, 'sh', MARKER], timeout=15)
 
 
 def edge_maintenance(run, enabled):

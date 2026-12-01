@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 from datetime import datetime, timezone
 import json
 import os
@@ -13,6 +14,10 @@ from unittest.mock import Mock, patch
 import uuid
 
 import maintenance
+
+spec = importlib.util.spec_from_file_location('actions_deploy', Path(__file__).with_name('actions-deploy.py'))
+deploy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(deploy)
 
 
 class Window(unittest.TestCase):
@@ -54,6 +59,28 @@ class EdgePreflight(unittest.TestCase):
         run = Mock(side_effect=[active, active, None])
         maintenance.edge_preflight(run)
         self.assertEqual(run.call_args.args[-1][-1], '/config/portal-maintenance')
+
+    def test_resume_preflight_requires_existing_maintenance_marker(self):
+        route = {'match': [{'host': ['oteryn.com', 'www.oteryn.com', 'gateway.oteryn.com',
+                                    'login.oteryn.com', 'api.oteryn.com']}],
+                 'handle': [{'marker': 'portal-maintenance'}]}
+        active = json.dumps({'apps': {'http': {'servers': {'srv0': {'routes': [route]}}}}})
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / 'portal-maintenance'
+
+            def run(args, *, output=False, timeout=15):
+                if output:
+                    return active
+                script = args[-3].replace('/config', temporary)
+                subprocess.run(['sh', '-ec', script, 'sh', args[-1]], check=True, timeout=timeout)
+
+            with patch.object(maintenance, 'MARKER', str(marker)):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    maintenance.edge_preflight(run, in_maintenance=True)
+                marker.touch()
+                maintenance.edge_preflight(run, in_maintenance=True)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    maintenance.edge_preflight(run)
 
 
 class PostgresFixture:
@@ -100,6 +127,41 @@ class PostgresFixture:
 
 
 class PhysicalPostgresRestore(PostgresFixture, unittest.TestCase):
+    def test_snapshot_probe_detects_frozen_rows_even_after_choices_and_clears_on_restore(self):
+        # Use the production snapshot SQL with a legacy conflicting edit in a
+        # non-default schema. The restore connection uses its usual search path.
+        prepare = (Path(__file__).resolve().parents[2]
+                   / 'portal-rs/crates/db/src/prepare_display_name_cutover.sql').read_text()
+        self.sql("""
+            CREATE SCHEMA portal;
+            CREATE TABLE portal.accounts (
+                id uuid PRIMARY KEY, status text, display_name text, profile_display_name text
+            );
+            CREATE TABLE portal.audit_log (target text, actor uuid, action text, after jsonb);
+            INSERT INTO portal.accounts VALUES (
+                '00000000-0000-0000-0000-000000000001', 'active', 'Staff name', 'Owner name'
+            );
+            INSERT INTO portal.audit_log
+                SELECT id::text, NULL, 'players.account.edited', '{"field":"display-name"}'
+                FROM portal.accounts;
+        """)
+        self.database.backup(self.path, os.replace)
+        with patch.object(deploy, 'run', self.run_command):
+            self.assertFalse(deploy.display_name_snapshot(self.database))
+            self.sql('BEGIN; SET LOCAL search_path = portal; ' + prepare + '\nCOMMIT;')
+            self.assertEqual(self.sql('SELECT account_name, profile_name, choice '
+                                      'FROM portal.account_display_name_reconciliation'),
+                             'Staff name|Owner name|')
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.sql("SET search_path = portal; UPDATE accounts SET display_name = 'Late edit'")
+            self.assertTrue(deploy.display_name_snapshot(self.database))
+            self.sql("UPDATE portal.account_display_name_reconciliation SET choice = 'profile'")
+            self.assertTrue(deploy.display_name_snapshot(self.database))
+            self.database.restore(self.path, self.run_command, self.inspect)
+            self.assertFalse(deploy.display_name_snapshot(self.database))
+            self.assertEqual(self.sql('SELECT display_name, profile_display_name FROM portal.accounts'),
+                             'Staff name|Owner name')
+
     def test_restore_rewinds_committed_schema_and_candidate_writes(self):
         self.assertEqual(self.sql('SHOW server_version').split()[0], '18.6')
         self.sql("CREATE ROLE portal LOGIN; CREATE TABLE wallet (amount bigint NOT NULL); "

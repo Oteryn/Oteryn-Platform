@@ -219,6 +219,13 @@ PORTAL_APPS = ('portal', 'portal-worker', 'portal-gateway')
 REVISION = 'org.opencontainers.image.revision'
 PORTAL_IMAGE_LINE = r'(?m)^([ \t]+image:[ \t]+)(oteryn-portal:[A-Za-z0-9_.-]+)[ \t]*$'
 PORTAL_MIGRATION = 'oteryn-portal-maintenance-migrate'
+DISPLAY_NAME_RECONCILIATION = 'reconciling_display_names'
+SIGNUP_CHECK = ['run', '--rm', '-T', '--no-deps', 'portal', 'check-signup-legal']
+
+
+class DisplayNameReconciliationRequired(ValueError):
+    def __init__(self):
+        super().__init__('display-name reconciliation required; see deploy/oracle/README.md')
 
 
 def portal_compose():
@@ -230,20 +237,20 @@ def portal_image(sha):
     return 'oteryn-portal:' + sha[:8] + '-arm64'
 
 
-def portal_texts(sha):
+def portal_texts(sha, *, read=Path.read_text):
     """Return (path, before, after) for every live file the release rewrites.
 
     Validated before any effect, so an unexpected layout leaves no pending marker.
     """
     compose_path = PORTAL / 'compose.yml'
-    before = compose_path.read_text()
+    before = read(compose_path)
     after, count = re.subn(PORTAL_IMAGE_LINE,
                            lambda match: match[1] + portal_image(sha), before)
     if count != 2:
         raise ValueError('expected exactly the portal anchor and gateway image declarations')
     texts = [(compose_path, before, after)]
     gateway_path = PORTAL / 'gateway.env'
-    gateway = gateway_path.read_text()
+    gateway = read(gateway_path)
     after, count = re.subn(r'(?m)^GATEWAY_VERSION=.*$', 'GATEWAY_VERSION=portal-rs-' + sha[:8], gateway)
     if count > 1:
         raise ValueError('expected at most one gateway version setting')
@@ -468,6 +475,36 @@ def rollback_platform(sha, compose, texts, previous_image, database, backup):
     maintenance.edge_maintenance(run, False)
 
 
+def platform_database():
+    database = maintenance.PostgresRestorePoint(inspect(PORTAL_CONTAINERS['portal-pg']))
+    database.preflight(run, require_archive=True)
+    for service, container in PORTAL_CONTAINERS.items():
+        if inspect(container)['HostConfig']['RestartPolicy']['Name'] == 'always':
+            raise ValueError('Portal role could restart during maintenance: ' + service)
+    if migration_container():
+        raise ValueError('retained migration container requires reconciliation')
+    return database
+
+
+def display_name_snapshot(database):
+    # Table creation and the freeze commit together. Check for the snapshot
+    # even if an operator has already filled in all the choices.
+    found = database.sql(run, """SELECT EXISTS (
+        SELECT FROM pg_catalog.pg_class snapshot
+        JOIN pg_catalog.pg_class accounts ON accounts.relnamespace = snapshot.relnamespace
+        JOIN pg_catalog.pg_trigger name_guard ON name_guard.tgrelid = accounts.oid
+        WHERE snapshot.relname = 'account_display_name_reconciliation' AND snapshot.relkind = 'r'
+          AND accounts.relname = 'accounts' AND name_guard.tgname = 'freeze_legacy_display_names'
+    )""")
+    if found not in ('t', 'f'):
+        raise ValueError('could not verify the display-name snapshot')
+    return found == 't'
+
+
+def platform_before(sha, path):
+    return STATE / (sha + '-portal.' + path.name.split('.')[0] + '.before')
+
+
 def platform_deploy(directory, sha, run_id, attempt):
     image = portal_image(sha)
     schema = contract(directory)
@@ -491,35 +528,26 @@ def platform_deploy(directory, sha, run_id, attempt):
     portal_ready()
     reauthorize('platform', sha, run_id, attempt)
     current = portal_compose()
-    signup_check = ['run', '--rm', '-T', '--no-deps', 'portal', 'check-signup-legal']
     # Check the qualified image with the live configuration before the outage.
     with tempfile.TemporaryDirectory(prefix='portal-signup-', dir=STATE) as temporary:
         override = Path(temporary) / 'candidate.json'
         atomic(override, json.dumps({'services': {'portal': {'image': image}}}))
-        run(current + ['-f', str(override)] + signup_check, timeout=120)
+        run(current + ['-f', str(override)] + SIGNUP_CHECK, timeout=120)
 
     maintenance.await_window()
     maintenance.edge_preflight(run)
-    database = maintenance.PostgresRestorePoint(inspect(PORTAL_CONTAINERS['portal-pg']))
-    database.preflight(run, require_archive=True)
-    for service in PORTAL_CONTAINERS:
-        policy = inspect(PORTAL_CONTAINERS[service])['HostConfig']['RestartPolicy']['Name']
-        if policy == 'always':
-            raise ValueError('Portal role could restart during maintenance: ' + service)
-    if migration_container():
-        raise ValueError('retained migration container requires reconciliation')
+    database = platform_database()
     reauthorize('platform', sha, run_id, attempt)
     if not maintenance.window_open():
         raise ValueError('Platform maintenance window closed before deployment could start')
 
     backup = STATE / (sha + '-platform.base.tar')
     for path, before, _ in texts:
-        atomic(STATE / (sha + '-portal.' + path.name.split('.')[0] + '.before'), before)
+        atomic(platform_before(sha, path), before)
     journal('platform', sha, 'prepared', schema=schema, previous_image=previous_image,
             platform_image=info['Id'], database=database.container, backup=backup.name,
             restore_required=False)
     maintenance.edge_maintenance(run, True)
-    restore_required = False
     try:
         stop_platform(current)
         journal('platform', sha, 'writers_stopped')
@@ -528,22 +556,82 @@ def platform_deploy(directory, sha, run_id, attempt):
         reauthorize('platform', sha, run_id, attempt)
         for path, _, after in texts:
             rewrite(path, after)
-        journal('platform', sha, 'migrating', restore_required=True)
-        restore_required = True
-        run(current + ['run', '--rm', '-T', '--no-deps', '--name', PORTAL_MIGRATION,
+    except BaseException:
+        rollback_platform(sha, current, texts, previous_image, database, None)
+        raise
+
+    migrate_and_activate_platform(sha, run_id, attempt, texts, previous_image, info['Id'], database, backup)
+
+
+def resume_platform(sha, run_id, attempt, pending):
+    def read_before(path):
+        saved = platform_before(sha, path)
+        if path.name == 'gateway.env' and not saved.exists():
+            # Only gateways with GATEWAY_VERSION were rewritten and saved.
+            return path.read_text()
+        return saved.read_text()
+
+    texts = portal_texts(sha, read=read_before)
+    if any(path.read_text() != after for path, _, after in texts):
+        raise ValueError('retained Portal configuration differs from the staged release')
+    backup = STATE / (sha + '-platform.base.tar')
+    if not pending['restore_required'] or pending['backup'] != backup.name or not backup.is_file():
+        raise ValueError('retained Portal restore point is missing')
+    info = inspect_image(portal_image(sha))
+    if info['Id'] != pending['platform_image'] or info['Architecture'] != 'arm64' or \
+            info['Config']['Labels'].get(REVISION) != sha:
+        raise ValueError('retained Portal candidate image differs')
+    for _, tag in re.findall(PORTAL_IMAGE_LINE, texts[0][1]):
+        if inspect_image(tag)['Id'] != pending['previous_image']:
+            raise ValueError('predecessor tag no longer points to the retained image')
+
+    maintenance.await_window()
+    maintenance.edge_preflight(run, in_maintenance=True)
+    database = platform_database()
+    if database.container != pending['database']:
+        raise ValueError('retained Portal database container differs')
+    if not display_name_snapshot(database):
+        raise ValueError('retained display-name snapshot is missing')
+    stop_platform(portal_compose())
+    reauthorize('platform', sha, run_id, attempt)
+    if not maintenance.window_open():
+        raise ValueError('Platform maintenance window closed before deployment could resume')
+    # The deployment lock is held. The published journal and database have
+    # just been verified, so discard any unpublished update from a crashed run.
+    (STATE / 'platform-pending.json.actions-next').unlink(missing_ok=True)
+    migrate_and_activate_platform(sha, run_id, attempt, texts, pending['previous_image'],
+                                  pending['platform_image'], database, backup)
+
+
+def migrate_and_activate_platform(sha, run_id, attempt, texts, previous_image, image_id, database, backup):
+    compose = portal_compose()
+    journal('platform', sha, 'migrating', restore_required=True)
+    try:
+        run(compose + ['run', '--rm', '-T', '--no-deps', '--name', PORTAL_MIGRATION,
                        'portal', 'migrate'], timeout=300)
+    except subprocess.CalledProcessError as error:
+        # An uncertain exit or an unavailable database leaves the migrating
+        # journal intact for recovery. Never restore while migration might run.
+        if migration_container():
+            raise
+        if display_name_snapshot(database):
+            journal('platform', sha, DISPLAY_NAME_RECONCILIATION)
+            raise DisplayNameReconciliationRequired() from error
+        rollback_platform(sha, compose, texts, previous_image, database, backup)
+        raise
+
+    try:
         journal('platform', sha, 'migrated')
-        run(current + signup_check, timeout=120)
-        up = current + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never']
+        run(compose + SIGNUP_CHECK, timeout=120)
+        up = compose + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never']
         run(up + ['portal', 'portal-gateway'], timeout=120)
-        wait_platform(info['Id'], with_worker=False)
+        wait_platform(image_id, with_worker=False)
         reauthorize('platform', sha, run_id, attempt)
         run(up + ['portal-worker'], timeout=120)
-        wait_platform(info['Id'])
+        wait_platform(image_id)
         journal('platform', sha, 'activating')
     except BaseException:
-        rollback_platform(sha, current, texts, previous_image, database,
-                          backup if restore_required else None)
+        rollback_platform(sha, compose, texts, previous_image, database, backup)
         raise
 
     # Edge activation can admit live writes even if Docker loses the reply.
@@ -688,7 +776,14 @@ def main():
     with (STATE / 'deployment.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == 'deploy':
-            if (STATE / (component + '-pending.json')).exists():
+            pending = STATE / (component + '-pending.json')
+            if pending.exists():
+                if component == 'platform':
+                    record = json.loads(pending.read_text())
+                    if record['sha'] == sha and record['phase'] in (DISPLAY_NAME_RECONCILIATION, 'migrating'):
+                        reauthorize(component, sha, run_id, attempt)
+                        resume_platform(sha, run_id, attempt, record)
+                        return
                 raise ValueError('retained release requires explicit reconciliation')
             receipt = STATE / (sha + '-' + component + '.json')
             reauthorize(component, sha, run_id, attempt)
@@ -738,8 +833,9 @@ if __name__ == '__main__':
         if STATE.is_dir():
             with (STATE / ('failure-' + str(time.time_ns()) + '.log')).open('x') as log:
                 traceback.print_exc(file=log)
-                if isinstance(error, subprocess.CalledProcessError):
-                    log.write(error.stdout or '')
-                    log.write(error.stderr or '')
+                command_error = error.__cause__ if isinstance(error, DisplayNameReconciliationRequired) else error
+                if isinstance(command_error, subprocess.CalledProcessError):
+                    log.write(command_error.stdout or '')
+                    log.write(command_error.stderr or '')
         print('oracle_operation_failed=' + type(error).__name__, file=sys.stderr)
         sys.exit(1)

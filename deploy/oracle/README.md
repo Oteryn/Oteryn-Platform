@@ -676,7 +676,38 @@ deadline. Public `/healthz` and Gateway `/health` report liveness. The runner
 then records activation intent, removes the marker and records the ready release
 and receipt.
 
-On a migration, start or readiness failure, the runner removes any remaining
+#### Display-name reconciliation
+
+Install the reviewed host helper before deploying the display-name cutover.
+The live `portal migrate` one-off and the local `portal-pg` restore-point
+connection must target the same Portal database. When the migration leaves a
+frozen display-name snapshot, the operation exits with
+`oracle_operation_failed=DisplayNameReconciliationRequired`. The journal phase
+is `reconciling_display_names`. The bilingual maintenance page stays on,
+serve, gateway and worker stay stopped, and the original backup remains
+available for rollback.
+
+As host operator, hold `state/actions/deployment.lock` exclusively while
+reviewing and recording decisions. Use the schema-owner connection and the
+[Portal display-name reconciliation instructions](../../portal-rs/README.md#display-name-cutover-on-an-existing-database).
+Release the lock and dispatch a fresh approved Oracle Operations deploy for
+the **same full protected-main SHA** during an authorized maintenance window.
+The helper verifies the retained candidate, configuration, backup, database,
+edge marker and snapshot, then reruns migration. It starts the application
+roles and activates the edge only after migration succeeds and the normal
+signup and readiness checks pass.
+
+For an interrupted `migrating` run, check the retained migration container
+while holding the deployment lock. If it has exited and been removed and
+the frozen snapshot exists, use the same reconciliation and retry procedure.
+If its outcome is unclear, keep maintenance on and establish the migration
+and database state before taking recovery action. A different protected-main
+SHA requires explicit host reconciliation.
+
+#### Rollback and interrupted releases
+
+On an ordinary migration failure with no frozen snapshot, or on a subsequent
+start or readiness failure, the runner removes any remaining
 migration container and stops application roles again. It stops PostgreSQL,
 extracts and verifies the archive, swaps in the verified data directory and
 waits for the restored primary. Only then does it restore the saved Compose
@@ -689,13 +720,16 @@ archive and the displaced directory (`.portal-displaced.*` beside `PGDATA`)
 under operator custody until reconciliation and retention are approved.
 
 A failed or interrupted run retains `state/actions/platform-pending.json` and
-blocks another deployment. Read it alongside the private failure log, the
+blocks another deployment except for the same-release display-name retry above.
+Read it alongside the private failure log, the
 edge marker, live container state and saved configuration **while holding
 `state/actions/deployment.lock` exclusively**. Before `activating`, keep the
-edge closed and stop all Portal roles and any leftover migration container. A
-journal with `restore_required=true` requires restoring the recorded archive
-to the recorded PostgreSQL container and verifying the resulting primary
-before starting the predecessor. If interrupted during the data-directory
+edge closed and stop all Portal roles and any leftover migration container.
+For an intentional rollback to the predecessor with `restore_required=true`,
+restore the recorded archive to the recorded PostgreSQL container and verify
+the resulting primary before starting the predecessor. Restoring the
+pre-migration archive also rewinds any display-name decisions made after that
+backup. If interrupted during the data-directory
 swap, inspect `.portal-restore.*` and `.portal-displaced.*` while PostgreSQL is
 stopped. Use the recorded verified backup to resolve any ambiguous state.
 For `activating` or `ready`, reconcile forward after checking what Caddy
