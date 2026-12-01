@@ -396,14 +396,41 @@ pub(crate) async fn history(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let (kind, key, locale) = target.scope();
+    // A recovered baseline can have a newer ID than the edits that followed it.
+    // Resolve the existing ID cursor within this history before comparing save times.
+    let before_saved_at: Option<time::OffsetDateTime> = match query.before {
+        Some(id) => Some(
+            sqlx::query_scalar(
+                "SELECT saved_at FROM editorial_revisions
+                 WHERE kind=$1 AND object_key=$2 AND locale=$3 AND id=$4",
+            )
+            .bind(kind)
+            .bind(&key)
+            .bind(locale)
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .ok_or(StatusCode::NOT_FOUND)?,
+        ),
+        None => None,
+    };
     let mut rows: Vec<Revision> = sqlx::query_as(
         "SELECT id,actor,restored_from,baseline,snapshot->>'title' AS title,
                 to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS timestamp,
                 to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS \"UTC\"') AS saved_at
-         FROM editorial_revisions WHERE kind=$1 AND object_key=$2 AND locale=$3 AND id <= $4
-         ORDER BY id DESC LIMIT 11",
-    ).bind(kind).bind(&key).bind(locale).bind(query.before.map_or(i64::MAX, |id| id - 1))
-     .fetch_all(&mut *connection).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+         FROM editorial_revisions WHERE kind=$1 AND object_key=$2 AND locale=$3
+           AND ($4::timestamptz IS NULL OR (saved_at, id) < ($4, $5))
+         ORDER BY editorial_revisions.saved_at DESC, id DESC LIMIT 11",
+    )
+    .bind(kind)
+    .bind(&key)
+    .bind(locale)
+    .bind(before_saved_at)
+    .bind(query.before)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if current.is_none()
         && rows.is_empty()
         && !target

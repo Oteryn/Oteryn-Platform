@@ -330,6 +330,237 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     Ok(())
 }
 
+#[tokio::test]
+async fn recovered_seed_history_compares_and_pages_chronologically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = unmigrated_pages_database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required for the seed history test")?;
+    oteryn_db::MIGRATOR.run_to(20261202103000, &pool).await?;
+    let actor = legal_operator(&pool, "content_editor").await?;
+    let (_, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+    let app = |admin_panel, account| {
+        router(pool.clone()).merge(staff_router(
+            pool.clone(),
+            oteryn_admin::web::PanelConfig {
+                admin_panel,
+                host: "staff.test".into(),
+            },
+            Identity(account),
+            oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        ))
+    };
+    let get = async |app: Router, path: &str, host: &str, cookie: &str, status| {
+        let response = app
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, host)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status, "{path}");
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 200_000).await?.to_vec(),
+        )?)
+    };
+    let post = async |path: &str, form: &str, csrf: &str, fields: &str, status| {
+        let revision = page_hidden(form, "expected_revision")?
+            .replace('+', "%2B")
+            .replace(' ', "%20");
+        let source = page_hidden(form, "reviewed_source_revision")?;
+        let response = app(true, actor)
+            .oneshot(
+                Request::post(path)
+                    .header(header::HOST, "staff.test")
+                    .header(header::ORIGIN, "https://staff.test")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&expected_revision={revision}&reviewed_source_revision={source}{fields}"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status, "{path}");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let staff = async |path: &str| {
+        get(
+            app(true, actor),
+            path,
+            "staff.test",
+            &cookie,
+            StatusCode::OK,
+        )
+        .await
+    };
+    let edit_path = |locale| format!("/admin/pages/getting-started/{locale}");
+    for locale in ["en", "pl"] {
+        let path = edit_path(locale);
+        let form = staff(&path).await?;
+        post(
+            &path,
+            &form,
+            &page_hidden(&form, "_csrf")?,
+            "&action=save&title=Staff+edit&body=Staff+edit&published_at=2020-01-01T00:00:00Z",
+            StatusCode::SEE_OTHER,
+        )
+        .await?;
+    }
+
+    oteryn_db::migrate(&pool).await?;
+    let moderator = legal_operator(&pool, "moderator").await?;
+    let (_, moderator_cookie) = crate::test_staff::proof_with_cookie(&pool, moderator).await?;
+    // Check the public Polish edition before restoring and changing its English source.
+    for (locale, seed_title, other_locale) in [
+        ("pl", "Pierwsze kroki", "en"),
+        ("en", "Getting started", "pl"),
+    ] {
+        let path = edit_path(locale);
+        let history = format!("{path}/revisions");
+        let ids: (i64, i64) = sqlx::query_as(
+            "SELECT min(id) FILTER (WHERE NOT baseline), min(id) FILTER (WHERE baseline)
+             FROM editorial_revisions WHERE kind='page' AND object_key='getting-started' AND locale=$1",
+        )
+        .bind(locale)
+        .fetch_one(&pool)
+        .await?;
+        let (edit, seed) = ids;
+        assert!(seed > edit, "recovered seed must have the later ID");
+        for disabled_path in [&path, &history] {
+            get(
+                app(false, actor),
+                disabled_path,
+                "staff.test",
+                &cookie,
+                StatusCode::NOT_FOUND,
+            )
+            .await?;
+        }
+        let public = get(
+            app(false, actor),
+            &format!("/{locale}/start"),
+            "public.test",
+            "",
+            StatusCode::OK,
+        )
+        .await?;
+        assert!(public.contains("<h1>Staff edit</h1>"));
+        assert!(!public.contains(&history));
+        get(
+            app(true, moderator),
+            &history,
+            "staff.test",
+            &moderator_cookie,
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        assert!(staff(&path).await?.contains(&format!("href=\"{history}\"")));
+        let first = staff(&history).await?;
+        assert_eq!(page_hidden(&first, "from")?, seed.to_string(), "{locale}");
+        assert_eq!(page_hidden(&first, "to")?, edit.to_string(), "{locale}");
+        let edit_heading = format!("<h3>#{edit} · Staff edit</h3>");
+        let seed_heading = format!("<h3>#{seed} · {seed_title}</h3>");
+        assert!(
+            first.find(&edit_heading).ok_or("missing edit")?
+                < first.find(&seed_heading).ok_or("missing seed")?
+        );
+        let comparison = staff(&format!(
+            "{history}?from={}&to={}",
+            page_hidden(&first, "from")?,
+            page_hidden(&first, "to")?,
+        ))
+        .await?;
+        assert!(comparison.contains(&format!("\n{seed_title}</textarea></del>")));
+        assert!(comparison.contains("\nStaff edit</textarea></ins>"));
+
+        // Put a timestamp tie across the page boundary, including the original edit.
+        let mut ties: Vec<i64> = sqlx::query_scalar(
+            "INSERT INTO editorial_revisions (kind, object_key, locale, saved_at, snapshot)
+             SELECT kind, object_key, locale, saved_at, snapshot
+             FROM editorial_revisions CROSS JOIN generate_series(1, 10) WHERE id=$1 RETURNING id",
+        )
+        .bind(edit)
+        .fetch_all(&pool)
+        .await?;
+        ties.sort_unstable_by(|a, b| b.cmp(a));
+        let boundary = ties[9];
+        let first = staff(&history).await?;
+        let mut previous = 0;
+        for id in ties {
+            let position = first
+                .find(&format!("<h3>#{id} · Staff edit</h3>"))
+                .ok_or("missing edit with tied timestamp")?;
+            assert!(position > previous);
+            previous = position;
+        }
+        assert!(!first.contains(&edit_heading) && !first.contains(&seed_heading));
+        let next = format!("{history}?before={boundary}");
+        assert!(first.contains(&format!("rel=\"next\" href=\"{next}\"")));
+        let older = staff(&next).await?;
+        assert_eq!(older.matches("<h3>#").count(), 2);
+        assert!(
+            older.find(&edit_heading).ok_or("missing edit")?
+                < older.find(&seed_heading).ok_or("missing seed")?
+        );
+        assert_eq!(page_hidden(&older, "before")?, boundary.to_string());
+        assert_eq!(page_hidden(&older, "from")?, seed.to_string());
+        assert_eq!(page_hidden(&older, "to")?, edit.to_string());
+        assert!(older.contains(&format!("href=\"{history}\"")));
+        assert!(!older.contains("rel=\"next\""));
+        let oldest = staff(&format!("{history}?before={edit}")).await?;
+        assert_eq!(oldest.matches("<h3>#").count(), 1);
+        assert!(oldest.contains(&seed_heading));
+
+        for (path, status) in [
+            (format!("{history}?before=0"), StatusCode::BAD_REQUEST),
+            (format!("{history}?from={seed}"), StatusCode::BAD_REQUEST),
+            (
+                format!("{history}?before={}", i64::MAX),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                format!("{}/revisions?before={seed}", edit_path(other_locale)),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                format!(
+                    "{}/revisions?from={seed}&to={edit}",
+                    edit_path(other_locale)
+                ),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            get(app(true, actor), &path, "staff.test", &cookie, status).await?;
+        }
+
+        let restore = format!("{history}/{seed}/restore");
+        assert!(oldest.contains(&format!("method=\"post\" action=\"{restore}\"")));
+        let csrf = page_hidden(&oldest, "_csrf")?;
+        for (token, status) in [
+            ("invalid", StatusCode::FORBIDDEN),
+            (&csrf, StatusCode::SEE_OTHER),
+            (&csrf, StatusCode::CONFLICT),
+        ] {
+            post(&restore, &oldest, token, "", status).await?;
+        }
+        let restored: Vec<(String, String)> = sqlx::query_as(
+            "SELECT e.title, r.snapshot->>'title' FROM editorial_pages e
+             JOIN pages p ON p.id=e.page_id
+             JOIN editorial_revisions r ON r.kind='page' AND r.object_key=p.slug AND r.locale=e.locale
+             WHERE p.slug='getting-started' AND e.locale=$1 AND r.restored_from=$2",
+        )
+        .bind(locale)
+        .bind(seed)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(restored, [(seed_title.into(), seed_title.into())]);
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
 async fn read_public(
     app: &Router,
     locale: &str,

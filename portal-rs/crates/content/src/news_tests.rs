@@ -747,6 +747,30 @@ async fn postgres_news_lifecycle() {
             .unwrap(),
         "First editor"
     );
+    let history_path = format!("{update_path}/revisions");
+    for path in [&edit_path, &history_path] {
+        let response = guarded()
+            .oneshot(
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        if path == &edit_path {
+            assert!(html.contains(&format!("href=\"{history_path}\"")));
+        } else {
+            assert_eq!(html.matches("<h3>#").count(), 3);
+            assert!(
+                html.find(" · First editor</h3>").unwrap() < html.find(" · Browser</h3>").unwrap()
+            );
+        }
+    }
     let current = browser_news_revision(guarded(), &cookie, &edit_path).await;
     assert_eq!(
         browser_news_submit(

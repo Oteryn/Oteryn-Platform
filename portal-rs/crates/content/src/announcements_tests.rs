@@ -654,6 +654,25 @@ async fn postgres_staff_announcement_dispatch() {
     )
     .unwrap();
     assert!(html.contains("value=\"5\""));
+    let history_path = format!("{}/revisions", path.strip_suffix("/edit").unwrap());
+    assert!(html.contains(&format!("href=\"{history_path}\"")));
+    let response = app(true, "staff.test", true)
+        .oneshot(get(&history_path))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert_eq!(html.matches("<h3>#").count(), 5);
+    assert!(html.find(" · Edited</h3>").unwrap() < html.find(" · Original</h3>").unwrap());
+    assert_eq!(
+        app(false, "staff.test", true)
+            .oneshot(get(&history_path))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         app(true, "staff.test", true)
             .oneshot(get("/admin/announcements"))
