@@ -2159,6 +2159,112 @@ async fn deliver_revived(h: &Harness, stub: &RefundStub, operation: Uuid) {
             .expect("finish job")
     );
 }
+#[tokio::test]
+async fn postgres_recovered_refund_leaves_review_queue_and_retains_dispatch_evidence() {
+    use oteryn_db::outbox::Cleanup;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (operation, payment) = queued_refund(&h).await;
+    let stub = RefundStub::default();
+    h.effects()
+        .payments
+        .deliver_refund_with(&stub, &h.pool, operation)
+        .await
+        .unwrap();
+    kill_refund_job(&h, payment).await;
+
+    let config = crate::web::PanelConfig {
+        admin_panel: true,
+        host: "staff.test".into(),
+    };
+    let app = router(
+        h.pool.clone(),
+        config.clone(),
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    )
+    .merge(crate::web::guarded(
+        panels::payments::routes(h.pool.clone()),
+        h.pool.clone(),
+        config,
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        rbac::Permission::ReconcilePayments,
+    ));
+    let document = |path: String, lang: &str| {
+        let app = app.clone();
+        let request = HttpRequest::get(path)
+            .header("host", "staff.test")
+            .header("accept-language", lang)
+            .body(Body::empty())
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            String::from_utf8(
+                to_bytes(response.into_body(), 200_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        }
+    };
+    let panels = ["/admin/payment-review", "/admin/commerce/reconcile"];
+    for panel in panels {
+        assert!(
+            document(format!("{panel}?queue=true"), "en")
+                .await
+                .contains(&payment.to_string())
+        );
+    }
+
+    RefundRecovery(h.pool.clone()).clean().await.unwrap();
+
+    for (lang, dispatch, completed, review) in [
+        (
+            "en",
+            "Dispatched to provider, awaiting verified settlement",
+            "Completed",
+            "Flagged for review.",
+        ),
+        (
+            "pl",
+            "Wysłano do operatora, oczekiwanie na potwierdzenie rozliczenia",
+            "Zakończono",
+            "Oznaczono do weryfikacji.",
+        ),
+    ] {
+        for panel in panels {
+            let list = document(format!("{panel}?lang={lang}"), lang).await;
+            assert!(list.contains(&format!("href=\"?lang={lang}&amp;id={payment}\"")));
+            let detail = document(format!("{panel}?lang={lang}&id={payment}"), lang).await;
+            assert!(detail.contains(dispatch));
+            assert!(!detail.contains(review));
+            assert!(!detail.contains("href=\"/admin/commerce\""));
+            assert!(
+                !document(format!("{panel}?queue=true&lang={lang}"), lang)
+                    .await
+                    .contains(&payment.to_string())
+            );
+        }
+
+        let qualification = document(format!("/admin/commerce?intent={payment}"), lang).await;
+        let job_label = if lang == "en" {
+            "Refund delivery job"
+        } else {
+            "Zadanie realizacji zwrotu"
+        };
+        assert!(qualification.contains(&format!("<dt>{job_label}</dt><dd>{completed}</dd>")));
+    }
+    assert_eq!(stub.keys(), vec![payment]);
+    assert_eq!(dispatched_audits(&h).await, 1);
+    h.close().await;
+}
+
 /// A dead job over a `pending` row is revived; delivery calls the provider
 /// with the intent id and settles the row with one dispatch audit.
 #[tokio::test]

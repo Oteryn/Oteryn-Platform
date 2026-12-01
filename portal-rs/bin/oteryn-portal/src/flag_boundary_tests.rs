@@ -249,6 +249,13 @@ mod flag_boundary {
             &[],
         ),
         (
+            oteryn_admin::commerce::RefundRecovery::JOB_KIND,
+            "acknowledge exhausted staff refund jobs with durable dispatch records",
+            &[],
+            &["outbox"],
+            &[],
+        ),
+        (
             "community.today.retention",
             "remove expired community snapshots",
             &[],

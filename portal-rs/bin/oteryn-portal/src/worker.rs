@@ -647,6 +647,11 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(recovery),
         )?;
     }
+    registry.cleanup(
+        oteryn_admin::commerce::RefundRecovery::JOB_KIND,
+        60,
+        Arc::new(oteryn_admin::commerce::RefundRecovery(pool.clone())),
+    )?;
     if std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true")
         && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true")
         && let Some(adapter) = oteryn_admin::commerce::configured_payment_adapter(pool.clone())?

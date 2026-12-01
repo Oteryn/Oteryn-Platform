@@ -1597,9 +1597,252 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
     Ok(())
 }
 
+async fn approve_legacy_refund(
+    db: &Database,
+) -> Result<(Uuid, Uuid, Uuid, Uuid), Box<dyn std::error::Error>> {
+    use oteryn_admin::commerce::*;
+    let staff = Uuid::now_v7();
+    let approver = Uuid::now_v7();
+    let buyer = Uuid::now_v7();
+    for id in [staff, approver, buyer] {
+        query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES ($1,$2,'test-only','active',now(),'en')")
+            .bind(id).bind(format!("{id}@example.test")).execute(&db.pool).await?;
+    }
+    for id in [staff, approver] {
+        query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+            .bind(id).execute(&db.pool).await?;
+    }
+    let intent = Uuid::now_v7();
+    query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES ($1,$2,'test',$3,100,'PLN','succeeded')")
+        .bind(intent).bind(buyer).bind(format!("test:{intent}")).execute(&db.pool).await?;
+    query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES(uuidv7(),$1,'fixed',100,100,'PLN',$2)")
+        .bind(buyer).bind(intent).execute(&db.pool).await?;
+    let adapter = TestPaymentAdapter::new(
+        db.pool.clone(),
+        oteryn_payments::TestProvider::new(&[7; 32])?,
+        oteryn_payments::PaymentFlags { enabled: true },
+    );
+    let flags = Flags {
+        enabled: true,
+        payments: true,
+        refunds: true,
+        premium: false,
+        wallet: false,
+    };
+    let service = Commerce::new(
+        db.pool.clone(),
+        oteryn_admin::web::PortalIdentity::configured(db.pool.clone()),
+        domain_effects(db.pool.clone(), flags, Some(adapter)),
+        flags,
+    );
+    let staff_proof = crate::test_staff::proof(&db.pool, staff).await.ok();
+    let approver_proof = crate::test_staff::proof(&db.pool, approver).await.ok();
+    let context = |account| oteryn_admin::rbac::CheckContext {
+        account,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: if account == staff {
+            staff_proof
+        } else {
+            approver_proof
+        },
+    };
+    let operation = Uuid::now_v7();
+    service
+        .submit(
+            context(staff),
+            Request {
+                request_id: operation,
+                target: intent,
+                reason: "Approved customer refund request".into(),
+                command: Command::Refund,
+            },
+        )
+        .await?;
+    service.approve(context(approver), operation).await?;
+    Ok((operation, intent, buyer, staff))
+}
+
+#[tokio::test]
+async fn postgres_staff_refund_recovers_acknowledgement_after_restart() -> TestResult {
+    use oteryn_admin::commerce::{RefundDelivery, TestPaymentAdapter};
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let adapter = TestPaymentAdapter::new(
+        db.pool.clone(),
+        oteryn_payments::TestProvider::new(&[7; 32])?,
+        oteryn_payments::PaymentFlags { enabled: true },
+    );
+    let delivery = RefundDelivery {
+        pool: db.pool.clone(),
+        adapter,
+    };
+    let mut jobs = Vec::new();
+    for case in [
+        "expired",
+        "dead",
+        "live",
+        "unrecorded",
+        "bad_payload",
+        "wrong_key",
+    ] {
+        let (operation, intent, _, actor) = approve_legacy_refund(&db).await?;
+        query("UPDATE outbox SET attempts=max_attempts-1 WHERE kind='commerce.refund' AND idempotency_key=$1")
+            .bind(intent.to_string()).execute(&db.pool).await?;
+        let [job] = outbox::claim(&db.pool, 1, 60)
+            .await?
+            .try_into()
+            .map_err(|_| "expected a single final refund claim")?;
+        if case != "unrecorded" {
+            // Simulate a process stop after the real handler commits, before execute acknowledges.
+            delivery.run(&job).await?;
+        }
+        if case == "dead" {
+            query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+                .bind(job.id)
+                .execute(&db.pool)
+                .await?;
+            // Simulate an earlier worker marking the expired final attempt dead.
+            assert!(outbox::claim(&db.pool, 1, 60).await?.is_empty());
+            assert!(
+                crate::refund_reconcile_cli::execute(
+                    &db.pool,
+                    &crate::refund_reconcile_cli::Command {
+                        actor,
+                        dry_run: true
+                    }
+                )
+                .await?
+                .is_empty()
+            );
+            // Pre-claim-schema dispatch records were backfilled without an attempt.
+            query("UPDATE commerce_refunds SET attempt_id=NULL, claimed_at=NULL WHERE operation_id=$1")
+                .bind(operation).execute(&db.pool).await?;
+            // Restore the outbox row and dispatch record from their persisted values.
+            let mut restore = db.pool.begin().await?;
+            let saved_job: serde_json::Value =
+                query_scalar("DELETE FROM outbox WHERE id=$1 RETURNING to_jsonb(outbox)")
+                    .bind(job.id)
+                    .fetch_one(&mut *restore)
+                    .await?;
+            let saved_dispatch: serde_json::Value = query_scalar(
+                "DELETE FROM commerce_refunds WHERE operation_id=$1 RETURNING to_jsonb(commerce_refunds)",
+            )
+            .bind(operation)
+            .fetch_one(&mut *restore)
+            .await?;
+            query("INSERT INTO commerce_refunds SELECT * FROM jsonb_populate_record(NULL::commerce_refunds,$1)")
+                .bind(saved_dispatch).execute(&mut *restore).await?;
+            query("INSERT INTO outbox SELECT * FROM jsonb_populate_record(NULL::outbox,$1)")
+                .bind(saved_job)
+                .execute(&mut *restore)
+                .await?;
+            restore.commit().await?;
+        }
+        if case == "bad_payload" {
+            query(
+                "UPDATE outbox SET payload=payload || jsonb_build_object('extra',true) WHERE id=$1",
+            )
+            .bind(job.id)
+            .execute(&db.pool)
+            .await?;
+        }
+        if case == "wrong_key" {
+            query("UPDATE outbox SET idempotency_key=$2 WHERE id=$1")
+                .bind(job.id)
+                .bind("not-an-intent")
+                .execute(&db.pool)
+                .await?;
+        }
+        jobs.push((job, intent, case));
+    }
+    drop(delivery);
+    for (job, _, case) in &jobs {
+        if matches!(
+            *case,
+            "expired" | "unrecorded" | "bad_payload" | "wrong_key"
+        ) {
+            query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+                .bind(job.id)
+                .execute(&db.pool)
+                .await?;
+        }
+    }
+
+    let restarted_pool = db
+        .pool
+        .options()
+        .clone()
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let disabled_worker = configured(restarted_pool.clone()).await?;
+    assert!(
+        disabled_worker
+            .disabled
+            .iter()
+            .any(|kind| kind == "commerce.refund")
+    );
+
+    // A competing transaction owns the older dead row during the first pass.
+    let dead = jobs
+        .iter()
+        .find(|(_, _, case)| *case == "dead")
+        .ok_or("missing dead fixture")?
+        .0
+        .id;
+    let mut locked = db.pool.begin().await?;
+    query("SELECT id FROM outbox WHERE id=$1 FOR UPDATE")
+        .bind(dead)
+        .execute(&mut *locked)
+        .await?;
+    db.enqueue("commerce.refund_recovery", "after-restart", 5)
+        .await?;
+    assert_eq!(disabled_worker.batch(&restarted_pool).await?, 1);
+    let dead_state: String = query_scalar("SELECT state FROM outbox WHERE id=$1")
+        .bind(dead)
+        .fetch_one(&mut *locked)
+        .await?;
+    assert_eq!(dead_state, "dead");
+    locked.rollback().await?;
+
+    for slot in ["retry", "replay"] {
+        db.enqueue("commerce.refund_recovery", slot, 5).await?;
+        assert_eq!(disabled_worker.batch(&restarted_pool).await?, 1);
+    }
+    restarted_pool.close().await;
+    for (job, intent, case) in &jobs {
+        let (state, attempts, cleared): (String, i32, bool) = sqlx::query_as(
+            "SELECT state,attempts,leased_until IS NULL AND last_error IS NULL FROM outbox WHERE id=$1",
+        ).bind(job.id).fetch_one(&db.pool).await?;
+        let expected = if matches!(*case, "expired" | "dead") {
+            "done"
+        } else {
+            "running"
+        };
+        assert_eq!(state, expected, "{case}");
+        assert_eq!(attempts, job.attempts, "{case}");
+        assert_eq!(cleared, expected == "done", "{case}");
+        let payment: String = query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+            .bind(intent)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(payment, "succeeded", "{case}");
+    }
+    let dispatches: i64 =
+        query_scalar("SELECT count(*) FROM audit_log WHERE action='commerce.refund.dispatched'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(dispatches, 5);
+    assert_eq!(
+        disabled_worker.schedules.get("commerce.refund_recovery"),
+        Some(&60)
+    );
+    let counts = outbox::counts(&db.pool).await?;
+    assert_eq!((counts.running, counts.done, counts.dead), (4, 5, 0));
+    db.close().await
+}
+
 #[tokio::test]
 async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestResult {
-    use oteryn_admin::commerce::*;
     // A child process supplies enabled configuration without racing global
     // environment mutation against the rest of the test suite.
     if let Ok(schema) = std::env::var("OTERYN_AUDIT3_REFUND_SCHEMA") {
@@ -1630,67 +1873,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    let staff = Uuid::now_v7();
-    let approver = Uuid::now_v7();
-    let buyer = Uuid::now_v7();
-    for id in [staff, approver, buyer] {
-        query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES ($1,$2,'test-only','active',now(),'en')")
-            .bind(id).bind(format!("{id}@example.test")).execute(&db.pool).await?;
-    }
-    for id in [staff, approver] {
-        query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
-            .bind(id).execute(&db.pool).await?;
-    }
-    let intent = Uuid::now_v7();
-    query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES ($1,$2,'test',$3,100,'PLN','succeeded')")
-        .bind(intent).bind(buyer).bind(format!("test:{intent}")).execute(&db.pool).await?;
-    query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES(uuidv7(),$1,'fixed',100,100,'PLN',$2)")
-        .bind(buyer).bind(intent).execute(&db.pool).await?;
-    let adapter = || -> Result<TestPaymentAdapter, Box<dyn std::error::Error>> {
-        Ok(TestPaymentAdapter::new(
-            db.pool.clone(),
-            oteryn_payments::TestProvider::new(&[7; 32])?,
-            oteryn_payments::PaymentFlags { enabled: true },
-        ))
-    };
-    let flags = Flags {
-        enabled: true,
-        payments: true,
-        refunds: true,
-        premium: false,
-        wallet: false,
-    };
-    let service = Commerce::new(
-        db.pool.clone(),
-        oteryn_admin::web::PortalIdentity::configured(db.pool.clone()),
-        domain_effects(db.pool.clone(), flags, Some(adapter()?)),
-        flags,
-    );
-    let staff_proof = crate::test_staff::proof(&db.pool, staff).await.ok();
-    let approver_proof = crate::test_staff::proof(&db.pool, approver).await.ok();
-    let context = |account| oteryn_admin::rbac::CheckContext {
-        account,
-        require_staff_mfa: true,
-        mfa_verified: true,
-        session_proof: if account == staff {
-            staff_proof
-        } else {
-            approver_proof
-        },
-    };
-    let operation = Uuid::now_v7();
-    service
-        .submit(
-            context(staff),
-            Request {
-                request_id: operation,
-                target: intent,
-                reason: "Approved customer refund request".into(),
-                command: Command::Refund,
-            },
-        )
-        .await?;
-    service.approve(context(approver), operation).await?;
+    let (_, intent, buyer, _) = approve_legacy_refund(&db).await?;
     let registry = configured(db.pool.clone()).await?;
     assert!(
         registry.disabled.iter().any(|k| k == "commerce.refund"),

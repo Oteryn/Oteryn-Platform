@@ -629,6 +629,57 @@ impl RefundDelivery {
         result
     }
 }
+/// Acknowledges exhausted staff refund jobs from the committed dispatch record.
+/// This provider-independent cleanup updates only the outbox.
+#[derive(Debug)]
+pub struct RefundRecovery(pub PgPool);
+
+impl RefundRecovery {
+    pub const JOB_KIND: &str = "commerce.refund_recovery";
+
+    async fn acknowledge_exhausted(&self) -> Result<(), Error> {
+        let mut tx = self.0.begin().await?;
+        rbac::mutation_budget(&mut tx).await?;
+        // The dispatch reference is write-once. Lock the outbox row so recovery
+        // cannot race a lease renewal, acknowledgement or exhaustion sweep.
+        sqlx::query(
+            "WITH dispatched AS (
+                SELECT job.id
+                FROM outbox job
+                JOIN commerce_refunds r
+                  ON r.intent_id=CASE WHEN pg_input_is_valid(job.idempotency_key,'uuid')
+                                      THEN job.idempotency_key::uuid END
+                 AND job.idempotency_key=r.intent_id::text
+                JOIN commerce_operations op ON op.id=r.operation_id AND op.target_id=r.intent_id
+                WHERE job.kind='commerce.refund'
+                  AND (job.state='dead' OR (job.state='running' AND job.attempts>=job.max_attempts
+                                           AND job.leased_until<=statement_timestamp()))
+                  AND job.payload=jsonb_build_object('operation',r.operation_id::text)
+                  AND uuid_extract_version(r.operation_id)=7
+                  AND op.approved_by IS NOT NULL AND op.result IS NOT NULL
+                  AND r.state='done' AND r.provider_reference IS NOT NULL
+                ORDER BY job.id LIMIT 100 FOR UPDATE OF job SKIP LOCKED
+            )
+            UPDATE outbox job SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
+            FROM dispatched WHERE job.id=dispatched.id",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl oteryn_db::outbox::Cleanup for RefundRecovery {
+    fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
+        Box::pin(async {
+            self.acknowledge_exhausted()
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+}
+
 /// On the job's last attempt, the state and attempt id of a refund that is
 /// still unsettled; `None` before the last attempt or once settled. A failed
 /// read reports `unreadable` so the caller still logs and keeps its error.
