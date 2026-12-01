@@ -152,6 +152,7 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
     oteryn_gameauth::admission::lock_route_publication(&mut tx, world).await?;
     let world_changed = ensure_world(&mut tx, world, name, region).await?;
     let (mut before, mut after) = ensure_route(&mut tx, &args, world).await?;
+    let previous_key = before["channelKey"].as_str().map(str::to_owned);
     let (old_key, old_name, old_pvp_type, old_region): (
         Option<String>,
         Option<String>,
@@ -198,7 +199,7 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         write_channel_directory(&mut tx, world, channel, new_directory).await?;
     }
     for (record, key, (name, pvp_type, region)) in [
-        (&mut before, old_key.as_deref(), old_directory),
+        (&mut before, previous_key.as_deref(), old_directory),
         (&mut after, new_key, new_directory),
     ] {
         record["channelKey"] = json!(key);
