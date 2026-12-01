@@ -861,18 +861,41 @@ async fn settle_pre_credit_in(
             (reference, "superseded", "coin_purchase.refund_superseded")
         }
     };
-    if disposition != "refused" {
+    let full_refund = if disposition != "refused" {
+        true
+    } else {
+        let (refunded, _, _) =
+            crate::coin_store::capture_principal_in(tx, refund.order, purchase.minor_units).await?;
+        refunded == purchase.minor_units
+    };
+    if full_refund {
         let updated = sqlx::query(
-            "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
-                 code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
-             WHERE id=$1 AND state='processing' AND receipt_id IS NULL",
+            "UPDATE coin_purchase_orders o
+             SET state=CASE WHEN i.state='chargeback' THEN 'chargeback' ELSE 'refunded' END,
+                 code=CASE WHEN i.state='chargeback' THEN 'COIN_ORDER_CHARGEBACK_BEFORE_CREDIT'
+                           ELSE 'COIN_ORDER_REFUNDED_BEFORE_CREDIT' END,
+                 review_required=false,checkout_url=NULL,revision=revision+1,updated_at=now()
+             FROM payment_intents i WHERE o.id=$1 AND i.id=o.payment_intent_id
+               AND o.state='processing' AND o.receipt_id IS NULL
+               AND i.state IN ('succeeded','refunded','chargeback')",
         )
         .bind(refund.order)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if updated != 1 {
-            return Err(Error::IllegalTransition);
+        if updated == 0 {
+            let closed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM coin_purchase_orders o
+                 JOIN payment_intents i ON i.id=o.payment_intent_id
+                 WHERE o.id=$1 AND o.receipt_id IS NULL AND i.state=o.state
+                   AND o.state IN ('refunded','chargeback'))",
+            )
+            .bind(refund.order)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !closed {
+                return Err(Error::IllegalTransition);
+            }
         }
         sqlx::query(
             "UPDATE payment_intents SET state='refunded',updated_at=now()
@@ -881,6 +904,8 @@ async fn settle_pre_credit_in(
         .bind(refund.intent)
         .execute(&mut *tx)
         .await?;
+    }
+    if disposition != "refused" {
         sqlx::query(
             "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,
                  provider_event_id,coins,debited,outcome)
@@ -894,7 +919,7 @@ async fn settle_pre_credit_in(
         .bind(purchase.coins)
         .execute(&mut *tx)
         .await?;
-    } else {
+    } else if !full_refund {
         sqlx::query(
             "UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now()
              WHERE id=$1 AND code=$3",
@@ -1143,7 +1168,7 @@ pub(crate) async fn resolve_reversal_refund_in(
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
-            self.recover_dead(false)
+            self.recover_jobs(false)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1154,7 +1179,7 @@ impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
             self.dispatch
-                .recover_dead(self.allow_initial_post)
+                .recover_jobs(self.allow_initial_post)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1206,18 +1231,23 @@ impl Dispatch {
         .await?)
     }
 
-    async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
+    async fn recover_jobs(&self, allow_initial_post: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
+        // Pausing delivery leaves pre-credit jobs pending or with expired leases.
+        // Read them without acquiring a POST attempt or taking over a live lease.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 LEFT JOIN stripe_pre_credit_refunds p ON p.order_id=o.id
+                     AND p.request_id::text=j.payload->>'request_id'
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
+                   AND (j.state='dead' OR ($4 AND (
+                       j.state='pending' OR (j.state='running' AND j.leased_until<=clock_timestamp())
+                   ) AND p.request_id IS NOT NULL))
                    AND j.payload->>'order'=j.idempotency_key
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
@@ -1228,8 +1258,7 @@ impl Dispatch {
                         OR EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
                                  AND w.account_id=o.payer_account_id)
-                        OR EXISTS (SELECT FROM stripe_pre_credit_refunds p
-                                   WHERE p.order_id=o.id AND p.outcome IS NULL))
+                        OR (p.request_id IS NOT NULL AND p.outcome IS NULL))
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
@@ -1238,6 +1267,7 @@ impl Dispatch {
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
+        .bind(!allow_initial_post)
         .fetch_optional(&self.pool)
         .await?;
         let Some((job, order_key, payload)) = job else {
@@ -1300,8 +1330,16 @@ impl Dispatch {
         } else {
             tx.commit().await?;
         }
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        sqlx::query(
+            "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
+             WHERE id=$1 AND (state='dead' OR ($2 AND (
+                 state='pending' OR (state='running' AND leased_until<=clock_timestamp())
+             )))",
+        )
+        .bind(job)
+        .bind(!allow_initial_post && refund.coins == 0)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

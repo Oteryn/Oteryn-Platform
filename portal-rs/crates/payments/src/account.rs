@@ -41,7 +41,7 @@ pub fn router(pool: PgPool, flags: Flags) -> Router {
 
 type RefundSurface = Option<(String, &'static str)>;
 
-fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
+pub(crate) fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
@@ -405,7 +405,7 @@ async fn entries(
                 payment: None,
                 refund_checkout: row
                     .try_get::<Option<Uuid>, _>("refund_order")?
-                    .map(|id| format!("{}?lang={}", crate::coin::checkout_path(id), locale.0)),
+                    .map(crate::coin::checkout_path),
             })
         })
         .collect()

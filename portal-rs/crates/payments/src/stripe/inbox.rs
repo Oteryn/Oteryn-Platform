@@ -828,9 +828,7 @@ impl Service {
             },
             state,
         };
-        if reversal
-            && (incremental || matches!(&effect.action, Action::Dispute(d) if d.status == "won"))
-        {
+        if incremental || matches!(&effect.action, Action::Dispute(_)) {
             let phase = match &effect.action {
                 Action::Refund { .. } => CapturePhase::Refund,
                 Action::Dispute(dispute) if dispute.status == "won" => {

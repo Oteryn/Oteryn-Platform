@@ -617,6 +617,7 @@ impl CoinPurchases {
                 "UPDATE coin_purchase_orders SET state=$2,revision=revision+1,
                         code=CASE WHEN review_required AND NOT $5 THEN code ELSE COALESCE($3,code) END,
                         review_required=(review_required OR $4) AND NOT $5,
+                        checkout_url=CASE WHEN $5 THEN NULL ELSE checkout_url END,
                         updated_at=now() WHERE id=$1",
             )
             .bind(order.id)
@@ -785,7 +786,19 @@ async fn capture_totals(
             FROM reversals WHERE effective_phase='lost' AND dispute_id IS DISTINCT FROM $4
             GROUP BY dispute_id
          )
-         SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0) AS refunded,
+         SELECT greatest(
+                    COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0),
+                    CASE WHEN EXISTS (
+                        SELECT FROM stripe_capture_evidence c
+                        WHERE c.order_id=$1 AND (
+                            EXISTS (SELECT FROM coin_purchase_reversals r
+                                    WHERE r.order_id=c.order_id AND r.provider='stripe'
+                                      AND r.kind='refund' AND r.outcome='fenced' AND NOT r.partial)
+                            OR EXISTS (SELECT FROM stripe_pre_credit_refunds r
+                                       WHERE r.order_id=c.order_id AND r.outcome IN ('paid','superseded'))
+                        )
+                    ) THEN $3::bigint ELSE 0 END
+                ) AS refunded,
                 COALESCE(sum(coins-compensated),0)::bigint
                   - COALESCE((SELECT sum(c.gross)::bigint FROM coin_reversal_compensations c
                               JOIN bazaar_capture_reversal_allocations a ON a.id=c.reversal_id
@@ -1021,6 +1034,7 @@ async fn reinstate_dispute(
     let code = match (target, order.receipt_id) {
         (Some(OrderState::Refunded), None) => Some("COIN_ORDER_REFUNDED_BEFORE_CREDIT"),
         (Some(OrderState::Chargeback), None) => Some("COIN_ORDER_CHARGEBACK_BEFORE_CREDIT"),
+        (Some(OrderState::Processing), None) => Some(crate::coin::REVIEW_CODE),
         (target, _) => target.map(OrderState::code),
     };
     if target == Some(OrderState::Refunded) {
@@ -1047,7 +1061,8 @@ async fn reinstate_dispute(
                 code=CASE WHEN review.required THEN o.code
                           WHEN $4 IS NOT NULL THEN $4
                           WHEN o.code=$2 THEN 'COIN_ORDER_PAID' ELSE o.code END,
-                review_required=review.required,revision=revision+1,updated_at=now()
+                review_required=(review.required OR $3='processing') IS TRUE,
+                revision=revision+1,updated_at=now()
          FROM review WHERE o.id=$1",
     )
     .bind(order.id)
