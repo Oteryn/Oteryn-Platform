@@ -26,7 +26,7 @@
                 await post("/" + button.dataset.remove + "/remove", {password: password.value});
             } else {
                 const kind = button.dataset.passkey;
-                const attempt = kind === "authenticate" ? root.dataset.attempt : "";
+                const attempt = kind === "authenticate" ? (root.dataset.attempt ?? "") : "";
                 const start = await post("/" + kind + "/start" + attempt, kind === "register" ? {password: password.value} : {});
                 const options = start.options;
                 options.publicKey.challenge = decode(options.publicKey.challenge);
