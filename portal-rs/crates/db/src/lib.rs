@@ -14,6 +14,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 
 const DISPLAY_NAME_SYNC: i64 = 20261207100160;
 const DISPLAY_NAME_RECONCILIATION: i64 = 20261208100390;
+const DISPLAY_NAME_RETENTION: i64 = 20261209100180;
 
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -231,13 +232,17 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
         .iter()
         .any(|migration| migration.version == DISPLAY_NAME_SYNC)
     {
-        // The original backfill consumes the legacy values. Reconcile before it
-        // runs, and commit both receipts and the mirror trigger together.
+        // Install candidate retention before the original reconciliation can
+        // overwrite a name. Commit retention, reconciliation and mirroring together.
         migrator
             .run_direct(Some(DISPLAY_NAME_SYNC - 1), connection, false)
             .await?;
         let mut tx = connection.begin().await?;
-        for version in [DISPLAY_NAME_RECONCILIATION, DISPLAY_NAME_SYNC] {
+        for version in [
+            DISPLAY_NAME_RETENTION,
+            DISPLAY_NAME_RECONCILIATION,
+            DISPLAY_NAME_SYNC,
+        ] {
             let migration = migrator
                 .iter()
                 .find(|migration| migration.version == version)

@@ -427,7 +427,7 @@ async fn display_name_sync_preserves_preupgrade_rollback_edits() -> TestResult {
         .await?;
 
         // Fail the mirror DDL after reconciliation. A retry must see the same
-        // divergent input and be able to apply both migrations.
+        // divergent input and be able to apply the pending migrations.
         sqlx::query(
             "ALTER TABLE accounts RENAME CONSTRAINT accounts_profile_display_name_check
              TO rollback_test_profile_display_name_check",
@@ -445,7 +445,7 @@ async fn display_name_sync_preserves_preupgrade_rollback_edits() -> TestResult {
         .await?;
         assert_eq!(owner, ("Old name".to_owned(), "New name".to_owned()));
         assert!(!sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version IN (20261207100160, 20261208100390))",
+            "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version IN (20261207100160, 20261208100390, 20261209100180))",
         )
         .fetch_one(&pool)
         .await?);
@@ -469,6 +469,98 @@ async fn display_name_sync_preserves_preupgrade_rollback_edits() -> TestResult {
             assert_eq!(names, expected);
             reopened.close().await;
         }
+        Ok(())
+    }
+    .await;
+    result.and(drop_migration_database(root, pool, database).await)
+}
+
+#[tokio::test]
+async fn display_name_sync_retains_ambiguous_owner_saves() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202102900, &pool).await?;
+        for (locale, rollback_name, canonical_name) in [
+            ("en", "Rollback save", "Restored save"),
+            ("pl", "Żółty Lis", "Biały Wilk"),
+        ] {
+            let id: sqlx::types::Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,display_name)
+                 VALUES ($1,'fixture','active',$2,now(),'Before rollback') RETURNING id",
+            )
+            .bind(format!("{locale}@example.test"))
+            .bind(locale)
+            .fetch_one(&pool)
+            .await?;
+
+            // Reproduce the committed writes of the legacy POST and then the
+            // restored canonical-only POST. Both record the same audit action.
+            for (update, name, had_name) in [
+                (
+                    "UPDATE accounts SET profile_display_name=$2,updated_at=clock_timestamp() WHERE id=$1",
+                    rollback_name,
+                    false,
+                ),
+                (
+                    "UPDATE accounts SET display_name=$2,updated_at=clock_timestamp() WHERE id=$1",
+                    canonical_name,
+                    true,
+                ),
+            ] {
+                let mut tx = pool.begin().await?;
+                sqlx::query(AssertSqlSafe(update))
+                    .bind(id)
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                     VALUES ($1,'account.profile.updated',$1::uuid::text,
+                             jsonb_build_object('has_display_name',$2::boolean),
+                             '{\"has_display_name\":true}',uuidv7())",
+                )
+                .bind(id)
+                .bind(had_name)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+        }
+
+        migrate(&pool).await?;
+        let reopened = PgPoolOptions::new().connect_lazy_with((*pool.connect_options()).clone());
+        migrate(&reopened).await?;
+        let names: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT display_name,profile_display_name,to_jsonb(a)->>'display_name_before_mirroring'
+             FROM accounts a ORDER BY locale",
+        )
+        .fetch_all(&reopened)
+        .await?;
+        assert_eq!(
+            names,
+            [
+                ("Rollback save", "Restored save"),
+                ("Żółty Lis", "Biały Wilk"),
+            ]
+            .map(|(legacy, canonical)| (legacy.into(), legacy.into(), Some(canonical.into())))
+        );
+
+        // Both an explicit replacement (including a clear) and account
+        // closure must remove the candidate.
+        sqlx::query("UPDATE accounts SET profile_display_name='' WHERE locale='en'")
+            .execute(&reopened)
+            .await?;
+        sqlx::query("UPDATE accounts SET status='closed' WHERE locale='pl'")
+            .execute(&reopened)
+            .await?;
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM accounts
+             WHERE display_name<>'' OR profile_display_name<>'' OR display_name_before_mirroring IS NOT NULL",
+        )
+        .fetch_one(&reopened)
+        .await?;
+        assert_eq!(remaining, 0);
+        reopened.close().await;
         Ok(())
     }
     .await;
