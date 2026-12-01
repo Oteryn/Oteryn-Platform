@@ -195,6 +195,10 @@ struct Database {
 }
 impl Database {
     async fn new() -> Option<Self> {
+        Self::with_card_id(Uuid::now_v7()).await
+    }
+
+    async fn with_card_id(id: Uuid) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED collection PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -227,7 +231,10 @@ impl Database {
             .unwrap();
         oteryn_db::migrate(&pool).await.unwrap();
         let version = Uuid::now_v7();
-        let card = card(version);
+        let card = Card {
+            id,
+            ..card(version)
+        };
         sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES($1,$2,'ready')")
             .bind(version)
             .bind("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
@@ -445,57 +452,69 @@ async fn disabled_router_refuses() {
         .unwrap();
     assert_eq!(response.status(), 404);
 }
-#[tokio::test]
-async fn postgres_browser_collection_deck_battle_csrf_and_bad_input() {
+async fn browser_identity(pool: &PgPool, account: Uuid, grant: Option<String>) -> (String, String) {
     use axum::{
         Extension, Router,
         body::{Body, to_bytes},
-        extract::State,
         http::{Request, StatusCode, header},
         routing::get,
     };
-    use oteryn_web::{
-        csrf::CsrfConfig,
-        session::{self, BrowserSession, PrivilegeChange, SessionLayer},
+    use oteryn_identity::mfa::SESSION_GRANT_KEY;
+    use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer};
+    use tower::ServiceExt;
+
+    let app = Router::new()
+        .route(
+            "/test-login",
+            get(move |Extension(session): Extension<BrowserSession>| {
+                let grant = grant.clone();
+                async move {
+                    session::rotate(&session, PrivilegeChange::Login(account))
+                        .await
+                        .unwrap();
+                    if let Some(grant) = grant {
+                        session
+                            .set(SessionKey::new(SESSION_GRANT_KEY), &grant)
+                            .await
+                            .unwrap();
+                    }
+                    session.csrf_token().await.unwrap()
+                }
+            }),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            session::middleware,
+        ));
+    let response = app
+        .oneshot(Request::get("/test-login").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let csrf =
+        String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    (cookie, csrf)
+}
+
+#[tokio::test]
+async fn postgres_browser_collection_deck_battle_csrf_and_bad_input() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
     };
+    use oteryn_web::csrf::CsrfConfig;
     use tower::ServiceExt;
     let Some(db) = Database::new().await else {
         return;
     };
-    async fn login(
-        State(id): State<Uuid>,
-        Extension(session): Extension<BrowserSession>,
-    ) -> String {
-        session::rotate(&session, PrivilegeChange::Login(id))
-            .await
-            .unwrap();
-        session.csrf_token().await.unwrap()
-    }
-    async fn browser_identity(pool: &sqlx::PgPool, account: Uuid) -> (String, String) {
-        let app = Router::new()
-            .route("/test-login", get(login))
-            .route_layer(axum::middleware::from_fn_with_state(
-                SessionLayer::new(pool.clone()),
-                session::middleware,
-            ))
-            .with_state(account);
-        let response = app
-            .oneshot(Request::get("/test-login").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response.headers()[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let csrf = String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec())
-            .unwrap();
-        (cookie, csrf)
-    }
-    let (cookie, csrf) = browser_identity(&db.pool, db.trust.account).await;
+    let (cookie, csrf) = browser_identity(&db.pool, db.trust.account, None).await;
     // A publisher holding the feed row must hit the PostgreSQL lock timeout
     // before the outer HTTP deadline, while the publisher still holds the lock.
     let mut publisher = db.pool.begin().await.unwrap();
@@ -554,7 +573,7 @@ async fn postgres_browser_collection_deck_battle_csrf_and_bad_input() {
             .unwrap()
     );
     accounts.commit().await.unwrap();
-    let (foreign_cookie, foreign_csrf) = browser_identity(&db.pool, foreign.id).await;
+    let (foreign_cookie, foreign_csrf) = browser_identity(&db.pool, foreign.id, None).await;
     let foreign_character = Uuid::now_v7();
     let mut trust = db.trust.clone();
     trust.second = Some((foreign.id, foreign_character));
@@ -1090,31 +1109,9 @@ async fn postgres_collection_rechecks_source_and_unlock_after_account_wait() {
     );
 }
 
-#[tokio::test]
-async fn postgres_journal_collection_completes_battle_from_published_progress() {
-    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some(db) = Database::new().await else {
-        return;
-    };
+async fn seed_journal_ownership(db: &Database, world: Uuid, source: &str) {
     let account = db.trust.account;
     let character = db.trust.character;
-    let world = Uuid::now_v7();
-    let other = Uuid::now_v7();
-    let source = "synthetic:collection";
-    let service = Collection::with_journal(
-        db.pool.clone(),
-        WorldStore::new(db.pool.clone(), WorldOptions { enabled: true }),
-        Some(source.to_owned()),
-        Flags { collection: true },
-    );
-    sqlx::query(
-        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
-                 VALUES($1,'other@example.invalid','unused','active',now(),'en')",
-    )
-    .bind(other)
-    .execute(&db.pool)
-    .await
-    .unwrap();
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
                  source_authority=$1,complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
                  observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
@@ -1151,23 +1148,11 @@ async fn postgres_journal_collection_completes_battle_from_published_progress() 
         .execute(&db.pool)
         .await
         .unwrap();
+}
 
-    let deck = db.deck();
-    assert!(matches!(
-        service.cards(other, character, now()).await,
-        Err(Error::Denied)
-    ));
-    assert!(matches!(
-        service.save_deck(account, deck.clone(), now()).await,
-        Err(Error::Unavailable)
-    ));
-    let mut invalid = deck.clone();
-    invalid.cards.push(db.card.id);
-    assert!(matches!(
-        service.save_deck(account, invalid, now()).await,
-        Err(Error::BadInput)
-    ));
-
+async fn stage_journal_cut(db: &Database, world: Uuid, source: &str) -> String {
+    let account = db.trust.account;
+    let character = db.trust.character;
     // Isolated reader fixture representing the receiver's committed cut.
     let stream = format!("{}:{source}|36:{account}|1:1|8:bestiary", source.len());
     let subject = format!("36:{character}|36:{world}|1:1|1:1|1:1");
@@ -1204,6 +1189,56 @@ async fn postgres_journal_collection_completes_battle_from_published_progress() 
         .execute(&db.pool)
         .await
         .unwrap();
+    stream
+}
+
+#[path = "configured_router_tests.rs"]
+mod configured_router_tests;
+
+#[tokio::test]
+async fn postgres_journal_collection_completes_battle_from_published_progress() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let account = db.trust.account;
+    let character = db.trust.character;
+    let world = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let source = "synthetic:collection";
+    let service = Collection::with_journal(
+        db.pool.clone(),
+        WorldStore::new(db.pool.clone(), WorldOptions { enabled: true }),
+        Some(source.to_owned()),
+        Flags { collection: true },
+    );
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+                 VALUES($1,'other@example.invalid','unused','active',now(),'en')",
+    )
+    .bind(other)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    seed_journal_ownership(&db, world, source).await;
+
+    let deck = db.deck();
+    assert!(matches!(
+        service.cards(other, character, now()).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        service.save_deck(account, deck.clone(), now()).await,
+        Err(Error::Unavailable)
+    ));
+    let mut invalid = deck.clone();
+    invalid.cards.push(db.card.id);
+    assert!(matches!(
+        service.save_deck(account, invalid, now()).await,
+        Err(Error::BadInput)
+    ));
+
+    let stream = stage_journal_cut(&db, world, source).await;
 
     let state = service.cards(account, character, now()).await.unwrap()[0].state;
     assert_eq!(state, CardState::Unavailable);

@@ -119,7 +119,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     let world = WorldStore::new(
         pool.clone(),
         WorldOptions {
-            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
+            enabled: oteryn_world::configured_world_enabled(),
         },
     );
     let evidence = (std::env::var("OTERYN_COLLECTION_JOURNAL_READ_ENABLED").as_deref()
