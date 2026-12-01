@@ -28,6 +28,24 @@ Bootstrap grants `platform_admin` and records a system audit event in the same
 transaction. An existing staff role assignment or a recorded bootstrap closes
 the command. After a successful grant, sign in again with MFA.
 
+To establish the initial pair of role managers, enable
+`OTERYN_ADMIN_PRIVILEGED_GRANTS` on the portal. The first administrator signs in
+with MFA, requests the built-in `security_admin` role for a different account
+in `/admin/roles`, and gives the request ID to a separate operator. The operator
+verifies the intended recipient's account ID independently before approving
+the request from the console with the portal's database configuration.
+
+```sh
+OTERYN_ADMIN_PANEL=true OTERYN_ADMIN_PRIVILEGED_GRANTS=true \
+  cargo run -p oteryn-portal -- first-admin --approve-grant '<request ID>' --target '<account ID>'
+```
+
+The request must still be pending and unexpired. Both accounts must be active
+and verified, with confirmed TOTP and no pending closure. This approval is
+available once, while the bootstrap administrator is the sole role manager.
+The second manager signs in again with MFA. Subsequent privileged grants use
+the independent approval workflow in the role panel.
+
 When `OTERYN_ADMIN_PANEL=true`, the dedicated `OTERYN_ADMIN_HOST` (for example
 `staff.example.test`) redirects browser home requests to `/admin` with HTTP 303.
 Public content on that host returns 404. The console, existing localized admin

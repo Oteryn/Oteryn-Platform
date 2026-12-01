@@ -108,6 +108,25 @@ fn parses_only_the_email_argument() {
     );
 }
 
+#[test]
+fn initial_approval_requires_a_v7_request_and_explicit_target() -> TestResult {
+    let request: Uuid = "01936f3a-1c2b-7d4e-8f5a-0b1c2d3e4f50".parse()?;
+    let target = Uuid::now_v7();
+    let request_arg = request.to_string();
+    let target_arg = target.to_string();
+    assert!(matches!(
+        approval_args(&["--approve-grant", &request_arg, "--target", &target_arg]),
+        Some(Command::Approve { request: parsed, target: recipient })
+            if parsed == request && recipient == target
+    ));
+    assert!(approval_args(&["--approve-grant", &request_arg]).is_none());
+    assert!(approval_args(&["--approve-grant", "bad-id", "--target", &target_arg]).is_none());
+    let nil = Uuid::nil().to_string();
+    assert!(approval_args(&["--approve-grant", &nil, "--target", &target_arg]).is_none());
+    assert!(approval_args(&["--approve-grant", &request_arg, "--target", &nil]).is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn concurrent_bootstraps_commit_one_grant_and_system_audit() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

@@ -1,4 +1,4 @@
-//! One-time console bootstrap of the first Platform administrator.
+//! Console bootstrap of the initial pair of Platform role managers.
 
 use oteryn_admin::{audit, rbac};
 use oteryn_identity::{accounts::normalize_email, reset::valid_email};
@@ -8,45 +8,11 @@ use std::{ffi::OsStr, fmt, process::ExitCode};
 use uuid::Uuid;
 
 const ACTION: &str = "rbac.first_admin.bootstrapped";
-const USAGE: &str = "Usage: oteryn-portal first-admin --email <email>";
+const USAGE: &str = "Usage: oteryn-portal first-admin --email <email>\n       oteryn-portal first-admin --approve-grant <request-id> --target <account-id>";
 
-#[derive(Debug)]
-enum Error {
-    IneligibleAccount,
-    AlreadyBootstrapped,
-    RoleMissing,
-    Storage(sqlx::Error),
-    Audit(rbac::Error),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::IneligibleAccount => {
-                "An active, verified account with confirmed MFA and no pending closure is required"
-            }
-            Self::AlreadyBootstrapped => "First administrator bootstrap is closed",
-            Self::RoleMissing => "The built-in platform_admin role is missing",
-            Self::Storage(_) => "Portal database unavailable",
-            Self::Audit(_) => "Could not record the first administrator audit",
-        })
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Storage(error) => Some(error),
-            Self::Audit(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<sqlx::Error> for Error {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Storage(error)
-    }
+enum Command {
+    Bootstrap(String),
+    Approve { request: Uuid, target: Uuid },
 }
 
 fn email_arg(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Option<String> {
@@ -59,13 +25,78 @@ fn email_arg(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Option<String
     (args.next().is_none() && valid_email(email)).then(|| normalize_email(email))
 }
 
+fn approval_args(args: &[impl AsRef<OsStr>]) -> Option<Command> {
+    let [approve_flag, request, target_flag, target] = args else {
+        return None;
+    };
+    if approve_flag.as_ref() != "--approve-grant" || target_flag.as_ref() != "--target" {
+        return None;
+    }
+    let request: Uuid = request.as_ref().to_str()?.parse().ok()?;
+    let target: Uuid = target.as_ref().to_str()?.parse().ok()?;
+    (request.get_version_num() == 7 && !target.is_nil())
+        .then_some(Command::Approve { request, target })
+}
+
+#[derive(Debug)]
+enum Error {
+    IneligibleAccount,
+    AlreadyBootstrapped,
+    RoleMissing,
+    Storage(sqlx::Error),
+    Audit(rbac::Error),
+    Approval(rbac::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::IneligibleAccount => {
+                "An active, verified account with confirmed MFA and no pending closure is required"
+            }
+            Self::AlreadyBootstrapped => "First administrator bootstrap is closed",
+            Self::RoleMissing => "The built-in platform_admin role is missing",
+            Self::Storage(_) => "Portal database unavailable",
+            Self::Audit(_) => "Could not record the first administrator audit",
+            Self::Approval(rbac::Error::Storage(_)) => "Could not complete role-manager approval",
+            Self::Approval(_) => "Initial role-manager approval refused",
+        })
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::Audit(error) | Self::Approval(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
 pub(super) async fn main() -> ExitCode {
-    let Some(email) = email_arg(std::env::args_os().skip(2)) else {
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    let Some(command) = email_arg(&args)
+        .map(Command::Bootstrap)
+        .or_else(|| approval_args(&args))
+    else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
     if std::env::var("OTERYN_ADMIN_PANEL").as_deref() != Ok("true") {
         eprintln!("First administrator bootstrap requires OTERYN_ADMIN_PANEL=true");
+        return ExitCode::from(2);
+    }
+    if matches!(command, Command::Approve { .. })
+        && std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() != Ok("true")
+    {
+        eprintln!("Initial role-manager approval requires OTERYN_ADMIN_PRIVILEGED_GRANTS=true");
         return ExitCode::from(2);
     }
     let Ok(config) = oteryn_core::Config::from_env() else {
@@ -76,17 +107,33 @@ pub(super) async fn main() -> ExitCode {
         eprintln!("Portal database unavailable");
         return ExitCode::FAILURE;
     };
-    let result = bootstrap(&pool, &email).await;
+    let result = match command {
+        Command::Bootstrap(email) => bootstrap(&pool, &email)
+            .await
+            .map(|()| "First administrator granted"),
+        Command::Approve { request, target } => {
+            let identity = oteryn_admin::web::PortalIdentity::configured(pool.clone());
+            rbac::Authorizer::new(pool.clone(), identity)
+                .approve_initial_role_manager(request, target)
+                .await
+                .map(|()| "Second role manager granted")
+                .map_err(Error::Approval)
+        }
+    };
     pool.close().await;
     match result {
-        Ok(()) => {
-            println!("First administrator granted");
+        Ok(message) => {
+            println!("{message}");
             ExitCode::SUCCESS
         }
         Err(error) => {
             eprintln!("{error}");
             match error {
-                Error::IneligibleAccount | Error::AlreadyBootstrapped => ExitCode::from(2),
+                Error::IneligibleAccount
+                | Error::AlreadyBootstrapped
+                | Error::Approval(rbac::Error::Denied | rbac::Error::InvalidInput) => {
+                    ExitCode::from(2)
+                }
                 _ => ExitCode::FAILURE,
             }
         }
