@@ -80,12 +80,7 @@ pub(crate) fn mount_configured(
             .filter(|value| !value.is_empty())
             .map(Into::into)
     };
-    let world = lookup("OTERYN_WORLD_ENABLED");
-    let legacy_world = lookup("PORTAL_WORLD_ENABLED");
-    let world_enabled = (world.is_some() || legacy_world.is_some())
-        && world.as_deref().is_none_or(|value| value == "true")
-        && legacy_world.as_deref().is_none_or(|value| value == "1");
-    let puzzles = (enabled("OTERYN_DAILY_PUZZLES_ENABLED") && world_enabled).then(|| {
+    let puzzles = puzzles::configured_enabled_from(lookup_os).then(|| {
         let world = oteryn_world::WorldStore::new(
             pool.clone(),
             oteryn_world::WorldOptions { enabled: true },

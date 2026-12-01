@@ -17,12 +17,23 @@ pub use publication::{
 pub use store::Puzzles;
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use time::Date;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Flags {
     pub daily_puzzles: bool,
+}
+
+/// Daily puzzles need an enabled world source on every production surface.
+pub fn configured_enabled() -> bool {
+    configured_enabled_from(&|key| std::env::var_os(key))
+}
+
+pub fn configured_enabled_from(lookup: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    lookup("OTERYN_DAILY_PUZZLES_ENABLED").is_some_and(|value| value == "true")
+        && oteryn_world::configured_world_enabled_from(lookup)
 }
 
 #[derive(Debug, thiserror::Error)]

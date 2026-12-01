@@ -46,9 +46,43 @@ pub mod test_staff;
 
 /// Resolve world reads consistently across public consumers. All explicit flags must enable reads.
 pub fn configured_world_enabled() -> bool {
-    let primary = std::env::var("OTERYN_WORLD_ENABLED").ok();
-    let legacy = std::env::var("PORTAL_WORLD_ENABLED").ok();
+    configured_world_enabled_from(|key| std::env::var(key).ok())
+}
+
+pub fn configured_world_enabled_from<T: AsRef<std::ffi::OsStr>>(
+    lookup: impl Fn(&str) -> Option<T>,
+) -> bool {
+    let primary = lookup("OTERYN_WORLD_ENABLED");
+    let legacy = lookup("PORTAL_WORLD_ENABLED");
     (primary.is_some() || legacy.is_some())
-        && primary.as_deref().is_none_or(|v| v == "true")
-        && legacy.as_deref().is_none_or(|v| v == "1")
+        && primary.is_none_or(|value| value.as_ref() == "true")
+        && legacy.is_none_or(|value| value.as_ref() == "1")
+}
+
+#[cfg(test)]
+mod world_flag_tests {
+    use super::configured_world_enabled_from;
+
+    #[test]
+    fn explicit_world_settings_must_agree() {
+        for (primary, legacy, expected) in [
+            (None, None, false),
+            (Some("true"), None, true),
+            (None, Some("1"), true),
+            (Some("true"), Some("1"), true),
+            (Some("false"), Some("1"), false),
+            (Some("true"), Some("0"), false),
+            (Some(""), Some("1"), false),
+        ] {
+            assert_eq!(
+                configured_world_enabled_from(|key| match key {
+                    "OTERYN_WORLD_ENABLED" => primary,
+                    "PORTAL_WORLD_ENABLED" => legacy,
+                    _ => None,
+                }),
+                expected,
+                "{primary:?}, {legacy:?}",
+            );
+        }
+    }
 }

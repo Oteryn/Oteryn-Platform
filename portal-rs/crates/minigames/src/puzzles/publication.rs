@@ -1,7 +1,4 @@
-use super::{
-    Definition, Error, Flags, Kind, Media, Puzzles,
-    http::{configured_flags, configured_world, status},
-};
+use super::{Definition, Error, Flags, Kind, Media, Puzzles, configured_enabled, http::status};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
@@ -9,7 +6,7 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use oteryn_world::{WorldStore, sprites};
+use oteryn_world::{WorldOptions, WorldStore, sprites};
 use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, path::PathBuf, sync::Arc};
@@ -144,15 +141,16 @@ pub fn configured_publication_router<A: PublicationAuthority + 'static, E>(
     from_guard: fn(&Extensions) -> Option<A>,
     guard: impl FnOnce(Router, PgPool) -> Result<Router, E>,
 ) -> Result<Router, E> {
-    let flags = configured_flags();
-    if !flags.daily_puzzles {
+    if !configured_enabled() {
         return Ok(Router::new());
     }
     guard(
         publication_router(
             pool.clone(),
-            configured_world(pool.clone()),
-            flags,
+            WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+            Flags {
+                daily_puzzles: true,
+            },
             PublicationDirectories {
                 atlas: std::env::var_os("OTERYN_ATLAS_DIRECTORY")
                     .filter(|value| !value.is_empty())

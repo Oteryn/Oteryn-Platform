@@ -4,18 +4,19 @@ T93 implements §4 and §5.10 of the portal plan. No existing puzzle route or
 puzzle wire contract was found in the Laravel routes or `docs/contracts`.
 The feature does not consume or produce a game API message.
 
-`OTERYN_DAILY_PUZZLES_ENABLED=true` mounts `/pl/puzzles` and `/en/puzzles`,
-their `/{id}/image` reads and `/{id}/answer` form submissions. The flag is
-false by default and accepts only the exact string `true`. Public world reads
-also require `OTERYN_WORLD_ENABLED=true`. Configure `OTERYN_PUBLIC_ORIGIN`
+The player routes, navigation links and publication entry points require
+`OTERYN_DAILY_PUZZLES_ENABLED=true` and an enabled world source. Set
+`OTERYN_WORLD_ENABLED=true` or the legacy `PORTAL_WORLD_ENABLED=1`.
+When both world flags are set, both must have their enabling values.
+The player routes are `/pl/puzzles` and `/en/puzzles`, with `/{id}/image`
+reads and `/{id}/answer` form submissions. Configure `OTERYN_PUBLIC_ORIGIN`
 for browser Origin verification. Authentication uses the existing browser
 session; only active, verified accounts may read or answer puzzles.
 
 A trusted worker publishes a `Definition` with
 `Puzzles::publish(day, definition, media)`. The staff counterpart is
-`POST /admin/puzzles/publish` from `configured_publication_router`, gated
-by the same daily puzzles flag. Pass the binary's configured staff guard
-with `Permission::PublishWiki` as the router wrapper. The adapter
+`POST /admin/puzzles/publish`, gated by the same flags and the binary's
+configured staff guard with `Permission::PublishWiki`. The adapter
 constructs `PublicationAuthority` from the guard's `CheckContext` and
 `MutationAuthorization` extensions. On the supplied transaction it rechecks
 `Access` and `PublishWiki` via `rbac::authorize_mutation` and appends
@@ -51,8 +52,8 @@ The editorial caller supplies a meaningful equivalent clue in both languages.
 ## Publish a UTC day
 
 Run the admin CLI from a trusted operator shell, with the portal database
-configured and both `OTERYN_DAILY_PUZZLES_ENABLED=true` and
-`OTERYN_WORLD_ENABLED=true`. Pass the UUID of an active, email-verified staff account with the
+configured and the puzzle and world flags enabled as described above.
+Pass the UUID of an active, email-verified staff account with the
 `puzzles.publish` permission, granted to the built-in `platform_admin` role.
 
 ```sh

@@ -18,8 +18,9 @@ fn grant_args(args: &[String]) -> Option<(&str, &str)> {
 }
 
 pub async fn main() -> ExitCode {
-    if std::env::args().nth(2).as_deref() == Some("puzzles") {
-        return crate::puzzles_cli::main().await;
+    let mut args = std::env::args_os().skip(2);
+    if args.next().is_some_and(|group| group == "puzzles") {
+        return crate::puzzles_cli::main(args.collect()).await;
     }
     let args: Vec<String> = std::env::args().skip(2).collect();
     if let [area, command, tail @ ..] = args.as_slice()

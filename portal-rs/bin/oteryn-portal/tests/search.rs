@@ -365,41 +365,11 @@ async fn postgres_operator_contributions_require_staff_guards()
                 .body(Body::from(payload))?;
             Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
         };
-        let world = uuid::Uuid::now_v7();
-        sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES($1,$2,'ready')")
-            .bind(world)
-            .bind("a".repeat(40))
-            .execute(&pool)
-            .await?;
-        sqlx::query("UPDATE world_active_version SET version_id=$1")
-            .bind(world)
-            .execute(&pool)
-            .await?;
-        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable)
-                     VALUES ($1,'Item','ore','{}',true),($1,'Item','ruby','{}',true)")
-            .bind(world)
-            .execute(&pool)
-            .await?;
-        sqlx::query("INSERT INTO world_visibility(kind,key,allowed)
-                     VALUES ('Item','ore',true),('Item','ruby',true)")
-            .execute(&pool)
-            .await?;
         let day: time::Date = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date + 1")
             .fetch_one(&pool)
             .await?;
-        let document = serde_json::json!({
-            "day": day.to_string(),
-            "definition": {
-                "kind": "quiz", "world_version": world,
-                "question": {"en":"Which mineral is red?", "pl":"Który minerał jest czerwony?"},
-                "clue": {"en":"A gemstone", "pl":"Kamień szlachetny"},
-                "choices": [
-                    {"label":{"en":"Ore","pl":"Ruda"},"source":{"kind":"Item","key":"ore"}},
-                    {"label":{"en":"Ruby","pl":"Rubin"},"source":{"kind":"Item","key":"ruby"}}
-                ],
-                "correct_choice": 1
-            }
-        });
+        let document = puzzle_document(&pool, day).await?;
+        let world = &document["definition"]["world_version"];
         let payload = document.to_string();
         let staff_host = "staff.example.invalid";
         let submit = |token, body| publish(publication_app.clone(), staff_host, token, body);
@@ -471,6 +441,8 @@ async fn postgres_operator_contributions_require_staff_guards()
             let PuzzleAssets { atlas, sprites, tile, thumbnail, manifest_hash } =
                 PuzzleAssets::new(assets.path())?;
             let assets_config = |key: &str| match key {
+                "OTERYN_WORLD_ENABLED" => None,
+                "PORTAL_WORLD_ENABLED" => Some("1".into()),
                 "OTERYN_ATLAS_DIRECTORY" => Some(atlas.as_os_str().to_owned()),
                 "OTERYN_PUZZLE_SPRITES_DIRECTORY" => Some(sprites.as_os_str().to_owned()),
                 _ => publication_config(key),
@@ -547,38 +519,40 @@ async fn postgres_operator_contributions_require_staff_guards()
 
             // A fresh reader serves the committed images with the source roots gone.
             assets.close()?;
-            for enabled in [false, true] {
-                let reader = oteryn_minigames::puzzles::router(
-                    pool.clone(),
-                    oteryn_world::WorldStore::new(
-                        pool.clone(), oteryn_world::WorldOptions { enabled: true },
-                    ),
-                    oteryn_minigames::puzzles::Flags { daily_puzzles: enabled },
-                    Default::default(),
-                );
+            let connection_url = puzzle_connection_url(&url, &schema);
+            for (daily, primary, legacy, enabled) in [
+                (true, None, Some("1"), true),
+                (true, Some("true"), None, true),
+                (true, Some("true"), Some("1"), true),
+                (false, None, Some("1"), false),
+                (true, Some("false"), Some("1"), false),
+                (true, Some("true"), Some("0"), false),
+                (true, None, None, false),
+            ] {
+                let mut command = puzzle_command(&connection_url, daily, primary, legacy);
+                command.arg("serve");
+                let reader = PuzzleReader::start(command).await?;
                 for (lang, question) in [("pl", "Który minerał jest czerwony?"), ("en", "Which mineral is red?")] {
-                    let read = async |path: String| {
-                        let request = Request::get(path)
-                            .header(header::COOKIE, &cookie)
-                            .body(Body::empty())?;
-                        Ok::<_, Box<dyn std::error::Error>>(reader.clone().oneshot(request).await?)
-                    };
-                    let page = read(format!("/{lang}/puzzles")).await?;
-                    let status = if enabled { StatusCode::OK } else { StatusCode::NOT_FOUND };
-                    assert_eq!(page.status(), status);
-                    let html = String::from_utf8(axum::body::to_bytes(page.into_body(), 65536).await?.to_vec())?;
+                    let (status, _, page) = reader.get(&format!("/{lang}/puzzles"), &cookie)?;
+                    let html = String::from_utf8(page)?;
+                    let expected_status = if enabled { 200 } else { 404 };
+                    assert_eq!(status, expected_status, "{lang} puzzle landing");
                     assert_eq!(html.contains(question), enabled);
+
                     for (id, image) in &images {
                         let href = format!("/{lang}/puzzles/{id}/image");
                         assert_eq!(html.contains(&href), enabled);
-                        let response = read(href).await?;
-                        assert_eq!(response.status(), status);
+                        let (status, headers, body) = reader.get(&href, &cookie)?;
+                        assert_eq!(status, expected_status, "{href}");
                         if enabled {
-                            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
-                            let body = axum::body::to_bytes(response.into_body(), 1_048_576).await?;
-                            assert_eq!(body.as_ref(), image.as_slice());
+                            assert!(headers.contains("content-type: image/webp"));
+                            assert_eq!(&body, image);
+                        } else {
+                            let answer = format!("/{lang}/puzzles/{id}/answer");
+                            assert_eq!(reader.request("POST", &answer, &cookie)?.0, 404);
                         }
                     }
+
                 }
             }
         }
@@ -665,4 +639,372 @@ impl PuzzleAssets {
             manifest_hash: hash,
         })
     }
+}
+
+async fn puzzle_document(
+    pool: &PgPool,
+    day: time::Date,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let world = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES($1,$2,'ready')")
+        .bind(world)
+        .bind("a".repeat(40))
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(world)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO world_entities(version_id,kind,key,data,publishable)
+                 VALUES ($1,'Item','ore','{}',true),($1,'Item','ruby','{}',true)",
+    )
+    .bind(world)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO world_visibility(kind,key,allowed)
+                 VALUES ('Item','ore',true),('Item','ruby',true)",
+    )
+    .execute(pool)
+    .await?;
+    let document = serde_json::json!({
+        "day": day.to_string(),
+        "definition": {
+            "kind": "quiz", "world_version": world,
+            "question": {"en":"Which mineral is red?", "pl":"Który minerał jest czerwony?"},
+            "clue": {"en":"A gemstone", "pl":"Kamień szlachetny"},
+            "choices": [
+                {"label":{"en":"Ore","pl":"Ruda"},"source":{"kind":"Item","key":"ore"}},
+                {"label":{"en":"Ruby","pl":"Rubin"},"source":{"kind":"Item","key":"ruby"}}
+            ],
+            "correct_choice": 1
+        }
+    });
+    Ok(document)
+}
+
+#[cfg(unix)]
+fn puzzle_connection_url(url: &str, schema: &str) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}options=-c%20search_path%3D{schema}")
+}
+
+#[cfg(unix)]
+fn puzzle_command(
+    url: &str,
+    daily: bool,
+    primary: Option<&str>,
+    legacy: Option<&str>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| {
+            key.starts_with("OTERYN_")
+                || key.starts_with("PORTAL_")
+                || key.starts_with("GAME_AUTH_")
+        }) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("APP_ENV", "testing")
+        .env("OTERYN_ENV", "testing")
+        .env("OTERYN_DATABASE_URL", url)
+        .env("OTERYN_PUBLIC_ORIGIN", "https://localhost")
+        .env("OTERYN_DAILY_PUZZLES_ENABLED", daily.to_string());
+    for (key, value) in [
+        ("OTERYN_WORLD_ENABLED", primary),
+        ("PORTAL_WORLD_ENABLED", legacy),
+    ] {
+        if let Some(value) = value {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
+#[cfg(unix)]
+struct PuzzleReader {
+    child: std::process::Child,
+    address: std::net::SocketAddr,
+}
+
+#[cfg(unix)]
+impl Drop for PuzzleReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(unix)]
+impl PuzzleReader {
+    async fn start(mut command: std::process::Command) -> TestResult<Self> {
+        use std::{net::TcpListener, process::Stdio, time::Duration};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        drop(listener);
+        let child = command
+            .env("OTERYN_BIND", address.to_string())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut reader = Self { child, address };
+        for _ in 0..100 {
+            if reader
+                .get("/healthz", "")
+                .is_ok_and(|(status, _, _)| status == 200)
+            {
+                return Ok(reader);
+            }
+            if let Some(status) = reader.child.try_wait()? {
+                return Err(format!("portal exited before readiness with {status}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("portal did not become ready".into())
+    }
+
+    fn get(&self, path: &str, cookie: &str) -> TestResult<(u16, String, Vec<u8>)> {
+        self.request("GET", path, cookie)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+    ) -> TestResult<(u16, String, Vec<u8>)> {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::Duration,
+        };
+
+        let mut socket = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response)?;
+        let end = response
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .ok_or("missing HTTP headers")?;
+        let headers = std::str::from_utf8(&response[..end])?;
+        let status = headers
+            .split_ascii_whitespace()
+            .nth(1)
+            .ok_or("missing HTTP status")?
+            .parse()?;
+        Ok((status, headers.to_owned(), response.split_off(end + 4)))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn postgres_cli_publishes_native_path_and_rechecks_actor() -> TestResult<()> {
+    exercise_puzzle_cli(true, Some("true"), None).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn postgres_cli_publishes_with_legacy_world_flag() -> TestResult<()> {
+    exercise_puzzle_cli(false, None, Some("1")).await
+}
+
+#[cfg(unix)]
+async fn exercise_puzzle_cli(
+    native: bool,
+    enabled_primary: Option<&str>,
+    enabled_legacy: Option<&str>,
+) -> TestResult<()> {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+    use uuid::Uuid;
+
+    with_puzzle_schema(async |pool, connection_url| {
+        let actor: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts (email,password_hash,status,locale,email_verified_at)
+             VALUES ('operator@example.invalid','fixture-hash','active','en',now()) RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        let day = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
+            .fetch_one(pool)
+            .await?;
+        let definition = puzzle_document(pool, day).await?;
+        let publication = Uuid::now_v7();
+        let mut json = serde_json::json!({
+            "publication_id": publication, "day": day.to_string(),
+            "puzzles": [{"definition": definition["definition"]}],
+        });
+        let assets = tempfile::tempdir()?;
+        let file = if native {
+            let directory = assets.path().join(OsStr::from_bytes(b"day-\xff"));
+            fs::create_dir(&directory)?;
+            directory.join(OsStr::from_bytes(b"publication-\xfe.json"))
+        } else {
+            assets.path().join("publication.json")
+        };
+        fs::write(&file, serde_json::to_vec(&json)?)?;
+        let run = |daily, primary, legacy, actor: &OsStr| -> TestResult<_> {
+            Ok(puzzle_command(connection_url, daily, primary, legacy)
+                .args(["admin-cli", "puzzles", "publish"])
+                .arg(&file)
+                .arg("--actor")
+                .arg(actor)
+                .output()?)
+        };
+        let actor_text = actor.to_string();
+        let actor_arg = OsStr::new(&actor_text);
+        let refuse = |result: std::process::Output, expected| -> TestResult<()> {
+            assert_eq!(result.status.code(), Some(2), "{result:?}");
+            let error: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+            assert_eq!(error["error"], expected);
+            Ok(())
+        };
+        let publish = || run(true, enabled_primary, enabled_legacy, actor_arg);
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+            .bind(actor).execute(pool).await?;
+        let stored = || async {
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT (SELECT count(*) FROM puzzles_publications),
+                        (SELECT count(*) FROM puzzles_daily WHERE publication_id=$1),
+                        (SELECT count(*) FROM audit_log WHERE action='puzzles.publish' AND target=$1::uuid::text AND actor=$2)"
+            )
+            .bind(publication).bind(actor).fetch_one(pool).await
+        };
+        assert_eq!(stored().await?, (0, 0, 0));
+        for replayed in [false, true] {
+            let result = publish()?;
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&result.stdout)?,
+                serde_json::json!({"publicationId": publication, "replayed": replayed}),
+            );
+            assert_eq!(stored().await?, (1, 1, 1));
+        }
+        if native {
+            refuse(run(true, enabled_primary, enabled_legacy, OsStr::from_bytes(b"actor-\xff"))?, "Denied")?;
+        }
+        for (daily, primary, legacy) in [
+            (false, Some("true"), None),
+            (true, None, None),
+            (true, Some("true"), Some("0")),
+            (true, Some("false"), Some("1")),
+        ] {
+            refuse(run(daily, primary, legacy, actor_arg)?, "Disabled")?;
+        }
+        fs::write(&file, b"bad document")?;
+        refuse(publish()?, "InvalidDocument")?;
+        assert_eq!(stored().await?, (1, 1, 1));
+        let original = serde_json::to_vec(&json)?;
+        json["puzzles"][0]["definition"]["correct_choice"] = 0.into();
+        fs::write(&file, serde_json::to_vec(&json)?)?;
+        refuse(publish()?, "Conflict")?;
+        assert_eq!(stored().await?, (1, 1, 1));
+        sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+            .bind(actor).execute(pool).await?;
+        fs::write(&file, original)?;
+        refuse(publish()?, "Denied")?;
+        assert_eq!(stored().await?, (1, 1, 1));
+        Ok(())
+    }).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn postgres_public_navigation_hides_disabled_puzzles() -> TestResult<()> {
+    exercise_puzzle_links(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn postgres_season_pass_hides_disabled_puzzle_link() -> TestResult<()> {
+    exercise_puzzle_links(true).await
+}
+
+#[cfg(unix)]
+async fn exercise_puzzle_links(pass: bool) -> TestResult<()> {
+    use oteryn_identity::mfa::{digest, random_token};
+
+    with_puzzle_schema(async |pool, connection_url| {
+        let bearer = random_token()?;
+        let cookie = if pass {
+            sqlx::query(
+                "WITH account AS (
+                    INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                    VALUES ('player@example.invalid','fixture-hash','active','en',now()) RETURNING id
+                 )
+                 INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                          user_agent_summary,csrf_token)
+                 SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','test',$2 FROM account",
+            )
+            .bind(digest(&bearer))
+            .bind(random_token()?)
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "WITH season AS (
+                    INSERT INTO pass_seasons(id,starts_at,ends_at,price)
+                    VALUES ($1,now()-interval '1 day',now()+interval '42 days',1) RETURNING id
+                 )
+                 INSERT INTO pass_challenges(id,season_id,source,metric,target,xp)
+                 SELECT $2,id,'portal','daily_puzzles.solved',3,10 FROM season",
+            )
+            .bind(uuid::Uuid::now_v7())
+            .bind(uuid::Uuid::now_v7())
+            .execute(pool)
+            .await?;
+            format!("{}={bearer}", oteryn_web::session::COOKIE_NAME)
+        } else {
+            String::new()
+        };
+        for (daily, legacy, enabled) in [
+            (true, Some("1"), true),
+            (false, Some("1"), false),
+            (true, None, false),
+        ] {
+            let mut command = puzzle_command(connection_url, daily, None, legacy);
+            command.arg("serve").env("OTERYN_SEASON_PASS_ENABLED", "true");
+            let reader = PuzzleReader::start(command).await?;
+            for lang in ["pl", "en"] {
+                let suffix = if pass { "pass" } else { "" };
+                let path = format!("/{lang}/{suffix}");
+                let (status, _, page) = reader.get(&path, &cookie)?;
+                assert_eq!(status, 200, "{path}");
+                let link = format!("href=\"/{lang}/puzzles\"");
+                assert_eq!(String::from_utf8(page)?.contains(&link), enabled, "{path}");
+            }
+        }
+        Ok(())
+    }).await
+}
+
+#[cfg(unix)]
+async fn with_puzzle_schema(
+    test: impl AsyncFnOnce(&PgPool, &str) -> TestResult<()>,
+) -> TestResult<()> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("puzzle_test_{}", uuid::Uuid::now_v7().simple());
+    oteryn_db::test_support::create_fixture_schema(&root, &schema).await?;
+    let connection_url = puzzle_connection_url(&url, &schema);
+    let pool = PgPool::connect(&connection_url).await?;
+
+    let result = async {
+        oteryn_db::migrate(&pool).await?;
+        test(&pool, &connection_url).await
+    }
+    .await;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    result
 }

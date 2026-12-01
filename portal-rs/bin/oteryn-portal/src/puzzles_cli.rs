@@ -1,8 +1,8 @@
 use oteryn_admin::{audit, rbac};
-use oteryn_minigames::puzzles::{CliPublication, Error, Flags, Puzzles};
+use oteryn_minigames::puzzles::{self, CliPublication, Error, Flags, Puzzles};
 use oteryn_world::{WorldOptions, WorldStore};
 use serde_json::{Value, json};
-use std::{path::Path, process::ExitCode};
+use std::{ffi::OsString, path::Path, process::ExitCode};
 use uuid::Uuid;
 
 const USAGE: &str = "Usage: oteryn-portal admin-cli puzzles publish <file> --actor <uuid>";
@@ -39,20 +39,18 @@ async fn require_operator<'e>(
     Ok(())
 }
 
-async fn run(args: &[String]) -> Result<Value, &'static str> {
-    let [group, command, file, flag, actor] = args else {
+async fn run(args: &[OsString]) -> Result<Value, &'static str> {
+    let [command, file, flag, actor] = args else {
         return Err(USAGE);
     };
-    if group != "puzzles" || command != "publish" || flag != "--actor" {
+    if command != "publish" || flag != "--actor" {
         return Err(USAGE);
     }
-    let actor: Uuid = actor.parse().map_err(|_| "Denied")?;
+    let actor = Uuid::parse_str(actor.to_str().ok_or("Denied")?).map_err(|_| "Denied")?;
     if actor.is_nil() {
         return Err("Denied");
     }
-    if std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() != Ok("true")
-        || std::env::var("OTERYN_WORLD_ENABLED").as_deref() != Ok("true")
-    {
+    if !puzzles::configured_enabled() {
         return Err("Disabled");
     }
     let config = oteryn_core::Config::from_env().map_err(|_| "Configuration")?;
@@ -110,8 +108,7 @@ async fn run(args: &[String]) -> Result<Value, &'static str> {
     Ok(json!({"publicationId": id, "replayed": replayed}))
 }
 
-pub async fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(2).collect();
+pub async fn main(args: Vec<OsString>) -> ExitCode {
     match run(&args).await {
         Ok(result) => {
             println!("{result}");
