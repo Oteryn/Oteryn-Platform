@@ -33,7 +33,17 @@ struct Charge {
 struct Refund {
     id: String,
     charge: Option<String>,
-    status: String,
+    status: RefundStatus,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefundStatus {
+    Succeeded,
+    Pending,
+    RequiresAction,
+    Failed,
+    Canceled,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -234,44 +244,35 @@ impl StripeProvider {
         let mut refund_charges = BTreeSet::new();
         let mut pending_refunds = BTreeMap::new();
         let mut terminal_refunds = Vec::new();
-        let outstanding: Vec<(String, String)> = if checkpoint.is_some() {
-            sqlx::query_as(
-                "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
-             WHERE environment=$1 AND merchant=$2 ORDER BY refund_id",
-            )
-            .bind(&self.environment)
-            .bind(self.merchant().ok_or(Error::Disabled)?)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            Vec::new()
-        };
         let mut observed: BTreeMap<_, _> = refunds
             .into_iter()
             .map(|refund| (refund.id.clone(), refund))
             .collect();
-        let mut refreshed_charges = BTreeSet::new();
-        for (id, capture) in outstanding {
-            if !stripe_id(&id, "re_") {
-                return Err(Error::Unavailable);
+        let mut refreshed_charges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(start) = checkpoint {
+            let outstanding: Vec<(String, String)> = sqlx::query_as(
+                "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
+                 WHERE environment=$1 AND merchant=$2 ORDER BY refund_id",
+            )
+            .bind(&self.environment)
+            .bind(self.merchant().ok_or(Error::Disabled)?)
+            .fetch_all(&self.pool)
+            .await?;
+            // Save each validated refresh before the worker can hit its deadline.
+            for (id, capture) in outstanding {
+                let refund = self.refresh_pending_refund(&id, &capture, start).await?;
+                if matches!(refund.status, RefundStatus::Succeeded) {
+                    refreshed_charges
+                        .entry(capture)
+                        .or_default()
+                        .push(id.clone());
+                }
+                observed.insert(id, refund);
             }
-            // Fetch the current object even when a checkpointed list contains
-            // its earlier pending status.
-            let refund = self
-                .lookup::<Refund>("refunds", &id)
-                .await?
-                .ok_or(Error::Unavailable)?;
-            if refund.id != id || refund.charge.as_deref() != Some(&capture) {
-                return Err(Error::Unavailable);
-            }
-            if refund.status == "succeeded" {
-                refreshed_charges.insert(capture);
-            }
-            observed.insert(id, refund);
         }
         for (id, refund) in observed {
-            match refund.status.as_str() {
-                "succeeded" => {
+            match refund.status {
+                RefundStatus::Succeeded => {
                     refund_charges.insert(
                         refund
                             .charge
@@ -280,22 +281,21 @@ impl StripeProvider {
                     );
                     terminal_refunds.push(id);
                 }
-                "pending" | "requires_action" => {
+                RefundStatus::Pending | RefundStatus::RequiresAction => {
                     let charge = refund
                         .charge
                         .filter(|id| stripe_id(id, "ch_"))
                         .ok_or(Error::Unavailable)?;
                     pending_refunds.insert(id, charge);
                 }
-                "failed" | "canceled" => terminal_refunds.push(id),
-                _ => return Err(Error::Unavailable),
+                RefundStatus::Failed | RefundStatus::Canceled => terminal_refunds.push(id),
             }
         }
         for charge in &charges {
             if let Some(fact) = self.charge_fact(charge, "charge")? {
                 facts.insert(("charge", charge.id.clone()), fact);
             }
-            if !refreshed_charges.contains(&charge.id) && refund_charges.remove(&charge.id) {
+            if !refreshed_charges.contains_key(&charge.id) && refund_charges.remove(&charge.id) {
                 let fact = self
                     .charge_fact(charge, "refund")?
                     .ok_or(Error::Unavailable)?;
@@ -306,12 +306,15 @@ impl StripeProvider {
         // in the window selects its charge even when the capture is older.
         for charge in refund_charges {
             let key = ("refund", charge);
-            let fact = if refreshed_charges.contains(&key.1) {
-                self.lookup_fact(&key).await?
+            let fact = if let Some(start) = checkpoint
+                && let Some(refunds) = refreshed_charges.get(&key.1)
+            {
+                self.refresh_refund_charge(&key, refunds, start).await?
             } else {
-                self.lookup_fact_in_window(&key, checkpoint).await?
-            }
-            .ok_or(Error::Unavailable)?;
+                self.lookup_fact_in_window(&key, checkpoint)
+                    .await?
+                    .ok_or(Error::Unavailable)?
+            };
             facts.insert(key, fact);
         }
         for dispute in disputes {
@@ -326,6 +329,54 @@ impl StripeProvider {
             pending_refunds,
             terminal_refunds,
         })
+    }
+
+    async fn refresh_pending_refund(
+        &self,
+        id: &str,
+        capture: &str,
+        start: OffsetDateTime,
+    ) -> Result<Refund, Error> {
+        if !stripe_id(id, "re_") || !stripe_id(capture, "ch_") {
+            return Err(Error::Unavailable);
+        }
+        // An earlier list page can still show this refund as pending.
+        let resource = format!("refresh:pending_refund:{id}:{capture}");
+        if let Some(refund) = self.reconciliation_observation(&resource, start).await? {
+            return Ok(refund);
+        }
+        let refund = self
+            .lookup::<Refund>("refunds", id)
+            .await?
+            .ok_or(Error::Unavailable)?;
+        if refund.id != id || refund.charge.as_deref() != Some(capture) {
+            return Err(Error::Unavailable);
+        }
+        self.record_reconciliation_observation(&resource, start, &refund)
+            .await?;
+        Ok(refund)
+    }
+
+    async fn refresh_refund_charge(
+        &self,
+        key: &Key,
+        refunds: &[String],
+        start: OffsetDateTime,
+    ) -> Result<Remote, Error> {
+        // The charge must have been read after observing these refunds succeed.
+        // A later retry can discover another success after a checkpoint expires.
+        let resource = format!(
+            "refresh:refund_charge:{}:{}",
+            key.1,
+            evidence_digest(&refunds)?
+        );
+        if let Some(fact) = self.reconciliation_observation(&resource, start).await? {
+            return Ok(fact);
+        }
+        let fact = self.lookup_fact(key).await?.ok_or(Error::Unavailable)?;
+        self.record_reconciliation_observation(&resource, start, &fact)
+            .await?;
+        Ok(fact)
     }
 
     async fn lookup<T: DeserializeOwned>(
