@@ -861,7 +861,21 @@ async fn settle_pre_credit_in(
             (reference, "superseded", "coin_purchase.refund_superseded")
         }
     };
-    if disposition != "refused" {
+    if disposition == "superseded" && purchase.state == "refunded" {
+        // Verified readback can arrive after the reversal journal terminalizes
+        // the order. Validate the terminal pre-credit state under the same locks.
+        let terminal_before_credit: bool = sqlx::query_scalar(
+            "SELECT o.receipt_id IS NULL AND i.state='refunded'
+             FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+             WHERE o.id=$1",
+        )
+        .bind(refund.order)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !terminal_before_credit {
+            return Err(Error::IllegalTransition);
+        }
+    } else if disposition != "refused" {
         let updated = sqlx::query(
             "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
                  code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
