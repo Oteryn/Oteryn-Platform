@@ -1261,6 +1261,126 @@ async fn devices_e2e_unbound_lifecycle_with_game_client_bytes()
 }
 
 #[tokio::test]
+async fn database_http_device_roster_refuses_competing_live_claim_without_rotation()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some((s, account, client, bearer)) = native_setup().await? else {
+        return Ok(());
+    };
+    let other = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'test-only','active','pl')")
+        .bind(other).bind(format!("{other}@example.test")).execute(&s.pool).await?;
+    sqlx::query(
+        "INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+         SELECT id,'test-source','2','1',0,decode(repeat('00',32),'hex') FROM accounts WHERE id IN ($1,$2)",
+    )
+    .bind(account)
+    .bind(other)
+    .execute(&s.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+         VALUES ($1,$3,$4,'Player','AVAILABLE'), ($2,$3,$4,'Player','AVAILABLE')",
+    )
+    .bind(account)
+    .bind(other)
+    .bind(character)
+    .bind(world)
+    .execute(&s.pool)
+    .await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='2',watermark_epoch='2',source_authority='test-source',complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint,observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint WHERE id=1").execute(&s.pool).await?;
+
+    let server = tls::tests::Harness::new(router(s.clone())).await;
+    let (status, enrolled) = server
+        .post_body("", &format!("Bearer {bearer}"), GAME_UNBOUND_ENROLLMENT)
+        .await;
+    assert_eq!(status, 200);
+    let family: Uuid = serde_json::from_value(enrolled["family_id"].clone())?;
+    let secret = enrolled["device_credential"].as_str().unwrap();
+    let authorization = format!("OterynDevice {secret}");
+    let operation = game_operation(client);
+    let path = "/native-characters";
+    let unavailable = serde_json::json!({"error": "device_authorization_unavailable"});
+
+    let mut disabled = s.clone();
+    disabled.settings.enabled = false;
+    let disabled_server = tls::tests::Harness::new(router(disabled)).await;
+    let (status, error) = disabled_server
+        .post_body(path, &authorization, &operation)
+        .await;
+    assert_eq!(status, 503);
+    assert_eq!(error, unavailable);
+    let (status, error) = server.post_body(path, &authorization, "{}").await;
+    assert_eq!(status, 400);
+    assert_eq!(error, fixture_value("invalid.json"));
+    let (status, error) = server.post_body(path, &authorization, &operation).await;
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT sequence=0 AND idle_expires_at=$2 AND revoked_at IS NULL
+         AND (SELECT count(*)=1 AND bool_and(secret_hash=$3 AND sequence=0 AND consumed_at IS NULL)
+              FROM device_session_credentials WHERE family_id=f.id)
+         FROM device_sessions f WHERE id=$1",
+    )
+    .bind(family)
+    .bind(enrolled["idle_expires_at"].as_i64().unwrap())
+    .bind(hash(secret))
+    .fetch_one(&s.pool)
+    .await?;
+    assert_eq!((status, unchanged), (503, true));
+    assert_eq!(error, unavailable);
+
+    drop(server);
+    sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
+        .bind(account)
+        .execute(&s.pool)
+        .await?;
+    let server = tls::tests::Harness::new(router(s.clone())).await;
+    let (status, error) = server.post_body(path, &authorization, &operation).await;
+    assert_eq!(status, 503);
+    assert_eq!(error, unavailable);
+
+    // A retained claim from an older epoch cannot make the live roster ambiguous.
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='1' WHERE account_id=$1")
+        .bind(other)
+        .execute(&s.pool)
+        .await?;
+    let (status, rotated) = server.post_body(path, &authorization, &operation).await;
+    assert_eq!(status, 200);
+    assert_eq!(rotated["characters"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rotated["characters"][0]["character_id"],
+        character.to_string()
+    );
+    assert_eq!(rotated["family_id"], enrolled["family_id"]);
+    let next = rotated["device_credential"].as_str().unwrap();
+    assert!(next != secret);
+    let persisted: (i64, bool, bool) = sqlx::query_as(
+        "SELECT f.sequence, original.consumed_at IS NOT NULL,
+                replacement.consumed_at IS NULL AND replacement.sequence=f.sequence
+         FROM device_sessions f
+         JOIN device_session_credentials original ON original.family_id=f.id AND original.secret_hash=$2
+         JOIN device_session_credentials replacement ON replacement.family_id=f.id AND replacement.secret_hash=$3
+         WHERE f.id=$1",
+    )
+    .bind(family)
+    .bind(hash(secret))
+    .bind(hash(next))
+    .fetch_one(&s.pool)
+    .await?;
+    assert_eq!(persisted, (1, true, true));
+    let (status, error) = server.post_body(path, &authorization, &operation).await;
+    assert_eq!(status, 401);
+    assert_eq!(error, fixture_value("denied.json"));
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM device_sessions WHERE id=$1")
+            .bind(family)
+            .fetch_one(&s.pool)
+            .await?;
+    assert!(revoked);
+    Ok(())
+}
+
+#[tokio::test]
 async fn database_bound_enrollment_rotates_without_proof()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     for remembered in [false, true] {

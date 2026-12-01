@@ -128,8 +128,27 @@ impl NativeAuthority for PlatformAuthority {
                     if live != Some(true) {
                         return Err(Failure::Unavailable);
                     }
-                    let valid: Option<bool> = sqlx::query_scalar("SELECT NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2 FROM account_character_snapshots s CROSS JOIN account_character_feed f WHERE s.account_id=$1 AND f.id=1")
-                        .bind(auth.account_id).bind(&self.projection_authority).fetch_optional(&mut *db).await.map_err(unavailable)?;
+                    // Match the native picker: another active owner at the same live cut
+                    // makes the entire roster unavailable.
+                    let valid: Option<bool> = sqlx::query_scalar(
+                        "SELECT NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM account_characters c
+                                 JOIN account_characters other ON other.character_id=c.character_id AND other.account_id<>c.account_id
+                                 JOIN accounts owner ON owner.id=other.account_id AND owner.status='active'
+                                 JOIN account_character_snapshots other_snapshot ON other_snapshot.account_id=other.account_id
+                                 WHERE c.account_id=s.account_id AND NOT other_snapshot.invalid
+                                   AND other_snapshot.projection_epoch=s.projection_epoch
+                                   AND other_snapshot.source_authority=s.source_authority
+                             )
+                         FROM account_character_snapshots s CROSS JOIN account_character_feed f
+                         WHERE s.account_id=$1 AND f.id=1",
+                    )
+                    .bind(auth.account_id)
+                    .bind(&self.projection_authority)
+                    .fetch_optional(&mut *db)
+                    .await
+                    .map_err(unavailable)?;
                     if valid != Some(true) {
                         return Err(Failure::Unavailable);
                     }
