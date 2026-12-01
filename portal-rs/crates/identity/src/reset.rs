@@ -41,15 +41,26 @@ pub fn valid_email(email: &str) -> bool {
     email.len() <= 254 && email.is_ascii() && email_address::EmailAddress::is_valid(&email)
 }
 /// Protects queued recovery links; debug output is always redacted.
+#[path = "reset_delivery_config.rs"]
+mod delivery_config;
+pub use delivery_config::DeliveryConfig;
+
 #[derive(Clone)]
 pub struct DeliveryKey([u8; 32]);
 impl DeliveryKey {
-    /// The browser reset routes require both the flag and a valid delivery key.
+    /// The browser and worker share the same validated delivery prerequisites.
     pub fn configured_for_browser() -> Option<Self> {
-        if std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").as_deref() != Ok("true") {
-            return None;
-        }
-        Self::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY").ok()?)
+        DeliveryConfig::configured()
+            .ok()
+            .flatten()
+            .map(|config| config.key)
+    }
+
+    /// Already-issued links can be completed while outbound mail is unavailable.
+    pub fn configured_for_completion() -> Option<Self> {
+        DeliveryConfig::key_from_lookup(&|key| std::env::var(key))
+            .ok()
+            .flatten()
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -137,7 +148,7 @@ async fn request_with_policy(
     if let Some(id) = candidate {
         let token = new_token()?;
         // Lock the delivery witness against a worker claim. A live link can
-        // be replaced if the job has never run or delivery has failed terminally.
+        // be replaced if the job has never run or SMTP definitively rejected every attempt.
         // Missing evidence leaves the link valid until its original expiry.
         let issued: Option<bool> = sqlx::query_scalar(
             "WITH owners AS (
@@ -157,7 +168,7 @@ async fn request_with_policy(
                   AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
                   AND ((o.state='pending' AND o.attempts=0) OR
                        (o.state='dead' AND o.mail_cancelled_at IS NULL
-                        AND o.last_error='reset delivery failed'))
+                        AND o.attempts>0 AND o.mail_reset_rejected_attempts=o.attempts))
                 FOR UPDATE OF o SKIP LOCKED
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)

@@ -287,3 +287,94 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
 
     cleanup(pool, admin, schema).await
 }
+
+#[tokio::test]
+async fn restore_replay_refuses_premature_acknowledgement_until_enforcement_is_resolved()
+-> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = database(url.parse()?).await?;
+    sqlx::raw_sql(concat!(include_str!(
+        "../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"
+    ),))
+    .execute(&pool)
+    .await?;
+    seed_result(&pool, 3).await?;
+    let event = super::wire::decode(NOTICE.as_bytes())?.id;
+    sqlx::query(
+        "INSERT INTO character_restore_notices
+              (restore_event_id,notice_json,new_recovery_generation,reopened_count,acknowledged_at)
+         VALUES($1,$2,'00000000000000000004',1,now())",
+    )
+    .bind(event)
+    .bind(NOTICE)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO support_enforcement_restore_events
+              (restore_event_id,restored_generation,new_generation) VALUES($1,3,4)",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO support_enforcement_reopens(operation_id,new_generation)
+         SELECT operation_id,4 FROM support_enforcement_commands",
+    )
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261204109002_restore_enforcement_acknowledgement.sql"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let acknowledged = async || -> TestResult<bool> {
+        Ok(sqlx::query_scalar("SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1")
+            .bind(event).fetch_one(&pool).await?)
+    };
+    assert!(!acknowledged().await?);
+
+    // Exercise the replay guard as well as the repair. Even an acknowledged
+    // row cannot substitute for the missing receipt.
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=now() WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await?;
+    let restore = Restore::new(pool.clone(), settings());
+    assert!(matches!(
+        restore.notice(NOTICE.as_bytes()).await,
+        Err(Error::Unavailable)
+    ));
+    let changed = NOTICE.replace("nas-2026-11-05.base", "other-backup");
+    assert!(matches!(
+        restore.notice(changed.as_bytes()).await,
+        Err(Error::Conflict)
+    ));
+
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=NULL WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await?;
+    let body = std::str::from_utf8(RESULT)?
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":4");
+    sqlx::query(
+        "INSERT INTO support_enforcement_replacement_results
+             (operation_id,receipt_revision,state,terminal,result,result_digest,result_epoch)
+         SELECT operation_id,1,'APPLIED',true,$1,$2,4 FROM support_enforcement_commands",
+    )
+    .bind(body.as_bytes())
+    .bind(format!("{:x}", Sha256::digest(body.as_bytes())))
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        restore.notice(NOTICE.as_bytes()).await?,
+        super::wire::status(event, 1, 0)
+    );
+    assert!(acknowledged().await?);
+    cleanup(pool, admin, schema).await
+}

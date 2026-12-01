@@ -39,12 +39,16 @@ fn snapshot(owner: Uuid) -> Snapshot {
 struct Source {
     owner: Uuid,
     deny: std::sync::atomic::AtomicBool,
+    unavailable: std::sync::atomic::AtomicBool,
 }
 impl JournalSource for Source {
     fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
         Box::pin(async move {
             if account != self.owner || self.deny.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::Denied);
+            }
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Unavailable);
             }
             let mut data = snapshot(account);
             let delta = week.start - START;
@@ -222,6 +226,7 @@ impl Database {
         let source = Arc::new(Source {
             owner: id(1),
             deny: false.into(),
+            unavailable: false.into(),
         });
         (
             Reports {
@@ -992,4 +997,101 @@ async fn journal_request(
         response.status(),
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
     ))
+}
+
+#[tokio::test]
+async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_locale() -> TestResult
+{
+    use oteryn_db::outbox::{self, Cleanup};
+    use oteryn_notify::{Email, EmailSender, NotifyFuture, Unsubscribe};
+    use std::sync::{Mutex, atomic::Ordering};
+
+    #[derive(Debug, Default)]
+    struct Sender(Mutex<Vec<String>>);
+    impl EmailSender for Sender {
+        fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .map_err(|_| "mail capture unavailable")?
+                    .push(email.text.clone());
+                Ok(())
+            })
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let (service, source) = db.service();
+    service.email_preference(id(1), true).await?;
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+                 VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET mail_locale='pl' WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    let sender = Arc::new(Sender::default());
+    let worker = weekly::WeeklyEmail::new(
+        service,
+        sender.clone(),
+        Unsubscribe::new(
+            vec![7; 32],
+            "https://portal.example.invalid/unsubscribe".into(),
+        )
+        .map_err(|e| e.to_string())?,
+        "https://portal.example.invalid".into(),
+    )?;
+    worker.clean().await?;
+    let (job_id, payload, max_attempts): (Uuid, String, i32) =
+        sqlx::query_as("SELECT id,payload::text,max_attempts FROM outbox WHERE kind=$1")
+            .bind(weekly::DELIVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(max_attempts, 5);
+    let mut job = outbox::Job {
+        id: job_id,
+        kind: weekly::DELIVERY_JOB.into(),
+        payload,
+        attempts: 1,
+    };
+
+    source.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(worker.deliver(&job).await, Err(Error::Unavailable));
+    source.unavailable.store(false, Ordering::SeqCst);
+    job.attempts += 1;
+    source.deny.store(true, Ordering::SeqCst);
+    worker.deliver(&job).await?;
+    source.deny.store(false, Ordering::SeqCst);
+    sqlx::query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    worker.deliver(&job).await?;
+    assert!(
+        sender
+            .0
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
+    );
+
+    sqlx::query("UPDATE account_notification_prefs SET email_enabled=true WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    worker.deliver(&job).await?;
+    let emails = sender
+        .0
+        .lock()
+        .map_err(|_| "mail capture unavailable")?
+        .clone();
+    assert_eq!(emails.len(), 1);
+    assert!(emails[0].contains("/pl/account/journal/reports"));
+    job.payload = "{}".into();
+    assert_eq!(worker.deliver(&job).await, Err(Error::Invalid));
+    db.close().await
 }

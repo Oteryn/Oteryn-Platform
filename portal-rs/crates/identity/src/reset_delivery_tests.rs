@@ -1,9 +1,9 @@
 use super::*;
 use crate::reset_http::tests::{
-    ForgotBrowser, RESET_PRIMARY, assert_replacement_is_single_use, db, queued_reset_tokens,
-    resend_account,
+    ForgotBrowser, RESET_PRIMARY, assert_replacement_is_single_use, assert_reset_completions, db,
+    queued_reset_tokens, resend_account,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[tokio::test]
 async fn encrypted_delivery_renders_and_refuses_tampering_and_consumed_tokens()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -51,6 +51,18 @@ async fn encrypted_delivery_renders_and_refuses_tampering_and_consumed_tokens()
 #[tokio::test]
 async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
 -> Result<(), Box<dyn std::error::Error>> {
+    reset_after_delivery_exhausts_retries(false).await
+}
+
+#[tokio::test]
+async fn forgot_password_preserves_a_delivered_link_when_smtp_loses_the_acknowledgement()
+-> Result<(), Box<dyn std::error::Error>> {
+    reset_after_delivery_exhausts_retries(true).await
+}
+
+async fn reset_after_delivery_exhausts_retries(
+    ambiguous_first_attempt: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
     resend_account(&db.pool).await?;
     let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
@@ -85,7 +97,12 @@ async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
             .await?;
         let smtp = async {
             let (mut socket, _) = listener.accept().await?;
-            socket.write_all(b"421 Service unavailable\r\n").await
+            if ambiguous_first_attempt && attempt == 1 {
+                smtp_accept_data_without_reply(&mut socket).await?;
+            } else {
+                socket.write_all(b"421 Service unavailable\r\n").await?;
+            }
+            Ok::<_, std::io::Error>(())
         };
         let (batch, smtp) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(registry.batch(&db.pool), smtp)
@@ -122,6 +139,33 @@ async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
     .await?;
     assert!(inside_cooldown);
     browser.request(RESET_PRIMARY).await?;
+    if ambiguous_first_attempt {
+        assert_eq!(
+            queued_reset_tokens(&db.pool, &key).await?,
+            std::slice::from_ref(&original)
+        );
+        let payload: String = sqlx::query_scalar("SELECT payload::text FROM outbox WHERE id=$1")
+            .bind(job)
+            .fetch_one(&db.pool)
+            .await?;
+        assert!(
+            mailer
+                .prepare(&serde_json::from_str(&payload)?)
+                .await?
+                .is_some()
+        );
+        use oteryn_identity::reset::Completion;
+        assert_reset_completions(
+            &db.pool,
+            &[
+                (RESET_PRIMARY, "malformed", Completion::Refused),
+                (RESET_PRIMARY, &original, Completion::Completed),
+                (RESET_PRIMARY, &original, Completion::Refused),
+            ],
+        )
+        .await?;
+        return db.close().await;
+    }
     assert_replacement_is_single_use(&db.pool, &key, &original, RESET_PRIMARY).await?;
     let old_payload: String = sqlx::query_scalar("SELECT payload::text FROM outbox WHERE id=$1")
         .bind(job)
@@ -134,4 +178,31 @@ async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
             .is_none()
     );
     db.close().await
+}
+
+async fn smtp_accept_data_without_reply(socket: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    let mut socket = BufReader::new(socket);
+    socket.write_all(b"220 smtp.example.test ready\r\n").await?;
+    let mut line = String::new();
+    for (command, response) in [
+        ("EHLO ", &b"250 smtp.example.test\r\n"[..]),
+        ("MAIL FROM:", &b"250 ok\r\n"[..]),
+        ("RCPT TO:", &b"250 ok\r\n"[..]),
+        ("DATA", &b"354 end with dot\r\n"[..]),
+    ] {
+        line.clear();
+        socket.read_line(&mut line).await?;
+        assert!(line.starts_with(command));
+        socket.write_all(response).await?;
+    }
+    loop {
+        line.clear();
+        let count = socket.read_line(&mut line).await?;
+        assert!(count > 0);
+        if line == ".\r\n" {
+            break;
+        }
+    }
+    // The server has the complete message, and closes before its final 250.
+    Ok(())
 }

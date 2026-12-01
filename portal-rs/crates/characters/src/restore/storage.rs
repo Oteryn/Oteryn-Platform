@@ -61,8 +61,9 @@ impl Restore {
             sqlx::query_scalar("SELECT to_regclass('store_operations') IS NOT NULL")
                 .fetch_one(&mut *tx)
                 .await?;
+        let previously_acknowledged;
         if let Some(row) = sqlx::query(
-            "SELECT notice_json,reopened_count,acknowledged_at IS NOT NULL AS acknowledged FROM character_restore_notices WHERE restore_event_id=$1",
+            "SELECT notice_json,acknowledged_at IS NOT NULL AS acknowledged FROM character_restore_notices WHERE restore_event_id=$1",
         )
         .bind(notice.id)
         .fetch_optional(&mut *tx)
@@ -79,17 +80,9 @@ impl Restore {
                 .await?;
                 return Err(Error::Conflict);
             }
-            // Existing character-only acknowledgements remain replayable with
-            // enforcement disabled, provided Store has no outstanding work.
-            if self.enforcement.is_none()
-                && row.try_get::<bool, _>("acknowledged")?
-                && (!store_installed || store_outstanding(&mut tx, notice.id).await? == 0)
-            {
-                let response = wire::status(notice.id, row.try_get("reopened_count")?, 0);
-                tx.commit().await?;
-                return Ok(response);
-            }
+            previously_acknowledged = row.try_get::<bool, _>("acknowledged")?;
         } else {
+            previously_acknowledged = false;
             // Game can have lost either closure operation at the restored generation.
             let closure_installed: bool =
                 sqlx::query_scalar("SELECT to_regclass('plat3_closure_receipts') IS NOT NULL")
@@ -189,11 +182,19 @@ impl Restore {
                     .await;
             }
             outstanding = add_count(outstanding, pending)?;
-        } else if enforcement_results_exist(&mut tx).await? {
-            // Historical results cannot be qualified without the participant.
-            return self
-                .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
-                .await;
+        } else {
+            // A recorded participation can be verified from stored evidence
+            // even with receipt intake off. For notices without that evidence,
+            // preserve exact completed replays and refuse unknown history.
+            let refused = match enforcement_pending(&mut tx, notice.id).await? {
+                Some(pending) => pending,
+                None => !previously_acknowledged && enforcement_results_exist(&mut tx).await?,
+            };
+            if refused {
+                return self
+                    .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                    .await;
+            }
         }
         if outstanding == 0 {
             sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1 AND acknowledged_at IS NULL").bind(notice.id).execute(&mut *tx).await?;
@@ -257,4 +258,24 @@ async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result
             .fetch_one(&mut **tx)
             .await?,
     )
+}
+
+async fn enforcement_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Uuid,
+) -> Result<Option<bool>, Error> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('support_enforcement_restore_events') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !installed {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM support_enforcement_pending_restore WHERE restore_event_id=$1)
+         FROM support_enforcement_restore_events WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .fetch_optional(&mut **tx)
+    .await?)
 }

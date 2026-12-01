@@ -151,13 +151,14 @@ impl WeeklyEmail {
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if self
+        match self
             .reports
             .weekly(reference.account_id, reference.week_start, now)
             .await
-            .is_err()
         {
-            return Ok(());
+            Ok(_) => {}
+            Err(Error::Unavailable) => return Err(Error::Unavailable),
+            Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(()),
         }
         // Resolve the current verified address and both consents after the source
         // check, immediately before rendering/sending. Queue payloads carry neither.
@@ -217,7 +218,7 @@ async fn recipient<'e>(
     queued_week: Option<i64>,
 ) -> Result<Option<(String, String)>> {
     Ok(sqlx::query_as(
-        "SELECT a.email,a.locale FROM accounts a
+        "SELECT a.email,coalesce(a.mail_locale,a.locale) FROM accounts a
          JOIN pd_report_preferences r ON r.account_id=a.id
          JOIN account_notification_prefs n ON n.account_id=a.id
          WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
