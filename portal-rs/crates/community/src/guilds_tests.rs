@@ -457,6 +457,159 @@ async fn audit06_guild_same_epoch_suppression_after_privacy() -> TestResult {
 }
 
 #[tokio::test]
+async fn guild_pages_recheck_names_after_concurrent_publication() -> TestResult {
+    struct PublishDuringVisibility {
+        publisher: Router,
+        body: String,
+    }
+    impl PublicVisibility for PublishDuringVisibility {
+        fn visible_batch<'a>(
+            &'a self,
+            epoch: &'a str,
+            refs: &'a [MemberRef],
+        ) -> VisibilityResult<'a> {
+            Box::pin(async move {
+                assert_eq!(epoch, "1");
+                assert_eq!(refs.len(), 1);
+                assert_eq!(
+                    send(self.publisher.clone(), &self.body, "guild-test")
+                        .await
+                        .status(),
+                    StatusCode::OK
+                );
+                Visible.visible_batch(epoch, refs).await
+            })
+        }
+    }
+
+    let first = "01934f10-7c02-7001-805b-3b1122334401";
+    let second = "01934f10-7c02-7001-805b-3b1122334402";
+    let original = publication(GOLDEN, false);
+    let other_id = "01934f10-7c06-7001-805b-3b1122334402";
+    for (path, other_world, other_name, expected) in [
+        (
+            format!("/en/guilds/Red%20Rose?world={first}"),
+            first,
+            "red rose",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("/pl/guilds?world={first}&q=red"),
+            first,
+            "red rose",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "/pl/guilds/Red%20Rose".into(),
+            second,
+            "Red Rose",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("/en/guilds/Red%20Rose?world={first}"),
+            second,
+            "Red Rose",
+            StatusCode::OK,
+        ),
+        (
+            "/en/guilds/Red%20Rose".into(),
+            second,
+            "red rose",
+            StatusCode::OK,
+        ),
+    ] {
+        let database = crate::audit06_test_db::Database::new().await?;
+        let db = &database.db;
+        register_world(db).await?;
+        sqlx::query("INSERT INTO world_status(id,name) VALUES ($1::text::uuid,'Second World')")
+            .bind(second)
+            .execute(db)
+            .await?;
+        let publisher = app(db.clone(), true);
+        assert_eq!(
+            send(publisher.clone(), GOLDEN, "guild-test").await.status(),
+            StatusCode::OK
+        );
+        let timestamp = now();
+        let watermark = format!(
+            r#"{{"contract_version":2,"operation":"PublishPublicProjectionWatermarkV2","source_authority":"oteryn:game:primary","family":"guild","projection_epoch":"1","complete_through":"{timestamp}","observed_at":"{timestamp}"}}"#
+        );
+        let request = Request::post(crate::v2_watermark::PATH)
+            .header("content-type", "application/json")
+            .extension(guard::VerifiedClient::from_verified_tls13_http11(
+                guard::Identity::san("guild-test")?,
+            ))
+            .body(Body::from(watermark))?;
+        assert_eq!(
+            publisher.clone().oneshot(request).await?.status(),
+            StatusCode::OK
+        );
+        sqlx::query(
+            "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+             VALUES ('character_profile','',true,1,1,$1,'null'),
+                    ('character_profile','01934f10-7c04-7001-805b-3b1122334401',false,1,1,$1,$2)",
+        )
+        .bind(i64::try_from(timestamp)?)
+        .bind(serde_json::json!({"profile":[{
+            "world_id":first,"name":"Aldric","guild_visible":true,
+            "guild":[{"guild_id":original.subject,"rank_level":1}]
+        }]}))
+        .execute(db)
+        .await?;
+        let pages = |visibility| {
+            router(
+                db.clone(),
+                visibility,
+                Config {
+                    enabled: true,
+                    source_authority: "oteryn:game:primary".into(),
+                },
+            )
+        };
+        let (status, body) = page_body(pages(Arc::new(Visible)), &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("Red Rose"));
+        if path.contains("/Red%20Rose") {
+            assert!(body.contains("Aldric"));
+        }
+
+        let publication_body = GOLDEN
+            .replace(&original.subject, other_id)
+            .replace(first, other_world)
+            .replace("Red Rose", other_name);
+        let (status, body) = page_body(
+            pages(Arc::new(PublishDuringVisibility {
+                publisher: publisher.clone(),
+                body: publication_body.clone(),
+            })),
+            &path,
+        )
+        .await;
+        assert_eq!(
+            status, expected,
+            "{path} with {other_name} in {other_world}"
+        );
+        assert_eq!(body.contains("Red Rose"), expected == StatusCode::OK);
+        if expected == StatusCode::SERVICE_UNAVAILABLE {
+            assert!(!body.contains("Aldric") && !body.contains("/guilds/Red%20Rose?world="));
+        }
+        assert_eq!(
+            crate::ingest::latest(db, "guild", other_id).await?,
+            Some(publication(&publication_body, false).payload)
+        );
+        assert_eq!(
+            send(publisher, &publication_body, "guild-test")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(page_body(pages(Arc::new(Visible)), &path).await.0, expected);
+        database.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn configured_parent_switch_fences_children() -> TestResult {
     let db = PgPool::connect_lazy("postgres://portal@127.0.0.1:1/unreachable")?;
     let get = |key: &str| {
@@ -477,12 +630,55 @@ async fn configured_parent_switch_fences_children() -> TestResult {
     };
     let app = configured_with(db.clone(), Part::All, get);
     assert_eq!(
-        send(app, GOLDEN, "guild-test").await.status(),
+        send(app.clone(), GOLDEN, "guild-test").await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    for prefix in ["/guilds", "/en/guilds", "/pl/guilds"] {
+        for suffix in ["", "/Red%20Rose"] {
+            let path = format!("{prefix}{suffix}");
+            let (status, body) = page_body(app.clone(), &path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert!(body.is_empty(), "{path}");
+        }
+    }
     let daily = crate::today::Config::from_lookup(get);
     assert!(!daily.ingest_enabled);
     assert!(!daily.public_enabled);
+    Ok(())
+}
+
+#[test]
+fn guild_navigation_matches_public_flag() -> TestResult {
+    const CASE: &str = "GUILD_NAVIGATION_TEST_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for flag in ["false", "true"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "guilds::tests::guild_navigation_matches_public_flag",
+                ])
+                .env(CASE, flag)
+                .env("OTERYN_ENV", "testing")
+                .env("APP_ENV", "testing")
+                .env("PORTAL_GUILDS_ENABLED", flag)
+                .env("PORTAL_ONLINE_ENABLED", "true")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{flag}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        return Ok(());
+    };
+
+    let mut navigation = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut navigation);
+    for lang in ["pl", "en"] {
+        let chrome = navigation.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+        assert_eq!(chrome.link("guilds").is_some(), case == "true");
+        assert!(chrome.link("online").is_some());
+    }
     Ok(())
 }
 
