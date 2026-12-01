@@ -1,5 +1,6 @@
 //! The HTTPS authority used by staff navigation, host guards and CSRF.
 
+use crate::csrf::serialize_configured_origin;
 use axum::http::{HeaderMap, header, uri::Authority};
 
 pub const DASHBOARD_LOGIN_PATH: &str = "/login?return_to=/admin";
@@ -46,6 +47,16 @@ pub fn canonical_authority(input: &str) -> Option<String> {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
     })
+}
+
+/// Compare the admin authority with the public origin's browser-serialized authority.
+pub fn shares_public_host(admin_authority: &str, public_origin: Option<&str>) -> bool {
+    let Some(origin) = public_origin.and_then(serialize_configured_origin) else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(admin_authority))
 }
 
 pub fn matches(headers: &HeaderMap, canonical: &str) -> bool {

@@ -26,17 +26,11 @@ use std::net::{IpAddr, SocketAddr};
 pub fn configured_router(pool: PgPool) -> Router {
     let enabled = std::env::var("OTERYN_ACCOUNT_LOGIN").is_ok_and(|v| v == "true");
     let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = oteryn_web::csrf::configured_public_origin()
         .into_iter()
         .collect();
-    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
-        && let Some(authority) = oteryn_web::staff_host::canonical_authority(&host)
-    {
-        sessions
-            .csrf
-            .trusted_origins
-            .push(format!("https://{authority}"));
+    if let Some(staff) = crate::staff_host::configured_dedicated() {
+        sessions.csrf.trusted_origins.push(staff.csrf_origin());
     }
     router(pool, enabled, sessions)
 }

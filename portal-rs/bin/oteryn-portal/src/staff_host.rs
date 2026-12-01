@@ -2,7 +2,7 @@
 use axum::{
     Router,
     extract::{Request, State},
-    http::{Method, StatusCode, Uri},
+    http::{Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
@@ -12,7 +12,7 @@ use oteryn_web::{
     chrome::Shell,
     csrf::CsrfConfig,
     session::{BrowserSession, SessionKey},
-    staff_host::canonical_authority,
+    staff_host::shares_public_host,
 };
 use serde::Deserialize;
 
@@ -35,25 +35,19 @@ pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Erro
     Ok(layer(app, config, public.as_deref()))
 }
 
-fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
-    // Uri discards fragments when parsing, so reject those from the raw origin.
-    let Some(origin) = public_origin
-        .filter(|origin| !origin.contains('#'))
-        .and_then(|origin| origin.parse::<Uri>().ok())
-    else {
-        return false;
-    };
-    matches!(origin.scheme_str(), Some("https" | "http"))
-        && origin.path() == "/"
-        && origin.query().is_none()
-        && origin
-            .authority()
-            .and_then(|authority| canonical_authority(authority.as_str()))
-            .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+/// Public identity routes may use staff CSRF only on an enabled, dedicated host.
+pub(crate) fn configured_dedicated() -> Option<PanelConfig> {
+    let config = PanelConfig::configured().ok()?;
+    let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
+    is_dedicated(&config, public.as_deref()).then_some(config)
+}
+
+fn is_dedicated(config: &PanelConfig, public_origin: Option<&str>) -> bool {
+    config.admin_panel && !shares_public_host(&config.host, public_origin)
 }
 
 fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
-    if !config.admin_panel || shares_public_host(&config.host, public_origin) {
+    if !is_dedicated(&config, public_origin) {
         return app;
     }
     app.layer(middleware::from_fn_with_state(config, boundary))

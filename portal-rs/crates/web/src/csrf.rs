@@ -15,6 +15,14 @@ pub struct CsrfConfig {
     pub api_allow_list: Vec<(Method, String)>,
 }
 
+/// Read the public origin in the same form a browser sends in Origin.
+pub fn configured_public_origin() -> Option<String> {
+    std::env::var("OTERYN_PUBLIC_ORIGIN")
+        .ok()
+        .as_deref()
+        .and_then(serialize_configured_origin)
+}
+
 /// Serialize a configured HTTP origin the way browsers send it in Origin.
 pub(crate) fn serialize_configured_origin(value: &str) -> Option<String> {
     // Uri ignores fragments. Check the raw value before validating its shape.

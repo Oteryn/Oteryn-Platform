@@ -68,8 +68,7 @@ pub fn configured(
     }
     let mfa = Mfa::configured(pool.clone())?;
     let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = oteryn_web::csrf::configured_public_origin()
         .into_iter()
         .collect();
     let native_enabled = oteryn_gameauth::devices::owner_panel_enabled()
@@ -135,10 +134,7 @@ fn compose_with_snapshot(
             routes = routes.route(&format!("{prefix}/mfa/native-devices"), post(revoke_native));
         }
     }
-    let admin_host = std::env::var("OTERYN_ADMIN_HOST")
-        .ok()
-        .filter(|_| std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true"))
-        .and_then(|host| oteryn_web::staff_host::canonical_authority(&host));
+    let staff = staff_host::configured_dedicated();
     let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.pool(),
@@ -149,7 +145,7 @@ fn compose_with_snapshot(
             audit_account_refusal,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
-            (sessions, admin_host),
+            (sessions, staff),
             mfa_session,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
@@ -172,17 +168,17 @@ fn compose_with_snapshot(
         .layer(axum::middleware::from_fn(rewrite_login))
 }
 async fn mfa_session(
-    State((layer, admin_host)): State<(SessionLayer, Option<String>)>,
+    State((layer, staff)): State<(SessionLayer, Option<oteryn_admin::web::PanelConfig>)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Some(host) = admin_host
-        && oteryn_web::staff_host::matches(request.headers(), &host)
+    if let Some(staff) = staff
+        && staff.matches_host(request.headers())
     {
         // The outer router can supply its public CSRF policy via an extension.
         // Keep its other settings while selecting the dedicated host's origin.
         let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
-        csrf.trusted_origins = vec![format!("https://{host}")];
+        csrf.trusted_origins = vec![staff.csrf_origin()];
     }
     session::middleware(State(layer), request, next).await
 }

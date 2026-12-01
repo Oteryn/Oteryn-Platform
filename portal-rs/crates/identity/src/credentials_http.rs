@@ -100,17 +100,11 @@ pub fn router(service: Credentials) -> Router {
         return Router::new();
     }
     let mut sessions = SessionLayer::new(service.pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = oteryn_web::csrf::configured_public_origin()
         .into_iter()
         .collect();
-    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
-        && let Some(authority) = oteryn_web::staff_host::canonical_authority(&host)
-    {
-        sessions
-            .csrf
-            .trusted_origins
-            .push(format!("https://{authority}"));
+    if let Some(staff) = crate::staff_host::configured_dedicated() {
+        sessions.csrf.trusted_origins.push(staff.csrf_origin());
     }
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {

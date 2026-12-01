@@ -402,10 +402,7 @@ pub async fn check_live_signup(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 pub fn configured(app: Router) -> Router {
     let consents = configured_consent(allows_placeholder_editions());
     let csrf = crate::csrf::CsrfConfig {
-        trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
-            .ok()
-            .as_deref()
-            .and_then(crate::csrf::serialize_configured_origin)
+        trusted_origins: crate::csrf::configured_public_origin()
             .into_iter()
             .collect(),
         ..Default::default()
