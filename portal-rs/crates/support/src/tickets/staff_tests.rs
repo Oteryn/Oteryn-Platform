@@ -172,7 +172,15 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 report_closure_notes(&pool, app, &host, &cookie, &csrf, owner, report).await?
             }
             Some("typed") => {
-                typed_issuance_and_appeals(&pool, app, &host, &cookie, &csrf, staff, owner).await?
+                typed_issuance_and_appeals(
+                    &pool,
+                    app,
+                    &lookup,
+                    (&host, &cookie, &csrf),
+                    staff,
+                    owner,
+                )
+                .await?
             }
             Some("report-review") => {
                 let disabled = configured_staff_router_from(pool.clone(), &|key| {
@@ -955,9 +963,8 @@ async fn report_closure_notes(
 async fn typed_issuance_and_appeals(
     pool: &PgPool,
     app: Router,
-    host: &str,
-    cookie: &str,
-    csrf: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    (host, cookie, csrf): (&str, &str, &str),
     staff: Uuid,
     owner: Uuid,
 ) -> TestResult {
@@ -1036,19 +1043,79 @@ async fn typed_issuance_and_appeals(
     assert_eq!(post(csrf, &legacy).await?, StatusCode::NOT_FOUND);
     assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
     assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=complete_through-60 WHERE id=1",
+    )
+    .execute(pool)
+    .await?;
+    let restarted =
+        configured_staff_router_from(pool.clone(), lookup).map_err(|error| error.to_string())?;
+    let retry = |router, key, input| {
+        staff_post(
+            router,
+            host,
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            key,
+            input,
+        )
+    };
+    assert_eq!(
+        retry(restarted.clone(), request, &valid).await?,
+        StatusCode::SEE_OTHER,
+        "acknowledging a committed issuance must work after the feed watermark goes stale"
+    );
+    assert_eq!(
+        retry(restarted, Uuid::now_v7(), &valid).await?,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a new issuance still needs a fresh ownership snapshot"
+    );
     assert_eq!(post("invalid", &valid).await?, StatusCode::FORBIDDEN);
     assert_eq!(
         post(csrf, &valid.replace("Private+evidence", "Changed+evidence")).await?,
         StatusCode::CONFLICT
     );
-    let effects: (i64, i64, i64) = sqlx::query_as(
+
+    let flag_off = configured_staff_router_from(pool.clone(), &|key| match key {
+        "PORTAL_GAME_ENFORCEMENT_ENABLED" | "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" => None,
+        _ => lookup(key),
+    })
+    .map_err(|error| error.to_string())?;
+    for (lang, label) in [("pl", "Nałóż karę w grze"), ("en", "Issue Game sanction")] {
+        for (router, enabled) in [(&app, true), (&flag_off, false)] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get("/admin/moderation/enforcement/create")
+                        .header("host", host)
+                        .header("cookie", cookie)
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            assert_eq!(html.contains(label), enabled);
+            assert_eq!(html.contains("value=\"issue_game_sanction\""), enabled);
+            assert!(html.contains("value=\"sanction\""));
+        }
+    }
+    assert_eq!(
+        retry(flag_off, request, &valid).await?,
+        StatusCode::NOT_FOUND
+    );
+    let effects: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM audit_log WHERE request_id=$1),
             (SELECT count(*) FROM notifications WHERE account_id=$2 AND body LIKE '%Public decision%'),
-            (SELECT count(*) FROM support_appeal_workflows WHERE owner_id=$2 AND typed_enforcement)",
+            (SELECT count(*) FROM email_outbox WHERE account_id=$2 AND text_body LIKE '%Public decision%'),
+            (SELECT count(*) FROM support_appeal_workflows WHERE owner_id=$2 AND typed_enforcement),
+            (SELECT count(*) FROM support_sanction_export_revisions WHERE account_id=$2 AND character_id=$3)",
     )
-    .bind(request).bind(owner).fetch_one(pool).await?;
-    assert_eq!(effects, (1, 1, 1));
+    .bind(request).bind(owner).bind(character).fetch_one(pool).await?;
+    assert_eq!(effects, (1, 1, 1, 1, 1));
     let (id, note, game): (Uuid, String, serde_json::Value) = sqlx::query_as(
         "SELECT d.id,d.moderator_notes,convert_from(c.command,'UTF8')::jsonb
          FROM support_enforcement_decisions d JOIN support_enforcement_commands c ON c.sanction_stream_id=d.id",
@@ -1070,6 +1137,11 @@ async fn typed_issuance_and_appeals(
     let staff_detail =
         String::from_utf8(to_bytes(staff_detail.into_body(), 100000).await?.to_vec())?;
     assert!(staff_detail.contains("Private evidence"));
+    let staff_list = get_staff("/admin/moderation/enforcement")?.await?;
+    assert_eq!(staff_list.status(), StatusCode::OK);
+    let staff_list = String::from_utf8(to_bytes(staff_list.into_body(), 100000).await?.to_vec())?;
+    assert!(staff_list.contains(&format!("/admin/moderation/enforcement/{id}")));
+    assert!(staff_list.contains("Existing sanction"));
 
     let bearer = oteryn_identity::mfa::random_token()?;
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,data,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,'{}',(SELECT native_security_generation FROM accounts WHERE id=$2))")
@@ -1210,6 +1282,10 @@ async fn typed_issuance_and_appeals(
     assert_eq!(inbox.status(), StatusCode::OK);
     let inbox = String::from_utf8(to_bytes(inbox.into_body(), 100000).await?.to_vec())?;
     assert!(inbox.contains(&format!("/admin/moderation/enforcement/{id}")));
+    sqlx::query("DELETE FROM role_permissions WHERE permission='support.enforcement.manage'")
+        .execute(pool)
+        .await?;
+    assert_eq!(post(csrf, &valid).await?, StatusCode::FORBIDDEN);
     Ok(())
 }
 

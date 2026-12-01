@@ -340,9 +340,10 @@ impl Service {
             None => Ok(false),
             Some(false) => Err(Error::Conflict),
             Some(true) => {
+                // The original Apply verified character ownership before committing.
+                // A replay acknowledges that commit under current authorization.
                 self.authorize_enforcement(tx, context, request, sanction.target)
                     .await?;
-                require_character(tx, sanction.target, sanction.character).await?;
                 self.staff(tx, context, request).await?;
                 Ok(true)
             }
