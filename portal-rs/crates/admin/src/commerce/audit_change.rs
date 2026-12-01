@@ -24,6 +24,11 @@ pub enum CommerceAudit {
         intent: Uuid,
         state: IntentState,
     },
+    CheckoutReview {
+        id: Uuid,
+        order: Uuid,
+        version: String,
+    },
     RefundApproval {
         id: Uuid,
         intent: Uuid,
@@ -81,6 +86,7 @@ impl CommerceAudit {
     pub(crate) fn request_id(&self) -> Uuid {
         match self {
             Self::PaymentReview { id, .. }
+            | Self::CheckoutReview { id, .. }
             | Self::RefundApproval { id, .. }
             | Self::RefundCancellation { id, .. }
             | Self::RefundRequest { id, .. }
@@ -114,6 +120,12 @@ impl CommerceAudit {
                 intent,
                 json!({"payment_state": state}),
                 json!({"payment_state": state, "review": id}),
+            ),
+            Self::CheckoutReview { id, order, version } => (
+                "commerce.checkout.reviewed",
+                order,
+                json!({"payment_intent_bound": false}),
+                json!({"payment_intent_bound": false, "review": id, "review_version": version}),
             ),
             Self::RefundApproval {
                 id,

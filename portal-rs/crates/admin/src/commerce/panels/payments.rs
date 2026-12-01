@@ -1,4 +1,9 @@
-use super::{Language, enabled, localized, payment_actions_enabled, render};
+use super::{
+    Language,
+    checkout_reviews::{self, Checkout},
+    enabled, localized, payment_actions_enabled, render,
+};
+use crate::commerce::http::Locale;
 use crate::{
     commerce::{audit_change::CommerceAudit, http::StaffMutation},
     rbac::Permission,
@@ -21,6 +26,7 @@ use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub fn routes(pool: PgPool) -> Router {
@@ -37,8 +43,11 @@ pub(in crate::commerce) struct Filter {
     id: Option<Uuid>,
     #[serde(default, deserialize_with = "optional_uuid")]
     account: Option<Uuid>,
+    #[serde(default, deserialize_with = "optional_uuid")]
+    order: Option<Uuid>,
     queue: Option<bool>,
     before: Option<Uuid>,
+    before_order: Option<Uuid>,
 }
 
 fn optional_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
@@ -54,6 +63,7 @@ fn optional_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>,
 #[derive(sqlx::FromRow)]
 struct Payment {
     id: Uuid,
+    created_at: OffsetDateTime,
     account_id: Uuid,
     provider: String,
     currency: String,
@@ -158,6 +168,8 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         SELECT payment_intent_id AS intent_id
         FROM coin_purchase_orders
         WHERE $3 AND review_required AND payment_intent_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM stripe_checkout_requests checkout
+            WHERE checkout.order_id=coin_purchase_orders.id AND checkout.status='review')
         UNION
         SELECT f.intent_id
         FROM outbox job
@@ -173,7 +185,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
          AND job.payload->>'intent'=o.payment_intent_id::text
         WHERE $3 AND job.kind='payments.coin_refund' AND job.state='dead'
     )
-    SELECT p.id,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,
+    SELECT p.id,p.created_at,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,
         evidence.refund_settled,evidence.refund_refused,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
         version.observed AS review_version,
@@ -197,6 +209,8 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     LEFT JOIN commerce_operations refund ON refund.id=f.operation_id
     LEFT JOIN outbox job ON job.kind='commerce.refund' AND job.idempotency_key=p.id::text AND job.payload->>'operation'=f.operation_id::text
     LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id
+        AND NOT EXISTS (SELECT 1 FROM stripe_checkout_requests checkout
+            WHERE checkout.order_id=o.id AND checkout.status='review')
     LEFT JOIN outbox coin_job ON coin_job.kind='payments.coin_refund' AND coin_job.idempotency_key=o.id::text
         AND coin_job.payload->>'order'=o.id::text AND coin_job.payload->>'intent'=p.id::text
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
@@ -247,6 +261,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     WHERE ($1::uuid IS NULL OR p.id=$1) AND ($2::uuid IS NULL OR p.account_id=$2)
       AND (NOT $3 OR needs_review.pending)
       AND ($4::uuid IS NULL OR (p.created_at,p.id)<(SELECT created_at,id FROM payment_intents WHERE id=$4))
+      AND ($5::uuid IS NULL OR (p.created_at,p.id)<=(SELECT created_at,id FROM coin_purchase_orders WHERE id=$5))
     ORDER BY p.created_at DESC,p.id DESC LIMIT 26";
 
 async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> Result<(), Error> {
@@ -285,6 +300,105 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Subject {
+    Payment(Uuid),
+    Checkout(Uuid),
+}
+
+impl Subject {
+    fn from_input(id: Option<Uuid>, order: Option<Uuid>) -> Result<Option<Self>, Error> {
+        match (id, order) {
+            (Some(id), None) => Ok(Some(Self::Payment(id))),
+            (None, Some(order)) => Ok(Some(Self::Checkout(order))),
+            (None, None) => Ok(None),
+            (Some(_), Some(_)) => Err(Error::Invalid),
+        }
+    }
+
+    fn id(self) -> Uuid {
+        match self {
+            Self::Payment(id) | Self::Checkout(id) => id,
+        }
+    }
+
+    fn parameter(self) -> &'static str {
+        match self {
+            Self::Payment(_) => "id",
+            Self::Checkout(_) => "order",
+        }
+    }
+
+    fn cursor_parameter(self) -> &'static str {
+        match self {
+            Self::Payment(_) => "before",
+            Self::Checkout(_) => "before_order",
+        }
+    }
+}
+
+enum ReviewRow {
+    Payment(Payment),
+    Checkout(Checkout),
+}
+
+impl ReviewRow {
+    fn subject(&self) -> Subject {
+        match self {
+            Self::Payment(p) => Subject::Payment(p.id),
+            Self::Checkout(o) => Subject::Checkout(o.id),
+        }
+    }
+
+    fn sort_key(&self) -> (OffsetDateTime, Uuid, bool) {
+        // Checkout sorts ahead of a payment on an exact timestamp/UUID tie.
+        match self {
+            Self::Payment(p) => (p.created_at, p.id, false),
+            Self::Checkout(o) => (o.created_at, o.id, true),
+        }
+    }
+}
+
+async fn load_rows(
+    pool: &PgPool,
+    filter: &Filter,
+    subject: Option<Subject>,
+    queue: bool,
+) -> Result<Vec<ReviewRow>, sqlx::Error> {
+    // Keep a shared snapshot so a bind between reads cannot hide an order.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let mut rows = Vec::new();
+    if !matches!(subject, Some(Subject::Checkout(_))) {
+        let payments = sqlx::query_as(PAYMENTS)
+            .bind(filter.id)
+            .bind(filter.account)
+            .bind(queue)
+            .bind(filter.before)
+            .bind(filter.before_order)
+            .fetch_all(&mut *tx)
+            .await?;
+        rows.extend(payments.into_iter().map(ReviewRow::Payment));
+    }
+    if !matches!(subject, Some(Subject::Payment(_))) {
+        let checkouts = checkout_reviews::load(
+            &mut tx,
+            filter.order,
+            filter.account,
+            queue,
+            filter.before,
+            filter.before_order,
+        )
+        .await?;
+        rows.extend(checkouts.into_iter().map(ReviewRow::Checkout));
+    }
+    tx.commit().await?;
+    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.sort_key()));
+    Ok(rows)
+}
+
 #[derive(Template)]
 #[template(
     path = "commerce/panels/payments.html",
@@ -292,12 +406,13 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
 )]
 struct Page {
     chrome: Chrome,
-    rows: Vec<Payment>,
+    rows: Vec<ReviewRow>,
+    locale: Locale,
     path: &'static str,
     detail: bool,
     account: String,
     queue: bool,
-    next: Option<Uuid>,
+    next: Option<Subject>,
     csrf: String,
     request_id: Uuid,
     refunds: bool,
@@ -317,15 +432,12 @@ pub(in crate::commerce) async fn review(
     };
     let chrome = localized(chrome, filter.lang.as_deref());
     let queue = filter.queue.unwrap_or(false);
-    let detail = filter.id.is_some();
-    let mut rows: Vec<Payment> = match sqlx::query_as(PAYMENTS)
-        .bind(filter.id)
-        .bind(filter.account)
-        .bind(queue)
-        .bind(filter.before)
-        .fetch_all(&pool)
-        .await
-    {
+    let subject = match Subject::from_input(filter.id, filter.order) {
+        Ok(subject) if filter.before.is_none() || filter.before_order.is_none() => subject,
+        _ => return Error::Invalid.response(&chrome),
+    };
+    let detail = subject.is_some();
+    let mut rows = match load_rows(&pool, &filter, subject, queue).await {
         Ok(rows) => rows,
         Err(_) => return oteryn_ui::error(&chrome, StatusCode::SERVICE_UNAVAILABLE),
     };
@@ -333,8 +445,8 @@ pub(in crate::commerce) async fn review(
         return oteryn_ui::error(&chrome, StatusCode::NOT_FOUND);
     }
     let next = if rows.len() > 25 {
-        rows.pop();
-        rows.last().map(|row| row.id)
+        rows.truncate(25);
+        rows.last().map(ReviewRow::subject)
     } else {
         None
     };
@@ -347,6 +459,7 @@ pub(in crate::commerce) async fn review(
         String::new()
     };
     render(&Page {
+        locale: Locale(if chrome.lang == "en" { "en" } else { "pl" }),
         chrome,
         rows,
         path: review_path(&uri),
@@ -356,13 +469,16 @@ pub(in crate::commerce) async fn review(
         next,
         csrf,
         request_id: Uuid::now_v7(),
-        refunds: payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED"),
+        refunds: !matches!(subject, Some(Subject::Checkout(_)))
+            && payment_actions_enabled()
+            && enabled("OTERYN_REFUNDS_ENABLED"),
     })
 }
 
 #[derive(Deserialize)]
 pub(in crate::commerce) struct ReviewForm {
-    id: Uuid,
+    id: Option<Uuid>,
+    order: Option<Uuid>,
     request_id: Uuid,
     version: String,
     reason: String,
@@ -381,6 +497,7 @@ pub(in crate::commerce) async fn record_review(
     let path = review_path(&uri);
     let Ok(Form(ReviewForm {
         id,
+        order,
         request_id,
         version,
         reason,
@@ -388,6 +505,10 @@ pub(in crate::commerce) async fn record_review(
     else {
         return Error::Invalid.response(&chrome);
     };
+    let Ok(Some(subject)) = Subject::from_input(id, order) else {
+        return Error::Invalid.response(&chrome);
+    };
+    let id = subject.id();
     if !super::super::valid_id(id)
         || !super::super::valid_id(request_id)
         || version.len() != 64
@@ -397,7 +518,11 @@ pub(in crate::commerce) async fn record_review(
     {
         return Error::Invalid.response(&chrome);
     }
-    let payer = match sqlx::query_scalar("SELECT account_id FROM payment_intents WHERE id=$1")
+    let payer_query = match subject {
+        Subject::Payment(_) => "SELECT account_id FROM payment_intents WHERE id=$1",
+        Subject::Checkout(_) => "SELECT payer_account_id FROM coin_purchase_orders WHERE id=$1",
+    };
+    let payer = match sqlx::query_scalar(payer_query)
         .bind(id)
         .fetch_optional(&pool)
         .await
@@ -413,9 +538,12 @@ pub(in crate::commerce) async fn record_review(
         Action { permission: Permission::ReconcilePayments, reason: &reason, reason_codes: &[REVIEWED], step_up: StepUp::SessionMfa },
         || Ok((vec![payer], (hash, version))),
         |conn, (hash, version)| Box::pin(async move {
+            if let Subject::Checkout(order) = subject {
+                return checkout_reviews::record(conn, order, payer, actor.account, request_id, version, hash).await;
+            }
             lock_evidence(conn, id, payer).await?;
             let observed: Payment = sqlx::query_as(PAYMENTS)
-                .bind(id).bind(payer).bind(false).bind(None::<Uuid>)
+                .bind(id).bind(payer).bind(false).bind(None::<Uuid>).bind(None::<Uuid>)
                 .fetch_optional(&mut *conn).await?.ok_or(Error::Conflict)?;
             if observed.review_version != version {
                 return Err(Error::Conflict);
@@ -442,7 +570,12 @@ pub(in crate::commerce) async fn record_review(
         }),
     ).await;
     match result {
-        Ok(()) => Redirect::to(&format!("{path}?lang={}&id={id}", chrome.lang)).into_response(),
+        Ok(()) => Redirect::to(&format!(
+            "{path}?lang={}&{}={id}",
+            chrome.lang,
+            subject.parameter()
+        ))
+        .into_response(),
         Err(error) => error.response(&chrome),
     }
 }
@@ -454,4 +587,27 @@ fn review_chrome(chrome: Option<Extension<Chrome>>, headers: &HeaderMap) -> Chro
             .to_owned(),
         ..Chrome::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_subject_requires_one_identifier_for_a_detail() {
+        let id = Uuid::now_v7();
+        assert!(matches!(Subject::from_input(None, None), Ok(None)));
+        assert!(matches!(
+            Subject::from_input(Some(id), None),
+            Ok(Some(Subject::Payment(payment))) if payment == id
+        ));
+        assert!(matches!(
+            Subject::from_input(None, Some(id)),
+            Ok(Some(Subject::Checkout(order))) if order == id
+        ));
+        assert!(matches!(
+            Subject::from_input(Some(id), Some(id)),
+            Err(Error::Invalid)
+        ));
+    }
 }
