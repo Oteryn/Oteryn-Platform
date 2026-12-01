@@ -178,6 +178,8 @@ impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::Audit
 /// Read account trust under the caller's identity and wallet locks. The payment
 /// intent and reversal records include chargebacks even after a prior refund.
 /// Verified provider revisions retain disputes even when closed without a debit.
+/// The verified inbox commits separately and is also evidence once it can be
+/// attributed to a purchase for this payer.
 pub async fn purchase_trust_in(
     db: &mut PgConnection,
     account: Uuid,
@@ -215,6 +217,27 @@ pub async fn purchase_trust_in(
                )
                AND NOT EXISTS (
                    SELECT 1 FROM stripe_dispute_revisions d WHERE d.payer=a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM coin_purchase_orders o
+                   JOIN stripe_checkouts s ON s.order_id=o.id
+                   JOIN stripe_checkout_requests q ON q.order_id=o.id
+                   JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
+                     AND i.account_id=o.payer_account_id AND i.provider_reference=s.session_id
+                     AND i.amount=q.minor_units AND i.currency=q.currency
+                   JOIN stripe_verified_events e ON e.environment=q.environment AND e.merchant=q.merchant
+                     AND e.effect->>'payment_intent'=s.payment_intent
+                   LEFT JOIN stripe_capture_evidence c ON c.order_id=o.id
+                   WHERE o.payer_account_id=a.id AND q.status='bound'
+                     AND e.outcome IN ('pending','review')
+                     AND e.effect->'action' ? 'Dispute'
+                     AND e.effect->'amount'->>'currency'=q.currency
+                     AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND q.minor_units
+                     AND (c.order_id IS NULL OR (
+                         c.environment=e.environment AND c.merchant=e.merchant
+                         AND c.payment_intent=s.payment_intent
+                         AND c.capture_id=e.effect->'action'->'Dispute'->>'capture'
+                     ))
                )
                AND $4::bigint <= (SELECT count(*) FROM (
                    SELECT 1 FROM wallet_purchase_lots l
