@@ -227,10 +227,10 @@ mod tests {
         };
         use tower::ServiceExt;
 
-        let app = admission_with_readiness(
+        let app = admission(
             Router::new().fallback(|| async { StatusCode::OK }),
             false,
-            true,
+            false,
         );
         for path in [
             "/verify-email/resend",
@@ -250,9 +250,9 @@ mod tests {
     async fn signup_requires_login_and_correction_requires_delivery()
     -> Result<(), Box<dyn std::error::Error>> {
         use axum::{
-            Router,
+            Extension, Router,
             body::Body,
-            http::{Request, StatusCode},
+            http::{Method, Request, StatusCode},
         };
         use tower::ServiceExt;
         for (delivery, login, signup, correction) in [
@@ -265,19 +265,23 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
         ] {
-            let app = admission_with_readiness(
-                Router::new().fallback(|| async { StatusCode::OK }),
+            let app = admission(
+                Router::new().fallback(
+                    |method: Method, Extension(signup): Extension<oteryn_web::register::SignupAvailable>| async move {
+                        if method == Method::GET && !signup.0 {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::OK
+                        }
+                    },
+                ),
                 delivery,
-                login,
+                delivery && login,
             );
             for prefix in ["", "/en", "/pl"] {
                 for (method, path, expected) in [
                     ("POST", "/register", signup),
-                    (
-                        "GET",
-                        "/register",
-                        if login { StatusCode::OK } else { signup },
-                    ),
+                    ("GET", "/register", signup),
                     ("POST", "/verify-email/correct", correction),
                     ("POST", "/verify-email", StatusCode::OK),
                 ] {
@@ -479,16 +483,13 @@ mod account_exists_tests {
     }
 }
 
-/// Freeze delivery readiness at startup, before registration body/session work.
-/// Serve and worker use the identical validated configuration.
-pub fn admission(app: axum::Router, pool: PgPool) -> axum::Router {
-    admission_with_readiness(app, ready(pool), oteryn_identity::login::enabled())
-}
-
 pub fn ready(pool: PgPool) -> bool {
     mail_configured() && register(&mut Registry::default(), pool).is_ok()
 }
-fn admission_with_readiness(app: axum::Router, ready: bool, login: bool) -> axum::Router {
+
+/// Apply the same startup decision used by navigation. Keep delivery-dependent
+/// writes outside browser body/session processing when their consumer is off.
+pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Router {
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| async move {
             use axum::{
@@ -497,11 +498,10 @@ fn admission_with_readiness(app: axum::Router, ready: bool, login: bool) -> axum
             };
             let path = request.uri().path();
             let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
-            if (!login && registration)
-                || (!ready
-                    && request.method() == Method::POST
-                    && (registration
-                        || matches!(
+            if request.method() == Method::POST
+                && ((!signup && registration)
+                    || (!delivery
+                        && matches!(
                             path,
                             "/verify-email/resend"
                                 | "/pl/verify-email/resend"
@@ -520,4 +520,7 @@ fn admission_with_readiness(app: axum::Router, ready: bool, login: bool) -> axum
             next.run(request).await
         },
     ))
+    .layer(axum::Extension(oteryn_web::register::SignupAvailable(
+        signup,
+    )))
 }

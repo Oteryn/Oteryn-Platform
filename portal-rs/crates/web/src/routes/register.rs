@@ -149,6 +149,10 @@ type RegisterSettings = (
     Option<Extension<AccountOverview>>,
 );
 
+/// Startup admission decision for the public signup form.
+#[derive(Clone, Copy, Debug)]
+pub struct SignupAvailable(pub bool);
+
 async fn show(
     State(state): State<AppState>,
     Extension(language): Extension<Language>,
@@ -156,7 +160,11 @@ async fn show(
     config: RegisterSettings,
     nonce: Option<Extension<CspNonce>>,
     verifier: Option<Extension<Verifier>>,
+    signup: Option<Extension<SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
+    if signup.is_some_and(|Extension(signup)| !signup.0) {
+        return Ok(paused(language));
+    }
     let turnstile = Widget::new(
         verifier.as_deref(),
         nonce.as_deref().map(|nonce| nonce.0.as_str()),

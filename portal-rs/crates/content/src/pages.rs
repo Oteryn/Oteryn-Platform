@@ -117,7 +117,7 @@ impl PublicActions {
         }
     }
 
-    fn allows(self, href: &str) -> bool {
+    fn allows(self, href: &str, signup_available: bool) -> bool {
         let path = href.split(['?', '#']).next().unwrap_or_default();
         let local = path
             .strip_prefix("/en/")
@@ -130,6 +130,8 @@ impl PublicActions {
             self.worlds
         } else if local == "forgot-password" {
             self.password_reset
+        } else if local == "register" {
+            signup_available
         } else {
             true
         }
@@ -327,7 +329,14 @@ async fn show_page(
             let draft_notice = legal_notice(lang, slug, &version, &title, &body);
             let rendered = match slug {
                 "support" | "report-a-bug" | "server-information" | "faq-account-access"
-                | "faq-ticket-replies" => render_public_markdown(&body, state.actions),
+                | "faq-ticket-replies" => render_public_markdown(&body, state.actions, true),
+                "getting-started" => render_public_markdown(
+                    &body,
+                    state.actions,
+                    chrome
+                        .as_ref()
+                        .is_some_and(|chrome| chrome.registration_mounted),
+                ),
                 _ => render_markdown(&body),
             };
             (
@@ -440,7 +449,11 @@ fn render_markdown(markdown: &str) -> String {
 /// Omit instructions containing a disabled action at the paragraph or list
 /// item boundary. Keep the stored edition intact so enabling the route restores
 /// the same copy. Also strip disabled hrefs from sanitized inline HTML.
-fn render_public_markdown(markdown: &str, actions: PublicActions) -> String {
+fn render_public_markdown(
+    markdown: &str,
+    actions: PublicActions,
+    signup_available: bool,
+) -> String {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
     let mut events = Vec::new();
@@ -450,7 +463,9 @@ fn render_public_markdown(markdown: &str, actions: PublicActions) -> String {
             Event::Start(Tag::Paragraph | Tag::Item) => {
                 blocks.push((events.len(), false));
             }
-            Event::Start(Tag::Link { dest_url, .. }) if !actions.allows(dest_url) => {
+            Event::Start(Tag::Link { dest_url, .. })
+                if !actions.allows(dest_url, signup_available) =>
+            {
                 if let Some((_, blocked)) = blocks.last_mut() {
                     *blocked = true;
                 }
@@ -470,7 +485,7 @@ fn render_public_markdown(markdown: &str, actions: PublicActions) -> String {
     pulldown_cmark::html::push_html(&mut html, events.into_iter());
     ammonia::Builder::default()
         .attribute_filter(move |_, attr, value| {
-            (attr != "href" || actions.allows(value)).then_some(value.into())
+            (attr != "href" || actions.allows(value, signup_available)).then_some(value.into())
         })
         .clean(&html)
         .to_string()
