@@ -488,13 +488,14 @@ async fn redrive_browser_top_up(
     let key = delivery.intent_id.to_string();
     let payload = serde_json::to_string(delivery).map_err(|_| Error::InvalidInput)?;
     // Extend the original budget once. Keeping attempts monotonic fences a
-    // worker whose lease expired before the replay.
+    // worker whose lease expired before the replay. The final lease can expire
+    // before delivery records a checkout error.
     let job: Option<Uuid> = sqlx::query_scalar(
         "UPDATE outbox SET state='pending', max_attempts=max_attempts+$7,
                            run_after=now(), last_error=NULL, updated_at=now()
          WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text AND state='dead'
            AND attempts=max_attempts AND max_attempts=$7 AND payload=$5::text::jsonb
-           AND (NOT $6 OR last_error='top-up checkout missing')
+           AND (NOT $6 OR last_error IN ('top-up checkout missing', 'lease expired on final attempt'))
            AND NOT EXISTS (SELECT 1 FROM wallet_operations WHERE id=$1)
            AND EXISTS (
                SELECT 1 FROM invoices
@@ -883,7 +884,7 @@ mod tests {
             currency: "EUR".into(),
         };
 
-        for legacy in [true, false] {
+        for (legacy, final_lease_expires) in [(true, false), (true, true), (false, false)] {
             // The old process accepted success before the checkout linked the intent.
             payments.browser_top_up_recovery = !legacy;
             let intent = payments.create_intent(payer, amount.clone()).await?;
@@ -929,10 +930,31 @@ mod tests {
                     .pop()
                     .ok_or("original delivery was not claimed")?;
                 assert_eq!(expired.id, original_job);
-                assert!(
-                    outbox::finish(&pool, &expired, Some("top-up checkout missing"), false).await?
-                );
+                if final_lease_expires {
+                    sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+                        .bind(original_job)
+                        .execute(&pool)
+                        .await?;
+                } else {
+                    assert!(
+                        outbox::finish(&pool, &expired, Some("top-up checkout missing"), false)
+                            .await?
+                    );
+                }
                 assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
+                if final_lease_expires {
+                    let dead: (String, String) =
+                        sqlx::query_as("SELECT state,last_error FROM outbox WHERE id=$1")
+                            .bind(original_job)
+                            .fetch_one(&pool)
+                            .await?;
+                    assert_eq!(
+                        dead,
+                        ("dead".into(), "lease expired on final attempt".into())
+                    );
+                    // Simulate the owner's checkout retry linking the reserved intent.
+                    link_browser_top_up(&mut *pool.acquire().await?, intent.id, intent.id).await?;
+                }
 
                 // A signed replay while disabled still leaves the dead job alone.
                 assert_eq!(
