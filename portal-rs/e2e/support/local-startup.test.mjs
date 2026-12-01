@@ -41,18 +41,22 @@ const bootstrap = `
 `;
 const launcher = fileURLToPath(new URL('../local.mjs', import.meta.url));
 
-for (const [scenario, expectedCreates, expectedExit] of [
+for (const [scenario, expectedCreates, expectedExit, query = ''] of [
   ['failure', 1, 1],
   ['interrupt', 1, 0],
   ['preflight', 2, 1],
+  ['database override', 0, 1, '?dbname=fixture'],
 ]) {
-  test(`local startup rolls back disposable databases on ${scenario}`, t => {
+  const name = expectedCreates === 0
+    ? 'local startup refuses a database override before allocation'
+    : `local startup rolls back disposable databases on ${scenario}`;
+  test(name, t => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-local-startup-test-'));
     t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
     const sql = path.join(scratch, 'sql.log');
     const env = {
       ...process.env,
-      PORTAL_E2E_ADMIN_DATABASE_URL: 'postgresql://localhost/postgres',
+      PORTAL_E2E_ADMIN_DATABASE_URL: 'postgresql://localhost/postgres' + query,
       PORTAL_E2E_SCRATCH: scratch,
       PORTAL_E2E_CATALOG_FILE: path.join(scratch, 'unused.json'),
       FIXTURE_SCENARIO: scenario,
@@ -64,6 +68,11 @@ for (const [scenario, expectedCreates, expectedExit] of [
     ], { env, encoding: 'utf8', timeout: 10_000 });
     assert.ifError(run.error);
     assert.equal(run.status, expectedExit, run.stderr);
+    if (expectedCreates === 0) {
+      assert.equal(fs.existsSync(sql), false);
+      assert.match(run.stderr, /Expected a local PostgreSQL URL/);
+      return;
+    }
     const queries = fs.readFileSync(sql, 'utf8');
     const created = [...queries.matchAll(/^CREATE DATABASE ("portal_e2e_\w+")$/gm)].map(match => match[1]);
     const dropped = [...queries.matchAll(/^DROP DATABASE ("portal_e2e_\w+") WITH \(FORCE\)$/gm)].map(match => match[1]);

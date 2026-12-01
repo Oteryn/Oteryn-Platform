@@ -15,13 +15,14 @@ import { startLocalOutbox } from './support/local-outbox.mjs';
 import { leagueProducer } from './league-producer.mjs';
 import {prepareBazaar,startBazaarProducer} from './support/bazaar-game.mjs';
 import {createGameClosureProducer,characterSourceAuthority} from './game-closure-producer.mjs';
+import {localPostgresUrl} from './postgres-url.mjs';
 dns.setDefaultResultOrder('ipv4first');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const scratch=process.env.PORTAL_E2E_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(),'portal-e2e-'));
 fs.mkdirSync(scratch,{recursive:true,mode:0o700});
-const adminURL=process.env.PORTAL_E2E_ADMIN_DATABASE_URL;
-if(!adminURL) throw new Error('Set PORTAL_E2E_ADMIN_DATABASE_URL to a throwaway local PostgreSQL administrator URL');
-if(!['localhost','127.0.0.1','[::1]'].includes(new URL(adminURL).hostname)) throw new Error('Local PostgreSQL only');
+const rawAdminURL=process.env.PORTAL_E2E_ADMIN_DATABASE_URL;
+if(!rawAdminURL) throw new Error('Set PORTAL_E2E_ADMIN_DATABASE_URL to a throwaway local PostgreSQL administrator URL');
+const adminURL=localPostgresUrl(rawAdminURL);
 const dbName=`portal_e2e_${crypto.randomBytes(6).toString('hex')}`;
 const testName=`${dbName}_tests`;
 const cleanup=[];
@@ -50,7 +51,7 @@ process.on('SIGINT',requestClose);
 process.on('SIGTERM',requestClose);
 
 async function start() {
- const admin=new pg.Client({connectionString:adminURL});
+ const admin=new pg.Client({connectionString:adminURL.href});
  await admin.connect();
  cleanup.push(()=>admin.end());
  for(const name of [dbName,testName]) {
@@ -59,7 +60,7 @@ async function start() {
   cleanup.push(()=>admin.query(`DROP DATABASE "${name}" WITH (FORCE)`));
  }
  signal.throwIfAborted();
- const databaseURL=name=>{const url=new URL(adminURL);url.pathname=`/${name}`;return url.toString();};
+ const databaseURL=name=>new URL(`/${name}`,adminURL).href;
  const env={...process.env};
  function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(directory,e.name)):[path.join(directory,e.name)]);}
  for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
