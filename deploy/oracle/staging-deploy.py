@@ -473,6 +473,7 @@ def configure(directory, sha):
         'OTERYN_ATLAS_DIRECTORY': '/app/staging-atlas',
         'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY': 'staging-sample',
         'OTERYN_LCFA_SOURCE_AUTHORITY': 'staging-sample',
+        'OTERYN_ACCOUNT_CHARACTERS_AUTHORITY': 'staging-sample',
         'PORTAL_STAGING_SAMPLE_DATA': 'true',
         'PORTAL_CALCULATORS_EXPERIENCE_SOURCE': 'StagingPolicy|experience',
         'PORTAL_CALCULATORS_TRAINING_SOURCE': 'StagingPolicy|training',
