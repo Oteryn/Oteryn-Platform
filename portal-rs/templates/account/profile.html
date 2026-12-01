@@ -18,6 +18,19 @@
       pattern="[\p{White_Space}--\p{Cc}]*[^\p{Cc}]{0,{{ display_name_limit }}}[\p{White_Space}--\p{Cc}]*"
       title="{{ self.text("panel-identity-invalid-name") }}" autocomplete="nickname">
   </div>
+  {% if let Some(candidate) = profile.display_name_before_mirroring %}
+  <p>{{ self.text("panel-identity-alternate-name") }} <strong>{% if candidate.is_empty() %}{{ self.text("panel-identity-empty-name") }}{% else %}{{ candidate }}{% endif %}</strong></p>
+  {% endif %}
   <button class="op-button op-button--primary">{{ self.text("panel-identity-save-profile") }}</button>
+  {% if profile.display_name_before_mirroring.is_some() %}
+  <button class="op-button" name="resolve_display_name" value="current" formnovalidate>{{ self.text("panel-identity-confirm-name") }}</button>
+  {% endif %}
 </form>
+{% if let Some(candidate) = profile.display_name_before_mirroring %}
+<form method="post" action="/{{ lang }}/account/profile">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="display_name" value="{{ candidate }}">
+  <button class="op-button" name="resolve_display_name" value="alternate">{{ self.text("panel-identity-restore-name") }}</button>
+</form>
+{% endif %}
 {% endblock %}

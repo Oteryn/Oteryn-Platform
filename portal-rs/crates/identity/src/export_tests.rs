@@ -641,6 +641,107 @@ impl JournalSource for TestJournalSource {
 }
 
 #[tokio::test]
+async fn ordinary_and_journal_exports_include_retained_display_name_in_pl_and_en() -> TestResult {
+    use axum::{Extension, body::Body, http::Request};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (other, other_token) = journal_owner(&pool, "other-retained", 'f').await?;
+    sqlx::query(
+        "UPDATE accounts SET display_name_before_mirroring='other-private-name' WHERE id=$1",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await?;
+    for (lang, prefix, candidate) in [("pl", 'a', "Biały Wilk"), ("en", 'b', "")] {
+        let (id, token) = journal_owner(&pool, lang, prefix).await?;
+        sqlx::query("UPDATE accounts SET display_name='Live name',locale=$2 WHERE id=$1")
+            .bind(id)
+            .bind(lang)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE accounts SET display_name_before_mirroring=$2 WHERE id=$1")
+            .bind(id)
+            .bind(candidate)
+            .execute(&pool)
+            .await?;
+        let request = |session: &str, journal: bool, csrf: bool| {
+            let suffix = if journal { "?include_journal=true" } else { "" };
+            let mut request = Request::post(format!("/{lang}/account/privacy/export{suffix}"))
+                .header(header::COOKIE, format!("__Host-oteryn_session={session}"))
+                .extension(ConnectInfo("192.0.2.29:1000".parse::<SocketAddr>()?));
+            if csrf {
+                request = request.header("x-csrf-token", "c".repeat(64));
+            }
+            Ok::<_, Box<dyn std::error::Error>>(request.body(Body::empty())?)
+        };
+        let off = router(pool.clone(), ExportConfig { enabled: false }, true);
+        assert_eq!(
+            off.oneshot(request(&token, false, true)?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let app =
+            http::router_with_options(pool.clone(), ExportConfig { enabled: true }, true, true)
+                .layer(Extension(JournalExportSource(Arc::new(
+                    TestJournalSource::default(),
+                ))));
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&token, false, false)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query(
+            "UPDATE web_sessions SET sudo_until=now()-interval '1 second' WHERE account_id=$1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&token, true, true)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query(
+            "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await?;
+        for journal in [false, true] {
+            let response = app.clone().oneshot(request(&token, journal, true)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            let export: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(export["account"]["id"], id.to_string());
+            assert_eq!(export["account"]["display_name"], "Live name");
+            assert_eq!(
+                export["account"]["display_name_before_mirroring"],
+                candidate
+            );
+            assert_eq!(export.get("journal").is_some(), journal);
+            assert!(!std::str::from_utf8(&bytes)?.contains("other-private-name"));
+        }
+        let response = app.oneshot(request(&other_token, false, true)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let export: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(export["account"]["id"], other.to_string());
+        assert_eq!(
+            export["account"]["display_name_before_mirroring"],
+            "other-private-name"
+        );
+    }
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> TestResult {
     use axum::Extension;
     use std::sync::{Arc, atomic::Ordering};

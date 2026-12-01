@@ -61,6 +61,9 @@
       <p id="edit-email-help">{{ self.t("edit-email-help") }}</p>
       {% elif field.key == "display-name" %}
       <input class="op-input" id="edit-{{ field.key }}" name="value" value="{{ field.value }}" maxlength="80">
+      {% if let Some(alternate) = field.alternate %}
+      <p>{{ self.t("edit-alternate-name") }} <strong>{% if alternate.is_empty() %}{{ self.t("edit-empty-name") }}{% else %}{{ alternate }}{% endif %}</strong></p>
+      {% endif %}
       {% else %}
       <select class="op-input" id="edit-{{ field.key }}" name="value">
         {% if field.key == "locale" %}

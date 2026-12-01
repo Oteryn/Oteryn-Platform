@@ -535,6 +535,160 @@ async fn postgres_http_detail_keeps_account_and_notes_when_characters_denied() {
     assert!(body.contains("<h2>Characters</h2><p>This information is currently unavailable.</p>"));
 }
 #[tokio::test]
+async fn staff_retained_display_name_is_localized_and_permission_gated() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL is required");
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,display_name,email_verified_at)
+         VALUES($1,'name-conflict@example.test','fixture','active','pl','Current name',now()),
+               ($2,'staff-name-edit@example.test','fixture','active','en','Staff',now())",
+    )
+    .bind(db.target)
+    .bind(db.support)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE accounts SET display_name_before_mirroring='Other saved name' WHERE id=$1")
+        .bind(db.target)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let router = http::router(
+        db.pool.clone(),
+        Flags {
+            players: true,
+            ..Flags::default()
+        },
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Browser(db.support),
+        Staff,
+        Backend { id: db.target },
+    );
+    let path = format!("/admin/players/{}", db.target);
+    let get = |path: &str, lang: &str| {
+        Request::get(path)
+            .header("host", "staff.test")
+            .header("accept-language", lang)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let html = |response: axum::response::Response| async {
+        String::from_utf8(
+            to_bytes(response.into_body(), 100000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        http::configured_router_from(db.pool.clone(), &|_| None)
+            .unwrap()
+            .oneshot(get(&path, "en"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let no_permission = router.clone().oneshot(get(&path, "en")).await.unwrap();
+    assert_eq!(no_permission.status(), StatusCode::OK);
+    assert!(!html(no_permission).await.contains("Other saved name"));
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission) SELECT id,$1 FROM roles WHERE key='support'",
+    ).bind(Permission::EditPlayerDisplayName.as_str()).execute(&db.pool).await.unwrap();
+    for (lang, message) in [
+        ("en", "Another saved display name was retained"),
+        ("pl", "Podczas aktualizacji zachowano inną zapisaną"),
+    ] {
+        let response = router.clone().oneshot(get(&path, lang)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = html(response).await;
+        assert!(body.contains(message));
+        assert!(body.contains("Other saved name"));
+        assert!(body.contains("value=\"Current name\""));
+        if lang == "pl" {
+            crate::test_staff::browser(&db.pool, db.support, &cookie)
+                .await
+                .unwrap();
+            let csrf = body
+                .split("name=\"_csrf\" value=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let post = |token: &str, value: &str| {
+                Request::post(&path)
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={token}&action=edit-display-name&value={value}&reason=Verified+with+owner")))
+                .unwrap()
+            };
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(post("bad", "Other+saved+name"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(post(csrf, &"x".repeat(81)))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            let before: (String, Option<String>) = sqlx::query_as(
+                "SELECT display_name,display_name_before_mirroring FROM accounts WHERE id=$1",
+            )
+            .bind(db.target)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                before,
+                ("Current name".into(), Some("Other saved name".into()))
+            );
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(post(csrf, "Other+saved+name"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::SEE_OTHER
+            );
+            let after: (String, String, Option<String>) = sqlx::query_as(
+                "SELECT display_name,profile_display_name,display_name_before_mirroring FROM accounts WHERE id=$1",
+            ).bind(db.target).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(
+                after,
+                ("Other saved name".into(), "Other saved name".into(), None)
+            );
+        }
+    }
+    let list = router.oneshot(get("/admin/players", "en")).await.unwrap();
+    assert!(!html(list).await.contains("Other saved name"));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::open().await else {

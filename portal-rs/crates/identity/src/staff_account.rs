@@ -38,6 +38,7 @@ impl Field {
 pub struct Details {
     email: String,
     display_name: String,
+    display_name_before_mirroring: Option<String>,
     locale: String,
     pending_verification: bool,
     public_account_association: bool,
@@ -52,6 +53,10 @@ impl std::fmt::Debug for Details {
 }
 
 impl Details {
+    pub fn alternate_display_name(&self) -> Option<&str> {
+        self.display_name_before_mirroring.as_deref()
+    }
+
     pub fn value(&self, field: Field) -> &str {
         match field {
             Field::Email => &self.email,
@@ -74,7 +79,7 @@ pub async fn details(
     id: AccountId,
 ) -> Result<Option<Details>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT email,display_name,locale,status='pending_verification' AS pending_verification,
+        "SELECT email,display_name,display_name_before_mirroring,locale,status='pending_verification' AS pending_verification,
                 public_account_association,public_status_visible,character_profiles_hidden
          FROM accounts
          WHERE id=$1 AND status IN ('pending_verification','active')

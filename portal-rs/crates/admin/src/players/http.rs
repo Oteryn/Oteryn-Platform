@@ -193,6 +193,7 @@ struct Page {
     game_revocations: Option<Vec<RecentRevocation>>,
 }
 struct EditField {
+    alternate: Option<String>,
     key: &'static str,
     label: String,
     value: String,
@@ -393,7 +394,8 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         .editable_fields(context, id)
         .await?
         .into_iter()
-        .map(|(field, value)| EditField {
+        .map(|(field, value, alternate)| EditField {
+            alternate,
             key: field.key(),
             label: page.t(field.key()),
             value,

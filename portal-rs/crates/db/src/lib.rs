@@ -12,9 +12,12 @@ use tokio::time::Instant;
 /// Embedded migrations from `portal-rs/migrations`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
+const DISPLAY_NAME_CANONICAL: i64 = 20261202102900;
+const DISPLAY_NAME_RATE_LIMIT: i64 = 20261202103000;
 const DISPLAY_NAME_SYNC: i64 = 20261207100160;
 const DISPLAY_NAME_RECONCILIATION: i64 = 20261208100390;
 const DISPLAY_NAME_RETENTION: i64 = 20261209100180;
+const DISPLAY_NAME_RECOVERY: i64 = 20261210101540;
 
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -232,21 +235,36 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
         .iter()
         .any(|migration| migration.version == DISPLAY_NAME_SYNC)
     {
-        // Install candidate retention before the original reconciliation can
-        // overwrite a name. Commit retention, reconciliation and mirroring together.
+        // Stop before the first destructive name migration. Snapshot both source
+        // columns under the same lock and transaction as the original cutovers.
         migrator
-            .run_direct(Some(DISPLAY_NAME_SYNC - 1), connection, false)
+            .run_direct(Some(DISPLAY_NAME_CANONICAL - 1), connection, false)
             .await?;
         let mut tx = connection.begin().await?;
+        sqlx::query("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(include_str!("display_name_cutover.sql"))
+            .execute(&mut *tx)
+            .await?;
         for version in [
+            DISPLAY_NAME_CANONICAL,
+            DISPLAY_NAME_RATE_LIMIT,
             DISPLAY_NAME_RETENTION,
             DISPLAY_NAME_RECONCILIATION,
             DISPLAY_NAME_SYNC,
+            DISPLAY_NAME_RECOVERY,
         ] {
             let migration = migrator
                 .iter()
                 .find(|migration| migration.version == version)
                 .ok_or(MigrateError::VersionMissing(version))?;
+            if let Some(receipt) = applied.iter().find(|receipt| receipt.version == version) {
+                if receipt.checksum != migration.checksum {
+                    return Err(MigrateError::VersionMismatch(version));
+                }
+                continue;
+            }
             tx.apply(&migrator.table_name, migration).await?;
         }
         tx.commit().await?;

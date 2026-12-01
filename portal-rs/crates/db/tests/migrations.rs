@@ -567,6 +567,169 @@ async fn display_name_sync_retains_ambiguous_owner_saves() -> TestResult {
     result.and(drop_migration_database(root, pool, database).await)
 }
 
+#[tokio::test]
+async fn first_display_name_cutover_uses_locked_write_order_and_retains_ties() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        use sqlx::types::Uuid;
+        MIGRATOR.run_to(20261202102800, &pool).await?;
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,display_name)
+             VALUES ('ordered@example.test','fixture','active','en','Original') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let mut staff = pool.begin().await?;
+        // Staff's transaction begins first, but the legacy POST writes and commits
+        // under the account lock before staff acquires it.
+        let _: bool = sqlx::query_scalar("SELECT now() <= clock_timestamp()")
+            .fetch_one(&mut *staff)
+            .await?;
+        sqlx::query("SELECT pg_sleep(0.005)").execute(&pool).await?;
+        let mut owner = pool.begin().await?;
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(id).fetch_one(&mut *owner).await?;
+        sqlx::query("UPDATE accounts SET profile_display_name='Owner first',updated_at=clock_timestamp() WHERE id=$1")
+            .bind(id).execute(&mut *owner).await?;
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             VALUES($1,'account.profile.updated',$1::uuid::text,'{}','{\"has_display_name\":true}',uuidv7())",
+        ).bind(id).execute(&mut *owner).await?;
+        owner.commit().await?;
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(id).fetch_one(&mut *staff).await?;
+        sqlx::query("UPDATE accounts SET display_name='Staff last',updated_at=now() WHERE id=$1")
+            .bind(id).execute(&mut *staff).await?;
+        sqlx::query(
+            "INSERT INTO audit_log(action,target,before,after,request_id)
+             VALUES('players.account.edited',$1::uuid::text,'{}','{\"field\":\"display-name\"}',uuidv7())",
+        ).bind(id).execute(&mut *staff).await?;
+        staff.commit().await?;
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT s.created_at < o.created_at AND s.id > o.id
+             FROM audit_log s JOIN audit_log o USING(target)
+             WHERE s.action='players.account.edited' AND o.action='account.profile.updated'
+               AND s.target=$1::uuid::text",
+        ).bind(id).fetch_one(&pool).await?);
+
+        sqlx::raw_sql(
+            "INSERT INTO accounts(email,password_hash,status,locale,display_name,profile_display_name)
+             VALUES ('tie@example.test','fixture','active','pl','Staff candidate','Owner candidate');
+             INSERT INTO audit_log(id,actor,action,target,before,after,request_id)
+             SELECT '01997ee4-f5af-7f49-8000-000000000001',id,'account.profile.updated',id::text,
+                    '{}','{\"has_display_name\":true}',uuidv7()
+             FROM accounts WHERE email='tie@example.test';
+             INSERT INTO audit_log(id,action,target,before,after,request_id)
+             SELECT '01997ee4-f5af-7f49-8000-000000000002','players.account.edited',id::text,
+                    '{}','{\"field\":\"display-name\"}',uuidv7()
+             FROM accounts WHERE email='tie@example.test'",
+        ).execute(&pool).await?;
+        sqlx::query(
+            "ALTER TABLE accounts RENAME CONSTRAINT accounts_profile_display_name_check TO test_pre_cutover_check",
+        ).execute(&pool).await?;
+        assert!(matches!(
+            migrate(&pool).await,
+            Err(sqlx::migrate::MigrateError::ExecuteMigration(_, 20261207100160))
+        ));
+        let untouched: (String, String) = sqlx::query_as(
+            "SELECT display_name,profile_display_name FROM accounts WHERE id=$1",
+        ).bind(id).fetch_one(&pool).await?;
+        assert_eq!(untouched, ("Staff last".into(), "Owner first".into()));
+        sqlx::query(
+            "ALTER TABLE accounts RENAME CONSTRAINT test_pre_cutover_check TO accounts_profile_display_name_check",
+        ).execute(&pool).await?;
+        migrate(&pool).await?;
+        let names: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT display_name,profile_display_name,display_name_before_mirroring FROM accounts ORDER BY email",
+        ).fetch_all(&pool).await?;
+        assert_eq!(names, vec![
+            ("Staff last".into(), "Staff last".into(), None),
+            ("Staff candidate".into(), "Staff candidate".into(), Some("Owner candidate".into())),
+        ]);
+        Ok(())
+    }.await;
+    result.and(drop_migration_database(root, pool, database).await)
+}
+
+#[tokio::test]
+async fn mirrored_upgrade_recovers_from_pre_mirror_snapshot_once() -> TestResult {
+    use sqlx::migrate::Migrate;
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202103000, &pool).await?;
+        sqlx::query(
+            "INSERT INTO accounts(email,password_hash,status,locale,display_name,profile_display_name)
+             VALUES ('recover@example.test','fixture','active','pl','Restored save','Rollback save'),
+                    ('updated@example.test','fixture','active','en','Restored save','Rollback save'),
+                    ('closed@example.test','fixture','active','en','Restored save','Rollback save')",
+        ).execute(&pool).await?;
+        // Capture exactly the columns read on the isolated pre-mirror restore.
+        let snapshot: Vec<(sqlx::types::Uuid, String, String)> = sqlx::query_as(
+            "SELECT id,display_name,profile_display_name FROM accounts ORDER BY email",
+        ).fetch_all(&pool).await?;
+        // r4 ran reconciliation before mirroring in the same transaction.
+        let mut tx = pool.begin().await?;
+        for version in [20261208100390, 20261207100160] {
+            let migration = MIGRATOR.iter().find(|m| m.version == version).ok_or("missing r4 migration")?;
+            tx.apply(&MIGRATOR.table_name, migration).await?;
+        }
+        tx.commit().await?;
+        MIGRATOR.run_to(20261209100180, &pool).await?;
+        let before: (String, Option<String>) = sqlx::query_as(
+            "SELECT display_name,display_name_before_mirroring FROM accounts WHERE email='recover@example.test'",
+        ).fetch_one(&pool).await?;
+        assert_eq!(before, ("Rollback save".into(), None));
+        migrate(&pool).await?;
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+                WHERE p.oid = 'recover_account_display_name_conflict(uuid,bigint,text,text)'::regprocedure
+                  AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+             )",
+        ).fetch_one(&pool).await?);
+        let recover = |index: usize| {
+            let (id, canonical, legacy) = &snapshot[index];
+            sqlx::query_scalar::<_, bool>(
+                "SELECT recover_account_display_name_conflict($1,20261207100160,$2,$3)",
+            ).bind(id).bind(canonical).bind(legacy).fetch_one(&pool)
+        };
+        sqlx::raw_sql(
+            "UPDATE accounts SET status='closed' WHERE email='closed@example.test';
+             UPDATE accounts SET display_name='A later save' WHERE email='updated@example.test';
+             UPDATE accounts SET display_name='Rollback save' WHERE email='updated@example.test';
+             INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             SELECT id,'account.profile.updated',id::text,'{\"has_display_name\":true}',
+                    '{\"has_display_name\":true}',uuidv7()
+             FROM accounts WHERE email='updated@example.test'",
+        ).execute(&pool).await?;
+        assert!(!recover(0).await?, "closed account");
+        assert!(!recover(2).await?, "later save even when the live name matches");
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT recover_account_display_name_conflict($1,20261207100160,repeat('x',81),'Rollback save')",
+        ).bind(snapshot[1].0).fetch_one(&pool).await?);
+        let (first, second) = tokio::join!(recover(1), recover(1));
+        assert_ne!(first?, second?, "exactly one concurrent recovery succeeds");
+        let read = || sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT display_name,display_name_before_mirroring FROM accounts WHERE email='recover@example.test'",
+        ).fetch_one(&pool);
+        assert_eq!(read().await?, ("Rollback save".into(), Some("Restored save".into())));
+        assert!(!recover(1).await?);
+        sqlx::query("UPDATE accounts SET profile_display_name='' WHERE email='recover@example.test'")
+            .execute(&pool).await?;
+        assert_eq!(read().await?, (String::new(), None));
+        sqlx::query("UPDATE accounts SET profile_display_name='Rollback save' WHERE email='recover@example.test'")
+            .execute(&pool).await?;
+        assert!(!recover(1).await?, "a retired candidate cannot be reintroduced");
+        assert_eq!(read().await?, ("Rollback save".into(), None));
+        let receipts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action='account.display_name.recovered' AND target=$1",
+        ).bind(snapshot[1].0.to_string()).fetch_one(&pool).await?;
+        assert_eq!(receipts, 1);
+        Ok(())
+    }.await;
+    result.and(drop_migration_database(root, pool, database).await)
+}
+
 async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
     MIGRATOR.run_to(20261129190000, pool).await?;
 

@@ -39,7 +39,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         &self,
         context: CheckContext,
         id: Uuid,
-    ) -> Result<Vec<(Field, String)>, Error> {
+    ) -> Result<Vec<(Field, String, Option<String>)>, Error> {
         let mut fields = Vec::new();
         for field in Field::ALL {
             match self.auth.check(context, permission(field)).await {
@@ -60,7 +60,13 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         };
         Ok(fields
             .into_iter()
-            .map(|field| (field, details.value(field).to_owned()))
+            .map(|field| {
+                let alternate = match field {
+                    Field::DisplayName => details.alternate_display_name().map(str::to_owned),
+                    _ => None,
+                };
+                (field, details.value(field).to_owned(), alternate)
+            })
             .collect())
     }
 

@@ -52,6 +52,7 @@ fn router(pool: PgPool) -> Router {
 #[derive(sqlx::FromRow)]
 struct Profile {
     display_name: String,
+    display_name_before_mirroring: Option<String>,
     created_at: String,
     verified_at: String,
     last_browser_login: Option<String>,
@@ -97,7 +98,7 @@ async fn page(
 ) -> Result<Response, StatusCode> {
     let id = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
     let profile = sqlx::query_as(
-        "SELECT a.display_name AS display_name,
+        "SELECT a.display_name, a.display_name_before_mirroring,
                 to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS created_at,
                 to_char(a.email_verified_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS verified_at,
                 (SELECT to_char(e.created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')
@@ -131,9 +132,17 @@ async fn show(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ResolveDisplayName {
+    Current,
+    Alternate,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileInput {
     display_name: String,
+    resolve_display_name: Option<ResolveDisplayName>,
     #[serde(rename = "_csrf")]
     _csrf: String,
 }
@@ -165,12 +174,18 @@ async fn save(
     {
         return Ok(denial.response(language, false));
     }
-    let Some(name) = display_name(&input.display_name) else {
+    let name = if input.resolve_display_name.is_some() {
+        // Existing names can use the staff limit. Compare the submitted value
+        // against the locked row before accepting it.
+        input.display_name.as_str()
+    } else if let Some(name) = display_name(&input.display_name) {
+        name
+    } else {
         return page(&pool, &session, language, true).await;
     };
     let session_hash = session.identity_hash().await.ok_or(StatusCode::FORBIDDEN)?;
     let mut tx = pool.begin().await.map_err(unavailable)?;
-    let old: String = sqlx::query_scalar("SELECT display_name FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE")
+    let (old, candidate): (String, Option<String>) = sqlx::query_as("SELECT display_name,display_name_before_mirroring FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE")
         .bind(owner).fetch_optional(&mut *tx).await.map_err(unavailable)?.ok_or(StatusCode::FORBIDDEN)?;
     // Keep the initiating browser session locked until the profile and audit commit.
     sqlx::query_scalar::<_, Vec<u8>>(
@@ -184,8 +199,15 @@ async fn save(
     .await
     .map_err(unavailable)?
     .ok_or(StatusCode::FORBIDDEN)?;
-    if old != name {
-        sqlx::query("UPDATE accounts SET display_name=$2,updated_at=clock_timestamp() WHERE id=$1")
+    match input.resolve_display_name {
+        Some(ResolveDisplayName::Current) if old != name => return Err(StatusCode::CONFLICT),
+        Some(ResolveDisplayName::Alternate) if candidate.as_deref() != Some(name) => {
+            return Err(StatusCode::CONFLICT);
+        }
+        _ => {}
+    }
+    if old != name || (input.resolve_display_name.is_some() && candidate.is_some()) {
+        sqlx::query("UPDATE accounts SET display_name=$2,display_name_before_mirroring=NULL,updated_at=clock_timestamp() WHERE id=$1")
             .bind(owner)
             .bind(name)
             .execute(&mut *tx)
@@ -219,6 +241,38 @@ mod tests {
             serde_urlencoded::from_str::<ProfileInput>("display_name=abc&_csrf=x&account_id=other")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn profile_mount_and_panel_follow_login_flag() -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{body::Body, http::Request};
+        use oteryn_ui::panels::{Panel, Permission, Registry};
+        use tower::ServiceExt;
+
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = configured_router(pool);
+        let enabled = std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true");
+        let mut registry = Registry::default();
+        oteryn_identity::navigation::register_identity_panel(&mut registry);
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/account/profile");
+            let response = app
+                .clone()
+                .oneshot(Request::get(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(
+                response.status(),
+                if enabled {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+            let owner = registry.links(Panel::Player, lang, |p| p == Permission::AccountOwner);
+            assert_eq!(owner.iter().any(|link| link.url == path), enabled);
+            assert!(registry.links(Panel::Player, lang, |_| false).is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -319,6 +373,170 @@ mod tests {
                 html.contains(&format!("name=\"display_name\" value=\"{name}\"")),
                 "the newer GET must show the legacy write {name:?}"
             );
+        }
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_surfaces_and_resolves_retained_display_name_in_both_languages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let db = database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let long_staff_name = "a".repeat(80);
+        let long_alternate = "Ł".repeat(80);
+        for (lang, current, alternate, explanation) in [
+            (
+                "en",
+                long_staff_name.as_str(),
+                "Restored <save>",
+                "Another saved display name was retained",
+            ),
+            (
+                "pl",
+                "Żółty Lis",
+                long_alternate.as_str(),
+                "Podczas aktualizacji zachowano inną zapisaną",
+            ),
+        ] {
+            let owner: uuid::Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,display_name)
+                 VALUES($1,'unused','active',$2,now(),$3) RETURNING id",
+            ).bind(format!("profile-{lang}@example.test")).bind(lang).bind(current).fetch_one(&db.pool).await?;
+            sqlx::query("UPDATE accounts SET display_name_before_mirroring=$2 WHERE id=$1")
+                .bind(owner)
+                .bind(alternate)
+                .execute(&db.pool)
+                .await?;
+            let token = if lang == "en" { "a" } else { "b" }.repeat(64);
+            let csrf = "c".repeat(64);
+            sqlx::query(
+                "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                 VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
+            ).bind(token.as_bytes()).bind(owner).bind(&csrf).execute(&db.pool).await?;
+            let app = router(db.pool.clone());
+            let path = format!("/{lang}/account/profile");
+            let request = |method, session: Option<&str>, body: String| {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .extension(ConnectInfo("192.0.2.10:4324".parse::<SocketAddr>()?));
+                if let Some(session) = session {
+                    request = request.header(
+                        header::COOKIE,
+                        format!("{}={session}", session::COOKIE_NAME),
+                    );
+                }
+                Ok::<_, Box<dyn std::error::Error>>(request.body(Body::from(body))?)
+            };
+            let read = || request("GET", Some(&token), String::new());
+            let post = |name: &str, resolution: Option<&str>, csrf: &str| {
+                let mut fields = vec![("display_name", name), ("_csrf", csrf)];
+                if let Some(resolution) = resolution {
+                    fields.push(("resolve_display_name", resolution));
+                }
+                request("POST", Some(&token), serde_urlencoded::to_string(fields)?)
+            };
+            assert_eq!(
+                app.clone()
+                    .oneshot(request("GET", None, String::new())?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            let response = app.clone().oneshot(read()?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = axum::body::to_bytes(response.into_body(), 32768).await?;
+            let html = std::str::from_utf8(&html)?;
+            assert!(html.contains(explanation));
+            if lang == "en" {
+                assert!(html.contains("Restored "));
+                assert!(!html.contains(alternate));
+            } else {
+                assert!(html.contains(alternate));
+            }
+            assert!(html.contains(&format!("name=\"display_name\" value=\"{current}\"")));
+
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(current, Some("current"), "invalid")?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(current, None, &csrf)?)
+                    .await?
+                    .status(),
+                if lang == "en" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::SEE_OTHER
+                }
+            );
+            let stored = || {
+                sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT display_name,profile_display_name,display_name_before_mirroring FROM accounts WHERE id=$1",
+            ).bind(owner).fetch_one(&db.pool)
+            };
+            assert_eq!(
+                stored().await?,
+                (current.into(), current.into(), Some(alternate.into()))
+            );
+
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&"x".repeat(80), Some("alternate"), &csrf)?)
+                    .await?
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                stored().await?,
+                (current.into(), current.into(), Some(alternate.into()))
+            );
+
+            // Confirming the provisional value or choosing the other value
+            // both resolve the conflict and keep the two rollback readers in sync.
+            let chosen = if lang == "en" { current } else { alternate };
+            let response = app
+                .clone()
+                .oneshot(post(
+                    chosen,
+                    Some(if lang == "en" { "current" } else { "alternate" }),
+                    &csrf,
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()[header::LOCATION], path);
+            assert_eq!(stored().await?, (chosen.into(), chosen.into(), None));
+            let response = app.clone().oneshot(read()?).await?;
+            let html = axum::body::to_bytes(response.into_body(), 32768).await?;
+            assert!(!std::str::from_utf8(&html)?.contains(explanation));
+            if lang == "en" {
+                // A replay of a rendered confirmation cannot overwrite a later name.
+                sqlx::query("UPDATE accounts SET display_name='Later save' WHERE id=$1")
+                    .bind(owner)
+                    .execute(&db.pool)
+                    .await?;
+                assert_eq!(
+                    app.oneshot(post(current, Some("current"), &csrf)?)
+                        .await?
+                        .status(),
+                    StatusCode::CONFLICT
+                );
+                assert_eq!(
+                    stored().await?,
+                    ("Later save".into(), "Later save".into(), None)
+                );
+            }
         }
         db.close().await?;
         Ok(())
