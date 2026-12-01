@@ -1,5 +1,5 @@
 //! Owner-scoped history for confirmed Platform sanctions.
-use super::{Action, Appeals, Error, Status};
+use super::{Action, Appeals, Error, Status, change_player_enforcement, player_sanctions};
 use crate::sanctions::valid_id;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -21,10 +21,14 @@ pub(super) struct Sanction {
     pub message: Option<String>,
     pub outcome: Option<String>,
     pub version: i64,
+    typed: bool,
 }
 
-const HISTORY: &str = "
-    SELECT s.id, s.category, s.public_reason, s.effective_at, s.expires_at,
+const HISTORY: &str = concat!(
+    player_sanctions!(
+        "s.status <> 'pending' AND (s.expires_at IS NOT NULL OR s.approved_by IS NOT NULL)"
+    ),
+    "SELECT s.id, s.category, s.public_reason, s.effective_at, s.expires_at,
         CASE
             WHEN s.status = 'active' AND s.effective_at > statement_timestamp() THEN 'scheduled'
             WHEN s.status = 'active' AND s.expires_at <= statement_timestamp() THEN 'expired'
@@ -32,15 +36,17 @@ const HISTORY: &str = "
         END AS state,
         COALESCE(a.acknowledged_at, s.acknowledged_at) AS acknowledged_at,
         COALESCE(a.status, 'none') AS appeal_status, a.message, a.outcome,
-        s.lock_version + (COALESCE(a.version, 1) - 1) AS version
-    FROM sanctions s
-    LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
-    WHERE s.account_id = $1 AND s.status <> 'pending' AND (s.expires_at IS NOT NULL OR s.approved_by IS NOT NULL) AND ($2::uuid IS NULL OR s.id = $2)
-    ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4";
+        s.lock_version + (COALESCE(a.version, 1) - 1) AS version, s.typed
+    FROM player_sanctions s
+    LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id
+        AND a.owner_id = s.account_id AND a.typed_enforcement = s.typed
+    ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4"
+);
 
 impl Sanction {
     pub fn can_appeal(&self) -> bool {
-        Status::parse(&self.appeal_status).is_ok_and(Status::can_submit)
+        (!self.typed || self.state == "active")
+            && Status::parse(&self.appeal_status).is_ok_and(Status::can_submit)
     }
 }
 
@@ -79,9 +85,19 @@ pub(super) async fn detail(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Sanct
     Ok(sanction)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum PlayerAction<'a> {
     Acknowledge,
     Appeal(&'a str),
+}
+
+impl<'a> From<PlayerAction<'a>> for Action<'a> {
+    fn from(action: PlayerAction<'a>) -> Self {
+        match action {
+            PlayerAction::Acknowledge => Self::Acknowledge,
+            PlayerAction::Appeal(message) => Self::Submit(message),
+        }
+    }
 }
 
 pub(super) async fn change(
@@ -99,6 +115,10 @@ pub(super) async fn change(
     oteryn_db::mutation_budget(&mut tx).await?;
     // Use the same account, sanction, workflow lock order as staff enforcement.
     require_account(&mut tx, owner).await?;
+    if change_player_enforcement(&mut tx, owner, id, expected, action.into()).await? {
+        tx.commit().await?;
+        return Ok(());
+    }
     let (sanction_version, acknowledged_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
         "SELECT lock_version, acknowledged_at FROM sanctions
          WHERE id = $1 AND account_id = $2 AND status <> 'pending' FOR UPDATE",
@@ -121,7 +141,7 @@ pub(super) async fn change(
     .await?;
     let (workflow_version, workflow_acknowledged): (i64, bool) = sqlx::query_as(
         "SELECT version, acknowledged FROM support_appeal_workflows
-         WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
+         WHERE sanction_id = $1 AND owner_id = $2 AND NOT typed_enforcement FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
@@ -138,16 +158,7 @@ pub(super) async fn change(
         return Err(Error::Conflict);
     }
     Appeals { enabled: true }
-        .change(
-            &mut tx,
-            owner,
-            id,
-            workflow_version,
-            match action {
-                PlayerAction::Acknowledge => Action::Acknowledge,
-                PlayerAction::Appeal(message) => Action::Submit(message),
-            },
-        )
+        .change(&mut tx, owner, id, workflow_version, action.into())
         .await?;
     tx.commit().await?;
     Ok(())

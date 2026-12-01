@@ -874,6 +874,13 @@ async fn render_record(
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
+                ("appeal_status", _)
+                    if character
+                        .as_ref()
+                        .is_some_and(|state| !state.can_accept_appeal) =>
+                {
+                    &["reviewing", "rejected"]
+                }
                 ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],

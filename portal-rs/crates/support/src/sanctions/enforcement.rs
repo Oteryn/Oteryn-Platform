@@ -1422,21 +1422,26 @@ pub(crate) async fn staff_appeal_state(
     pool: &PgPool,
     id: Uuid,
     version: i64,
+    settings: Settings,
 ) -> Result<Option<CharacterEnforcement>, StaffError> {
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await
         .map_err(|_| StaffError::Unavailable)?;
-    let (current, character, profile, managed_by_console): (
+    let (current, character, profile, managed_by_console, status, has_command): (
         i64,
         Option<Uuid>,
         Option<String>,
         bool,
+        String,
+        bool,
     ) = sqlx::query_as(
         "SELECT q.lock_version,coalesce(s.enforcement_character_id,q.character_id),
-                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL
+                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL,q.status,
+                d.command_revision IS NOT NULL
          FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+         LEFT JOIN support_enforcement_decisions d ON d.id=q.id
          WHERE q.id=$1",
     )
     .bind(id)
@@ -1450,9 +1455,9 @@ pub(crate) async fn staff_appeal_state(
     let (Some(character_id), Some(profile)) = (character, profile) else {
         return Ok(None);
     };
-    let profile = match profile.as_str() {
-        "MUTE" => EnforcementProfile::Mute,
-        "JAIL" => EnforcementProfile::Jail,
+    let (profile, game_profile) = match profile.as_str() {
+        "MUTE" => (EnforcementProfile::Mute, Profile::Mute),
+        "JAIL" => (EnforcementProfile::Jail, Profile::Jail),
         _ => return Ok(None),
     };
     let head: Option<Latest> = sqlx::query_as(concat!(
@@ -1470,6 +1475,20 @@ pub(crate) async fn staff_appeal_state(
     let confirmed = head
         .as_ref()
         .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
+    let console_effect_ended = managed_by_console
+        && head.as_ref().is_some_and(|head| {
+            matches!(
+                head.state.as_deref(),
+                Some("REVOKED" | "EXPIRED" | "REJECTED")
+            ) && matches!(
+                head.stream_state.as_deref(),
+                Some("REVOKED" | "EXPIRED" | "NONE")
+            )
+        });
+    let can_accept_appeal = status == "revoked"
+        || (!has_command && head.is_none())
+        || console_effect_ended
+        || (settings.reader_enabled && settings.profiles.enabled(game_profile));
     let outcome = match head {
         Some(head) => head.staff_outcome()?,
         None => EnforcementOutcome::PlatformLocal,
@@ -1480,6 +1499,7 @@ pub(crate) async fn staff_appeal_state(
         outcome,
         confirmed,
         managed_by_console,
+        can_accept_appeal,
     }))
 }
 

@@ -152,6 +152,10 @@ struct Database {
 }
 impl Database {
     async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        Self::with_schema(false).await
+    }
+
+    async fn with_schema(full: bool) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP sanction export PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -179,46 +183,58 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        for migration in [
-            include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
-            include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
-            include_str!("../../../../migrations/20261105190100_t19_native_admissions.sql"),
-            include_str!("../../../../migrations/20261105220235_t34_sanctions.sql"),
-            include_str!("../../../../migrations/20261105220236_t34b_appeals.sql"),
-            include_str!("../../../../migrations/20261105231600_support_sanction_revisions.sql"),
-            include_str!("../../../../migrations/20261111140002_n009_sanction_export.sql"),
-            include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
-            include_str!("../../../../migrations/20261115100001_support_enforcement_commands.sql"),
-            include_str!("../../../../migrations/20261202101700_support_enforcement_decisions.sql"),
-            include_str!("../../../../migrations/20261202102200_enforcement_expiry_block.sql"),
-            include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
-            include_str!("../../../../migrations/20261105220221_t08_sessions.sql"),
-            include_str!("../../../../migrations/20261105220202_t04_login_guard.sql"),
-            include_str!(
-                "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
-            ),
-            include_str!("../../../../migrations/20261105220213_t06_mfa.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(&pool).await?;
-        }
-        sqlx::query(crate::sanctions::tests::AUDIT_ACTOR_SOURCE_COLUMN)
-            .execute(&pool)
-            .await?;
-        let session_generation =
-            include_str!("../../../../migrations/20261115110002_fix_02_identity.sql")
-                .lines()
-                .find(|line| {
-                    line.starts_with("ALTER TABLE web_sessions ADD COLUMN authorization_generation")
-                })
-                .ok_or("session generation migration missing")?;
-        sqlx::raw_sql(session_generation).execute(&pool).await?;
-        let expiry_migration = include_str!(
+        if full {
+            oteryn_db::migrate(&pool).await?;
+        } else {
+            for migration in [
+                include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
+                include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
+                include_str!("../../../../migrations/20261105190100_t19_native_admissions.sql"),
+                include_str!("../../../../migrations/20261105220235_t34_sanctions.sql"),
+                include_str!("../../../../migrations/20261105220236_t34b_appeals.sql"),
+                include_str!(
+                    "../../../../migrations/20261105231600_support_sanction_revisions.sql"
+                ),
+                include_str!("../../../../migrations/20261111140002_n009_sanction_export.sql"),
+                include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
+                include_str!(
+                    "../../../../migrations/20261115100001_support_enforcement_commands.sql"
+                ),
+                include_str!(
+                    "../../../../migrations/20261202101700_support_enforcement_decisions.sql"
+                ),
+                include_str!("../../../../migrations/20261202102200_enforcement_expiry_block.sql"),
+                include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
+                include_str!("../../../../migrations/20261105220221_t08_sessions.sql"),
+                include_str!("../../../../migrations/20261105220202_t04_login_guard.sql"),
+                include_str!(
+                    "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
+                ),
+                include_str!("../../../../migrations/20261105220213_t06_mfa.sql"),
+            ] {
+                sqlx::raw_sql(migration).execute(&pool).await?;
+            }
+            sqlx::query(crate::sanctions::tests::AUDIT_ACTOR_SOURCE_COLUMN)
+                .execute(&pool)
+                .await?;
+            let session_generation =
+                include_str!("../../../../migrations/20261115110002_fix_02_identity.sql")
+                    .lines()
+                    .find(|line| {
+                        line.starts_with(
+                            "ALTER TABLE web_sessions ADD COLUMN authorization_generation",
+                        )
+                    })
+                    .ok_or("session generation migration missing")?;
+            sqlx::raw_sql(session_generation).execute(&pool).await?;
+            let expiry_migration = include_str!(
             "../../../../migrations/20261115120016_fix_a2-15-migrations_reminders_and_expiry.sql"
         )
         .split_once("-- SANCTION EXPIRY CANDIDATES")
         .ok_or("expiry migration section missing")?
         .1;
-        sqlx::raw_sql(expiry_migration).execute(&pool).await?;
+            sqlx::raw_sql(expiry_migration).execute(&pool).await?;
+        }
         let actor = Uuid::now_v7();
         let owner = Uuid::parse_str("019a0000-0000-7000-8000-000000000002")?;
         for id in [actor, owner] {
@@ -985,20 +1001,9 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
     use oteryn_admin::rbac::CheckContext;
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
-    let Some(db) = Database::new().await? else {
+    let Some(db) = Database::with_schema(true).await? else {
         return Ok(());
     };
-    // These are real projection and command tables, using the same schemas as production.
-    for migration in [
-        include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
-        include_str!("../../../../migrations/20261115100001_support_enforcement_commands.sql"),
-        include_str!("../../../../migrations/20261105130000_t36_notifications.sql"),
-        include_str!("../../../../migrations/20261128130400_gap_ctl_15_staff_enforcement.sql"),
-        include_str!("../../../../migrations/20261128134000_gap_contract_5_typed_enforcement.sql"),
-        include_str!("../../../../migrations/20261128134800_integration_staff_sanction_queue.sql"),
-    ] {
-        sqlx::raw_sql(migration).execute(&db.pool).await?;
-    }
     sqlx::raw_sql("UPDATE account_character_feed SET highest_epoch='1', watermark_epoch='1',source_authority='game',complete_through=extract(epoch FROM clock_timestamp())::bigint,observed_at=extract(epoch FROM clock_timestamp())::bigint WHERE id=1").execute(&db.pool).await?;
     let character = Uuid::now_v7();
     sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES ($1,'game','1','1',0,decode(repeat('00',32),'hex'))")
@@ -1316,10 +1321,23 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
             },
         )
         .await?;
+    let request = Uuid::now_v7();
+    assert!(matches!(
+        local
+            .decide_enforcement(
+                context,
+                request,
+                EnforcementAction::Revoke {
+                    current: jail_apply,
+                },
+            )
+            .await,
+        Err(DecisionError::Unavailable)
+    ));
     let revoked = enabled
         .decide_enforcement(
             context,
-            Uuid::now_v7(),
+            request,
             EnforcementAction::Revoke {
                 current: jail_apply,
             },

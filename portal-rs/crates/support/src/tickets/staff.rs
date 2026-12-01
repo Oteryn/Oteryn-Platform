@@ -77,11 +77,6 @@ impl StaffSupport {
                     game_access: false,
                 },
             )
-            .with_enforcement_profiles(if enforcement.reader_enabled {
-                enforcement.profiles
-            } else {
-                Default::default()
-            })
             .with_staff_enforcement(enforcement),
             pool,
             tickets,
@@ -151,10 +146,16 @@ fn compose_support_router(
     profiles: Option<crate::sanctions::enforcement::Profiles>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
-    staff.issuer = profiles.map(|profiles| crate::sanctions::enforcement::StaffIssuer {
-        pool: pool.clone(),
-        profiles,
-    });
+    if let Some(profiles) = profiles {
+        use crate::sanctions::enforcement::{Settings, StaffIssuer};
+        let mut settings = Settings::from_lookup(lookup);
+        settings.profiles = profiles;
+        staff.sanctions = staff.sanctions.with_staff_enforcement(settings);
+        staff.issuer = Some(StaffIssuer {
+            pool: pool.clone(),
+            profiles,
+        });
+    }
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
@@ -507,9 +508,10 @@ impl Backend for StaffSupport {
         after: Option<Uuid>,
     ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
         let record = self.load(Area::Enforcement, id, after).await?;
-        let state =
-            crate::sanctions::enforcement::staff_appeal_state(&self.pool, id, record.version)
-                .await?;
+        let state = self
+            .sanctions
+            .staff_appeal_state(id, record.version)
+            .await?;
         Ok((record, state))
     }
 

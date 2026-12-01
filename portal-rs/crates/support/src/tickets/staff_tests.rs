@@ -29,6 +29,20 @@ async fn postgres_permanent_sanction_expiry_conflict() -> TestResult {
     .await
 }
 
+#[tokio::test]
+async fn postgres_typed_player_appeal_routes() -> TestResult {
+    configured_staff_fixture("postgres_typed_player_appeal_routes", Some("typed-player")).await
+}
+
+#[tokio::test]
+async fn postgres_typed_staff_appeal_requires_game_revoke() -> TestResult {
+    configured_staff_fixture(
+        "postgres_typed_staff_appeal_requires_game_revoke",
+        Some("typed-staff"),
+    )
+    .await
+}
+
 async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> TestResult {
     // Exercise the configured production composition with an isolated, explicit
     // fixture environment; never mutate process-global environment in the suite.
@@ -45,6 +59,22 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .env("OTERYN_SUPPORT_TICKETS", "true")
             .env("OTERYN_REPORTS_ENABLED", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env(
+                "PORTAL_GAME_ENFORCEMENT_ENABLED",
+                if scenario == Some("typed-staff") {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .env(
+                "PORTAL_GAME_ENFORCEMENT_PROFILES",
+                if scenario == Some("typed-staff") {
+                    r#"["MUTE"]"#
+                } else {
+                    "[]"
+                },
+            )
             .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "07".repeat(32))
             .env(
                 "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
@@ -68,7 +98,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?;
     let path = schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(if scenario == Some("appeals") { 8 } else { 1 })
+        .max_connections(if matches!(scenario, Some("appeals" | "typed-player" | "typed-staff")) { 8 } else { 1 })
         .after_connect(move |c, _| {
             let path = path.clone();
             Box::pin(async move {
@@ -117,6 +147,18 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if matches!(scenario, Some("typed-player" | "typed-staff")) {
+        let result = if scenario == Some("typed-player") {
+            typed_player_appeal_routes(&pool, owner, &cookie, &csrf).await
+        } else {
+            typed_staff_appeal_requires_game_revoke(&pool, owner, staff, &cookie, &csrf).await
+        };
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return result;
+    }
     if scenario == Some("appeals") {
         browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
         appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
@@ -1772,3 +1814,7 @@ async fn wait_for_appeal_commit<T>(
     })
     .await?
 }
+
+#[path = "typed_appeal_tests.rs"]
+mod typed_appeal_tests;
+use typed_appeal_tests::{typed_player_appeal_routes, typed_staff_appeal_requires_game_revoke};

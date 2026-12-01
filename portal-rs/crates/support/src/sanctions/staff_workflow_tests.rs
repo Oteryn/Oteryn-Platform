@@ -135,9 +135,10 @@ async fn typed_appeals(
         (true, false, false),
         (false, true, false),
         (true, true, true),
+        (true, false, true),
     ] {
-        let should_revoke = issue && enabled;
-        let backend = backend(pool, enabled)?;
+        let should_revoke = issue;
+        let initial_backend = backend(pool, enabled)?;
         let stream = Uuid::now_v7();
         let character = Uuid::now_v7();
         let (kind, profile) = if direct {
@@ -206,10 +207,12 @@ async fn typed_appeals(
             .bind(stream).bind(owner).execute(&mut *tx).await?;
         tx.commit().await?;
 
-        let rows = backend.list(Area::Enforcement, 1).await?;
+        let rows = initial_backend.list(Area::Enforcement, 1).await?;
         assert_eq!(rows.first().map(|row| row.id), Some(stream));
         assert_eq!(rows[0].appeal_status.as_deref(), Some("requested"));
-        let detail = backend.load(Area::Enforcement, stream, None).await?;
+        let detail = initial_backend
+            .load(Area::Enforcement, stream, None)
+            .await?;
         assert_eq!(detail.version, rows[0].version);
         let character_summary = format!("{} · {character}", profile.as_str());
         assert!(
@@ -229,7 +232,7 @@ async fn typed_appeals(
             expires_at: Some(ends / 1000),
         };
         let command = if direct { &revoke } else { &accept };
-        let (version, display_revision) = if should_revoke && !direct {
+        let (version, display_revision) = if issue && enabled && !direct {
             let review = Command::Appeal {
                 appeal_status: "reviewing".into(),
                 appeal_outcome: String::new(),
@@ -237,28 +240,41 @@ async fn typed_appeals(
             execute(
                 pool,
                 auth,
-                &backend,
+                &initial_backend,
                 context,
                 stream,
                 detail.version,
                 &review,
             )
             .await?;
-            let reviewing = backend.load(Area::Enforcement, stream, None).await?;
+            let reviewing = initial_backend
+                .load(Area::Enforcement, stream, None)
+                .await?;
             assert_eq!(reviewing.appeal_status.as_deref(), Some("reviewing"));
             (reviewing.version, 2)
         } else {
             (detail.version, 1)
         };
-        if should_revoke && !direct {
+        if issue && enabled && !direct {
             // An outbox write failure rolls back the workflow, N009 and audit.
             sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke CHECK (intent <> 'REVOKE')")
                 .execute(pool).await?;
             assert_eq!(
-                execute(pool, auth, &backend, context, stream, version, command).await,
+                execute(
+                    pool,
+                    auth,
+                    &initial_backend,
+                    context,
+                    stream,
+                    version,
+                    command
+                )
+                .await,
                 Err(Error::Unavailable)
             );
-            let rolled_back = backend.load(Area::Enforcement, stream, None).await?;
+            let rolled_back = initial_backend
+                .load(Area::Enforcement, stream, None)
+                .await?;
             assert_eq!(rolled_back.version, version);
             assert_eq!(rolled_back.appeal_status.as_deref(), Some("reviewing"));
             let (revision, revoked): (i64, bool) = sqlx::query_as("SELECT decision_revision,revoked FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1")
@@ -276,6 +292,39 @@ async fn typed_appeals(
             .await?;
         }
 
+        let backend = if issue && !enabled {
+            let side_effect_counts = || {
+                sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT (SELECT count(*) FROM support_sanction_export_revisions WHERE sanction_stream_id=$1),
+                        (SELECT count(*) FROM support_enforcement_commands WHERE sanction_stream_id=$1),
+                        (SELECT count(*) FROM audit_log WHERE target=$1::uuid::text)",
+            ).bind(stream).fetch_one(pool)
+            };
+            let before = side_effect_counts().await?;
+            assert_eq!(
+                execute(
+                    pool,
+                    auth,
+                    &initial_backend,
+                    context,
+                    stream,
+                    version,
+                    command
+                )
+                .await,
+                Err(Error::Unavailable)
+            );
+            let unchanged = initial_backend
+                .load(Area::Enforcement, stream, None)
+                .await?;
+            assert_eq!(unchanged.version, version);
+            assert_eq!(unchanged.appeal_status.as_deref(), Some("requested"));
+            assert_eq!(unchanged.status, "active");
+            assert_eq!(side_effect_counts().await?, before);
+            backend(pool, true)?
+        } else {
+            initial_backend
+        };
         execute(pool, auth, &backend, context, stream, version, command).await?;
         assert_eq!(
             execute(pool, auth, &backend, context, stream, version, command).await,

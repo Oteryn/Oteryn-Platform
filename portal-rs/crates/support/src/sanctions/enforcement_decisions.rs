@@ -5,7 +5,7 @@ use super::super::{
     valid_id,
 };
 use super::{Accounts, Service};
-use crate::appeals::{Action, Appeals, Status};
+use crate::appeals::{self, Action, Appeals, Status};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{self, Authorizer, CheckContext, Permission},
@@ -314,6 +314,11 @@ impl Service {
         };
         let enabled = self.enforcement_profiles.enabled(profile);
         let prior = state.command_revision;
+        // A stream that has reached Game needs a durable revoke before the
+        // Platform decision can be marked revoked, even after a local revision.
+        if intent == Some(Intent::Revoke) && prior.is_some() && !enabled {
+            return Err(Error::Unavailable);
+        }
         let dispatch =
             intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
         if intent.is_some() {
@@ -395,11 +400,15 @@ impl Service {
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         require_target_account(&mut tx, owner).await?;
-        let state = Decision::lock(&mut tx, id).await?;
-        if state.account_id != owner {
+        if version < 1 {
+            return Err(Error::InvalidInput);
+        }
+        if !appeals::change_player_enforcement(&mut tx, owner, id, version, Action::Submit(message))
+            .await
+            .map_err(appeal_error)?
+        {
             return Err(Error::NotFound);
         }
-        change_appeal(&mut tx, &state, version, Action::Submit(message)).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -549,10 +558,15 @@ async fn change_appeal(
     Appeals { enabled: true }
         .change(tx, state.account_id, state.id, workflow, action)
         .await
-        .map_err(|error| match error {
-            crate::appeals::Error::Conflict => Error::Conflict,
-            crate::appeals::Error::Invalid => Error::InvalidInput,
-            crate::appeals::Error::Database(error) => Error::Storage(error),
-            _ => Error::Unavailable,
-        })
+        .map_err(appeal_error)
+}
+
+fn appeal_error(error: appeals::Error) -> Error {
+    match error {
+        appeals::Error::Conflict | appeals::Error::SanctionInactive => Error::Conflict,
+        appeals::Error::Invalid => Error::InvalidInput,
+        appeals::Error::NotFound => Error::NotFound,
+        appeals::Error::Database(error) => Error::Storage(error),
+        _ => Error::Unavailable,
+    }
 }

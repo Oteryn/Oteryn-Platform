@@ -72,7 +72,20 @@ impl Service {
         }
     }
 
+    pub(crate) async fn staff_appeal_state(
+        &self,
+        id: Uuid,
+        version: i64,
+    ) -> std::result::Result<Option<oteryn_admin::support::CharacterEnforcement>, StaffError> {
+        enforcement::staff_appeal_state(&self.pool, id, version, self.staff_enforcement).await
+    }
+
     pub(crate) fn with_staff_enforcement(mut self, settings: enforcement::Settings) -> Self {
+        self.enforcement_profiles = if settings.reader_enabled {
+            settings.profiles
+        } else {
+            enforcement::Profiles::default()
+        };
         self.staff_enforcement = settings;
         self
     }
@@ -1040,11 +1053,9 @@ impl Service {
         (id, account): (Uuid, Uuid),
         decision: &StaffCharacterSanction,
     ) -> Result<(), StaffError> {
-        let profile = decision.profile()?;
-        let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
-            return Ok(());
-        }
+        enforcement::lock_publication(tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
         // Display-only N009 revisions can advance independently of the Game
         // precondition. Use the last issued command and the new N009 revision.
         let prior: Option<(i64, i64)> = sqlx::query_as(

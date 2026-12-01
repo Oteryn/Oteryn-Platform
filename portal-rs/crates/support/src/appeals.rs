@@ -5,7 +5,7 @@
 //! sanction in the same transaction, revoke Platform enforcement on acceptance,
 //! and write staff audit and notification outbox entries before committing.
 //! This module never issues game commands. See the enforcement command contract.
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 mod player;
@@ -405,6 +405,32 @@ macro_rules! active_sanction {
     };
 }
 
+// Normalize the source columns shared by both player views. Typed streams
+// take precedence if an older representation has the same ID.
+macro_rules! player_sanctions {
+    ($legacy_filter:literal) => {
+        concat!(
+            "WITH player_sanctions AS (
+                SELECT s.id, s.account_id, s.category, s.status, s.public_reason,
+                       s.effective_at, s.expires_at, s.created_at,
+                       s.acknowledged_at, s.lock_version, false AS typed
+                FROM sanctions s
+                WHERE s.account_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
+                  AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions d WHERE d.id = s.id)
+                  AND ", $legacy_filter, "
+                UNION ALL
+                SELECT d.id, d.account_id, d.profile, CASE WHEN d.revoked THEN 'revoked' ELSE 'active' END,
+                       d.public_reason, to_timestamp(d.effective_at_ms::double precision / 1000),
+                       to_timestamp(d.expires_at_ms::double precision / 1000), d.created_at,
+                       NULL::timestamptz, d.revision, true
+                FROM support_enforcement_decisions d
+                WHERE d.account_id = $1 AND ($2::uuid IS NULL OR d.id = $2)
+            ) "
+        )
+    };
+}
+use player_sanctions;
+
 async fn player_entries(
     pool: &sqlx::PgPool,
     actor: Uuid,
@@ -413,15 +439,18 @@ async fn player_entries(
 ) -> Result<Vec<Entry>, Error> {
     // A completed or pending appeal stays visible when the sanction ends.
     let query = concat!(
+        player_sanctions!("true"),
         "SELECT s.id, s.public_reason, coalesce(a.status, 'none') AS status,
-                a.message, a.outcome, coalesce(a.version, 1) AS version,
+                a.message, a.outcome,
+                CASE WHEN s.typed THEN s.lock_version + (coalesce(a.version, 1) - 1)
+                     ELSE coalesce(a.version, 1) END AS version,
                 (",
         active_sanction!(),
         " AND coalesce(a.status, 'none') = ANY($4)) AS can_submit
-         FROM sanctions s
-         LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
-         WHERE s.account_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
-           AND ((",
+         FROM player_sanctions s
+         LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id
+            AND a.owner_id = s.account_id AND a.typed_enforcement = s.typed
+         WHERE ((",
         active_sanction!(),
         ") OR a.status <> 'none')
          ORDER BY s.created_at DESC, s.id DESC LIMIT 21 OFFSET $3"
@@ -455,6 +484,109 @@ async fn browser_session_expiry<'e>(
     .await
 }
 
+/// Call with the owner account locked. A stream owned by a different account
+/// blocks legacy fallback without acquiring that account's decision lock.
+pub(crate) async fn change_player_enforcement(
+    db: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Uuid,
+    expected: i64,
+    action: Action<'_>,
+) -> Result<bool, Error> {
+    let decision: Option<Uuid> =
+        sqlx::query_scalar("SELECT account_id FROM support_enforcement_decisions WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut **db)
+            .await?;
+    match decision {
+        None => return Ok(false),
+        Some(account) if account != owner => return Err(Error::NotFound),
+        Some(_) => {}
+    }
+    let (revision, active): (i64, bool) = sqlx::query_as(
+        "WITH locked AS MATERIALIZED (
+             SELECT revision, revoked, effective_at_ms, expires_at_ms
+             FROM support_enforcement_decisions WHERE id = $1 AND account_id = $2 FOR UPDATE
+         ), instant AS MATERIALIZED (
+             SELECT locked.*, extract(epoch FROM clock_timestamp()) * 1000 AS now_ms FROM locked
+         )
+         SELECT revision, NOT revoked AND effective_at_ms <= now_ms AND expires_at_ms > now_ms
+         FROM instant",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(&mut **db)
+    .await?
+    .ok_or(Error::NotFound)?;
+    if matches!(action, Action::Submit(_)) && !active {
+        return Err(Error::SanctionInactive);
+    }
+
+    oteryn_db::mutation_budget(db).await?;
+    sqlx::query(
+        "INSERT INTO support_appeal_workflows (sanction_id, owner_id, typed_enforcement)
+         VALUES ($1, $2, true) ON CONFLICT (sanction_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(&mut **db)
+    .await?;
+    let (workflow, status, acknowledged): (i64, String, bool) = sqlx::query_as(
+        "SELECT version, status, acknowledged FROM support_appeal_workflows
+         WHERE sanction_id = $1 AND owner_id = $2 AND typed_enforcement FOR UPDATE",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(&mut **db)
+    .await?
+    .ok_or(Error::Conflict)?;
+    if matches!(action, Action::Acknowledge) && acknowledged {
+        return Ok(true);
+    }
+    if revision.checked_add(workflow - 1) != Some(expected) {
+        return Err(Error::Conflict);
+    }
+    let submit = matches!(action, Action::Submit(_));
+    oteryn_db::mutation_budget(db).await?;
+    let history = Appeals { enabled: true }
+        .change(db, owner, id, workflow, action)
+        .await?;
+    if submit {
+        oteryn_db::mutation_budget(db).await?;
+        audit_player_submission(db, owner, id, Status::parse(&status)?, workflow, &history).await?;
+    }
+    Ok(true)
+}
+
+async fn audit_player_submission(
+    db: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Uuid,
+    prior: Status,
+    version: i64,
+    history: &History,
+) -> Result<(), Error> {
+    use oteryn_admin::audit::{self, AuditContext};
+    use serde_json::json;
+
+    audit::append(
+        db,
+        audit::Entry {
+            context: AuditContext {
+                actor: Some(owner),
+                request_id: Uuid::now_v7(),
+            },
+            action: "support.enforcement_appeal_submitted",
+            target: &id.to_string(),
+            before: json!({"status": prior.wire(), "version": version}),
+            after: json!({"status": history.status.wire(), "version": history.version}),
+        },
+    )
+    .await
+    .map_err(|_| Error::AuditUnavailable)?;
+    Ok(())
+}
+
 async fn submit_player(
     pool: &sqlx::PgPool,
     actor: Uuid,
@@ -464,9 +596,6 @@ async fn submit_player(
     message: &str,
     deadline: &oteryn_web::session::SessionMutationDeadline,
 ) -> Result<(), Error> {
-    use oteryn_admin::audit::{self, AuditContext};
-    use serde_json::json;
-
     if id.is_nil() || version < 1 {
         return Err(Error::Invalid);
     }
@@ -492,6 +621,27 @@ async fn submit_player(
         return Err(Error::SessionRevoked);
     }
     oteryn_db::mutation_budget(&mut tx).await?;
+    if !change_player_enforcement(&mut tx, actor, id, version, Action::Submit(message)).await? {
+        submit_legacy_player(&mut tx, actor, id, version, message).await?;
+    }
+    oteryn_db::mutation_budget(&mut tx).await?;
+    let expiry = browser_session_expiry(&mut *tx, actor, session_hash)
+        .await?
+        .ok_or(Error::SessionRevoked)?;
+    if !oteryn_db::transaction::arm_commit(&mut tx, Some(expiry)).await? {
+        return Err(Error::Deadline);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn submit_legacy_player(
+    db: &mut Transaction<'_, Postgres>,
+    actor: Uuid,
+    id: Uuid,
+    version: i64,
+    message: &str,
+) -> Result<(), Error> {
     let query = concat!(
         "WITH locked AS MATERIALIZED (
             SELECT status, effective_at, expires_at FROM sanctions
@@ -504,21 +654,21 @@ async fn submit_player(
     let active: bool = sqlx::query_scalar(query)
         .bind(id)
         .bind(actor)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **db)
         .await?
         .ok_or(Error::NotFound)?;
     if !active {
         return Err(Error::SanctionInactive);
     }
-    oteryn_db::mutation_budget(&mut tx).await?;
+    oteryn_db::mutation_budget(db).await?;
     let state: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM support_appeal_workflows WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
+        "SELECT status FROM support_appeal_workflows WHERE sanction_id = $1 AND owner_id = $2 AND NOT typed_enforcement FOR UPDATE",
     )
     .bind(id)
     .bind(actor)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **db)
     .await?;
-    oteryn_db::mutation_budget(&mut tx).await?;
+    oteryn_db::mutation_budget(db).await?;
     let appeals = Appeals { enabled: true };
     let prior = state
         .as_deref()
@@ -526,36 +676,14 @@ async fn submit_player(
         .transpose()?
         .unwrap_or(Status::None);
     if state.is_none() {
-        appeals.register(&mut tx, id, actor).await?;
+        appeals.register(db, id, actor).await?;
     }
-    oteryn_db::mutation_budget(&mut tx).await?;
+    oteryn_db::mutation_budget(db).await?;
     let history = appeals
-        .change(&mut tx, actor, id, version, Action::Submit(message))
+        .change(db, actor, id, version, Action::Submit(message))
         .await?;
-    oteryn_db::mutation_budget(&mut tx).await?;
-    audit::append(
-        &mut tx,
-        audit::Entry {
-            context: AuditContext {
-                actor: Some(actor),
-                request_id: Uuid::now_v7(),
-            },
-            action: "support.enforcement_appeal_submitted",
-            target: &id.to_string(),
-            before: json!({"status": prior.wire(), "version": version}),
-            after: json!({"status": history.status.wire(), "version": history.version}),
-        },
-    )
-    .await
-    .map_err(|_| Error::AuditUnavailable)?;
-    oteryn_db::mutation_budget(&mut tx).await?;
-    let expiry = browser_session_expiry(&mut *tx, actor, session_hash)
-        .await?
-        .ok_or(Error::SessionRevoked)?;
-    if !oteryn_db::transaction::arm_commit(&mut tx, Some(expiry)).await? {
-        return Err(Error::Deadline);
-    }
-    tx.commit().await?;
+    oteryn_db::mutation_budget(db).await?;
+    audit_player_submission(db, actor, id, prior, version, &history).await?;
     Ok(())
 }
 
