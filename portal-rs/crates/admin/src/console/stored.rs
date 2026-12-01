@@ -242,6 +242,18 @@ impl StoredChannel {
         control::store::ownership_lock(&mut tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
+        if !matches!(admission, QueryAdmission::Explicit)
+            && !self
+                .store
+                .sole_live_query_agent(&mut tx, operation)
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .is_some_and(|current| {
+                    current.agent_id == agent.agent_id && current.owner_epoch == agent.owner_epoch
+                })
+        {
+            return Err(Error::Unavailable);
+        }
         let owns: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_agents a WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND a.last_seen_at>clock_timestamp()-interval '30 seconds' AND a.last_seen_at<=clock_timestamp() AND ($3::text IS NULL OR $3=ANY(a.served_worlds)) AND ($4::text IS NULL OR $4=ANY(a.served_nodes)) AND a.advertised_operations @> $5 AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND ($3=ANY(b.served_worlds) OR $4=ANY(b.served_nodes))))")
             .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&target.world_id).bind(&target.node_id)
             .bind(json!([{"operation":operation,"operation_version":1,"kind":"query"}])).fetch_one(&mut *tx).await?;

@@ -837,7 +837,6 @@ impl Store {
         .fetch_all(executor)
         .await?)
     }
-    #[cfg(test)]
     /// An untargeted console view requires one live agent across all scopes.
     pub(crate) async fn sole_live_query_agent(
         &self,

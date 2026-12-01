@@ -481,7 +481,7 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
         title,
         state,
         empty_message: if expired {
-            if english { "Expired" } else { "Wygasłe" }
+            "ops-analytics-expired"
         } else if available {
             "ops-analytics-empty"
         } else {
