@@ -42,6 +42,20 @@ automatically, and the main suite keeps its own Store catalogue and character fe
 
 That is the exact browser command; it runs every project. `--project=pl-390` can be appended for diagnosis. The existing Chromium path can be overridden using `CHROMIUM_PATH`; never run a browser installation command when Chromium is present.
 
+The default launcher leaves weekly journal email delivery off. The localized
+email route case checks that a valid opt-in returns 503 and creates no
+preference. To qualify the successful write and opt-out, stop the default
+launcher and start it again with the local SMTP sink enabled for weekly email.
+Run the focused case against the new scratch directory in all four projects.
+
+```sh
+OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp node local.mjs
+# In the second shell, use the new scratch path.
+node run.mjs /absolute/scratch/env.json test specs/routes.spec.mjs --grep 'account/journal/reports/email'
+```
+
+Both modes check CSRF, invalid form input and the persisted opt-out.
+
 To run just the export and profile quota checks in all four projects, append
 `specs/rate-limits-export-profile.spec.mjs` to that command. The spec uses the
 seed CLI for disposable accounts and the local mTLS producer for character

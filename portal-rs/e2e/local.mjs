@@ -28,6 +28,8 @@ const admin=new pg.Client({connectionString:adminURL});await admin.connect();
 for(const name of [dbName,testName]) await admin.query(`CREATE DATABASE "${name}"`);
 const databaseURL=name=>{const url=new URL(adminURL);url.pathname=`/${name}`;return url.toString();};
 const env={...process.env};
+// Keep the delivery mode explicit in env.json so the browser and services agree.
+env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY ?? 'off';
 function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(directory,e.name)):[path.join(directory,e.name)]);}
 for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
  for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';

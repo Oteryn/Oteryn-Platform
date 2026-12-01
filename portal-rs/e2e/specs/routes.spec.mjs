@@ -84,14 +84,31 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
    const token=await page.locator('input[name=_csrf]').first().inputValue();
    const db=pool();
    try {
-     const enabled=async()=>(await db.query('SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',[account.email])).rows[0]?.email_enabled;
-     const update=fields=>page.request.post(target,{form:{_csrf:token,...fields},headers:{origin:'https://localhost:18443'},maxRedirects:0});
-     expect((await update({enabled:'true'})).status()).toBe(204);
-     expect(await enabled()).toBe(true);
-     await csrfRejected(page,target,{});
-     expect(await enabled(),'missing token cannot change the stored preference').toBe(true);
+     const storedPreference = async () => {
+       const {rows} = await db.query(
+         'SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',
+         [account.email],
+       );
+       return rows[0]?.email_enabled;
+     };
+     const update = fields => page.request.post(target, {
+       form: {_csrf: token, ...fields},
+       headers: {origin: new URL(page.url()).origin},
+       maxRedirects: 0,
+     });
+     const deliveryEnabled = process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY === 'smtp';
+     expect(await storedPreference(), 'fresh account has no stored preference').toBeUndefined();
+     const optIn = await update({enabled: 'true'});
+     expect(optIn.status()).toBe(deliveryEnabled ? 204 : 503);
+     if (!deliveryEnabled) expect(optIn.headers()['cache-control']).toContain('no-store');
+     const expectedPreference = deliveryEnabled ? true : undefined;
+     expect(await storedPreference(), 'only enabled delivery can persist opt-in').toBe(expectedPreference);
+     await csrfRejected(page, target, deliveryEnabled ? {} : {enabled: 'true'});
+     expect(await storedPreference(), 'missing token cannot change the stored preference').toBe(expectedPreference);
+     expect((await update({enabled: 'false'})).status()).toBe(422);
+     expect(await storedPreference(), 'invalid input cannot change the stored preference').toBe(expectedPreference);
      expect((await update({})).status()).toBe(204);
-     expect(await enabled()).toBe(false);
+     expect(await storedPreference()).toBe(false);
    }finally{await db.end();}
  }
  expect(errors).toEqual([]);
