@@ -34,6 +34,26 @@ fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
         .ok_or("empty cookie")?
         .to_owned())
 }
+fn receive_cookies(sent: &str, response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+    let mut cookies: std::collections::BTreeMap<_, _> = sent
+        .split("; ")
+        .filter_map(|pair| pair.split_once('='))
+        .collect();
+    for header in response.headers().get_all(header::SET_COOKIE) {
+        let (name, value) = header
+            .to_str()?
+            .split(';')
+            .next()
+            .and_then(|pair| pair.split_once('='))
+            .ok_or("invalid Set-Cookie")?;
+        cookies.insert(name, value);
+    }
+    Ok(cookies
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; "))
+}
 async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(
         to_bytes(response.into_body(), 100_000).await?.to_vec(),
@@ -49,20 +69,143 @@ fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
 async fn disabled_has_no_routes() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
     let app = router(pool.clone(), false, SessionLayer::new(pool));
+    let token = format!("{}={}", session::COOKIE_NAME, "a".repeat(64));
     for path in [
         "/en/login",
         "/en/login?restart_session=1",
         "/pl/login?restart_session=1",
     ] {
-        let mut restart = request("GET", path, "", "")?;
-        restart
-            .headers_mut()
-            .insert("sec-fetch-site", "same-origin".parse()?);
-        let response = app.clone().oneshot(restart).await?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        for cookie in ["", &token] {
+            let mut restart = request("GET", path, cookie, "")?;
+            restart
+                .headers_mut()
+                .insert("sec-fetch-site", "same-origin".parse()?);
+            let response = app.clone().oneshot(restart).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert!(!body(response).await?.contains("restart_session"));
+        }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_delayed_restart_preserves_signed_in_cookie() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('delayed-restart@example.test',$1,'active',now(),'en') RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = test_login_router(db.pool.clone());
+    let login = "/en/login";
+    let page = app.clone().oneshot(request("GET", login, "", "")?).await?;
+    let retired = cookie(&page)?;
+    let form = |token: &str| {
+        format!("_csrf={token}&email=delayed-restart%40example.test&password=test+password")
+    };
+    let lost = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            login,
+            &retired,
+            &form(csrf(&body(page).await?)?),
+        )?)
+        .await?;
+    assert_eq!(lost.status(), StatusCode::FOUND);
+    let conflict = app
+        .clone()
+        .oneshot(request("GET", login, &retired, "")?)
+        .await?;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict = body(conflict).await?;
+    assert!(conflict.contains("Start a new sign-in"));
+    let query = conflict
+        .split("href=\"?")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or("missing restart link")?;
+    let path = format!("{login}?{query}");
+    let restart = || {
+        let mut req = request("GET", &path, &retired, "")?;
+        req.headers_mut()
+            .insert("sec-fetch-site", "same-origin".parse()?);
+        Ok::<_, Box<dyn std::error::Error>>(req)
+    };
+    let first = app.clone().oneshot(restart()?).await?;
+    let delayed = app.clone().oneshot(restart()?).await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(delayed.status(), StatusCode::OK);
+    let guest = receive_cookies(&retired, &first)?;
+    let first_html = body(first).await?;
+    let first_csrf = csrf(&first_html)?;
+    let retry = app
+        .clone()
+        .oneshot(request("GET", login, &guest, "")?)
+        .await?;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert!(!retry.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(csrf(&body(retry).await?)?, first_csrf);
+    let signed_in = app
+        .clone()
+        .oneshot(request("POST", login, &guest, &form(first_csrf))?)
+        .await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    let current = receive_cookies(&guest, &signed_in)?;
+    // Both requests used the retired cookie. Only apply the second response's
+    // headers after the first tab has delivered its successful login response.
+    let current = receive_cookies(&current, &delayed)?;
+    let replay = app
+        .clone()
+        .oneshot(request("GET", login, &current, "")?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::FOUND);
+    assert_eq!(replay.headers()[header::LOCATION], "/en/");
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
+
+    let retired_guest = app
+        .clone()
+        .oneshot(request("POST", login, &guest, &form(first_csrf))?)
+        .await?;
+    assert_eq!(retired_guest.status(), StatusCode::FORBIDDEN);
+    assert!(!retired_guest.headers().contains_key(header::SET_COOKIE));
+
+    let restart_cookie = cookie(&delayed)?;
+    let delayed_html = body(delayed).await?;
+    let delayed_form = form(csrf(&delayed_html)?);
+    let unrelated_primary = format!("{}={}", session::COOKIE_NAME, "a".repeat(64));
+    let duplicate = format!("{retired}; {restart_cookie}; {restart_cookie}");
+    for (cookies, expected) in [
+        (current, StatusCode::FORBIDDEN),
+        (restart_cookie.clone(), StatusCode::FORBIDDEN),
+        (
+            format!("{unrelated_primary}; {restart_cookie}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (duplicate, StatusCode::BAD_REQUEST),
+    ] {
+        let refused = app
+            .clone()
+            .oneshot(request("POST", login, &cookies, &delayed_form)?)
+            .await?;
+        assert_eq!(refused.status(), expected);
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'"
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?,
+        2
+    );
+    db.close().await
 }
 
 #[tokio::test]
@@ -137,6 +280,7 @@ async fn postgres_lost_rotation_response_restarts_polish_sign_in() -> TestResult
     let fresh_cookie = cookie(&page)?;
     assert_ne!(fresh_cookie, old_cookie);
     assert_ne!(fresh_cookie, new_cookie);
+    let fresh_cookie = receive_cookies(&old_cookie, &page)?;
     let html = body(page).await?;
     let fresh_csrf = csrf(&html)?;
     assert_ne!(fresh_csrf, old_csrf);
@@ -160,7 +304,8 @@ async fn postgres_lost_rotation_response_restarts_polish_sign_in() -> TestResult
         )?)
         .await?;
     assert_eq!(accepted.status(), StatusCode::FOUND);
-    let recovered_cookie = cookie(&accepted)?;
+    assert!(cookie(&accepted)?.starts_with(&format!("{}=", session::COOKIE_NAME)));
+    let recovered_cookie = receive_cookies(&fresh_cookie, &accepted)?;
     for current in [&new_cookie, &recovered_cookie] {
         let replay = app
             .clone()

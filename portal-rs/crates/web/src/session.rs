@@ -19,6 +19,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub const COOKIE_NAME: &str = "__Host-oteryn_session";
+const RESTART_COOKIE_NAME: &str = "__Host-oteryn_restart";
 
 fn native_cookie_name(id: Uuid) -> String {
     format!("__Host-oteryn_native_{id}")
@@ -135,6 +136,7 @@ pub struct BrowserSession {
     agent: String,
     native_target: Option<(Uuid, String)>,
     retired: bool,
+    restart_from: Option<String>,
     inner: Arc<Mutex<Inner>>,
 }
 impl std::fmt::Debug for BrowserSession {
@@ -150,6 +152,7 @@ impl BrowserSession {
             ip,
             native_target: None,
             retired: false,
+            restart_from: None,
             agent: agent
                 .chars()
                 .filter(|c| !c.is_control())
@@ -165,11 +168,19 @@ impl BrowserSession {
         if inner.record.is_some() {
             return Ok(());
         }
-        let id = random_token()?;
+        let proof = random_token()?;
+        let (id, cookie) = match &self.restart_from {
+            // A delayed restart response must never replace the main cookie.
+            Some(primary) => (
+                restart_id(primary, &proof),
+                session_cookie(RESTART_COOKIE_NAME, &proof),
+            ),
+            None => (proof.clone(), cookie(&proof)),
+        };
         let csrf = random_token()?;
         let session_id = sqlx::query_scalar("INSERT INTO web_sessions (id_hash, csrf_token, ip, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)) RETURNING session_id")
             .bind(hash(&id)).bind(&csrf).bind(self.ip.map(|ip| ip.to_string())).bind(&self.agent).bind(f64::from(self.config.idle_seconds)).bind(f64::from(self.config.absolute_seconds)).fetch_one(&self.pool).await?;
-        inner.cookie = Some(cookie(&id));
+        inner.cookie = Some(cookie);
         inner.record = Some(Record {
             session_id,
             id,
@@ -760,7 +771,11 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     Ok(())
 }
 fn cookie(id: &str) -> String {
-    format!("{COOKIE_NAME}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
+    session_cookie(COOKIE_NAME, id)
+}
+
+fn session_cookie(name: &str, id: &str) -> String {
+    format!("{name}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
 }
 
 #[derive(Clone, Debug)]
@@ -884,17 +899,30 @@ async fn with_session(
 
 const RESTART_SESSION_QUERY: &str = "restart_session=1";
 
+fn is_login_navigation(path: &str) -> bool {
+    matches!(
+        path,
+        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+    )
+}
+
+fn restart_requested(request: &Request) -> bool {
+    let mut sites = request.headers().get_all("sec-fetch-site").iter();
+    request.method() == Method::GET
+        && is_login_navigation(request.uri().path())
+        && request.uri().query() == Some(RESTART_SESSION_QUERY)
+        && sites.next().is_some_and(|site| site == "same-origin")
+        && sites.next().is_none()
+}
+
 /// Show a conflict for a retired token without replacing the browser's cookie.
-/// An explicit same-origin login GET can continue with an empty session.
+/// An explicit same-origin login GET can start a new guest session.
 fn retired_navigation(request: &Request) -> Option<Response> {
     use crate::Language;
 
     let path = request.uri().path();
     let cache = [(header::CACHE_CONTROL, "private, no-store")];
-    if !matches!(
-        path,
-        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
-    ) {
+    if !is_login_navigation(path) {
         let message = if path.starts_with("/en/") {
             "Your session changed. Reload this page to continue."
         } else {
@@ -902,12 +930,7 @@ fn retired_navigation(request: &Request) -> Option<Response> {
         };
         return Some((StatusCode::CONFLICT, cache, message).into_response());
     }
-    let mut sites = request.headers().get_all("sec-fetch-site").iter();
-    if request.method() == Method::GET
-        && request.uri().query() == Some(RESTART_SESSION_QUERY)
-        && sites.next().is_some_and(|site| site == "same-origin")
-        && sites.next().is_none()
-    {
+    if restart_requested(request) {
         return None;
     }
     let language = crate::surface::path_language(path)
@@ -933,6 +956,49 @@ fn retired_navigation(request: &Request) -> Option<Response> {
     )
 }
 
+fn restart_id(primary: &str, proof: &str) -> String {
+    // Bind the guest proof to the replaced cookie in a distinct hash namespace.
+    format!("{primary}:{proof}")
+}
+
+async fn load_record(
+    layer: &SessionLayer,
+    id: &str,
+    refresh: bool,
+    guest_only: bool,
+) -> Result<Option<Record>, sqlx::Error> {
+    let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
+        sqlx::query_as(
+            "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+            idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$3))
+            WHERE id_hash=$1 AND (NOT $2 OR account_id IS NULL)
+              AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+            RETURNING session_id,csrf_token,account_id",
+        )
+        .bind(hash(id))
+        .bind(guest_only)
+        .bind(f64::from(layer.config.idle_seconds))
+        .fetch_optional(&layer.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT session_id,csrf_token,account_id FROM web_sessions
+             WHERE id_hash=$1 AND (NOT $2 OR account_id IS NULL)
+               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(id))
+        .bind(guest_only)
+        .fetch_optional(&layer.pool)
+        .await?
+    };
+    Ok(row.map(|(session_id, csrf, account_id)| Record {
+        session_id,
+        id: id.to_owned(),
+        csrf,
+        account_id,
+    }))
+}
+
 async fn run(
     layer: &SessionLayer,
     request: &mut Request,
@@ -952,35 +1018,14 @@ async fn run(
         .unwrap_or_default();
     let mut session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
     if let Some(id) = cookie_id(request.headers())? {
-        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
-            sqlx::query_as(
-                "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
-                idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
-             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                AND absolute_expires_at>clock_timestamp()
-             RETURNING session_id,csrf_token,account_id",
-            )
-            .bind(hash(id))
-            .bind(f64::from(layer.config.idle_seconds))
-            .fetch_optional(&layer.pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                "SELECT session_id,csrf_token,account_id FROM web_sessions
-                 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                 AND absolute_expires_at>clock_timestamp()",
-            )
-            .bind(hash(id))
-            .fetch_optional(&layer.pool)
-            .await?
-        };
-        if let Some((session_id, csrf, account_id)) = row {
-            session.inner.lock().await.record = Some(Record {
-                session_id,
-                id: id.into(),
-                csrf,
-                account_id,
-            });
+        let mut record = load_record(layer, id, refresh, false).await?;
+        if record.is_none()
+            && let Some(proof) = named_cookie(request.headers(), RESTART_COOKIE_NAME)?
+        {
+            record = load_record(layer, &restart_id(id, proof), refresh, true).await?;
+        }
+        if let Some(record) = record {
+            session.inner.lock().await.record = Some(record);
         } else if refresh {
             session.retired = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens retired
@@ -991,6 +1036,9 @@ async fn run(
             .bind(hash(id))
             .fetch_one(&layer.pool)
             .await?;
+            if restart_requested(request) {
+                session.restart_from = Some(id.to_owned());
+            }
         }
     }
     if let Some(attempt) = NativeLoginSelector::from_uri(request.uri())
