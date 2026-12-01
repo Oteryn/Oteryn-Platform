@@ -1097,8 +1097,14 @@ impl CoinPurchases {
         if let Some(existing) = self.find(payer, request.request_id).await? {
             return self.replay(payer, existing, request).await;
         }
-        if let Some(character) = request.character_id {
-            self.owned(payer, character).await?;
+        if let Some(character) = request.character_id
+            && let Err(error) = self.owned(payer, character).await
+        {
+            // The order may have committed before the projection lost ownership.
+            return match self.find(payer, request.request_id).await? {
+                Some(existing) => self.replay(payer, existing, request).await,
+                None => Err(error),
+            };
         }
         let row = match self.insert_order(payer, request).await? {
             Created::Inserted(row) => row,
@@ -1123,12 +1129,9 @@ impl CoinPurchases {
             lock_character_issuance(&mut tx).await?;
             lock_character_purchase_account(&mut tx, payer).await?;
         }
-        if let Some(reason) = self.restriction(&mut tx, payer).await? {
-            tx.rollback().await?;
-            self.refused(payer, request.request_id, "order", &reason)
-                .await?;
-            return Err(CoinError::Conflict);
-        }
+        // Read restrictions under the account lock before taking the payer lock.
+        // Apply the refusal only after resolving a concurrently committed order.
+        let restriction = self.restriction(&mut tx, payer).await?;
         // Share the payer lock with issuance; replays bypass allocation budgets.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90105))")
             .bind(payer)
@@ -1145,6 +1148,12 @@ impl CoinPurchases {
         .await?;
         if let Some(prior) = prior {
             return Ok(Created::Existing(order_row(&prior)?));
+        }
+        if let Some(reason) = restriction {
+            tx.rollback().await?;
+            self.refused(payer, request.request_id, "order", &reason)
+                .await?;
+            return Err(CoinError::Conflict);
         }
         // A reversal records its hold under the wallet row lock: share it, then
         // recheck, so a hold committed while this create waited is not missed.
@@ -2177,6 +2186,8 @@ pub(crate) async fn sandbox_receipt_in(
 
 #[cfg(test)]
 pub(super) mod cutover_tests {
+    mod replay;
+
     use super::*;
     use crate::{PaymentEvent, coin::parse_packages};
     use oteryn_wallet::{
@@ -2222,12 +2233,39 @@ pub(super) mod cutover_tests {
     }
 
     impl CoinHost for Host {
-        fn payer<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
-            Box::pin(async { Err(CoinError::Unauthorized) })
+        fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
+            Box::pin(async { crate::coin::canonical_id(bearer).ok_or(CoinError::Unauthorized) })
         }
 
-        fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
-            Box::pin(async { Ownership::NotOwned })
+        fn ownership(&self, payer: Uuid, character: Uuid) -> HostFuture<'_, Ownership> {
+            Box::pin(async move {
+                match self.0.acquire().await {
+                    Ok(mut db) => self.ownership_in(&mut db, payer, character).await,
+                    Err(_) => Ownership::Unavailable,
+                }
+            })
+        }
+
+        fn ownership_in<'a>(
+            &'a self,
+            db: &'a mut PgConnection,
+            payer: Uuid,
+            character: Uuid,
+        ) -> HostFuture<'a, Ownership> {
+            Box::pin(async move {
+                match sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM account_characters WHERE account_id=$1 AND character_id=$2)",
+                )
+                .bind(payer)
+                .bind(character)
+                .fetch_one(db)
+                .await
+                {
+                    Ok(true) => Ownership::Owned,
+                    Ok(false) => Ownership::NotOwned,
+                    Err(_) => Ownership::Unavailable,
+                }
+            })
         }
 
         fn restriction_in<'a>(
