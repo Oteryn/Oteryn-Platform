@@ -447,12 +447,16 @@ impl Service {
                              OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                                  AND e.effect->'action'->'Dispute'->>'status'='won'
                                  AND EXISTS (
-                                     SELECT FROM coin_capture_reversals r
+                                     SELECT FROM (
+                                         SELECT order_id,dispute_id FROM coin_capture_reversals WHERE phase='lost'
+                                         UNION ALL
+                                         SELECT order_id,dispute_id FROM stripe_legacy_dispute_fences
+                                     ) r
                                      JOIN stripe_dispute_revisions d
                                        ON d.environment=c.environment AND d.merchant=c.merchant
                                       AND d.order_id=c.order_id AND d.event_id=e.event_id
                                       AND d.dispute_id=r.dispute_id AND d.capture_id=c.capture_id
-                                     WHERE r.order_id=c.order_id AND r.phase='lost'
+                                     WHERE r.order_id=c.order_id
                                        AND NOT EXISTS (
                                            SELECT FROM stripe_dispute_revisions newer
                                            WHERE newer.order_id=c.order_id AND newer.environment=c.environment
@@ -739,6 +743,9 @@ impl Service {
                              SELECT FROM coin_capture_reversals loss
                              WHERE loss.order_id=c.order_id AND loss.dispute_id=$6 AND loss.phase='lost'
                                AND loss.minor_units<>$7
+                         ) AND NOT EXISTS (
+                             SELECT FROM stripe_legacy_dispute_fences loss
+                             WHERE loss.order_id=c.order_id AND loss.dispute_id=$6 AND loss.minor_units<>$7
                          ) FROM stripe_capture_evidence c
                          WHERE order_id=$1 AND environment=$2 AND merchant=$3",
                     )
@@ -805,10 +812,13 @@ impl Service {
         // Full reversals must also account for any previous incremental effects.
         let incremental = reversal
             && (effect.amount.minor_units != binding.minor_units
+                || matches!(effect.action, Action::Dispute(_))
                 || binding.delivered
                 || sqlx::query_scalar::<_, bool>(
                     "SELECT o.receipt_id IS NOT NULL OR EXISTS (
                          SELECT FROM coin_capture_reversals WHERE order_id=o.id
+                         UNION ALL
+                         SELECT FROM stripe_legacy_dispute_fences WHERE order_id=o.id
                      ) FROM coin_purchase_orders o WHERE o.id=$1",
                 )
                 .bind(binding.order_id)
@@ -828,19 +838,9 @@ impl Service {
             },
             state,
         };
-        if reversal
-            && (incremental || matches!(&effect.action, Action::Dispute(d) if d.status == "won"))
-        {
-            let phase = match &effect.action {
-                Action::Refund { .. } => CapturePhase::Refund,
-                Action::Dispute(dispute) if dispute.status == "won" => {
-                    CapturePhase::Won(&dispute.id)
-                }
-                Action::Dispute(dispute) => CapturePhase::Lost(&dispute.id, dispute.debit_proven),
-                _ => return Err(Error::InvalidInput),
-            };
+        if incremental {
             return self
-                .apply_capture_reversal(tx, merchant, event, &coin_event, phase, &effect.action)
+                .apply_capture_reversal(tx, merchant, event, &coin_event, effect)
                 .await;
         }
         match self.coins.verified_webhook_in(tx, &coin_event).await {
@@ -872,9 +872,14 @@ impl Service {
         merchant: &str,
         event: &Journal,
         coin_event: &CoinEvent,
-        phase: CapturePhase<'_>,
-        action: &Action,
+        effect: &Effect,
     ) -> Result<(Option<Outcome>, bool), Error> {
+        let phase = match &effect.action {
+            Action::Refund { .. } => CapturePhase::Refund,
+            Action::Dispute(dispute) if dispute.status == "won" => CapturePhase::Won(&dispute.id),
+            Action::Dispute(dispute) => CapturePhase::Lost(&dispute.id, dispute.debit_proven),
+            _ => return Err(Error::InvalidInput),
+        };
         let mut attempt = tx.begin().await?;
         // Link the shared reversal journal to the authenticated inbox digest
         // using the same environment/merchant key as payment event deduplication.
@@ -896,13 +901,17 @@ impl Service {
                 &mut attempt,
                 coin_event,
                 phase,
-                match action {
+                match &effect.action {
                     Action::Refund { payout, .. } => payout.as_ref(),
                     _ => None,
                 },
             )
             .await
         {
+            Ok(None) if matches!(phase, CapturePhase::Won(_)) => {
+                attempt.rollback().await?;
+                Ok((None, false))
+            }
             Ok(outcome) => {
                 attempt.commit().await?;
                 Ok((outcome, false))
@@ -1005,6 +1014,9 @@ impl Service {
             let eligible: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
                      SELECT FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
+                     UNION ALL
+                     SELECT FROM stripe_legacy_dispute_fences
+                     WHERE order_id=$1 AND dispute_id=$2 AND environment=$3 AND merchant=$4
                  ) AND NOT EXISTS (
                      SELECT FROM stripe_dispute_revisions
                      WHERE order_id=$1 AND environment=$3 AND merchant=$4 AND dispute_id=$2

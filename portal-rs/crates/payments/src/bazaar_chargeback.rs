@@ -373,7 +373,8 @@ impl CoinPurchases {
             return Err(Error::IllegalTransition);
         }
         lock_wallets(tx, order.id, payer).await?;
-        if qualified && let CapturePhase::Won(dispute) = phase {
+        if let (Some(merchant), CapturePhase::Won(dispute)) = (self.provider.merchant(), phase) {
+            adopt_legacy_dispute_fence(tx, &order, dispute, merchant).await?;
             return reinstate_dispute(tx, event, &order, dispute).await;
         }
         let (label, dispute) = phase.fields();
@@ -785,7 +786,11 @@ async fn capture_totals(
             FROM reversals WHERE effective_phase='lost' AND dispute_id IS DISTINCT FROM $4
             GROUP BY dispute_id
          )
-         SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0) AS refunded,
+         SELECT GREATEST(max(minor_units) FILTER (WHERE phase='refund'), COALESCE((
+                    SELECT $3 FROM coin_purchase_reversals
+                    WHERE order_id=$1 AND kind='refund' AND provider='stripe' AND NOT partial
+                      AND outcome='fenced'
+                ),0)) AS refunded,
                 COALESCE(sum(coins-compensated),0)::bigint
                   - COALESCE((SELECT sum(c.gross)::bigint FROM coin_reversal_compensations c
                               JOIN bazaar_capture_reversal_allocations a ON a.id=c.reversal_id
@@ -822,10 +827,89 @@ struct ReinstatementLiability {
     net: i64,
     debited: i64,
     operation: Option<Uuid>,
+    compensated: i64,
+    previously_waived: i64,
     /// Position of this seller tranche in the original sale's rounded payout.
     gross_before: i64,
     price: i64,
     proceeds: i64,
+}
+
+async fn adopt_legacy_dispute_fence(
+    db: &mut PgConnection,
+    order: &ReversalOrder,
+    dispute: &str,
+    merchant: &str,
+) -> Result<(), Error> {
+    // Old workers recorded the full pre-credit loss as a native fence.
+    // Replace it only inside the authenticated win's savepoint.
+    let adopted = sqlx::query(
+        "WITH legacy AS MATERIALIZED (
+             SELECT * FROM stripe_legacy_dispute_fences
+             WHERE order_id=$1 AND dispute_id=$2 AND environment=$3 AND merchant=$4
+         ), event AS (
+             INSERT INTO stripe_events(event_id,body_sha256,outcome)
+             SELECT provider_event_id,body_sha256,'applied' FROM legacy
+             ON CONFLICT DO NOTHING
+         ), removed AS (
+             DELETE FROM coin_purchase_reversals r USING legacy l
+             WHERE r.id=l.id RETURNING r.*
+         ), archived AS (
+             INSERT INTO stripe_retired_dispute_fences SELECT * FROM removed
+             RETURNING id,payer_account_id
+         )
+         INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,dispute_id,
+               minor_units,coins,allocated,debited,dispute_debit_proven,created_at)
+         SELECT l.id,l.order_id,l.provider_event_id,a.payer_account_id,'lost',l.dispute_id,
+                l.minor_units,0,0,0,l.debit_proven,l.created_at
+         FROM legacy l JOIN archived a USING(id)",
+    )
+    .bind(order.id)
+    .bind(dispute)
+    .bind(&order.environment)
+    .bind(merchant)
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if adopted == 0 {
+        return Ok(());
+    }
+    // The old native path could ignore a signed full refund once the dispute
+    // fence existed. Keep that independent return in the same capture journal.
+    sqlx::query(
+        "WITH refund AS MATERIALIZED (
+             SELECT stripe_scoped_provider_event_id(e.environment,e.merchant,e.event_id) AS id,
+                    e.body_sha256,e.received_at,c.minor_units
+             FROM stripe_capture_evidence c
+             JOIN stripe_verified_events e ON e.environment=c.environment AND e.merchant=c.merchant
+               AND e.effect->>'payment_intent'=c.payment_intent
+             WHERE c.order_id=$1 AND c.environment=$2 AND c.merchant=$3
+               AND e.kind='charge.refunded' AND e.outcome='ignored'
+               AND e.effect->'action'->'Refund'->>'capture'=c.capture_id
+               AND e.effect->'action'->'Refund'->>'charge_amount'=c.minor_units::text
+               AND e.effect->'amount'->>'minor_units'=c.minor_units::text
+               AND e.effect->'amount'->>'currency'=c.currency
+               AND NOT EXISTS (
+                   SELECT FROM coin_capture_reversals r
+                   WHERE r.order_id=c.order_id AND r.phase='refund' AND r.minor_units=c.minor_units
+               )
+             ORDER BY e.received_at,e.event_id LIMIT 1
+         ), event AS (
+             INSERT INTO stripe_events(event_id,body_sha256,outcome)
+             SELECT id,body_sha256,'applied' FROM refund ON CONFLICT DO NOTHING
+         )
+         INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,
+                  minor_units,coins,allocated,debited,dispute_debit_proven,created_at)
+         SELECT $4,$1,id,$5,'refund',minor_units,0,0,0,false,received_at FROM refund",
+    )
+    .bind(order.id)
+    .bind(&order.environment)
+    .bind(merchant)
+    .bind(oteryn_core::new_id())
+    .bind(order.payer)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 async fn reinstate_dispute(
@@ -868,14 +952,24 @@ async fn reinstate_dispute(
     .bind(order.coins)
     .fetch_one(&mut *tx)
     .await?;
+    let disputed = totals.proven_disputed.max(totals.unproven_disputed);
+    let proven = if voluntary_minor > 0
+        && refunded == voluntary_minor
+        && disputed == order.minor_units - voluntary_minor
+    {
+        disputed
+    } else {
+        totals.proven_disputed
+    };
     let covered = covered_principal(
         order.minor_units,
         refunded,
-        totals.proven_disputed,
+        proven,
         totals.unproven_disputed,
     );
+    let available = order.coins - voluntary.coins;
     let surviving = if covered == order.minor_units {
-        order.coins - voluntary.coins
+        available
     } else {
         crate::refund_policy::proportional_amount(
             order.minor_units,
@@ -883,20 +977,10 @@ async fn reinstate_dispute(
             covered.saturating_sub(voluntary_minor),
         )
         .map_err(|_| Error::InvalidInput)?
+        .min(available)
     };
-    let dispute_reversed: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(coins),0)::bigint FROM coin_capture_reversals
-         WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'",
-    )
-    .bind(order.id)
-    .bind(dispute)
-    .fetch_one(&mut *tx)
-    .await?;
-    let restore = totals
-        .reversed_coins
-        .saturating_sub(surviving.saturating_sub(withheld).max(0))
-        .max(0)
-        .min(dispute_reversed);
+    let restore = (totals.reversed_coins - (surviving - withheld).max(0)).max(0);
+    let release = (withheld - surviving).max(0);
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
         "INSERT INTO stripe_dispute_reinstatements(id,order_id,dispute_id,event_id,coins)
@@ -906,7 +990,7 @@ async fn reinstate_dispute(
     .bind(order.id)
     .bind(dispute)
     .bind(&event.event_id)
-    .bind(restore)
+    .bind(restore + release)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -914,36 +998,36 @@ async fn reinstate_dispute(
         return Ok(Some(Outcome::Ignored));
     }
 
-    // Reverse the tail of the original recovery: payer liability was taken
-    // after the seller allocations. Keep any principal still lost to refunds.
+    // Recovery was rounded across the capture. Unwind its latest outstanding
+    // tranches, including the marginal coin when a different loss crossed the boundary.
     let liabilities: Vec<ReinstatementLiability> = sqlx::query_as(
-        "WITH lost AS (
-             SELECT * FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
-         ), seller AS (
-             SELECT a.id,a.seller,a.gross,a.net,a.debited,a.debit_operation_id,
-                    orig.gross_before + sum(a.gross) OVER (
+        "WITH seller AS (
+             SELECT a.id,a.seller AS account,a.gross,a.net,a.debited,a.debit_operation_id AS operation,
+                    COALESCE(a.gross_before, orig.gross_before + sum(a.gross) OVER (
                         PARTITION BY a.sale_allocation_id ORDER BY r.created_at,r.id
-                    )::bigint - a.gross AS gross_before,
-                    s.amount AS price,s.seller_net AS proceeds,r.created_at,orig.position
+                    )::bigint - a.gross) AS gross_before,
+                    s.amount AS price,s.seller_net AS proceeds,r.created_at,r.id AS recovery_id,
+                    s.completed_at AS sale_time,s.id AS sale_id,orig.position,orig.id AS allocation_id
              FROM bazaar_capture_reversal_allocations a
              JOIN coin_capture_reversals r ON r.id=a.reversal_id
              JOIN wallet_bazaar_sale_allocations orig ON orig.id=a.sale_allocation_id
              JOIN bazaar_settlements s ON s.id=orig.sale_id
              WHERE r.order_id=$1
-         )
-         SELECT * FROM (
+         ), recovery AS (
              SELECT r.id,r.payer AS account,r.coins-r.allocated AS gross,r.coins-r.allocated AS net,
                     r.debited,CASE WHEN r.debited>0 THEN r.id END AS operation,
                     0::bigint AS gross_before,1::bigint AS price,1::bigint AS proceeds,
-                    r.created_at,9223372036854775807::bigint AS position
-             FROM lost r WHERE r.coins>r.allocated
+                    r.created_at,r.id AS recovery_id,NULL::timestamptz AS sale_time,NULL::uuid AS sale_id,
+                    NULL::bigint AS position,NULL::uuid AS allocation_id
+             FROM coin_capture_reversals r WHERE r.order_id=$1 AND r.coins>r.allocated
              UNION ALL
-             SELECT a.id,a.seller,a.gross,a.net,a.debited,a.debit_operation_id,
-                    a.gross_before,a.price,a.proceeds,a.created_at,a.position
-             FROM seller a JOIN bazaar_capture_reversal_allocations b USING(id)
-             JOIN lost r ON r.id=b.reversal_id
-         ) recovery ORDER BY created_at DESC,position DESC,id DESC",
-    ).bind(order.id).bind(dispute).fetch_all(&mut *tx).await?;
+             SELECT * FROM seller
+         )
+         SELECT recovery.*,COALESCE(c.gross,0) AS compensated,COALESCE(c.waived,0) AS previously_waived
+         FROM recovery LEFT JOIN coin_reversal_compensations c ON c.reversal_id=recovery.id
+         WHERE recovery.gross>COALESCE(c.gross,0)
+         ORDER BY created_at DESC,recovery_id DESC,sale_time DESC,sale_id DESC,position DESC,allocation_id DESC",
+    ).bind(order.id).fetch_all(&mut *tx).await?;
     // Reopen the purchase before returning a debit to its original lot.
     if covered < order.minor_units {
         sqlx::query("UPDATE payment_intents SET state='succeeded',updated_at=now() WHERE id=$1 AND state='chargeback'")
@@ -954,11 +1038,12 @@ async fn reinstate_dispute(
         if remaining == 0 {
             break;
         }
-        let gross = remaining.min(liability.gross);
+        let gross = remaining.min(liability.gross - liability.compensated);
         let net_at = |quantity| {
             i128::from(quantity) * i128::from(liability.proceeds) / i128::from(liability.price)
         };
-        let end = liability.gross_before + liability.gross;
+        let original_end = liability.gross_before + liability.gross;
+        let end = original_end - liability.compensated;
         let net =
             i64::try_from(net_at(end) - net_at(end - gross)).map_err(|_| Error::InvalidInput)?;
         if net > liability.net {
@@ -969,7 +1054,7 @@ async fn reinstate_dispute(
         ).bind(liability.id).bind(liability.account).fetch_one(&mut *tx).await?;
         let waived = net.min(owed);
         sqlx::query(
-            "INSERT INTO coin_reversal_compensations(reversal_id,reinstatement_id,gross,waived)
+            "INSERT INTO coin_reversal_compensation_entries(reversal_id,reinstatement_id,gross,waived)
              VALUES($1,$2,$3,$4)",
         )
         .bind(liability.id)
@@ -978,7 +1063,17 @@ async fn reinstate_dispute(
         .bind(waived)
         .execute(&mut *tx)
         .await?;
-        let repay = (net - waived).min(liability.net - liability.debited - owed);
+        let previously_repaid: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(o.amount),0)::bigint
+             FROM wallet_operations o WHERE o.reference_id=$1
+               AND o.kind='adjustment' AND o.reason='stripe-dispute-reinstatement'
+               AND NOT EXISTS (SELECT FROM wallet_lot_allocations a WHERE a.operation_id=o.id)",
+        )
+        .bind(liability.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let settled = liability.net - liability.debited - owed - liability.previously_waived;
+        let repay = (net - waived).min((settled - previously_repaid).max(0));
         let debit = net - waived - repay;
         if debit > 0 {
             let operation = liability.operation.ok_or(Error::InvalidInput)?;
@@ -1009,6 +1104,17 @@ async fn reinstate_dispute(
         return Err(Error::InvalidInput);
     }
 
+    if release > 0 {
+        oteryn_wallet::bazaar_funding::release_withheld_purchase_in(
+            tx,
+            order.payer,
+            order.id,
+            key,
+            release,
+        )
+        .await
+        .map_err(wallet_error)?;
+    }
     let target = (order.intent_state == "chargeback").then_some(if refunded >= order.minor_units {
         OrderState::Refunded
     } else if covered == order.minor_units {
@@ -1065,7 +1171,7 @@ async fn reinstate_dispute(
         &order.id.to_string(),
         key,
         Value::Null,
-        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore}),
+        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore,"released_withholding":release}),
     )
     .await?;
     Ok(Some(Outcome::Applied))
@@ -1390,14 +1496,14 @@ async fn recover(
             .map_err(wallet_error)?;
         let insert = if capture {
             "INSERT INTO bazaar_capture_reversal_allocations
-             (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8)"
+             (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id,gross_before)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)"
         } else {
             "INSERT INTO bazaar_chargeback_allocations
              (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id,commission)
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$5-$6)"
         };
-        sqlx::query(insert)
+        let query = sqlx::query(insert)
             .bind(liability)
             .bind(key)
             .bind(a.id)
@@ -1405,9 +1511,9 @@ async fn recover(
             .bind(gross)
             .bind(net)
             .bind(debited)
-            .bind((debited > 0).then_some(debit))
-            .execute(&mut *db)
-            .await?;
+            .bind((debited > 0).then_some(debit));
+        let query = if capture { query.bind(before) } else { query };
+        query.execute(&mut *db).await?;
         audit(
             db,
             "coin_purchase.bazaar_seller_reversal",
@@ -1492,7 +1598,7 @@ async fn cancel_hold(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         Amount, IntentState, PaymentEvent,
@@ -1719,6 +1825,30 @@ mod tests {
             OrderState::Paid
         );
 
+        let (listing, sale) =
+            record_seller_sale(pool, payer, seller, &order, gross, 450, payer_balance).await?;
+        Ok(SellerSale {
+            service,
+            provider,
+            payer,
+            seller,
+            order,
+            intent_id,
+            provider_reference,
+            listing,
+            sale,
+        })
+    }
+
+    pub(crate) async fn record_seller_sale(
+        pool: &PgPool,
+        payer: Uuid,
+        seller: Uuid,
+        order: &crate::coin::CoinOrder,
+        gross: i64,
+        seller_net: i64,
+        payer_balance: i64,
+    ) -> TestResult<(Uuid, Uuid)> {
         let listing = Uuid::now_v7();
         let sale = Uuid::now_v7();
         let capture = Uuid::now_v7();
@@ -1738,8 +1868,8 @@ mod tests {
                  VALUES($1,$2,'character','auction','coins',$4,false,'completed',now(),$3,$4,$1,true,true)")
         .bind(listing).bind(seller).bind(payer).bind(gross).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
-                 VALUES($1,$2,$3,$4,'coins',$5,$5-450,450,$2,'fixture',now())")
-        .bind(sale).bind(listing).bind(payer).bind(seller).bind(gross).execute(&mut *tx).await?;
+                 VALUES($1,$2,$3,$4,'coins',$5,$5-$6,$6,$2,'fixture',now())")
+        .bind(sale).bind(listing).bind(payer).bind(seller).bind(gross).bind(seller_net).execute(&mut *tx).await?;
         sqlx::query(
             "INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount,reference_id)
                  VALUES($1,'capture',$2,$3,$4,$5)",
@@ -1770,19 +1900,10 @@ mod tests {
     .bind(gross)
     .execute(&mut *tx)
     .await?;
-        wallet::bazaar_funding::credit_sale_in(&mut tx, capture, sale, seller, gross, 450).await?;
+        wallet::bazaar_funding::credit_sale_in(&mut tx, capture, sale, seller, gross, seller_net)
+            .await?;
         tx.commit().await?;
-        Ok(SellerSale {
-            service,
-            provider,
-            payer,
-            seller,
-            order,
-            intent_id,
-            provider_reference,
-            listing,
-            sale,
-        })
+        Ok((listing, sale))
     }
 
     async fn seller_reversal(spent: i64, first_state: IntentState) -> TestResult {

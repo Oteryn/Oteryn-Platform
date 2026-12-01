@@ -213,7 +213,12 @@ WITH accounts AS MATERIALIZED (
         FROM (
             SELECT coalesce(sum(d.amount), 0) AS paid FROM wallet_operations d
             WHERE d.kind = 'debt_settlement' AND d.account_id = l.account_id
-              AND d.reference_id = coalesce(sale.capture_operation_id, l.credit_operation_id)
+              AND (d.reference_id = coalesce(sale.capture_operation_id, l.credit_operation_id)
+                   OR EXISTS (
+                       SELECT FROM wallet_operations release WHERE release.id=d.reference_id
+                         AND release.reference_id=l.purchase_id
+                         AND release.reason='stripe-withheld-principal-released'
+                   ))
         ) debt
     ) credit
     CROSS JOIN LATERAL (
@@ -222,7 +227,8 @@ WITH accounts AS MATERIALIZED (
         SELECT coalesce(sum(s.coins) FILTER (WHERE s.source_operation_id IS NULL), 0) AS debited,
                coalesce(sum(s.coins) FILTER (WHERE s.source_operation_id IS NOT NULL AND
                    (o.kind IN ('release', 'transfer_reversal') OR
-                    (o.kind = 'adjustment' AND o.reason IN ('allocation-refund', 'bazaar-listing-deposit-refund')))),
+                    (o.kind = 'adjustment' AND o.reason IN ('allocation-refund', 'bazaar-listing-deposit-refund',
+                                                          'stripe-dispute-reinstatement')))),
                    0) AS returnable
         FROM wallet_lot_allocations s
         JOIN wallet_operations o ON o.id = s.operation_id
@@ -360,6 +366,28 @@ mod tests {
             output,
             "Wallet lot reconciliation: 2 account(s) checked, 0 violation(s)\n"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stripe_reinstated_allocations_count_toward_lot_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (code, output) = run_case(
+            "INSERT INTO wallet_operations (id,kind,account_id,amount,reason) VALUES
+                 ('00000000-0000-0000-0000-000000000015','adjustment',
+                  '00000000-0000-0000-0000-000000000001',10,'stripe-dispute-reinstatement');
+             INSERT INTO wallet_entries (id,operation_id,account_id,available_delta,reserved_delta) VALUES
+                 ('00000000-0000-0000-0000-000000000025','00000000-0000-0000-0000-000000000015',
+                  '00000000-0000-0000-0000-000000000001',10,0);
+             INSERT INTO wallet_lot_allocations
+                 (operation_id,position,purchase_id,coins,was_pending,source_operation_id,source_position) VALUES
+                 ('00000000-0000-0000-0000-000000000015',1,'00000000-0000-0000-0000-000000000031',10,true,
+                  '00000000-0000-0000-0000-000000000013',1);
+             UPDATE wallet_purchase_lots SET remaining=80;",
+            Some(ACCOUNT),
+        )
+        .await?;
+        assert_eq!(code, ExitCode::SUCCESS, "{output}");
         Ok(())
     }
 

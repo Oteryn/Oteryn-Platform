@@ -290,6 +290,51 @@ async fn ordinary_browser_export(pool: &PgPool, token: &str) -> TestResult<Value
 }
 
 #[tokio::test]
+async fn postgres_owner_export_keeps_the_retired_stripe_dispute_fence() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (payer, token) = journal_owner(&pool, "fence-owner", 'a').await?;
+    let (other, other_token) = journal_owner(&pool, "fence-other", 'b').await?;
+    let fence: Uuid = sqlx::query_scalar(
+        "WITH q AS (
+             INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,
+                                              exponent,environment,expires_at)
+             VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,'stripe:production',now()) RETURNING *
+         ), o AS (
+             INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
+                     minor_units,currency,exponent,environment,payment_intent_id,state,code)
+             SELECT uuidv7(),payer_account_id,uuidv7(),id,package_id,coins,minor_units,currency,
+                    exponent,environment,uuidv7(),'processing','COIN_ORDER_PROCESSING' FROM q
+             RETURNING id,coins
+         )
+         INSERT INTO stripe_retired_dispute_fences(id,order_id,payer_account_id,kind,provider,
+                                                   provider_event_id,coins,debited,outcome)
+         SELECT uuidv7(),id,$1,'chargeback','stripe','stripe:fixture',coins,0,'fenced' FROM o
+         RETURNING id",
+    )
+    .bind(payer)
+    .fetch_one(&pool)
+    .await?;
+    let own = ordinary_browser_export(&pool, &token).await?;
+    assert_eq!(own["coin_purchase_reversals"][0]["id"], fence.to_string());
+    assert_eq!(own["coin_purchase_reversals"][0]["outcome"], "fenced");
+    assert!(
+        own["coin_purchase_reversals"][0]
+            .get("provider_event_id")
+            .is_none()
+    );
+    let stranger = ordinary_browser_export(&pool, &other_token).await?;
+    assert_ne!(payer, other);
+    assert!(
+        stranger["coin_purchase_reversals"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_export_keeps_wallet_confirmation_mail_metadata_only() -> TestResult {
     use oteryn_wallet::op_auth::{Binding, Challenge, Effect, prepare_in};
 

@@ -220,6 +220,50 @@ pub async fn restore_chargeback_in(
     snapshot(db, operation, account, Some(as_of)).await
 }
 
+/// Credit principal withheld at the first Stripe settlement into its original lot.
+pub async fn release_withheld_purchase_in(
+    db: &mut PgConnection,
+    account: Uuid,
+    purchase: Uuid,
+    reinstatement: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 {
+        return Err(Refusal::InvalidAmount.into());
+    }
+    ledger::lock(db, account).await?;
+    let as_of = clock(db).await?;
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'adjustment',$2,$3,$4,'stripe-withheld-principal-released')",
+    )
+    .bind(reinstatement)
+    .bind(account)
+    .bind(coins)
+    .bind(purchase)
+    .execute(&mut *db)
+    .await?;
+    let repaid = ledger::credit_deltas(db, reinstatement, account, coins, 0).await?;
+    let changed = sqlx::query(
+        "UPDATE wallet_purchase_lots l SET credited=l.credited+$4,reinstated=l.reinstated+$4,remaining=l.remaining+$5
+         FROM coin_purchase_orders o JOIN stripe_dispute_reinstatements w ON w.order_id=o.id
+         WHERE l.purchase_id=$1 AND l.account_id=$2 AND w.id=$3 AND o.id=l.purchase_id
+           AND l.provider='stripe' AND l.credited+$4<=o.coins",
+    )
+    .bind(purchase)
+    .bind(account)
+    .bind(reinstatement)
+    .bind(coins)
+    .bind(coins - repaid)
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if changed != 1 {
+        return Err(Refusal::PurchaseEvidenceRequired.into());
+    }
+    snapshot(db, reinstatement, account, Some(as_of)).await
+}
+
 /// Charge a seller only from the identified tranche. The caller records
 /// the remaining liability as coin debt in the same transaction.
 pub async fn claw_back_in(

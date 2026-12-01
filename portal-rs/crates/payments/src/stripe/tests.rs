@@ -500,9 +500,9 @@ impl Harness {
         Ok(())
     }
 
-    async fn deliver(&self, event: &Value, status: StatusCode) -> TestResult<Value> {
+    async fn deliver_any(&self, event: &Value) -> TestResult<axum::response::Response> {
         let body = serde_json::to_vec(event)?;
-        let response = self
+        Ok(self
             .app
             .clone()
             .oneshot(
@@ -513,7 +513,11 @@ impl Harness {
                     )
                     .body(Body::from(body))?,
             )
-            .await?;
+            .await?)
+    }
+
+    async fn deliver(&self, event: &Value, status: StatusCode) -> TestResult<Value> {
+        let response = self.deliver_any(event).await?;
         assert_eq!(response.status(), status, "{}", event["id"]);
         let body = to_bytes(response.into_body(), 8192).await?;
         Ok(if body.is_empty() {
@@ -4675,7 +4679,7 @@ async fn postgres_round_three_mixed_pre_credit_reversal_is_terminal_without_an_i
     let catalogue = restarted.catalogue(h.payer, None).await?;
     assert_eq!(catalogue.recent_orders, std::slice::from_ref(&reopened));
     let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
-    assert_mixed_win_payment_pages(&h, &cookie, &reopened).await?;
+    assert_reinstatement_payment_pages(&h, &cookie, &reopened, 75).await?;
     // The original pending loss holds credit until its existing retry path
     // checks the newer dispute revision and records it as superseded.
     assert!(matches!(
@@ -4708,14 +4712,15 @@ async fn postgres_round_three_mixed_pre_credit_reversal_is_terminal_without_an_i
     assert!(!restarted.balance(h.payer).await?.review_required);
     let catalogue = restarted.catalogue(h.payer, None).await?;
     assert_eq!(catalogue.recent_orders, std::slice::from_ref(&paid));
-    assert_mixed_win_payment_pages(&h, &cookie, &paid).await?;
+    assert_reinstatement_payment_pages(&h, &cookie, &paid, 75).await?;
     h.close().await
 }
 
-async fn assert_mixed_win_payment_pages(
+async fn assert_reinstatement_payment_pages(
     h: &Harness,
     cookie: &str,
     order: &CoinOrder,
+    refund_max: i64,
 ) -> TestResult {
     use crate::account::{Flags, router};
     use axum::http::header;
@@ -4774,7 +4779,7 @@ async fn assert_mixed_win_payment_pages(
         );
         assert!(!checkout_html.contains("retry_credit"));
         assert_eq!(
-            checkout_html.contains("max=\"75\""),
+            checkout_html.contains(&format!("max=\"{refund_max}\"")),
             order.receipt_id.is_some(),
             "{lang}"
         );
@@ -5034,5 +5039,508 @@ fn stripe_setup_guide_documents_capture_and_matching_qualification() {
         "PAYMENT_PROVIDER_QUALIFICATION.md#stripe-evidence-and-recovery-rehearsal",
     ] {
         assert!(guide.contains(required), "missing {required}");
+    }
+}
+
+async fn held_qualified_capture(h: &Harness, order: &CoinOrder, now: i64) -> TestResult {
+    h.start(order).await?;
+    bind_qualified_order(h, order, true).await?;
+    sqlx::query("UPDATE accounts SET email_verified_at=NULL WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    h.deliver(
+        &charge_capture(
+            order,
+            "held_reinstatement_capture",
+            now,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.state,
+        OrderState::Processing
+    );
+    sqlx::query("UPDATE accounts SET email_verified_at=now() WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_win_releases_withheld_principal_to_original_maturity_lot() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let now = webhook::now()?;
+    held_qualified_capture(&h, &order, now - 3).await?;
+    let loss = partial_reversal(&order, "withheld_loss", true, now - 2, true);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    let original = h.coins.reconcile(h.payer, order.request_id).await?;
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    let maturity: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT matures_at FROM wallet_purchase_lots WHERE purchase_id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let mut win = qualified_dispute(&order, "withheld_win", "won", now - 1);
+    win["data"]["object"]["amount"] = json!(125);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let current = h
+        .service(&provider)?
+        .reconcile(h.payer, order.request_id)
+        .await?;
+    assert_eq!(current.receipt_id, original.receipt_id);
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    win["id"] = json!("evt_withheld_second_win");
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(
+        h.journal_status("evt_withheld_second_win").await?,
+        "ignored"
+    );
+    let lot: (i64, i64, i64, time::OffsetDateTime) = sqlx::query_as(
+        "SELECT credited-reinstated,reinstated,remaining,matures_at FROM wallet_purchase_lots WHERE purchase_id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(lot, (75, 25, 100, maturity));
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    assert_reinstatement_payment_pages(&h, &cookie, &current, 100).await?;
+    let unverified_credit = sqlx::query(
+        "UPDATE wallet_purchase_lots SET credited=credited+1,reinstated=reinstated+1 WHERE purchase_id=$1",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await;
+    assert!(unverified_credit.is_err());
+    let mut refund = partial_reversal(&order, "withheld_then_refund", false, now, true);
+    refund["data"]["object"]["amount_refunded"] = json!(499);
+    h.deliver(&refund, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_two_dispute_wins_restore_capture_rounding_and_compensate_once() -> TestResult {
+    dispute_rounding_for_payer_or_seller(false).await
+}
+
+#[tokio::test]
+async fn postgres_two_dispute_wins_restore_seller_tranches_at_capture_rounding() -> TestResult {
+    dispute_rounding_for_payer_or_seller(true).await
+}
+
+async fn dispute_rounding_for_payer_or_seller(sold: bool) -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "rounding_win_capture",
+            now - 181 * 86400,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let seller = Uuid::now_v7();
+    if sold {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                     VALUES($1,$2,now(),'unused','active','pl')",
+        )
+        .bind(seller)
+        .bind(format!("{seller}@example.invalid"))
+        .execute(&h.pool)
+        .await?;
+        crate::coin_store::tests::record_seller_sale(&h.pool, h.payer, seller, &order, 100, 90, 0)
+            .await?;
+    }
+    for (name, minor, time, state, balance) in [
+        ("first", 124, now - 9, OrderState::Paid, 76),
+        ("second", 375, now - 8, OrderState::Chargeback, 0),
+    ] {
+        let mut loss = partial_reversal(&order, &format!("rounding_{name}_loss"), true, time, true);
+        loss["data"]["object"]["id"] = json!(format!("dp_rounding_{name}"));
+        loss["data"]["object"]["amount"] = json!(minor);
+        loss["data"]["object"]["balance_transactions"] = json!([{
+            "id":format!("txn_rounding_{name}"),"currency":"pln","reporting_category":"dispute",
+            "amount":-minor,"fee":75,"net":-minor-75
+        }]);
+        h.deliver(&loss, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        h.assert_state(&order, state, if sold { 0 } else { balance })
+            .await?;
+    }
+    for (name, minor, time, balance) in [("first", 124, now - 7, 25), ("second", 375, now - 6, 100)]
+    {
+        let mut win = qualified_dispute(&order, &format!("rounding_{name}_win"), "won", time);
+        win["data"]["object"]["id"] = json!(format!("dp_rounding_{name}"));
+        win["data"]["object"]["amount"] = json!(minor);
+        h.deliver(&win, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        h.assert_state(&order, OrderState::Paid, if sold { 0 } else { balance })
+            .await?;
+        if sold {
+            let seller_balance = TestCoinHost(h.pool.clone())
+                .ledger()
+                .balance(seller)
+                .await?;
+            assert_eq!(
+                seller_balance.available,
+                if balance == 25 { 23 } else { 90 }
+            );
+        }
+        assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    }
+    let compensated: Vec<i64> = sqlx::query_scalar(
+        "SELECT coins FROM stripe_dispute_reinstatements WHERE order_id=$1 ORDER BY coins",
+    )
+    .bind(order.order_id)
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(compensated, [25, 75]);
+    let (liabilities, gross): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(c.gross)::bigint FROM coin_reversal_compensations c
+         JOIN stripe_dispute_reinstatements w ON w.id=c.reinstatement_id WHERE w.order_id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!((liabilities, gross), (2, 100));
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_first_full_pre_credit_dispute_can_reopen_for_credit() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let now = webhook::now()?;
+    held_qualified_capture(&h, &order, now - 3).await?;
+    let loss = qualified_dispute(&order, "first_full_loss", "lost", now - 2);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    let mut win = qualified_dispute(&order, "first_full_wrong_win", "won", now - 1);
+    win["data"]["object"]["amount"] = json!(498);
+    h.deliver(&win, StatusCode::UNPROCESSABLE_ENTITY).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    win["id"] = json!("evt_first_full_win");
+    win["data"]["object"]["amount"] = json!(499);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    let restarted = h.service(&provider)?;
+    let (one, two) = tokio::join!(
+        restarted.reconcile(h.payer, order.request_id),
+        restarted.reconcile(h.payer, order.request_id),
+    );
+    let paid = one?;
+    assert_eq!(paid, two?);
+    assert!(paid.receipt_id.is_some());
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_older_full_dispute_fence_recovers_an_ignored_win_after_lease() -> TestResult {
+    recover_older_full_dispute_fence(false).await
+}
+
+#[tokio::test]
+async fn postgres_older_full_dispute_win_preserves_a_verified_full_refund() -> TestResult {
+    recover_older_full_dispute_fence(true).await
+}
+
+async fn recover_older_full_dispute_fence(refunded: bool) -> TestResult {
+    let (h, provider) =
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261206103040)).await?;
+    let order = h.new_order().await?;
+    let now = webhook::now()?;
+    held_qualified_capture(&h, &order, now - 3).await?;
+    let loss = qualified_dispute(&order, "older_full_loss", "lost", now - 2);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    // The old worker committed the signed revision and the native fence.
+    let scope = serde_json::to_vec(&(&provider.environment, MERCHANT, "evt_older_full_loss"))?;
+    use sha2::{Digest, Sha256};
+    let scoped = format!("stripe:{:x}", Sha256::digest(scope));
+    let mut tx = h.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+         SELECT $2,'stripe',$3,payment_intent_id,'chargeback' FROM coin_purchase_orders WHERE id=$1",
+    )
+    .bind(order.order_id).bind(Uuid::now_v7()).bind(&scoped).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,
+                                            provider_event_id,coins,debited,outcome)
+         VALUES($1,$2,$3,'chargeback','stripe',$4,100,0,'fenced')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(order.order_id)
+    .bind(h.payer)
+    .bind(&scoped)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE payment_intents SET state='chargeback'
+         WHERE id=(SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1)",
+    )
+    .bind(order.order_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE coin_purchase_orders SET code=$2,review_required=true WHERE id=$1")
+        .bind(order.order_id)
+        .bind(crate::coin::REVERSAL_REVIEW_CODE)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET outcome='applied' WHERE event_id='evt_older_full_loss'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    if refunded {
+        // The rollback worker ignored a verified full refund when its native
+        // chargeback fence already held the whole purchase.
+        sqlx::query(
+            "INSERT INTO stripe_verified_events(environment,merchant,event_id,kind,body_sha256,effect,outcome)
+             SELECT environment,merchant,'evt_older_full_refund','charge.refunded',
+                    sha256('signed refund fixture'::bytea),
+                    jsonb_build_object('payment_intent', payment_intent,
+                      'amount', jsonb_build_object('minor_units',minor_units,'currency',currency),
+                      'action', jsonb_build_object('Refund',jsonb_build_object(
+                          'capture',capture_id,'charge_amount',minor_units))),
+                    'ignored'
+             FROM stripe_capture_evidence WHERE order_id=$1",
+        )
+        .bind(order.order_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    oteryn_db::migrate(&h.pool).await?;
+
+    let mut wrong = qualified_dispute(&order, "older_full_wrong_capture", "won", now - 1);
+    wrong["data"]["object"]["charge"] = json!("ch_other_capture");
+    h.deliver(&wrong, StatusCode::UNPROCESSABLE_ENTITY).await?;
+    let win = qualified_dispute(&order, "older_full_win", "won", now - 1);
+    // Either worker can receive this win. Persist the outcome the old worker returned.
+    let response = h.deliver_any(&win).await?;
+    assert!(matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::ACCEPTED
+    ));
+    sqlx::query(
+        "UPDATE stripe_verified_events SET outcome='ignored',retry_at=clock_timestamp()+interval '1 hour'
+         WHERE event_id='evt_older_full_win'",
+    ).execute(&h.pool).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_older_full_win").await?, "ignored");
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    sqlx::query(
+        "UPDATE stripe_verified_events SET retry_at=clock_timestamp()-interval '1 second',
+                                        received_at=clock_timestamp()-interval '8 days'
+         WHERE event_id='evt_older_full_win'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_older_full_win").await?, "applied");
+    if refunded {
+        h.assert_state(&order, OrderState::Refunded, 0).await?;
+        let journaled: i64 = sqlx::query_scalar(
+            "SELECT minor_units FROM coin_capture_reversals WHERE order_id=$1 AND phase='refund'",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(journaled, 499);
+        assert!(matches!(
+            h.coins.reconcile(h.payer, order.request_id).await,
+            Err(CoinError::Conflict)
+        ));
+    } else {
+        h.service(&provider)?
+            .reconcile(h.payer, order.request_id)
+            .await?;
+        h.assert_state(&order, OrderState::Paid, 100).await?;
+    }
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM coin_purchase_reversal_history
+         WHERE order_id=$1 AND outcome='fenced' AND provider_event_id=$2",
+    )
+    .bind(order.order_id)
+    .bind(scoped)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(retained, 1);
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_older_mixed_win_retries_without_the_review_bit() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let now = webhook::now()?;
+    held_qualified_capture(&h, &order, now - 8).await?;
+    h.deliver(
+        &partial_reversal(&order, "older_mixed_refund", false, now - 7, true),
+        StatusCode::OK,
+    )
+    .await?;
+    let mut loss = partial_reversal(&order, "older_mixed_loss", true, now - 6, true);
+    loss["data"]["object"]["amount"] = json!(374);
+    loss["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_older_mixed_loss","currency":"pln","reporting_category":"dispute",
+        "amount":-374,"fee":75,"net":-449
+    }]);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let mut win = qualified_dispute(&order, "older_mixed_win", "won", now - 5);
+    win["data"]["object"]["amount"] = json!(374);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_older_mixed_win").await?, "applied");
+    // A rollback worker could commit the paid-intent transition with this bit unset.
+    sqlx::query("UPDATE coin_purchase_orders SET review_required=false WHERE id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    let mut native = settings(&provider)?;
+    let host = Arc::new(NativeRetryHost(settlement::Host(h.pool.clone()), h.payer));
+    native.enabled = false;
+    let disabled = Arc::new(CoinPurchases::with_stripe(
+        h.pool.clone(),
+        native.clone(),
+        provider.clone(),
+        host.clone(),
+    ));
+    let off = crate::coin_http::router(h.pool.clone(), Some(disabled));
+    native.enabled = true;
+    let restarted = Arc::new(
+        CoinPurchases::with_stripe(h.pool.clone(), native, provider.clone(), host)
+            .with_test_maturity(),
+    );
+    assert!(
+        !restarted
+            .order(h.payer, order.request_id)
+            .await?
+            .review_required
+    );
+    let route = crate::coin_http::router(h.pool.clone(), Some(restarted));
+    let path = format!(
+        "/api/v1/native-account/coin-purchases/requests/{}/reconcile",
+        order.request_id
+    );
+    let request = |token| {
+        Request::post(&path)
+            .header("authorization", token)
+            .body(Body::empty())
+    };
+    for (app, token, status) in [
+        (off, "Bearer payer", StatusCode::SERVICE_UNAVAILABLE),
+        (route.clone(), "Bearer unknown", StatusCode::UNAUTHORIZED),
+        (route.clone(), "Bearer other", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(app.oneshot(request(token)?).await?.status(), status);
+    }
+    let mut receipt = None;
+    for _ in 0..2 {
+        let response = route.clone().oneshot(request("Bearer payer")?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let paid: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+        let returned = paid["receipt_id"]
+            .as_str()
+            .ok_or("missing receipt")?
+            .to_owned();
+        assert_eq!(*receipt.get_or_insert_with(|| returned.clone()), returned);
+    }
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    let credits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wallet_operations WHERE account_id=$1 AND amount>0",
+    )
+    .bind(h.payer)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(credits, 1);
+    h.close().await
+}
+
+struct NativeRetryHost(settlement::Host, Uuid);
+
+impl crate::coin_store::CoinHost for NativeRetryHost {
+    fn payer<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> crate::coin_store::HostFuture<'a, Result<Uuid, CoinError>> {
+        Box::pin(async move {
+            match token {
+                "payer" => Ok(self.1),
+                "other" => Ok(Uuid::now_v7()),
+                _ => Err(CoinError::Unauthorized),
+            }
+        })
+    }
+
+    fn ownership(
+        &self,
+        payer: Uuid,
+        character: Uuid,
+    ) -> crate::coin_store::HostFuture<'_, crate::coin_store::Ownership> {
+        self.0.ownership(payer, character)
+    }
+
+    fn restriction_in<'a>(
+        &'a self,
+        db: &'a mut sqlx::PgConnection,
+        payer: Uuid,
+    ) -> crate::coin_store::HostFuture<'a, Result<Option<String>, CoinError>> {
+        self.0.restriction_in(db, payer)
+    }
+
+    fn credit_in<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
+        key: Uuid,
+        payer: Uuid,
+        coins: i64,
+    ) -> crate::coin_store::HostFuture<'a, Result<(), CoinError>> {
+        self.0.credit_in(tx, key, payer, coins)
+    }
+
+    fn reverse_in<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
+        key: Uuid,
+        payer: Uuid,
+        coins: i64,
+    ) -> crate::coin_store::HostFuture<'a, Result<crate::coin_store::Debit, CoinError>> {
+        self.0.reverse_in(tx, key, payer, coins)
+    }
+
+    fn wallet(
+        &self,
+        payer: Uuid,
+    ) -> crate::coin_store::HostFuture<'_, Result<crate::coin_store::WalletSnapshot, CoinError>>
+    {
+        self.0.wallet(payer)
     }
 }

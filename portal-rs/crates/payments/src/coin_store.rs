@@ -1027,7 +1027,6 @@ impl CoinPurchases {
             return Ok(order.order);
         }
         if order.order.state != OrderState::Processing
-            || !order.order.review_required
             || order.order.receipt_id.is_some()
             || intent.try_get::<String, _>("state")? != "succeeded"
         {
@@ -1036,7 +1035,9 @@ impl CoinPurchases {
         let verified: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
-             ) AND NOT EXISTS (
+             ) AND ($4 OR ($5 AND EXISTS (
+                SELECT FROM stripe_dispute_reinstatements WHERE order_id=$3
+             ))) AND NOT EXISTS (
                 SELECT FROM coin_purchase_reversals WHERE order_id=$3
              ) AND NOT EXISTS (
                 SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
@@ -1045,6 +1046,8 @@ impl CoinPurchases {
         .bind(order.intent)
         .bind(provider)
         .bind(order.order.order_id)
+        .bind(order.order.review_required)
+        .bind(self.provider.merchant().is_some())
         .fetch_one(&mut *tx)
         .await?;
         if !verified || self.try_credit(&mut tx, &order).await?.is_some() {

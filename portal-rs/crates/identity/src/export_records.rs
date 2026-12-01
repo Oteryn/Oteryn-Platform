@@ -6,8 +6,11 @@ macro_rules! rows {
         rows!($table, $fields, "account_id=$1")
     };
     ($table:literal, $fields:literal, $scope:literal) => {
+        rows!($table, $fields, $scope, $table)
+    };
+    ($table:literal, $fields:literal, $scope:literal, $name:literal) => {
         (
-            $table,
+            $name,
             concat!(
                 "SELECT to_jsonb(r) FROM (SELECT ",
                 $fields,
@@ -425,7 +428,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "wallet_purchase_lots",
-        "purchase_id, credit_operation_id, provider, capture_id, method_code, sandbox, purchased_at, matures_at, hold_days, policy_revision, credited, remaining"
+        "purchase_id, credit_operation_id, provider, capture_id, method_code, sandbox, purchased_at, matures_at, hold_days, policy_revision, credited - reinstated AS credited, remaining, reinstated"
     ),
     rows!(
         "wallet_reservations",
@@ -671,9 +674,10 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "payer_account_id=$1"
     ),
     rows!(
-        "coin_purchase_reversals",
+        "coin_purchase_reversal_history",
         "id, order_id, kind, provider, coins, debited, outcome, created_at, bazaar_allocated",
-        "payer_account_id=$1"
+        "payer_account_id=$1",
+        "coin_purchase_reversals"
     ),
     rows!(
         "commerce_operations",
