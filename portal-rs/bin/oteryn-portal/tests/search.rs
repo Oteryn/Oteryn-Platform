@@ -351,7 +351,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         let publication_config = |key: &str| match key {
             "OTERYN_WORLD_ENABLED" => Some("true".into()),
             "OTERYN_COLLECTION_SETS_ENABLED" => None,
-            _ => lookup(key),
+            _ => lookup(key).map(Into::into),
         };
         let publication_app =
             operator_routes::mount_configured(Router::new(), pool.clone(), &publication_config)?;
@@ -428,7 +428,7 @@ async fn postgres_operator_contributions_require_staff_guards()
             submit(&csrf, payload.replace(&day.to_string(), "not-a-date")).await?.status(),
             StatusCode::BAD_REQUEST
         );
-        let mut duplicate_choice = document;
+        let mut duplicate_choice = document.clone();
         duplicate_choice["definition"]["choices"][1]["source"] =
             serde_json::json!({"kind":"items","key":"ore"});
         assert_eq!(
@@ -462,6 +462,126 @@ async fn postgres_operator_contributions_require_staff_guards()
         assert_eq!(fields, serde_json::json!({
             "day": day.to_string(), "kind": "quiz", "world_version": world,
         }));
+
+        #[cfg(unix)]
+        {
+            use std::{os::unix::fs::symlink, fs};
+
+            let assets = tempfile::tempdir()?;
+            let PuzzleAssets { atlas, sprites, tile, thumbnail, manifest_hash } =
+                PuzzleAssets::new(assets.path())?;
+            let assets_config = |key: &str| match key {
+                "OTERYN_ATLAS_DIRECTORY" => Some(atlas.as_os_str().to_owned()),
+                "OTERYN_PUZZLE_SPRITES_DIRECTORY" => Some(sprites.as_os_str().to_owned()),
+                _ => publication_config(key),
+            };
+            let app =
+                operator_routes::mount_configured(public.clone(), pool.clone(), &assets_config)?;
+            let off = |key: &str| match key {
+                "OTERYN_DAILY_PUZZLES_ENABLED" => None,
+                _ => assets_config(key),
+            };
+            let disabled =
+                operator_routes::mount_configured(public, pool.clone(), &off)?;
+            let today = day.previous_day().ok_or("missing current UTC date")?;
+            let mut images = Vec::new();
+            for (kind, asset, media) in [
+                ("atlas", tile, serde_json::json!({
+                    "kind":"atlas", "floor":7, "zoom":0, "x":0, "y":0
+                })),
+                ("monster", thumbnail, serde_json::json!({
+                    "kind":"monster", "manifest_sha256":manifest_hash, "appearance_id":1
+                })),
+            ] {
+                let mut document = document.clone();
+                document["day"] = today.to_string().into();
+                document["definition"]["kind"] = kind.into();
+                document["media"] = media;
+                let payload = document.to_string();
+                assert_eq!(
+                    publish(disabled.clone(), staff_host, &csrf, payload.clone()).await?.status(),
+                    StatusCode::NOT_FOUND,
+                );
+                // The bytes still match their manifest, but the symlink leaves the asset root.
+                let outside = assets.path().join("outside.webp");
+                fs::rename(&asset, &outside)?;
+                symlink(&outside, &asset)?;
+                assert_eq!(
+                    publish(app.clone(), staff_host, &csrf, payload.clone()).await?.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{kind} should refuse a file outside its asset root",
+                );
+                fs::remove_file(&asset)?;
+                fs::rename(outside, asset)?;
+                let response = publish(app.clone(), staff_host, &csrf, payload.clone()).await?;
+                assert_eq!(response.status(), StatusCode::CREATED, "{kind} publication");
+                let json: serde_json::Value =
+                    serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+                let new_id: uuid::Uuid = serde_json::from_value(json["id"].clone())?;
+                assert_eq!(
+                    publish(app.clone(), staff_host, &csrf, payload).await?.status(),
+                    StatusCode::CONFLICT,
+                );
+                let (image, audit_count): (Vec<u8>, i64) = sqlx::query_as(
+                    "SELECT image, (SELECT count(*) FROM audit_log
+                      WHERE action='puzzles.daily.published' AND target=puzzles_daily.id::text AND actor=$2)
+                     FROM puzzles_daily WHERE id=$1",
+                )
+                .bind(new_id)
+                .bind(actor)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(audit_count, 1);
+                images.push((new_id, image));
+            }
+            assert_eq!(
+                disabled.oneshot(Request::post(public_path).body(Body::empty())?).await?.status(),
+                StatusCode::NO_CONTENT,
+            );
+            let stored_ids: Vec<uuid::Uuid> =
+                sqlx::query_scalar("SELECT id FROM puzzles_daily ORDER BY id").fetch_all(&pool).await?;
+            let mut expected_ids = vec![id];
+            expected_ids.extend(images.iter().map(|(id, _)| *id));
+            expected_ids.sort_unstable();
+            assert_eq!(stored_ids, expected_ids);
+
+            // A fresh reader serves the committed images with the source roots gone.
+            assets.close()?;
+            for enabled in [false, true] {
+                let reader = oteryn_minigames::puzzles::router(
+                    pool.clone(),
+                    oteryn_world::WorldStore::new(
+                        pool.clone(), oteryn_world::WorldOptions { enabled: true },
+                    ),
+                    oteryn_minigames::puzzles::Flags { daily_puzzles: enabled },
+                    Default::default(),
+                );
+                for (lang, question) in [("pl", "Który minerał jest czerwony?"), ("en", "Which mineral is red?")] {
+                    let read = async |path: String| {
+                        let request = Request::get(path)
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())?;
+                        Ok::<_, Box<dyn std::error::Error>>(reader.clone().oneshot(request).await?)
+                    };
+                    let page = read(format!("/{lang}/puzzles")).await?;
+                    let status = if enabled { StatusCode::OK } else { StatusCode::NOT_FOUND };
+                    assert_eq!(page.status(), status);
+                    let html = String::from_utf8(axum::body::to_bytes(page.into_body(), 65536).await?.to_vec())?;
+                    assert_eq!(html.contains(question), enabled);
+                    for (id, image) in &images {
+                        let href = format!("/{lang}/puzzles/{id}/image");
+                        assert_eq!(html.contains(&href), enabled);
+                        let response = read(href).await?;
+                        assert_eq!(response.status(), status);
+                        if enabled {
+                            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
+                            let body = axum::body::to_bytes(response.into_body(), 1_048_576).await?;
+                            assert_eq!(body.as_ref(), image.as_slice());
+                        }
+                    }
+                }
+            }
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
@@ -470,4 +590,79 @@ async fn postgres_operator_contributions_require_staff_guards()
         .execute(&root)
         .await?;
     result
+}
+
+#[cfg(unix)]
+struct PuzzleAssets {
+    atlas: std::path::PathBuf,
+    sprites: std::path::PathBuf,
+    tile: std::path::PathBuf,
+    thumbnail: std::path::PathBuf,
+    manifest_hash: String,
+}
+
+#[cfg(unix)]
+impl PuzzleAssets {
+    fn new(root: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
+        use oteryn_world::sprites::{Kind, Manifest, Request, Thumbnail};
+        use sha2::{Digest, Sha256};
+        use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+        let atlas = root.join(OsStr::from_bytes(b"atlas-\xff"));
+        let sprites = root.join(OsStr::from_bytes(b"sprites-\xfe"));
+        let commit = "a".repeat(40);
+        // Synthetic 1×1 BMP in the Atlas builder's LZMA-Alone input format.
+        let chunk = [
+            93, 0, 0, 128, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 33, 19, 67, 62, 61, 84,
+            79, 26, 70, 166, 180, 146, 107, 248, 195, 94, 43, 113, 6, 163, 100, 130, 21, 217, 149,
+            151, 255, 254, 11, 160, 0,
+        ];
+        let input = tempfile::tempdir()?;
+        fs::write(
+            input.path().join(format!(
+                "minimap-32-100-200-7-{:x}.bmp.lzma",
+                Sha256::digest(chunk)
+            )),
+            chunk,
+        )?;
+        oteryn_atlas::tiles::build(
+            oteryn_atlas::tiles::TilePipeline { enabled: true },
+            input.path(),
+            &atlas,
+            &commit,
+        )
+        .map_err(std::io::Error::other)?;
+        let tile = atlas.join(&commit).join("7/0/0/0.webp");
+        let webp = fs::read(&tile)?;
+        let manifest = serde_json::to_vec(&Manifest {
+            format: 1,
+            game_commit: commit.clone(),
+            sources: Default::default(),
+            thumbnails: vec![Thumbnail {
+                request: Request {
+                    kind: Kind::Creature,
+                    appearance_id: 1,
+                    pattern: None,
+                },
+                pattern: [0, 0, 0],
+                file: "sprite.webp".into(),
+                sha256: format!("{:x}", Sha256::digest(&webp)),
+                width: 256,
+                height: 256,
+            }],
+        })?;
+        let hash = format!("{:x}", Sha256::digest(&manifest));
+        let directory = sprites.join(commit).join(&hash);
+        fs::create_dir_all(&directory)?;
+        let thumbnail = directory.join("sprite.webp");
+        fs::write(&thumbnail, webp)?;
+        fs::write(directory.join("manifest.json"), manifest)?;
+        Ok(Self {
+            atlas,
+            sprites,
+            tile,
+            thumbnail,
+            manifest_hash: hash,
+        })
+    }
 }
