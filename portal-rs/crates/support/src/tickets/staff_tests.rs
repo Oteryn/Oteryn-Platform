@@ -13,6 +13,15 @@ async fn postgres_configured_staff_support_domain_actions() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_closing_report_preserves_private_notes() -> TestResult {
+    configured_staff_fixture(
+        "postgres_closing_report_preserves_private_notes",
+        Some("report_close"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_message_pagination() -> TestResult {
     configured_staff_fixture("postgres_staff_message_pagination", Some("messages")).await
 }
@@ -117,6 +126,14 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if scenario == Some("report_close") {
+        let result = close_reports(&pool, app, owner, (&host, &cookie, &csrf)).await;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return result;
+    }
     if scenario == Some("appeals") {
         browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
         appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
@@ -814,6 +831,98 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
 }
+async fn close_reports(
+    pool: &PgPool,
+    app: Router,
+    owner: Uuid,
+    (host, cookie, csrf): (&str, &str, &str),
+) -> TestResult {
+    let area = "moderation/reports";
+    for atlas in [false, true] {
+        for (notes_fields, expected_notes) in [
+            ("moderator_notes=", Some("Existing private note")),
+            ("moderator_notes=+%09%0A", Some("Existing private note")),
+            ("moderator_notes=+%09&clear_moderator_notes=true", None),
+            ("moderator_notes=++New+note++", Some("New note")),
+        ] {
+            let id: Uuid = if atlas {
+                sqlx::query_scalar(
+                    "INSERT INTO atlas_map_reports(account_id,x,y,floor,description)
+                     VALUES($1,123,456,7,'Correct the trail marker') RETURNING id",
+                )
+                .bind(owner)
+                .fetch_one(pool)
+                .await?
+            } else {
+                sqlx::query_scalar(
+                    "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference)
+                     VALUES($1,$2,'player','conduct','Existing report') RETURNING id",
+                )
+                .bind(owner)
+                .bind(Uuid::now_v7())
+                .fetch_one(pool)
+                .await?
+            };
+            assert_eq!(
+                staff_post(app.clone(), host, cookie, csrf, area, id,
+                    "lock_version=1&action=moderate&status=rejected&public_outcome=Reviewed&moderator_notes=Existing+private+note",
+                ).await?,
+                StatusCode::SEE_OTHER
+            );
+            let page = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/{area}/{id}"))
+                        .header("host", host)
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+            let close = "lock_version=2&action=moderate&status=closed&public_outcome=Closed";
+            for (token, fields, status) in [
+                ("invalid", notes_fields, StatusCode::FORBIDDEN),
+                (
+                    csrf,
+                    "moderator_notes=Replacement&clear_moderator_notes=true",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                (csrf, notes_fields, StatusCode::SEE_OTHER),
+            ] {
+                assert_eq!(
+                    staff_post(
+                        app.clone(),
+                        host,
+                        cookie,
+                        token,
+                        area,
+                        id,
+                        &format!("{close}&{fields}")
+                    )
+                    .await?,
+                    status,
+                    "atlas={atlas}, fields={fields}"
+                );
+            }
+            assert!(
+                html.contains("type=\"checkbox\" name=\"clear_moderator_notes\" value=\"true\"")
+            );
+            let (status, version, stored_notes): (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT status,lock_version,moderator_notes FROM support_report_queue WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(
+                (status.as_str(), version, stored_notes.as_deref()),
+                ("closed", 3, expected_notes)
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn staff_post(
     app: Router,
     host: &str,
