@@ -314,6 +314,37 @@ impl Runtime {
         )
         .await
     }
+    pub(super) async fn legacy_character_payout_expired(
+        &self,
+        db: &mut PgConnection,
+        listing: &Listing,
+    ) -> Result<bool, Error> {
+        let Some((intent, receipt)) = self.latest(db, listing.id, Command::Payout).await? else {
+            return Ok(false);
+        };
+        if intent.command() != Command::Payout
+            || receipt.committed
+            || text(&receipt.value, "result_code")? != "CHAR_CMD_INTENT_EXPIRED"
+            || id(text(&intent.value, "listing_id")?)? != listing.id
+        {
+            return Ok(false);
+        }
+        let sale = sale(db, listing.id).await?;
+        if id(text(&intent.value, "sale_id")?)? != sale.id
+            || !self
+                .authority()
+                .delivered(db, &sale)
+                .await
+                .map_err(core_error)?
+        {
+            return Ok(false);
+        }
+        let (operation, _) = delivery(self.authority(), db, listing).await?;
+        // A restore can reattest this same transfer with a new receipt digest.
+        // The payout retry still checks the immutable intent and current digest.
+        Ok(id(text(&intent.value, "delivery_operation_id")?)? == operation)
+    }
+
     pub(super) async fn advance_gold(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

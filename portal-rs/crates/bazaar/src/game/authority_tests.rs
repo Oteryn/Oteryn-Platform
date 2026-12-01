@@ -4249,6 +4249,9 @@ async fn character_sale_get(
         .oneshot(
             Request::get(path)
                 .header(header::COOKIE, cookie)
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:8450".parse::<std::net::SocketAddr>().unwrap(),
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -6178,6 +6181,12 @@ async fn r10_replay_gold_payout_before_resync() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = delivered_character_sale("gold").await;
     let payout = newest_intent(&db, uid("30"), Command::Payout).await;
+    commit_character_gold_payout(&db, &payout).await;
+    replay_sale_receipts(&db, &[Command::Payout]).await;
+    db.end().await;
+}
+
+async fn commit_character_gold_payout(db: &BrowserFixture, payout: &PreparedIntent) {
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
     let data = format!(
@@ -6190,10 +6199,272 @@ async fn r10_replay_gold_payout_before_resync() {
         text(&payout.value, "delivery_operation_id").unwrap(),
         text(&payout.value, "delivery_receipt_digest").unwrap()
     );
-    committed_fact(db.runtime.authority(), &mut tx, &payout, &data, now).await;
+    committed_fact(db.runtime.authority(), &mut tx, payout, &data, now).await;
     tx.commit().await.unwrap();
-    replay_sale_receipts(&db, &[Command::Payout]).await;
+}
+
+#[tokio::test]
+async fn postgres_cached_character_gold_payout_expiry_retries_after_delivery() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = delivered_character_sale("gold").await;
+    let payout = newest_intent(&db, uid("30"), Command::Payout).await;
+    record_legacy_settlement_expiry(&db).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    // The legacy worker predated durable cleanup retry cursors.
+    sqlx::query("DELETE FROM bazaar_cleanup_attempts WHERE listing_id=$1 AND command=$2")
+        .bind(uid("30"))
+        .bind(Command::Payout.wire())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let expiry = receive_rejection(
+        db.runtime.authority(),
+        &mut tx,
+        &payout,
+        "CHAR_CMD_INTENT_EXPIRED",
+        now,
+    )
+    .await;
+    tx.commit().await.unwrap();
+
+    let worker = runtime::Runtime {
+        pool: db.pool.clone(),
+        config: db.runtime.config.clone(),
+    };
+    worker.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Payout).await, 1);
+    assert_eq!(
+        cached_gold_payout_state(&db).await,
+        (Some("CHAR_CMD_INTENT_EXPIRED".into()), false)
+    );
+    assert_eq!(listing_state(&db).await, crate::State::AwaitingDelivery);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let authority = worker.authority();
+    assert_eq!(
+        audit(authority, &mut tx, &payout, &expiry, now).await,
+        ReceiptResult::Stored
+    );
+    tx.commit().await.unwrap();
+    assert_gold_payout_activity(&db, ["Gold payout refused", "Wypłata złota odrzucona"]).await;
+
+    let mut disabled_config = (*worker.config).clone();
+    disabled_config.authority.config.enabled = false;
+    let disabled_worker = runtime::Runtime {
+        pool: db.pool.clone(),
+        config: disabled_config.into(),
+    };
+    assert!(matches!(
+        disabled_worker.tick().await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(outbox_count(&db, Command::Payout).await, 1);
+    assert_cached_gold_payout_unavailable(&db).await;
+
+    worker.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Payout).await, 2);
+    let retry = newest_intent(&db, uid("30"), Command::Payout).await;
+    for field in [
+        "sale_id",
+        "hold_id",
+        "delivery_operation_id",
+        "delivery_receipt_digest",
+    ] {
+        assert_eq!(retry.value.get(field), payout.value.get(field), "{field}");
+    }
+    assert_eq!(cached_gold_payout_state(&db).await, (None, false));
+    assert_character_settlement_panels(&db).await;
+    assert_character_settlement_activity(&db, false).await;
+
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(
+        authority
+            .receive(
+                &mut tx,
+                &authority.config.receipt_authority,
+                expiry.as_bytes(),
+                now
+            )
+            .await
+            .unwrap(),
+        ReceiptResult::Duplicate
+    );
+    tx.commit().await.unwrap();
+    worker.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Payout).await, 2);
+    commit_character_gold_payout(&db, &retry).await;
+    worker.tick().await.unwrap();
+    worker.tick().await.unwrap();
+
+    assert_eq!(listing_state(&db).await, crate::State::Completed);
+    assert_eq!(cached_gold_payout_state(&db).await, (None, true));
+    let mut tx = db.pool.begin().await.unwrap();
+    let hold = runtime::gold::current_hold(authority, &mut tx, uid("30"), uid("13"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((hold.id, hold.amount), (uid("34"), 0));
+    tx.rollback().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+    assert_eq!(outbox_count(&db, Command::Release).await, 0);
+    assert_eq!(outbox_count(&db, Command::Payout).await, 2);
+    assert_gold_payout_activity(
+        &db,
+        [
+            "Settlement recorded as complete",
+            "Rozliczenie zapisane jako zakończone",
+        ],
+    )
+    .await;
+    assert_completed_gold_payout_reads(&db).await;
+    assert_completed_gold_payout_exports(&db).await;
     db.end().await;
+}
+
+async fn cached_gold_payout_state(db: &BrowserFixture) -> (Option<String>, bool) {
+    sqlx::query_as(
+        "SELECT a.refusal_code, s.completed_at IS NOT NULL
+         FROM bazaar_authority_assets a JOIN bazaar_authority_gold_sales s USING(listing_id)
+         WHERE a.listing_id=$1",
+    )
+    .bind(uid("30"))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn assert_gold_payout_activity(db: &BrowserFixture, labels: [&str; 2]) {
+    let app = crate::activity::router(db.pool.clone(), true);
+    for account in [uid("11"), uid("13")] {
+        let cookie = character_sale_session(db, account).await;
+        for (lang, label) in ["en", "pl"].into_iter().zip(labels) {
+            for query in [String::new(), format!("?listing={}", uid("30"))] {
+                let (status, html) = character_sale_get(
+                    &app,
+                    format!("/{lang}/account/bazaar/activity{query}"),
+                    &cookie,
+                )
+                .await;
+                assert_eq!(status, axum::http::StatusCode::OK);
+                assert!(html.contains(&format!(r#"href="?listing={}""#, uid("30"))));
+                assert!(html.contains(label), "{account} ({lang}): {label}");
+            }
+        }
+    }
+}
+
+async fn assert_cached_gold_payout_unavailable(db: &BrowserFixture) {
+    let app = crate::characters::http::configured_router()
+        .merge(crate::activity::router(db.pool.clone(), false))
+        .merge(crate::history::router(
+            db.pool.clone(),
+            "https://portal.test",
+        ));
+    let seller = character_sale_session(db, uid("11")).await;
+    for lang in ["en", "pl"] {
+        for path in [
+            format!("/{lang}/bazaar"),
+            format!("/{lang}/account/bazaar"),
+            format!("/{lang}/bazaar/{}", uid("30")),
+        ] {
+            let (status, html) = character_sale_get(&app, path, &seller).await;
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!html.contains(&uid("30").to_string()));
+            assert!(!html.contains("/account/bazaar/activity"));
+            assert!(!html.contains("/account/bazaar/sell"));
+        }
+        let (status, _) =
+            character_sale_get(&app, format!("/{lang}/account/bazaar/activity"), &seller).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        let (status, _) =
+            character_sale_get(&app, format!("/{lang}/account/bazaar/history"), &seller).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+    }
+}
+
+async fn assert_completed_gold_payout_reads(db: &BrowserFixture) {
+    let app = db.runtime.browser_router().merge(crate::history::router(
+        db.pool.clone(),
+        "https://portal.test",
+    ));
+    let listing = uid("30");
+    for (path_prefix, actor) in [
+        ("account/", uid("11")),
+        ("account/", uid("13")),
+        ("", uid("11")),
+    ] {
+        let cookie = character_sale_session(db, actor).await;
+        for lang in ["en", "pl"] {
+            let path = format!("/{lang}/{path_prefix}bazaar/history");
+            for query in [String::new(), format!("?sale={listing}")] {
+                let (status, html) =
+                    character_sale_get(&app, format!("{path}{query}"), &cookie).await;
+                assert_eq!(
+                    status,
+                    if path_prefix.is_empty() && !query.is_empty() {
+                        axum::http::StatusCode::NOT_FOUND
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                );
+                assert_eq!(
+                    html.contains(&format!(r#"data-sale="{listing}""#)),
+                    !path_prefix.is_empty()
+                );
+            }
+        }
+    }
+    let seller = character_sale_session(db, uid("11")).await;
+    let buyer = character_sale_session(db, uid("13")).await;
+    for lang in ["en", "pl"] {
+        let detail = format!("/{lang}/bazaar/{listing}");
+        for (path, cookie) in [
+            (format!("/{lang}/bazaar"), seller.as_str()),
+            (format!("/{lang}/account/bazaar"), seller.as_str()),
+            (detail.clone(), seller.as_str()),
+            (detail.clone(), buyer.as_str()),
+        ] {
+            let (status, html) = character_sale_get(&app, path, cookie).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert!(html.contains(r#"data-state="finalizing""#));
+            assert!(html.contains(&format!(r#"href="{detail}""#)));
+        }
+    }
+}
+
+async fn assert_completed_gold_payout_exports(db: &BrowserFixture) {
+    use oteryn_identity::export::{ExportConfig, stream_download};
+
+    let listing = uid("30").to_string();
+    for party in [uid("11"), uid("13")] {
+        let cookie = character_sale_session(db, party).await;
+        let (_, token) = cookie.split_once('=').unwrap();
+        sqlx::query(
+            "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE id_hash=$1",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let body = stream_download(&db.pool, &ExportConfig { enabled: true }, token)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let export: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let sale = &export["bazaar_authority_gold_sales"][0];
+        assert_eq!(sale["listing_id"], listing);
+        assert_eq!(sale["seller_amount"], 97);
+        assert!(sale["completed_at"].is_string());
+        assert_eq!(export["bazaar_history_settled"][0]["id"], listing);
+        assert!(
+            export["bazaar_listings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["id"] == listing && row["state"] == "completed" })
+        );
+    }
 }
 
 #[tokio::test]

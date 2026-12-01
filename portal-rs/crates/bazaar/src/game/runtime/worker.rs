@@ -353,12 +353,18 @@ impl Runtime {
                 return Ok(());
             }
         }
-        // A recorded settlement refusal drives only the return leg; the normal
-        // path below would otherwise stage a fresh settlement transfer.
+        // Older workers used the same marker for settlement Bind and Gold
+        // payout expiry. Only Bind recovery can retire an unpublished transfer.
         if l.kind == Kind::Character && l.state == State::AwaitingDelivery && refusal.is_some() {
             if refusal.as_deref() == Some("CHAR_CMD_INTENT_EXPIRED")
-                && super::characters::retire_legacy_settlement_bind(self.authority(), &mut tx, id)
-                    .await?
+                && ((l.currency == Currency::Gold
+                    && self.legacy_character_payout_expired(&mut tx, &l).await?)
+                    || super::characters::retire_legacy_settlement_bind(
+                        self.authority(),
+                        &mut tx,
+                        id,
+                    )
+                    .await?)
             {
                 sqlx::query(
                     "UPDATE bazaar_authority_assets SET refusal_code=NULL WHERE listing_id=$1",

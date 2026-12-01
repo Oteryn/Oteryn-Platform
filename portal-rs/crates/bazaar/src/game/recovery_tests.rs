@@ -658,7 +658,14 @@ async fn r14_character_payout_retries_after_transfer_reattestation() {
     let listing = uid("30");
     let payout = newest_intent(&db, listing, Command::Payout).await;
     reject_expired(&db, &payout).await;
+    record_legacy_settlement_expiry(&db).await;
     recover(&mut db).await;
+    db.runtime.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Payout).await, 1);
+    assert_eq!(
+        cached_gold_payout_state(&db).await,
+        (Some("CHAR_CMD_INTENT_EXPIRED".into()), false)
+    );
     reattest_transfers(&db, listing).await;
     db.runtime.tick().await.unwrap();
     let retry = newest_intent(&db, listing, Command::Payout).await;
@@ -671,6 +678,7 @@ async fn r14_character_payout_retries_after_transfer_reattestation() {
         payout.value.get("delivery_receipt_digest")
     );
     finish_gold_payout(&db, listing, 2).await;
+    assert_eq!(cached_gold_payout_state(&db).await, (None, true));
     db.end().await;
 }
 
