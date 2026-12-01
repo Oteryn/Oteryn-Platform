@@ -838,6 +838,461 @@ async fn test_login(
     session.csrf_token().await.unwrap()
 }
 use axum::extract::{Extension, Path};
+use oteryn_web::register::SignupAvailable;
+
+async fn invitation_html(response: axum::response::Response) -> String {
+    String::from_utf8(
+        to_bytes(response.into_body(), 32768)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+fn invitation_cookie(response: &axum::response::Response) -> String {
+    response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+fn invitation_csrf(html: &str) -> &str {
+    html.split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+}
+
+fn invitation_post(path: &str, cookie: &str, csrf: &str) -> Request<Body> {
+    Request::post(path)
+        .header("cookie", cookie)
+        .header("origin", "https://portal.example.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("_csrf={csrf}")))
+        .unwrap()
+}
+
+#[test]
+fn referrals_navigation_follows_deployment_flag() {
+    let mut registry = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut registry);
+    let enabled = std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true");
+    for lang in ["pl", "en"] {
+        let chrome = registry.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+        let expected = enabled.then(|| format!("/{lang}/account/referrals"));
+        assert_eq!(
+            chrome
+                .link("account-referrals")
+                .map(|link| link.url.as_str()),
+            expected.as_deref(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn referrals_paused_signup_landing_offers_localized_retry() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let owner = db.account().await;
+    let code = db.campaign.link(owner).await.unwrap();
+    let app = web::router(db.campaign.clone()).layer(Extension(SignupAvailable(false)));
+    for (lang, notice, retry) in [
+        (
+            "pl",
+            "Rejestracja jest tymczasowo wstrzymana.",
+            "Sprawdź ponownie",
+        ),
+        ("en", "Registration is temporarily paused.", "Check again"),
+    ] {
+        let path = format!("/{lang}/referrals/{code}");
+        let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(get(&path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{lang}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(!response.headers().contains_key("set-cookie"));
+        let html = invitation_html(response).await;
+        assert!(html.contains(notice));
+        assert!(html.contains(&format!("href=\"{path}\">{retry}</a>")));
+        assert!(!html.contains("<form"));
+        assert!(!html.contains(&format!("/{lang}/register")));
+
+        for (code, status) in [
+            ("bad".to_owned(), StatusCode::BAD_REQUEST),
+            (Uuid::now_v7().to_string(), StatusCode::FORBIDDEN),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(get(&format!("/{lang}/referrals/{code}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert!(!invitation_html(response).await.contains(retry));
+        }
+        let off = Campaign::new(
+            db.pool.clone(),
+            Flags::default(),
+            DatabasePolicy,
+            db.campaign.origin.clone(),
+        )
+        .unwrap();
+        let response = web::router(off).oneshot(get(&path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!invitation_html(response).await.contains(retry));
+    }
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+    drop(app);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn referrals_paused_signup_rechecks_stale_post_and_preserves_attribution() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let owner = db.account().await;
+    let previous = db.campaign.link(owner).await.unwrap().to_string();
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    oteryn_db::test_support::seed_final_signup_editions(&db.pool, "2026-11-05")
+        .await
+        .unwrap();
+    let app = |signup| {
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "../../static",
+        )
+        .merge(web::router(db.campaign.clone()))
+        .layer(Extension(SignupAvailable(signup)))
+    };
+    for lang in ["pl", "en"] {
+        let recipient = format!("new-{lang}@example.test");
+        db.campaign
+            .email(owner, &recipient, Kind::New)
+            .await
+            .unwrap();
+        let code: Uuid =
+            sqlx::query_scalar("SELECT id FROM referral_email_invitations WHERE recipient=$1")
+                .bind(&recipient)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        let path = format!("/{lang}/referrals/{code}");
+        let get = || Request::get(&path).body(Body::empty()).unwrap();
+        let response = app(true).oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = invitation_cookie(&response);
+        let html = invitation_html(response).await;
+        let csrf = invitation_csrf(&html);
+        sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('referral.code',$1::text) WHERE csrf_token=$2")
+            .bind(&previous)
+            .bind(csrf)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let saved = || {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT data->>'referral.code' FROM web_sessions WHERE csrf_token=$1",
+            )
+            .bind(csrf)
+            .fetch_one(&db.pool)
+        };
+        let paused = app(false);
+        let register = || {
+            Request::get(format!("/{lang}/register"))
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let registration = paused.clone().oneshot(register()).await.unwrap();
+        assert_eq!(registration.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            invitation_html(registration)
+                .await
+                .contains(&format!("/{lang}/legal/terms"))
+        );
+        let bad = paused
+            .clone()
+            .oneshot(invitation_post(&path, &cookie, "bad"))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+        let (first, replay) = tokio::join!(
+            paused
+                .clone()
+                .oneshot(invitation_post(&path, &cookie, csrf)),
+            paused
+                .clone()
+                .oneshot(invitation_post(&path, &cookie, csrf)),
+        );
+        for response in [first.unwrap(), replay.unwrap()] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key("location"));
+            let html = invitation_html(response).await;
+            assert!(html.contains(&format!("href=\"{path}\"")));
+            assert!(!html.contains("<form"));
+        }
+        assert_eq!(saved().await.unwrap().as_deref(), Some(previous.as_str()));
+
+        // Rebuild the router as on a restart with signup restored, using the same browser session.
+        let resumed = app(true);
+        let retry = resumed
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(invitation_csrf(&invitation_html(retry).await), csrf);
+        for _ in 0..2 {
+            let response = resumed
+                .clone()
+                .oneshot(invitation_post(&path, &cookie, csrf))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()["location"], format!("/{lang}/register"));
+        }
+        assert_eq!(saved().await.unwrap(), Some(code.to_string()));
+        let registration = resumed.oneshot(register()).await.unwrap();
+        assert_eq!(registration.status(), StatusCode::OK);
+        assert!(
+            invitation_html(registration)
+                .await
+                .contains("name=\"password\"")
+        );
+
+        sqlx::query(
+            "UPDATE referral_email_invitations SET created_at=now()-interval '15 days' WHERE id=$1",
+        )
+        .bind(code)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE referral_email_attempts SET created_at=now()-interval '15 days' WHERE invitation_id=$1")
+            .bind(code).execute(&db.pool).await.unwrap();
+        let response = paused
+            .oneshot(invitation_post(&path, &cookie, csrf))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !invitation_html(response)
+                .await
+                .contains(&format!("href=\"{path}\""))
+        );
+        assert_eq!(saved().await.unwrap(), Some(code.to_string()));
+    }
+    let bindings: i64 = sqlx::query_scalar("SELECT count(*) FROM referral_campaign_invitations")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(bindings, 0);
+    db.close().await;
+}
+
+async fn returning_invitation(db: &Database, owner: Uuid) -> (Uuid, Uuid) {
+    let buddy = db.account().await;
+    db.inactive(buddy, 12).await;
+    let email = db.email(buddy).await;
+    db.campaign
+        .email(owner, &email, Kind::Returning)
+        .await
+        .unwrap();
+    let code = sqlx::query_scalar("SELECT id FROM referral_email_invitations WHERE recipient=$1")
+        .bind(email)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    (code, buddy)
+}
+
+#[tokio::test]
+async fn referrals_paused_login_blocks_anonymous_returning_invitation() {
+    use oteryn_web::chrome::{Shell, middleware};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let owner = db.account().await;
+    let (code, _) = returning_invitation(&db, owner).await;
+    let app = |login| {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = login;
+        web::router(db.campaign.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry,
+                    sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+                },
+                middleware,
+            ))
+            .layer(Extension(SignupAvailable(false)))
+    };
+    for (lang, notice) in [
+        ("pl", "Logowanie jest tymczasowo niedostępne."),
+        ("en", "Sign-in is temporarily unavailable."),
+    ] {
+        let path = format!("/{lang}/referrals/{code}");
+        let get = || Request::get(&path).body(Body::empty()).unwrap();
+        let available = app(true);
+        let response = available.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = invitation_cookie(&response);
+        let html = invitation_html(response).await;
+        let csrf = invitation_csrf(&html);
+        let paused = app(false);
+        for response in [
+            paused.clone().oneshot(get()).await.unwrap(),
+            paused
+                .oneshot(invitation_post(&path, &cookie, csrf))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key("location"));
+            let html = invitation_html(response).await;
+            assert!(html.contains(notice));
+            assert!(html.contains(&format!("href=\"{path}\"")));
+            assert!(!html.contains(&format!("href=\"/{lang}/login\"")));
+        }
+        let saved = || {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT data->>'referral.code' FROM web_sessions WHERE csrf_token=$1",
+            )
+            .bind(csrf)
+            .fetch_one(&db.pool)
+        };
+        assert_eq!(saved().await.unwrap(), None);
+        let response = available
+            .oneshot(invitation_post(&path, &cookie, csrf))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], format!("/{lang}/login"));
+        assert_eq!(saved().await.unwrap(), Some(code.to_string()));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn referrals_paused_signup_keeps_existing_account_paths_available() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let owner = db.account().await;
+    let link = db.campaign.link(owner).await.unwrap();
+    let (returning, buddy) = returning_invitation(&db, owner).await;
+    let mut layer = oteryn_web::session::SessionLayer::new(db.pool.clone());
+    layer.csrf.trusted_origins = vec![db.campaign.origin.clone()];
+    let app = web::routes(db.campaign.clone())
+        .merge(
+            Router::new()
+                .route("/test-login/{account}", get(test_login))
+                .layer(Extension(db.pool.clone())),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            layer,
+            oteryn_web::session::middleware,
+        ))
+        .layer(Extension(SignupAvailable(false)))
+        .layer(Extension(oteryn_ui::Chrome::default()));
+
+    for lang in ["pl", "en"] {
+        let returning_path = format!("/{lang}/referrals/{returning}");
+        let login = |account| {
+            Request::get(format!("/test-login/{account}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let logged_in = app.clone().oneshot(login(buddy)).await.unwrap();
+        let cookie = invitation_cookie(&logged_in);
+        let csrf = invitation_html(logged_in).await;
+        let landing = app
+            .clone()
+            .oneshot(
+                Request::get(&returning_path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(landing.status(), StatusCode::OK);
+        assert_eq!(invitation_csrf(&invitation_html(landing).await), csrf);
+        let response = app
+            .clone()
+            .oneshot(invitation_post(&returning_path, &cookie, &csrf))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()["location"],
+            format!("/{lang}/account/referrals")
+        );
+
+        let recruit = db.account().await;
+        let logged_in = app.clone().oneshot(login(recruit)).await.unwrap();
+        let cookie = invitation_cookie(&logged_in);
+        let csrf = invitation_html(logged_in).await;
+        let path = format!("/{lang}/referrals/{link}");
+        let landing = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(landing.status(), StatusCode::OK);
+        assert_eq!(invitation_csrf(&invitation_html(landing).await), csrf);
+
+        let response = app
+            .clone()
+            .oneshot(invitation_post(&returning_path, &cookie, &csrf))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(invitation_post(&path, &cookie, &csrf))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()["location"],
+            format!("/{lang}/account/referrals")
+        );
+        let bound: (Uuid, String) = sqlx::query_as(
+            "SELECT inviter_id,kind FROM referral_campaign_invitations WHERE invitee_id=$1",
+        )
+        .bind(recruit)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, (owner, "new".to_owned()));
+    }
+    assert_eq!(db.count("starter").await, 2);
+    drop(app);
+    db.close().await;
+}
+
 #[tokio::test]
 async fn referrals_http_real_router_session_csrf_locales_and_bad_input() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

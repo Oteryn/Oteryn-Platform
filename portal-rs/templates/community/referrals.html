@@ -13,7 +13,9 @@
   <h1>{{ title }}</h1>
   {% if !notice.is_empty() %}<p role="status">{{ notice }}</p>{% endif %}
   {% if landing %}
-    {% if !csrf.is_empty() %}
+    {% if let Some(code) = retry_code %}
+      <a href="/{{ lang }}/referrals/{{ code }}">{{ retry_label }}</a>
+    {% else if !csrf.is_empty() %}
       <p>{{ accept_hint }}</p>
       <form method="post" class="op-stack">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
