@@ -106,6 +106,13 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         }
     }
     let app = router(service.clone(), false);
+    assert_eq!(
+        app.clone()
+            .oneshot(request("POST", "/en/account/sudo", &cookie, &csrf, "")?)
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let malformed = "/en/account/sudo?return_to=https%3A%2F%2Fexample.invalid";
     for method in ["GET", "POST"] {
         let response = app
@@ -164,6 +171,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
     let mut next_csrf = csrf.clone();
     for (path, destination) in [
         ("/en/account/sudo", "/en/account/security"),
+        ("/pl/account/sudo", "/pl/account/security"),
         (
             "/en/account/sudo?return_to=export",
             "/en/account/privacy/export",
@@ -595,17 +603,19 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
     let pool = &db.pool;
     let mut service = configured_service(pool.clone()).ok_or("credentials service unavailable")?;
     service.enabled = false;
-    let closure_path = "/en/account/privacy/delete";
-    let sudo_path = "/en/account/sudo?return_to=closure";
     let csrf = "b".repeat(64);
 
-    for intake in [true, false] {
+    for (intake, lang) in [(true, "en"), (false, "en"), (true, "pl"), (false, "pl")] {
+        let closure_path = format!("/{lang}/account/privacy/delete");
+        let sudo_path = format!("/{lang}/account/sudo?return_to=closure");
+        let (closure_path, sudo_path) = (closure_path.as_str(), sudo_path.as_str());
         let account: uuid::Uuid = sqlx::query_scalar(
             "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
-             VALUES($1,$2,'active','en',now()) RETURNING id",
+             VALUES($1,$2,'active',$3,now()) RETURNING id",
         )
-        .bind(format!("closure-sudo-{intake}@example.test"))
+        .bind(format!("closure-sudo-{intake}-{lang}@example.test"))
         .bind(oteryn_identity::password::hash("test password")?)
+        .bind(lang)
         .fetch_one(pool)
         .await?;
         let raw = oteryn_identity::mfa::random_token()?;
@@ -635,9 +645,21 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
         ));
 
         if !intake {
+            let csrf_only = format!("_csrf={csrf}");
+            let rate_limit_count = "SELECT coalesce(sum(count), 0)::bigint FROM web_rate_limits";
+            let before: i64 = sqlx::query_scalar(rate_limit_count).fetch_one(pool).await?;
+            for path in ["/account/sudo", "/en/account/sudo", "/pl/account/sudo"] {
+                let mut submission = request("POST", path, &cookie, "", &csrf_only)?;
+                submission.headers_mut().remove("x-csrf-token");
+                let response = app.clone().oneshot(submission).await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "POST {path}");
+            }
+            let after: i64 = sqlx::query_scalar(rate_limit_count).fetch_one(pool).await?;
+            assert_eq!(after, before, "disabled sudo POSTs charged the limiter");
             for (method, path, body) in [
                 ("GET", closure_path, ""),
                 ("GET", sudo_path, ""),
+                ("POST", sudo_path, ""),
                 ("POST", sudo_path, "current_password=test+password"),
             ] {
                 let response = app
@@ -647,8 +669,8 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
                 assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
             }
             sqlx::query(
-                "INSERT INTO account_terminations(account_id,scheduled_for)
-                 VALUES($1,now()+interval '7 days')",
+                "INSERT INTO account_terminations(account_id,created_at,scheduled_for)
+                 VALUES($1,now()-interval '1 day',now()+interval '7 days')",
             )
             .bind(account)
             .execute(pool)
@@ -702,6 +724,13 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
                 "POST",
                 sudo_path,
                 csrf.as_str(),
+                "",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "POST",
+                sudo_path,
+                csrf.as_str(),
                 "current_password=wrong",
                 StatusCode::FOUND,
             ),
@@ -744,6 +773,25 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
         .await?;
         assert!(confirmed);
         assert_ne!(next_csrf, csrf);
+        let replay = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                sudo_path,
+                &cookie,
+                &csrf,
+                "current_password=test+password",
+            )?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        let confirmations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM credential_security_events
+             WHERE account_id=$1 AND kind='sudo_confirmed'",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(confirmations, 1);
         if !intake {
             let rotated = response.headers()[header::SET_COOKIE]
                 .to_str()?
@@ -752,7 +800,7 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
                 .ok_or("missing rotated session cookie")?;
             let mut cancellation = request(
                 "POST",
-                "/en/account/privacy/delete/cancel",
+                &format!("{closure_path}/cancel"),
                 rotated,
                 "",
                 &format!("_csrf={next_csrf}&current_password=test+password"),

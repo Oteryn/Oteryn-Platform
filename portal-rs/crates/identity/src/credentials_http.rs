@@ -2,7 +2,7 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, State},
+    extract::{OriginalUri, Query, State, rejection::FormRejection},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -103,15 +103,22 @@ struct ClosureOnly {
 }
 
 impl ClosureOnly {
-    async fn authorize<'a>(
-        self,
-        db: impl sqlx::PgExecutor<'a>,
+    fn for_target(
+        closure: Option<Extension<Self>>,
         target: SudoReturn,
-        account: uuid::Uuid,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<Self, StatusCode> {
         if !matches!(target, SudoReturn::Closure) {
             return Err(StatusCode::NOT_FOUND);
         }
+        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
+        Ok(closure)
+    }
+
+    async fn authorize<'a>(
+        self,
+        db: impl sqlx::PgExecutor<'a>,
+        account: uuid::Uuid,
+    ) -> Result<(), StatusCode> {
         if self.intake_enabled
             || oteryn_identity::termination::pending_closure(db, account)
                 .await
@@ -341,9 +348,9 @@ async fn show_sudo(
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
     if !service.enabled {
-        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
+        let closure = ClosureOnly::for_target(closure, return_to)?;
         let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
-        closure.authorize(&service.pool, return_to, account).await?;
+        closure.authorize(&service.pool, account).await?;
     }
     page(lang, session, false, return_to, before).await
 }
@@ -474,9 +481,20 @@ async fn sudo(
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
-    Form(input): Form<Input>,
+    input: Result<Form<Input>, FormRejection>,
 ) -> Result<Response, StatusCode> {
+    if service.enabled
+        && let Err(rejection) = input
+    {
+        return Ok(rejection.into_response());
+    }
     let (return_to, query, before) = sudo_target(&parts.uri)?;
+    // Disabled destinations must return 404 without charging the limiter.
+    let closure = if service.enabled {
+        None
+    } else {
+        Some(ClosureOnly::for_target(closure, return_to)?)
+    };
     if let Err(response) = check(
         &limiter,
         &session,
@@ -500,10 +518,13 @@ async fn sudo(
     else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if !service.enabled {
-        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
-        closure.authorize(&mut *tx, return_to, id).await?;
+    if let Some(closure) = closure {
+        closure.authorize(&mut *tx, id).await?;
     }
+    let Form(input) = match input {
+        Ok(form) => form,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     if !credentials::verify(input.current_password, password)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
