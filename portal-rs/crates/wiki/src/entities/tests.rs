@@ -680,6 +680,143 @@ async fn postgres_entity_language_and_search_switch_preserve_browser_context() {
 }
 
 #[tokio::test]
+async fn postgres_public_wiki_language_switches_preserve_route_and_filters()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_web::chrome::{AlternateUrl, Shell, middleware};
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    for n in 0..=24 {
+        db.entity(
+            "items",
+            &format!("rune-{n:02}"),
+            json!({"name": format!("Rune & {n:02}"), "category": "magic & gems", "classification": "rare"}),
+            true,
+            true,
+        )
+        .await;
+    }
+    for n in 0..=12 {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO wiki_guides(id,status,published_at)
+             VALUES(uuidv7(),'published',now()) RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO wiki_revisions
+             (id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+             SELECT uuidv7(),$1,1,locale,'Rune ' || $2,$3 || '-' || locale,'','Rune',uuidv7(),''
+             FROM (VALUES ('en'), ('pl')) AS editions(locale)",
+        )
+        .bind(id)
+        .bind(format!("{n:02}"))
+        .bind(format!("rune-guide-{n:02}"))
+        .execute(&db.pool)
+        .await?;
+    }
+
+    let app = |enabled| {
+        db.app(enabled).layer(axum::middleware::from_fn_with_state(
+            Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+            },
+            middleware,
+        ))
+    };
+    let request = |path: &str| {
+        Request::get(path)
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))))
+            .body(Body::empty())
+    };
+    let entity_query = "q=Rune+%26&category=magic+%26+gems&classification=rare&page=2";
+    let kind_query = "q=Rune+%26&kind=items&category=magic+%26+gems&classification=rare&page=2";
+    let guide_query = "q=Rune+%26&page=2";
+    for (enabled, route, query, expected_query) in [
+        (true, "/wiki/items", entity_query, entity_query),
+        (true, "/wiki", entity_query, entity_query),
+        (true, "/wiki", kind_query, kind_query),
+        (true, "/wiki/search", kind_query, kind_query),
+        (
+            false,
+            "/wiki/search",
+            "q=++Rune+++%26++&page=2",
+            guide_query,
+        ),
+        (false, "/wiki", guide_query, guide_query),
+    ] {
+        let app = app(enabled);
+        let mut target = format!("/en{route}?{query}");
+        for (lang, other, label) in [("en", "pl", "Polski"), ("pl", "en", "English")] {
+            let response = app.clone().oneshot(request(&target)?).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{target}");
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let alternate = response.extensions().get::<AlternateUrl>().cloned();
+            let html =
+                String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?
+                    .replace("&#38;", "&")
+                    .replace("&amp;", "&");
+            let marker = format!(r#" lang="{other}" hreflang="{other}">{label}</a>"#);
+            let (before, _) = html.split_once(&marker).expect("Wiki language switch");
+            let (_, href) = before.rsplit_once("href=\"").expect("Wiki language href");
+            let href = href.strip_suffix('"').expect("quoted Wiki language href");
+            assert_eq!(
+                href,
+                format!("/{other}{route}?{expected_query}"),
+                "{target}"
+            );
+            assert_eq!(alternate.expect("portal alternate URL").0, href);
+            assert!(html.contains(&format!(
+                r#"href="{href}" lang="{other}" hreflang="{other}" aria-label="{label}""#
+            )));
+            if enabled {
+                assert!(html.contains(&format!(
+                    r#"rel="alternate" hreflang="{other}" href="{href}""#
+                )));
+                assert!(html.contains(&format!(r#"href="/{lang}/wiki/items/rune-24""#)));
+                assert!(!html.contains("/wiki/items/rune-00"));
+            } else {
+                assert!(html.contains(&format!(
+                    r#"href="/{lang}/wiki/articles/rune-guide-12-{lang}""#
+                )));
+                assert!(!html.contains("rune-guide-00"));
+                assert!(!html.contains("/wiki/items"));
+            }
+            target = href.to_owned();
+        }
+    }
+    for lang in ["en", "pl"] {
+        for (enabled, route, status) in [
+            (
+                true,
+                "/wiki/items?kind=quests",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (true, "/wiki?category=%00", StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                false,
+                "/wiki/search?page=0",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (false, "/wiki/search?q=x", StatusCode::UNPROCESSABLE_ENTITY),
+            (false, "/wiki/items", StatusCode::NOT_FOUND),
+            (false, "/wiki/items/rune-24", StatusCode::NOT_FOUND),
+        ] {
+            let response = app(enabled)
+                .oneshot(request(&format!("/{lang}{route}"))?)
+                .await?;
+            assert_eq!(response.status(), status, "{lang}{route}");
+            assert!(response.extensions().get::<AlternateUrl>().is_none());
+        }
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_ambiguous_editorial_binding_denies() {
     let Some(db) = Database::open().await else {
         return;

@@ -290,6 +290,8 @@ struct Message<'a> {
 #[template(path = "wiki/index.html", config = "wiki_askama.toml")]
 struct Index<'a> {
     lang: &'a str,
+    route: &'static str,
+    suffix: String,
     query: String,
     rows: Vec<Translation>,
     next: i64,
@@ -322,27 +324,46 @@ async fn index(
         Err(_) => return failure(Error::Invalid, lang),
     };
     let number = query.page.unwrap_or(1);
-    match repo
-        .search(lang, &query.q, number, !uri.path().ends_with("/search"))
-        .await
-    {
+    let q = match domain::search(&query.q, number) {
+        Ok(value) => value,
+        Err(e) => return failure(e, lang),
+    };
+    let browse = !uri.path().ends_with("/search");
+    match repo.search(lang, &q, number, browse).await {
         Ok(rows) => {
             let has_next = rows.len() == 12
-                && crate::domain::search(&query.q, number + 1).is_ok()
-                && match repo
-                    .search(lang, &query.q, number + 1, !uri.path().ends_with("/search"))
-                    .await
-                {
+                && domain::search(&q, number + 1).is_ok()
+                && match repo.search(lang, &q, number + 1, browse).await {
                     Ok(next) => !next.is_empty(),
                     Err(e) => return failure(e, lang),
                 };
-            page(Index {
-                has_next,
-                lang,
-                query: query.q,
-                rows,
-                next: number + 1,
-            })
+            let route = if browse { "/wiki" } else { "/wiki/search" };
+            let mut pairs = url::form_urlencoded::Serializer::new(String::new());
+            if !q.is_empty() {
+                pairs.append_pair("q", &q);
+            }
+            if let Some(number) = query.page {
+                pairs.append_pair("page", &number.to_string());
+            }
+            let encoded = pairs.finish();
+            let suffix = if encoded.is_empty() {
+                encoded
+            } else {
+                format!("?{encoded}")
+            };
+            let alternate = format!("/{}{route}{suffix}", other_language(lang));
+            language_page(
+                Index {
+                    has_next,
+                    lang,
+                    route,
+                    suffix,
+                    query: query.q,
+                    rows,
+                    next: number + 1,
+                },
+                alternate,
+            )
         }
         Err(e) => failure(e, lang),
     }
