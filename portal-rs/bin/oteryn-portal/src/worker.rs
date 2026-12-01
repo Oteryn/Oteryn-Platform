@@ -263,6 +263,7 @@ impl Cleanup for EnforcementResultAlarm {
 #[derive(Debug)]
 pub struct Registry {
     disabled: Vec<String>,
+    email_change_origin: Option<String>,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     schedules: BTreeMap<String, i32>,
     execution_budget: Duration,
@@ -273,6 +274,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             disabled: Vec::new(),
+            email_change_origin: None,
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
             execution_budget: Duration::from_secs(30),
@@ -484,6 +486,10 @@ async fn run_until(
     shutdown: impl Future<Output = ()>,
     progress_interval: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::email_change::readiness;
+    let _email_presence = registry.email_change_origin.as_ref().map(|origin| {
+        readiness::Presence::start(pool.clone(), readiness::Role::Worker, origin.clone())
+    });
     tokio::pin!(shutdown);
     let mut progress_due = tokio::time::Instant::now();
     loop {
@@ -842,6 +848,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         )?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
+        if worker.service.ready() {
+            registry.email_change_origin = Some(worker.service.origin.clone());
+        }
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
     }
     if oteryn_admin::control::Config::from_env().enabled {

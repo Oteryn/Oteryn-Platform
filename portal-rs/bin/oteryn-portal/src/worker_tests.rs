@@ -2026,6 +2026,10 @@ async fn configured_referral_job_commits_stalled_delivery_backoffs_before_deadli
       FROM change CROSS JOIN generate_series(1,8) n")
       .bind(inviter).execute(&db.pool).await?;
     let registry = configured(db.pool.clone()).await?;
+    use oteryn_identity::email_change::readiness::{self, Role};
+    let origin = registry.email_change_origin.as_deref().ok_or("email change must be configured")?;
+    let _web = readiness::advertise(&db.pool, Role::Web, origin).await?;
+    let _worker = readiness::advertise(&db.pool, Role::Worker, origin).await?;
     let referrals = db.enqueue("referrals.process", "stalled-smtp", 1).await?;
     let changes = db.enqueue("identity.email-change", "stalled-smtp", 1).await?;
     assert_eq!(registry.batch(&db.pool).await?, 2);

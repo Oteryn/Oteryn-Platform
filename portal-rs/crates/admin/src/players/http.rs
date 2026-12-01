@@ -11,6 +11,7 @@ use axum::{
     routing::get,
 };
 use oteryn_identity::{
+    email_change::readiness,
     security_revocations::{RecentRevocation, Settings},
     staff_account::Field,
 };
@@ -19,19 +20,13 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_router_from(pool, &|key| std::env::var(key).ok(), |pool| {
-        let worker = oteryn_identity::email_change::Worker::configured(pool)
-            .ok()
-            .flatten()?;
-        worker.service.ready().then_some(worker.service.origin)
-    })
+    configured_router_from(pool, &|key| std::env::var(key).ok())
 }
 
-/// [`configured_router`] with injectable settings and mail delivery configuration.
+/// [`configured_router`] with injectable settings.
 pub(crate) fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
-    delivery_origin: impl FnOnce(PgPool) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let flags = Flags {
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
@@ -56,7 +51,7 @@ pub(crate) fn configured_router_from(
             )),
         },
     );
-    players.edits = edits::Settings::configured(lookup, || delivery_origin(pool.clone()));
+    players.edits = edits::Settings::configured(lookup);
     let routes = routes(players);
     // Every handler checks its own permission; the guard admits any staff member
     // so a kick-only moderator reaches the kick view.
@@ -437,6 +432,11 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     }
     if page.flag_edit {
         page.needs_review = edits::needs_review(&mut *s.pool.acquire().await?, id).await?;
+    }
+    if page.email_edit
+        && let Some(origin) = &s.edits.email_origin
+    {
+        page.email_edit = readiness::agreed(&s.pool, origin).await.unwrap_or(false);
     }
     if page.email_edit {
         page.pending_email = sqlx::query_scalar(

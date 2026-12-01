@@ -746,6 +746,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             };
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
+            let email_readiness_pool = db.clone();
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener = internal_tls::start(app, game_ingress).await?;
             let app = public_app
@@ -771,9 +772,23 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 admission_listener,
             );
             let shutdown = shutdown_signal()?;
+            use oteryn_identity::email_change::readiness as email_readiness;
+            let email_presence =
+                email_readiness::configured_web_origin(|key| std::env::var(key).ok())
+                    .filter(|_| email_change_enabled)
+                    .map(|origin| {
+                        email_readiness::Presence::start(
+                            email_readiness_pool,
+                            email_readiness::Role::Web,
+                            origin,
+                        )
+                    });
             supervise_private_listeners(private_listeners, async move {
                 axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown)
+                    .with_graceful_shutdown(async move {
+                        shutdown.await;
+                        drop(email_presence);
+                    })
                     .await
             })
             .await?;

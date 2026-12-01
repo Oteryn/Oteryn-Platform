@@ -149,6 +149,19 @@ async fn postgres_email_change_origin_rejects_misconfiguration_and_recovers_queu
         .await?;
         links.push(link);
     }
+    let export_session = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,sudo_until)
+         SELECT sha256(convert_to($1,'UTF8')),id,repeat('c',64),'test',
+                now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes'
+         FROM accounts WHERE email='pl@example.invalid'",
+    )
+    .bind(&export_session)
+    .execute(&db.pool)
+    .await?;
+    let config = crate::export::ExportConfig { enabled: true };
+    let export = || crate::export::download(&db.pool, &config, &export_session);
     let sender = Arc::new(oteryn_notify::CaptureSender::default());
     let worker = |enabled, origin: &str| Worker {
         service: Service {
@@ -174,10 +187,58 @@ async fn postgres_email_change_origin_rejects_misconfiguration_and_recovers_queu
         assert!(sender.emails.lock().unwrap().is_empty());
     }
 
+    use sqlx::Connection;
+    let announced_worker = readiness::advertise(&db.pool, readiness::Role::Worker, origin).await?;
+    // The corrected worker may start first, while the legacy web origin
+    // still refuses browser submissions.
+    assert!(
+        readiness::advertise(&db.pool, readiness::Role::Web, &old_origin)
+            .await
+            .is_err()
+    );
+    worker(true, origin).tick().await?;
+    assert_eq!(delivery_state().await?, (2, 0));
+    assert!(sender.emails.lock().unwrap().is_empty());
+
+    let paused = export().await.map_err(|status| status.to_string())?;
+    let pending_mail = paused["account_email_change_mail"]
+        .as_array()
+        .ok_or("missing mail")?;
+    assert_eq!(pending_mail.len(), 1);
+    assert!(pending_mail[0]["delivered_at"].is_null());
+    let pool = &db.pool;
+    let wait_for_agreement = |expected| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while readiness::agreed(pool, origin).await? != expected {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let announced_web = readiness::advertise(&db.pool, readiness::Role::Web, origin).await?;
+    announced_worker.close().await?;
+    wait_for_agreement(false).await?;
+    worker(true, origin).tick().await?;
+    assert_eq!(delivery_state().await?, (2, 0));
+
+    let _restarted_worker = readiness::advertise(&db.pool, readiness::Role::Worker, origin).await?;
+    assert!(readiness::agreed(&db.pool, origin).await?);
+    announced_web.close().await?;
+    wait_for_agreement(false).await?;
+    let _restarted_web =
+        readiness::Presence::start(db.pool.clone(), readiness::Role::Web, origin.into());
+    wait_for_agreement(true).await?;
     worker(true, origin).tick().await?;
     assert_eq!(delivery_state().await?, (0, 2));
     worker(true, origin).tick().await?;
     assert_eq!(delivery_state().await?, (0, 2));
+    let delivered = export().await.map_err(|status| status.to_string())?;
+    let mail = &delivered["account_email_change_mail"][0];
+    assert_eq!(mail["recipient"], "pl@example.invalid");
+    assert!(mail["delivered_at"].is_string());
+    assert!(mail.get("body").is_none());
     let awaiting_owner: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM account_email_changes c JOIN accounts a ON a.id=c.account_id
          WHERE c.owner_approved_at IS NULL AND c.applied_at IS NULL AND a.email=c.old_email",
@@ -331,6 +392,9 @@ async fn delivery_uses_frozen_recipients_and_clears_tokens() -> TestResult {
         service: s,
         sender: sender.clone(),
     };
+    let _web = readiness::advertise(&db.pool, readiness::Role::Web, &worker.service.origin).await?;
+    let _worker =
+        readiness::advertise(&db.pool, readiness::Role::Worker, &worker.service.origin).await?;
     worker.tick().await.map_err(std::io::Error::other)?;
     worker.tick().await.map_err(std::io::Error::other)?;
     {
@@ -793,6 +857,9 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
         )
         .fetch_all(&db.pool)
     };
+    let _web = readiness::advertise(&db.pool, readiness::Role::Web, &worker.service.origin).await?;
+    let _worker =
+        readiness::advertise(&db.pool, readiness::Role::Worker, &worker.service.origin).await?;
     let before = state().await?;
     worker.tick().await?;
     assert_eq!(sender.0.load(Ordering::Relaxed), 0);
@@ -835,6 +902,9 @@ async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
         service,
         sender: Arc::new(RejectOld),
     };
+    let _web = readiness::advertise(&db.pool, readiness::Role::Web, &worker.service.origin).await?;
+    let _worker =
+        readiness::advertise(&db.pool, readiness::Role::Worker, &worker.service.origin).await?;
     worker.tick().await?;
     let rows: Vec<(String, bool, i32, bool)> = sqlx::query_as("SELECT recipient,delivered_at IS NOT NULL,delivery_attempts,next_attempt_at>clock_timestamp() FROM account_email_change_mail ORDER BY recipient").fetch_all(&db.pool).await?;
     assert_eq!(rows.len(), 2);

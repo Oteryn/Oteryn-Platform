@@ -1690,7 +1690,7 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
         _ => None,
     };
-    let app = http::configured_router_from(db.pool.clone(), &lookup, |_| None).unwrap();
+    let app = http::configured_router_from(db.pool.clone(), &lookup).unwrap();
     let staff_cookie = staff_security_cookie(&db.pool, db.support, 'b').await;
     let approver_cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let path = format!("/admin/players/{}", db.target);
@@ -2040,6 +2040,12 @@ async fn staff_security_post(
 
 #[tokio::test]
 async fn postgres_staff_email_requires_worker_delivery() {
+    use oteryn_identity::email_change::{
+        Worker,
+        readiness::{self, Role},
+    };
+    use sqlx::Connection;
+
     const CASE: &str = "OTERYN_TEST_STAFF_EMAIL_CASE";
     const HOST: &str = "staff.test";
     const ORIGIN: &str = "https://portal.example.invalid";
@@ -2049,6 +2055,7 @@ async fn postgres_staff_email_requires_worker_delivery() {
             "invalid-tls",
             "invalid-origin",
             "disabled",
+            "worker-absent",
             "ready",
         ] {
             let mut test = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2107,6 +2114,31 @@ async fn postgres_staff_email_requires_worker_delivery() {
     }
     let cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let app = http::configured_router(db.pool.clone()).unwrap();
+    if matches!(case.as_str(), "missing-smtp" | "invalid-tls") {
+        assert!(Worker::configured(db.pool.clone()).is_err());
+    }
+    let ready = case == "ready";
+    let web_presence = if matches!(
+        case.as_str(),
+        "ready" | "worker-absent" | "missing-smtp" | "invalid-tls"
+    ) {
+        Some(
+            readiness::advertise(&db.pool, Role::Web, ORIGIN)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let worker_presence = if ready {
+        Some(
+            readiness::advertise(&db.pool, Role::Worker, ORIGIN)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let path = format!("/admin/players/{}", db.target);
     let page = app
         .clone()
@@ -2122,7 +2154,6 @@ async fn postgres_staff_email_requires_worker_delivery() {
     assert_eq!(page.status(), StatusCode::OK);
     let html = to_bytes(page.into_body(), 100_000).await.unwrap();
     let html = std::str::from_utf8(&html).unwrap();
-    let ready = case == "ready";
     assert_eq!(html.contains("value=\"account-email\""), ready, "{case}");
     assert!(html.contains("value=\"account-status\""), "{case}");
     let csrf = html
@@ -2176,9 +2207,7 @@ async fn postgres_staff_email_requires_worker_delivery() {
         .unwrap();
         assert_eq!(state, ("next@example.invalid".into(), true, true));
 
-        let mut worker = oteryn_identity::email_change::Worker::configured(db.pool.clone())
-            .unwrap()
-            .unwrap();
+        let mut worker = Worker::configured(db.pool.clone()).unwrap().unwrap();
         let sender = std::sync::Arc::new(oteryn_notify::CaptureSender::default());
         worker.sender = sender.clone();
         worker.tick().await.unwrap();
@@ -2201,6 +2230,9 @@ async fn postgres_staff_email_requires_worker_delivery() {
         assert!(delivered);
     } else {
         assert_eq!(counts, (0, 0, 0));
+    }
+    for presence in [web_presence, worker_presence].into_iter().flatten() {
+        presence.close().await.unwrap();
     }
     db.close().await;
 }

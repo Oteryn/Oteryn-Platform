@@ -10,6 +10,8 @@ use uuid::Uuid;
 #[path = "email_change_mail.rs"]
 mod mail;
 pub use mail::{Worker, text};
+#[path = "email_change_readiness.rs"]
+pub mod readiness;
 
 type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;
 /// Verify account-bound MFA or consume a recovery key in the supplied transaction.

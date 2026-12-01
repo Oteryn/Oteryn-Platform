@@ -98,6 +98,13 @@ impl Worker {
         if !self.service.ready() {
             return Err("email changes disabled or misconfigured".into());
         }
+        if !readiness::agreed(&self.service.pool, &self.service.origin)
+            .await
+            .map_err(|_| "email change readiness unavailable".to_owned())?
+        {
+            // Leave the durable queue alone. The next scheduled tick can resume.
+            return Ok(());
+        }
         // The outbox has 30 seconds for execution and acknowledgement.
         let deadline = Instant::now() + Duration::from_secs(25);
         timeout_at(deadline, self.service.apply_due())
@@ -126,6 +133,12 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
+        if !readiness::agreed(&mut *tx, &self.service.origin)
+            .await
+            .map_err(|_| "email change readiness unavailable".to_owned())?
+        {
+            return Ok(false);
+        }
         let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
             "SELECT m.id,m.recipient,m.subject,m.body,
                     c.initiated_by_staff AND c.owner_approved_at IS NULL

@@ -31,13 +31,6 @@ pub fn mfa_enabled() -> bool {
     enabled("OTERYN_ACCOUNT_MFA") && enabled("OTERYN_ACCOUNT_LOGIN")
 }
 
-fn email_change_enabled() -> bool {
-    enabled("OTERYN_ACCOUNT_EMAIL_CHANGE")
-        && std::env::var("OTERYN_PUBLIC_ORIGIN")
-            .is_ok_and(|origin| crate::email_change::valid_origin(&origin))
-        && std::env::var("OTERYN_MFA_KEY").is_ok_and(|key| crate::mfa::valid_token(&key))
-}
-
 fn action_sections(registry: &mut Registry, pending_closure: bool) {
     for (enabled, section, label, path) in [
         (
@@ -54,7 +47,8 @@ fn action_sections(registry: &mut Registry, pending_closure: bool) {
             "mfa#remembered-devices",
         ),
         (
-            email_change_enabled(),
+            crate::email_change::readiness::configured_web_origin(|key| std::env::var(key).ok())
+                .is_some(),
             "account-email-change",
             "shell-account-email-change",
             "account/security/email",

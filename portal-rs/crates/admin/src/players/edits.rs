@@ -4,7 +4,7 @@ use crate::{
 };
 use oteryn_identity::{
     accounts::{address_available, normalize_email},
-    email_change::text,
+    email_change::{readiness, text},
     reset::valid_email,
     verify::token_hash,
 };
@@ -18,15 +18,14 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    pub fn configured(
-        lookup: &dyn Fn(&str) -> Option<String>,
-        delivery_origin: impl FnOnce() -> Option<String>,
-    ) -> Self {
+    pub fn configured(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
         let security_edits =
             lookup("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED").as_deref() == Some("true");
         Self {
             status: security_edits,
-            email_origin: security_edits.then(delivery_origin).flatten(),
+            email_origin: security_edits
+                .then(|| readiness::configured_web_origin(lookup))
+                .flatten(),
         }
     }
 }
@@ -200,7 +199,12 @@ impl Edit {
                 }
             }
             Self::Email { address, origin } => {
-                if protected || actor == target || !verified || status != "active" {
+                if protected
+                    || actor == target
+                    || !verified
+                    || status != "active"
+                    || !readiness::agreed(&mut *db, &origin).await?
+                {
                     return Err(Error::Forbidden);
                 }
                 let request = queue_email_change(db, target, &address, &origin).await?;
