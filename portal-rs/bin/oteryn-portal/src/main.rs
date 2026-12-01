@@ -959,11 +959,14 @@ mod browser_configuration_tests {
     }
 
     #[test]
-    fn serve_mounts_both_staff_publication_routes_under_their_permissions() {
+    fn serve_mounts_both_staff_publication_routes_under_their_permissions()
+    -> Result<(), &'static str> {
         let (_, serve) = include_str!("main.rs")
             .split_once("async fn run(role: Role)")
-            .unwrap();
-        let (serve, _) = serve.split_once("\ntype ListenerCompletion").unwrap();
+            .ok_or("missing serve composition")?;
+        let (serve, _) = serve
+            .split_once("\ntype ListenerCompletion")
+            .ok_or("missing listener boundary")?;
         assert!(serve.contains("operator_routes::mount(app, db.clone())?"));
         let routes = include_str!("operator_routes.rs");
         for (factory, permission) in [
@@ -979,6 +982,7 @@ mod browser_configuration_tests {
             assert!(routes.contains(factory));
             assert!(routes.contains(permission));
         }
+        Ok(())
     }
 }
 

@@ -56,14 +56,15 @@ impl Transport for StripeMock {
                         return Err(Error::Unavailable);
                     }
                     if self.charge_count > 0 {
-                        let offset = query.get("starting_after").map_or(0, |cursor| {
+                        let offset = if let Some(cursor) = query.get("starting_after") {
                             cursor
                                 .strip_prefix("ch_bulk_")
-                                .unwrap()
-                                .parse::<usize>()
-                                .unwrap()
+                                .and_then(|id| id.parse::<usize>().ok())
+                                .ok_or(Error::InvalidInput)?
                                 + 1
-                        });
+                        } else {
+                            0
+                        };
                         let start = if self.repeat_page { 0 } else { offset };
                         let end = (start + 50).min(self.charge_count);
                         let rows: Vec<_> = (start..end)

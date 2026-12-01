@@ -532,13 +532,13 @@ mod qualification_tests {
 
 #[cfg(test)]
 #[test]
-fn stripe_login_continuation_preserves_only_supported_return_values() {
+fn stripe_login_continuation_preserves_only_supported_return_values() -> Result<(), &'static str> {
     let order = Uuid::now_v7();
     let mut query = CheckoutQuery {
         lang: Some("pl".into()),
         stripe_return: Some("cancel".into()),
     };
-    let locale = query.locale().unwrap();
+    let locale = query.locale().map_err(|_| "expected Polish locale")?;
     let path = checkout_path(order);
     let target = query.login_target(order, locale, true);
     assert_eq!(target, format!("{path}?lang=pl&stripe_return=cancel"));
@@ -555,4 +555,5 @@ fn stripe_login_continuation_preserves_only_supported_return_values() {
     assert!(!crate::coin::is_checkout_return(&format!(
         "{target}&lang=en"
     )));
+    Ok(())
 }
