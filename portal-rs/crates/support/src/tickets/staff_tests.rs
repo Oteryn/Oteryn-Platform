@@ -13,6 +13,15 @@ async fn postgres_configured_staff_support_domain_actions() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_configured_character_issuance_and_typed_appeals() -> TestResult {
+    configured_staff_fixture(
+        "postgres_configured_character_issuance_and_typed_appeals",
+        Some("character_issuance"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_message_pagination() -> TestResult {
     configured_staff_fixture("postgres_staff_message_pagination", Some("messages")).await
 }
@@ -33,7 +42,8 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     // Exercise the configured production composition with an isolated, explicit
     // fixture environment; never mutate process-global environment in the suite.
     if std::env::var("OTERYN_LK_STAFF_SUPPORT_FIXTURE").as_deref() != Ok("1") {
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
             .args([
                 "--exact",
                 &format!("tickets::staff_tests::{test_name}"),
@@ -49,8 +59,14 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .env(
                 "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
                 "https://portal.example.test/unsubscribe",
-            )
-            .status()?;
+            );
+        if scenario == Some("character_issuance") {
+            child
+                .env("PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED", "true")
+                .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+                .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#);
+        }
+        let status = child.status()?;
         assert!(
             status.success(),
             "configured staff support fixture failed: {status}"
@@ -117,6 +133,14 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if scenario == Some("character_issuance") {
+        let result = character_issuance(&pool, staff, owner, &cookie, &csrf).await;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return result;
+    }
     if scenario == Some("appeals") {
         browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
         appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
@@ -814,6 +838,131 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
 }
+async fn character_issuance(
+    pool: &PgPool,
+    staff: Uuid,
+    owner: Uuid,
+    cookie: &str,
+    csrf: &str,
+) -> TestResult {
+    use crate::sanctions::enforcement::Profiles;
+
+    let app_for = |profiles| {
+        configured_support_router_with_enforcement(pool.clone(), "https://portal.test", profiles)
+            .map_err(|error| error.to_string())
+    };
+    let disabled = app_for(Profiles::default())?;
+    let enabled = app_for(Profiles::parse(Some(r#"["MUTE"]"#))?)?;
+    let area = "moderation/enforcement";
+    let base = format!("/admin/{area}");
+    let get = |app: Router, path: String| async move {
+        let response = app
+            .oneshot(
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(String::from_utf8(
+            to_bytes(response.into_body(), 65536).await?.to_vec(),
+        )?)
+    };
+    let character = Uuid::now_v7();
+    let request_key = Uuid::now_v7();
+    let (start, end): (i64, i64) = sqlx::query_as(
+        "SELECT floor(extract(epoch FROM now()))::bigint,
+                floor(extract(epoch FROM now()))::bigint+900",
+    )
+    .fetch_one(pool)
+    .await?;
+    let legacy = format!(
+        "action=character_sanction&create=true&status=active&lock_version=1&target={owner}&character_id={character}&profile=MUTE&public_reason=Disruption&moderator_notes=&effective_at={start}&expires_at={end}"
+    );
+    let game = format!(
+        "action=issue_game_sanction&lock_version=1&target={owner}&character={character}&profile=MUTE&reason_code=42&public_reason=Disruption&moderator_notes=&effective_at={start}&expires_at={end}"
+    );
+    let post = async |app, token: &str, id, form: &str| {
+        staff_post(app, "staff.test", cookie, token, area, id, form).await
+    };
+    for (app, qualified) in [(disabled.clone(), false), (enabled.clone(), true)] {
+        let create = get(app.clone(), format!("{base}/create")).await?;
+        assert!(!create.contains("value=\"character_sanction\""));
+        assert!(create.contains("value=\"sanction\""));
+        assert_eq!(create.contains("value=\"issue_game_sanction\""), qualified);
+        let worklist = get(app.clone(), base.clone()).await?;
+        assert!(worklist.contains(&format!("href=\"{base}/create\"")));
+        assert_eq!(
+            worklist.contains(&format!("href=\"{base}/create#game-sanction\"")),
+            qualified
+        );
+        assert_eq!(
+            post(app.clone(), csrf, request_key, &legacy).await?,
+            StatusCode::NOT_FOUND
+        );
+        // A version that the legacy command would reject as invalid also gets
+        // refused at the route boundary, before mutation dispatch.
+        let invalid = legacy.replace("lock_version=1", "lock_version=2");
+        assert_eq!(
+            post(app, csrf, request_key, &invalid).await?,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        post(disabled, csrf, request_key, &game).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(enabled.clone(), "wrong", request_key, &game).await?,
+        StatusCode::FORBIDDEN
+    );
+
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+        .bind(staff).execute(pool).await?;
+    assert_eq!(
+        post(enabled.clone(), csrf, request_key, &game).await?,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+    )
+    .bind(staff)
+    .execute(pool)
+    .await?;
+    let world = Uuid::now_v7();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='test',complete_through=floor(extract(epoch FROM now()))::bigint,observed_at=floor(extract(epoch FROM now()))::bigint WHERE id=1")
+        .execute(pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'test','1','1',0,decode(repeat('00',32),'hex'))")
+        .bind(owner).execute(pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Test character','AVAILABLE')")
+        .bind(owner).bind(character).bind(world).execute(pool).await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,now()-interval '1 hour')")
+        .bind(character).bind(owner).bind(world).execute(pool).await?;
+    assert_eq!(
+        post(enabled.clone(), csrf, request_key, &game).await?,
+        StatusCode::SEE_OTHER
+    );
+    let stream: Uuid = sqlx::query_scalar("SELECT sanction_stream_id FROM support_enforcement_commands WHERE operation_id=$1 AND account_id=$2 AND character_id=$3 AND profile='MUTE'")
+        .bind(request_key).bind(owner).bind(character).fetch_one(pool).await?;
+    sqlx::query("UPDATE support_appeal_workflows SET status='requested',message='Please review' WHERE sanction_id=$1 AND owner_id=$2")
+        .bind(stream).bind(owner).execute(pool).await?;
+    let appeal = "action=appeal&lock_version=1&appeal_status=reviewing&appeal_outcome=";
+    assert_eq!(
+        post(enabled, csrf, stream, appeal).await?,
+        StatusCode::SEE_OTHER
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM support_appeal_workflows WHERE sanction_id=$1 AND owner_id=$2",
+    )
+    .bind(stream)
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(status, "reviewing");
+    Ok(())
+}
+
 async fn staff_post(
     app: Router,
     host: &str,
