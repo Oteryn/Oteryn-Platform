@@ -343,11 +343,26 @@ pub struct SmtpSender {
 }
 impl SmtpSender {
     pub fn configured() -> Result<Self> {
+        Self::configured_from_lookup(|key| std::env::var(key), None)
+    }
+
+    /// Uses the portal mail sender when the notification sender override is unset.
+    pub fn configured_with_portal_sender() -> Result<Self> {
+        Self::configured_from_lookup(|key| std::env::var(key), Some("OTERYN_MAIL_FROM"))
+    }
+
+    fn configured_from_lookup(
+        get: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+        fallback: Option<&str>,
+    ) -> Result<Self> {
         Self::new(
-            &std::env::var("OTERYN_SMTP_HOST")?,
-            std::env::var("OTERYN_SMTP_USERNAME")?,
-            std::env::var("OTERYN_SMTP_PASSWORD")?,
-            std::env::var("OTERYN_SMTP_FROM")?,
+            &get("OTERYN_SMTP_HOST")?,
+            get("OTERYN_SMTP_USERNAME")?,
+            get("OTERYN_SMTP_PASSWORD")?,
+            match (get("OTERYN_SMTP_FROM"), fallback) {
+                (Err(std::env::VarError::NotPresent), Some(fallback)) => get(fallback)?,
+                (sender, _) => sender?,
+            },
         )
     }
 
@@ -756,6 +771,47 @@ mod tests {
             );
             assert!(rendered.html.contains("Line one<br>Line "));
             assert!(!rendered.html.contains("<two>"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smtp_sender_uses_portal_sender_only_when_override_is_absent() -> Result<()> {
+        use std::env::VarError;
+
+        let configured = |override_sender: Option<&str>, portal_sender: Option<&str>, fallback| {
+            SmtpSender::configured_from_lookup(
+                |key| {
+                    match key {
+                        "OTERYN_SMTP_HOST" => Some("smtp.example.test"),
+                        "OTERYN_SMTP_USERNAME" | "OTERYN_SMTP_PASSWORD" => Some("fixture"),
+                        "OTERYN_SMTP_FROM" => override_sender,
+                        "OTERYN_MAIL_FROM" => portal_sender,
+                        _ => None,
+                    }
+                    .map(str::to_owned)
+                    .ok_or(VarError::NotPresent)
+                },
+                fallback,
+            )
+        };
+        let fallback = Some("OTERYN_MAIL_FROM");
+        let portal = "portal@example.test";
+        let override_sender = "security@example.test";
+        assert_eq!(configured(None, Some(portal), fallback)?.from, portal);
+        assert_eq!(
+            configured(Some(override_sender), Some(portal), fallback)?.from,
+            override_sender
+        );
+        assert_eq!(
+            configured(Some(override_sender), None, fallback)?.from,
+            override_sender
+        );
+        assert!(configured(None, Some(portal), None).is_err());
+        assert!(configured(None, None, fallback).is_err());
+        assert!(configured(None, Some("invalid sender"), fallback).is_err());
+        for invalid in ["", "invalid sender"] {
+            assert!(configured(Some(invalid), Some(portal), fallback).is_err());
         }
         Ok(())
     }
