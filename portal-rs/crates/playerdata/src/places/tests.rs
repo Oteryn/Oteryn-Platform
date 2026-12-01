@@ -387,6 +387,42 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .next()
         .unwrap()
         .to_owned();
+    for lang in ["pl", "en"] {
+        let path = format!("/{lang}/atlas/places");
+        let mut navigation = oteryn_ui::Registry::default();
+        for atlas_mounted in [false, true] {
+            navigation.section(
+                atlas_mounted,
+                "atlas",
+                "shell-atlas",
+                "atlas",
+                oteryn_ui::Group::World,
+                false,
+            );
+            let chrome = navigation.chrome(lang, &path, oteryn_ui::Account::Anonymous);
+            let page = app
+                .clone()
+                .layer(Extension(chrome))
+                .oneshot(
+                    Request::get(&path)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            let body = to_bytes(page.into_body(), 65536).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/atlas\"")),
+                atlas_mounted,
+                "{lang}"
+            );
+            assert!(html.contains("name=\"participating\""));
+            assert!(html.contains("place:cave"));
+        }
+    }
     let page = app
         .clone()
         .oneshot(

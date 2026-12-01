@@ -132,6 +132,7 @@ struct Page {
     count: String,
     empty: String,
     back: String,
+    atlas_link: bool,
     participation: String,
     provenance: String,
     world: String,
@@ -197,6 +198,7 @@ async fn page(
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
     Extension(session): Extension<BrowserSession>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Result<(StatusCode, Html<String>), StatusCode> {
     let locale = Locale::parse(&lang)?;
     no_filters(query)?;
@@ -236,6 +238,7 @@ async fn page(
         count: locale.text("count"),
         empty: locale.text("empty"),
         back: locale.text("back"),
+        atlas_link: chrome.is_some_and(|Extension(chrome)| chrome.link("atlas").is_some()),
         participation: locale.text("participation"),
         provenance: locale.text("provenance"),
         world: locale.text("world"),

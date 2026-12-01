@@ -178,6 +178,79 @@ async fn postgres_viewer_routes() -> TestResult {
         assert!(body.contains("public-npc"));
         assert!(!body.contains("hidden-npc"));
     }
+    use oteryn_playerdata::places::{Flags, PlacesStore, UnresolvedSource};
+    use oteryn_web::session::COOKIE_NAME;
+
+    let account = Uuid::now_v7();
+    let session = "a".repeat(64);
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES ($1,$2,'test-only','active','en',now())")
+        .bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES ($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(session.as_bytes()).to_vec()).bind(account).bind("b".repeat(64))
+        .execute(&pool).await?;
+    let places = oteryn_playerdata::places::router(PlacesStore::new(
+        pool.clone(),
+        Flags {
+            aggregate: true,
+            ingest: false,
+        },
+        Arc::new(UnresolvedSource),
+    ));
+    for (enabled, directory, mounted) in [
+        (false, dir.path(), false),
+        (true, FsPath::new(""), false),
+        (true, dir.path(), true),
+    ] {
+        let router = places.clone().merge(router(Viewer {
+            enabled,
+            directory: directory.into(),
+            world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+        }));
+        let mut navigation = oteryn_ui::Registry::default();
+        navigation.section(
+            mounted,
+            "atlas",
+            "shell-atlas",
+            "atlas",
+            oteryn_ui::Group::World,
+            false,
+        );
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/atlas/places");
+            let atlas = format!("/{lang}/atlas");
+            let chrome = navigation.chrome(lang, &path, oteryn_ui::Account::Anonymous);
+            let response = router
+                .clone()
+                .layer(Extension(chrome))
+                .oneshot(
+                    Request::get(path)
+                        .header(header::COOKIE, format!("{COOKIE_NAME}={session}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 100_000).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains("name=\"participating\""));
+            assert_eq!(
+                html.contains(&format!("href=\"{atlas}\"")),
+                mounted,
+                "{lang}"
+            );
+            let response = router
+                .clone()
+                .oneshot(Request::get(atlas).body(Body::empty())?)
+                .await?;
+            if mounted {
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 1_000_000).await?;
+                assert!(std::str::from_utf8(&body)?.contains("public-npc"));
+            } else {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+    }
+
     let wiki_enabled = app.clone().layer(Extension(WikiEntityLinks(true)));
     for path in ["/en/atlas", "/pl/atlas/7/100/200"] {
         let response = wiki_enabled

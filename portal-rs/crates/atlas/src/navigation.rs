@@ -5,7 +5,7 @@ use oteryn_ui::{Group, Registry};
 pub fn register(registry: &mut Registry) {
     let flags = crate::config::Flags::configured();
     registry.section(
-        flags.viewer && std::env::var_os("OTERYN_ATLAS_DIRECTORY").is_some_and(|p| !p.is_empty()),
+        crate::web::viewer_mounted(flags.viewer, &crate::web::configured_directory()),
         "atlas",
         "shell-atlas",
         "atlas",

@@ -173,3 +173,155 @@ async fn unavailable_page_preserves_filter_selection() {
         assert!(html.contains(&format!("value=\"{choice}\" selected")));
     }
 }
+
+#[test]
+fn postgres_bestiary_places_links_follow_configured_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (places, sample, world, environment, expected) in [
+        ("false", "true", "true", "testing", "off"),
+        ("true", "false", "true", "testing", "off"),
+        ("true", "true", "false", "testing", "off"),
+        ("true", "true", "true", "production", "off"),
+        ("true", "true", "true", "testing", "on"),
+    ] {
+        assert!(
+            std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "places::tests::bestiary_places_links_child",
+                    "--nocapture",
+                ])
+                .env("PORTAL_WIKI_PLACES_ENABLED", places)
+                .env("PORTAL_STAGING_SAMPLE_DATA", sample)
+                .env("OTERYN_WORLD_ENABLED", world)
+                .env_remove("PORTAL_WORLD_ENABLED")
+                .env("OTERYN_ENV", environment)
+                .env("TEST_WIKI_PLACES_LINKS", expected)
+                .status()?
+                .success(),
+            "places={places}, sample={sample}, world={world}, environment={environment}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bestiary_places_links_child() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+        middleware,
+    };
+    use oteryn_web::{chrome::Shell, session::SessionLayer};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use tower::ServiceExt;
+
+    let Ok(expected) = std::env::var("TEST_WIKI_PLACES_LINKS") else {
+        return Ok(());
+    };
+    let available = expected == "on";
+    let mut schema = None;
+    let pool = if available {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            eprintln!("SKIP qualified Wiki Places destination: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        };
+        let admin = sqlx::PgPool::connect(&url).await?;
+        let name = format!("wiki_places_test_{}", uuid::Uuid::now_v7().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {name}")))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        let options = url
+            .parse::<PgConnectOptions>()?
+            .options([("search_path", name.as_str())]);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        oteryn_db::migrate(&pool).await?;
+        let version = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+            .bind(version)
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE world_active_version SET version_id=$1")
+            .bind(version)
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ($1,'HuntPlace','test-place',$2,true)")
+            .bind(version)
+            .bind(serde_json::json!({
+                "purpose": "hunt", "level": 20, "party_size": 1,
+                "title": {"en": "Test cave", "pl": "Jaskinia testowa"},
+                "summary": {"en": "Sample place", "pl": "Miejsce testowe"}
+            }))
+            .execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO world_visibility(kind,key,allowed) VALUES ('HuntPlace','test-place',true)",
+        )
+        .execute(&pool)
+        .await?;
+        schema = Some(name);
+        pool
+    } else {
+        PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?
+    };
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    crate::navigation::register(&mut registry);
+    let app = configured_with_catalog(pool.clone())
+        .merge(oteryn_atlas::bestiary::web::configured_router(pool.clone()))
+        .layer(middleware::from_fn_with_state(
+            Shell {
+                registry: registry.clone(),
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
+    for (lang, title) in [("en", "Test cave"), ("pl", "Jaskinia testowa")] {
+        let landing = format!("/{lang}/atlas/bestiary");
+        let destination = format!("/{lang}/wiki/places");
+        let response = app
+            .clone()
+            .oneshot(Request::get(&landing).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!(r#"href="/{lang}/login""#)));
+        let linked = html.contains(&format!(r#"href="{destination}""#));
+        assert_eq!(linked, available, "{lang} Bestiary Places CTA");
+        let chrome = registry.chrome(lang, &landing, oteryn_ui::Account::Anonymous);
+        let (header, _) = oteryn_ui::shell_parts(&chrome).ok_or("shared shell")?;
+        assert_eq!(
+            header.contains(&format!(r#"href="{destination}""#)),
+            available,
+            "{lang} shared navigation"
+        );
+        let response = app
+            .clone()
+            .oneshot(Request::get(destination).body(Body::empty())?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            if available {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+        if available {
+            let body = to_bytes(response.into_body(), 100_000).await?;
+            assert!(std::str::from_utf8(&body)?.contains(title));
+        }
+    }
+    if let Some(name) = schema {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {name} CASCADE")))
+            .execute(&pool)
+            .await?;
+    }
+    pool.close().await;
+    Ok(())
+}

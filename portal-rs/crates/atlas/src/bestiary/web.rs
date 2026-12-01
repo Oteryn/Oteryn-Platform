@@ -132,9 +132,10 @@ struct Landing<'a> {
     lang: &'a str,
     text: Text,
     view: LandingContent,
+    wiki_places_link: bool,
 }
 
-fn landing_view(lang: &str, view: LandingContent) -> Response {
+fn landing_view(lang: &str, view: LandingContent, wiki_places_link: bool) -> Response {
     let code = match view {
         LandingContent::SignIn | LandingContent::Characters(_) => StatusCode::OK,
         LandingContent::Unavailable | LandingContent::JournalUnavailable => {
@@ -142,9 +143,14 @@ fn landing_view(lang: &str, view: LandingContent) -> Response {
         }
     };
     let result = Text::new(lang).and_then(|text| {
-        Landing { lang, text, view }
-            .render()
-            .map_err(|_| Error::Unavailable)
+        Landing {
+            lang,
+            text,
+            view,
+            wiki_places_link,
+        }
+        .render()
+        .map_err(|_| Error::Unavailable)
     });
     match result {
         Ok(body) => (code, Html(body)).into_response(),
@@ -165,24 +171,30 @@ async fn landing(
     if query.is_some_and(|value| !value.is_empty()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let chrome = chrome.as_deref();
+    let wiki_places_link = chrome.is_some_and(|chrome| chrome.link("wiki-places").is_some());
     let Some(account) = session.account_id().await else {
-        let view = if chrome.is_some_and(|Extension(chrome)| chrome.login_mounted) {
+        let view = if chrome.is_some_and(|chrome| chrome.login_mounted) {
             LandingContent::SignIn
         } else {
             LandingContent::Unavailable
         };
-        return landing_view(&lang, view);
+        return landing_view(&lang, view, wiki_places_link);
     };
     if !state.enabled {
-        return landing_view(&lang, LandingContent::Unavailable);
+        return landing_view(&lang, LandingContent::Unavailable, wiki_places_link);
     }
     let Ok(tx) = state.pool.begin().await else {
-        return landing_view(&lang, LandingContent::Unavailable);
+        return landing_view(&lang, LandingContent::Unavailable, wiki_places_link);
     };
     match CollectionEvidence::characters(tx, account).await {
-        Ok(characters) => landing_view(&lang, LandingContent::Characters(characters)),
+        Ok(characters) => landing_view(
+            &lang,
+            LandingContent::Characters(characters),
+            wiki_places_link,
+        ),
         Err(oteryn_playerdata::store::Error::Denied) => StatusCode::FORBIDDEN.into_response(),
-        Err(_) => landing_view(&lang, LandingContent::Unavailable),
+        Err(_) => landing_view(&lang, LandingContent::Unavailable, wiki_places_link),
     }
 }
 
@@ -212,31 +224,28 @@ async fn page(
     Extension(session): Extension<BrowserSession>,
     viewer: Option<Extension<crate::web::Viewer>>,
     nonce: Option<Extension<CspNonce>>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let now = match SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|v| u64::try_from(v.as_millis()).ok())
-    {
-        Some(now) => now,
-        None => return unavailable(&lang),
-    };
+    let wiki_places_link =
+        chrome.is_some_and(|Extension(chrome)| chrome.link("wiki-places").is_some());
     match owner_page(
         source.as_ref(),
         (account, character),
         &lang,
         query,
-        now,
         viewer,
         nonce,
+        wiki_places_link,
     )
     .await
     {
         Ok(response) => response,
-        Err(Error::Unavailable) => unavailable(&lang),
+        Err(Error::Unavailable) => {
+            landing_view(&lang, LandingContent::JournalUnavailable, wiki_places_link)
+        }
         Err(e) => status(e).into_response(),
     }
 }
@@ -261,9 +270,9 @@ async fn owner_page(
     (account, character): (Uuid, Uuid),
     lang: &str,
     mut query: PageQuery,
-    now: u64,
     viewer: Option<Extension<crate::web::Viewer>>,
     nonce: Option<Extension<CspNonce>>,
+    wiki_places_link: bool,
 ) -> Result<Response> {
     if query.x.is_some() != query.y.is_some() {
         return Err(Error::BadInput);
@@ -273,6 +282,11 @@ async fn owner_page(
         difficulty: query.difficulty.take(),
         stars: query.stars,
     };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|v| u64::try_from(v.as_millis()).ok())
+        .ok_or(Error::Unavailable)?;
     let (snapshot, map) = load_map(source, account, character, lang, &filters, now).await?;
     let overlay = match viewer {
         Some(Extension(viewer)) => overlay::View::load(&viewer, &snapshot, &map, &query).await?,
@@ -287,7 +301,15 @@ async fn owner_page(
         }
         (false, _) => String::new(),
     };
-    let body = render(lang, map, &snapshot, &filters, overlay, &nonce)?;
+    let body = render(
+        lang,
+        map,
+        &snapshot,
+        &filters,
+        overlay,
+        &nonce,
+        wiki_places_link,
+    )?;
     let mut response = Html(body).into_response();
     if !nonce.is_empty() {
         let csp = format!(
@@ -301,10 +323,6 @@ async fn owner_page(
     Ok(response)
 }
 
-fn unavailable(lang: &str) -> Response {
-    landing_view(lang, LandingContent::JournalUnavailable)
-}
-
 /// Reusable authenticated actor-to-result path; never accepts an account from a
 /// query string. HTTP obtains it exclusively from BrowserSession.
 pub async fn show(
@@ -316,7 +334,7 @@ pub async fn show(
     now: u64,
 ) -> Result<String> {
     let (snapshot, map) = load_map(source, account, character, lang, filters, now).await?;
-    render(lang, map, &snapshot, filters, None, "")
+    render(lang, map, &snapshot, filters, None, "", false)
 }
 
 async fn load_map(
@@ -380,6 +398,7 @@ struct Page<'a> {
     difficulties: Vec<(String, bool)>,
     stars: Option<u8>,
     recommendations: Vec<(usize, String)>,
+    wiki_places_link: bool,
     rows: Vec<Row>,
 }
 struct Row {
@@ -444,6 +463,7 @@ fn render(
     filters: &Filters,
     overlay: Option<overlay::View>,
     nonce: &str,
+    wiki_places_link: bool,
 ) -> Result<String> {
     let strings = Text::new(lang)?;
     let text = |key| strings.get(key).map_err(|_| Error::Unavailable);
@@ -537,6 +557,7 @@ fn render(
         ),
         stars: filters.stars,
         recommendations,
+        wiki_places_link,
         rows,
     }
     .render()

@@ -53,7 +53,7 @@
       {% endfor %}
     </ol>
     {% endif %}
-    <p><a href="/{{ lang }}/wiki/places">{{ text.get("places")? }}</a></p>
+    {% if wiki_places_link %}<p><a href="/{{ lang }}/wiki/places">{{ text.get("places")? }}</a></p>{% endif %}
   </section>
   {% if let Some(view) = overlay %}
   {% include "bestiary/map.html" %}
