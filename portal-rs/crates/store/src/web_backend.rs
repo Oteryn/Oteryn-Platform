@@ -23,6 +23,8 @@ pub trait TopUps: Send + Sync {
     fn test_checkout(&self) -> bool {
         false
     }
+    /// With no action, read the existing checkout for its owner.
+    /// Payment actions require current value eligibility.
     fn checkout(
         &self,
         _account: Uuid,

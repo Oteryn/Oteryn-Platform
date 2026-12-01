@@ -2,8 +2,10 @@
 //! graph because payments already uses store for account premium projections.
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use oteryn_payments::{AccountReader, AccountState, Amount, PaymentFlags, Payments, TestProvider};
-use oteryn_store::web::{Error, Package, TopUps};
+use oteryn_payments::{
+    AccountReader, AccountState, Amount, PaymentFlags, PaymentProvider, Payments, TestProvider,
+};
+use oteryn_store::web::{Checkout, CheckoutTransferability, Error, Package, TopUps};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -58,9 +60,60 @@ struct PaymentTopUps {
     payments: Payments<TestProvider, Accounts>,
     packages: Vec<Package>,
     signer: TestProvider,
+    flags: PaymentFlags,
 }
 
 impl PaymentTopUps {
+    async fn checkout_status(&self, account: Uuid, id: Uuid) -> Result<Option<Checkout>, Error> {
+        if !self.flags.enabled {
+            return Err(Error::Unavailable);
+        }
+        let row = sqlx::query(
+            "SELECT topup.package_key,topup.coins,topup.minor_units,topup.currency,intent.state,
+                    intent.state='succeeded' AND EXISTS (
+                        SELECT 1 FROM wallet_operations
+                        WHERE id=intent.id AND account_id=$2 AND kind='top_up'
+                    ) AS credited
+             FROM store_web_topups topup
+             JOIN payment_intents intent ON intent.id=topup.payment_intent_id
+                 AND intent.account_id=topup.account_id
+             WHERE intent.id=$1 AND topup.account_id=$2 AND intent.provider=$3",
+        )
+        .bind(id)
+        .bind(account)
+        .bind(self.signer.name())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let state: &str = row.try_get("state").map_err(|_| Error::Unavailable)?;
+        let credited: bool = row.try_get("credited").map_err(|_| Error::Unavailable)?;
+        let status = match state {
+            "created" | "pending" => "checkout-pending",
+            "succeeded" if credited => "checkout-credited",
+            "succeeded" => "checkout-succeeded",
+            "failed" => "checkout-failed",
+            "refunded" => "checkout-refunded",
+            "chargeback" => "checkout-chargeback",
+            _ => return Err(Error::Unavailable),
+        };
+        Ok(Some(Checkout {
+            package: Package {
+                key: row.try_get("package_key").map_err(|_| Error::Unavailable)?,
+                coins: row.try_get("coins").map_err(|_| Error::Unavailable)?,
+                minor_units: row.try_get("minor_units").map_err(|_| Error::Unavailable)?,
+                currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
+            },
+            pending: matches!(state, "created" | "pending"),
+            // The legacy test checkout credits eligible coins. Held native
+            // purchases use the separate coin-purchase provider flow.
+            transferability: CheckoutTransferability::Immediate,
+            status: status.into(),
+        }))
+    }
+
     async fn reserve_legacy_intent(
         &self,
         account: Uuid,
@@ -130,11 +183,20 @@ impl TopUps for PaymentTopUps {
         account: Uuid,
         id: Uuid,
         action: Option<String>,
-    ) -> oteryn_store::web::FutureResult<'_, Option<oteryn_store::web::Checkout>> {
+    ) -> oteryn_store::web::FutureResult<'_, Option<Checkout>> {
         Box::pin(async move {
-            let row = sqlx::query("SELECT package_key,coins,minor_units,currency FROM store_web_topups WHERE payment_intent_id=$1 AND account_id=$2")
-                .bind(id).bind(account).fetch_optional(&self.pool).await.map_err(|_| Error::Unavailable)?;
-            let Some(row) = row else {
+            let Some(action) = action else {
+                return self.checkout_status(account, id).await;
+            };
+            let coins = sqlx::query_scalar::<_, i64>(
+                "SELECT coins FROM store_web_topups WHERE payment_intent_id=$1 AND account_id=$2",
+            )
+            .bind(id)
+            .bind(account)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            let Some(coins) = coins else {
                 return Ok(None);
             };
             let mut intent = self
@@ -146,96 +208,67 @@ impl TopUps for PaymentTopUps {
                 return Ok(None);
             }
             use oteryn_payments::{IntentState, PaymentEvent};
-            let coins = row.try_get("coins").map_err(|_| Error::Unavailable)?;
-            if let Some(action) = action {
-                let state = match action.as_str() {
-                    "pay" => IntentState::Succeeded,
-                    "reject" | "cancel" => IntentState::Failed,
-                    _ => return Err(Error::Invalid),
-                };
-                if matches!(intent.state, IntentState::Created | IntentState::Pending) {
-                    // Pending intents may predate package validation.
-                    if state == IntentState::Succeeded
-                        && !(1..=oteryn_wallet::MAX_BALANCE).contains(&coins)
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    // Stable event IDs deduplicate identical decisions; the payment
-                    // row lock serializes competing terminal transitions.
-                    let event = PaymentEvent {
-                        event_id: format!(
-                            "checkout:{id}:{}",
-                            if state == IntentState::Succeeded {
-                                "paid"
-                            } else {
-                                "failed"
-                            }
-                        ),
-                        intent_id: id,
-                        provider_reference: intent.provider_reference.clone(),
-                        amount: intent.amount.clone(),
-                        state,
-                    };
-                    let body = serde_json::to_vec(&event).map_err(|_| Error::Unavailable)?;
-                    let signature = self.signer.sign(&body).map_err(|_| Error::Unavailable)?;
-                    let outcome = self.payments.webhook(&body, &signature).await;
-                    intent = self
-                        .payments
-                        .intent(id)
-                        .await
-                        .map_err(|_| Error::Unavailable)?;
-                    if outcome.is_err()
-                        && matches!(intent.state, IntentState::Created | IntentState::Pending)
-                    {
-                        return Err(
-                            if matches!(outcome, Err(oteryn_payments::Error::InvalidInput)) {
-                                Error::Invalid
-                            } else {
-                                Error::Unavailable
-                            },
-                        );
-                    }
+            let state = match action.as_str() {
+                "pay" => IntentState::Succeeded,
+                "reject" | "cancel" => IntentState::Failed,
+                _ => return Err(Error::Invalid),
+            };
+            if matches!(intent.state, IntentState::Created | IntentState::Pending) {
+                // Pending intents may predate package validation.
+                if state == IntentState::Succeeded
+                    && !(1..=oteryn_wallet::MAX_BALANCE).contains(&coins)
+                {
+                    return Err(Error::Invalid);
                 }
-                // A terminal decision may have won before this request or while
-                // its signed event waited for the payment intent lock.
-                let conflicts = match intent.state {
-                    IntentState::Created | IntentState::Pending => false,
-                    IntentState::Failed => state != IntentState::Failed,
-                    IntentState::Succeeded | IntentState::Refunded | IntentState::Chargeback => {
-                        state != IntentState::Succeeded
-                    }
+                // Stable event IDs deduplicate identical decisions; the payment
+                // row lock serializes competing terminal transitions.
+                let event = PaymentEvent {
+                    event_id: format!(
+                        "checkout:{id}:{}",
+                        if state == IntentState::Succeeded {
+                            "paid"
+                        } else {
+                            "failed"
+                        }
+                    ),
+                    intent_id: id,
+                    provider_reference: intent.provider_reference.clone(),
+                    amount: intent.amount.clone(),
+                    state,
                 };
-                if conflicts {
-                    return Err(Error::Conflict);
+                let body = serde_json::to_vec(&event).map_err(|_| Error::Unavailable)?;
+                let signature = self.signer.sign(&body).map_err(|_| Error::Unavailable)?;
+                let outcome = self.payments.webhook(&body, &signature).await;
+                intent = self
+                    .payments
+                    .intent(id)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                if outcome.is_err()
+                    && matches!(intent.state, IntentState::Created | IntentState::Pending)
+                {
+                    return Err(
+                        if matches!(outcome, Err(oteryn_payments::Error::InvalidInput)) {
+                            Error::Invalid
+                        } else {
+                            Error::Unavailable
+                        },
+                    );
                 }
             }
-            let credited = if intent.state == IntentState::Succeeded {
-                sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND account_id=$2 AND kind='top_up')")
-                    .bind(id).bind(account).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?
-            } else {
-                false
-            };
-            Ok(Some(oteryn_store::web::Checkout {
-                package: Package {
-                    key: row.try_get("package_key").map_err(|_| Error::Unavailable)?,
-                    coins,
-                    minor_units: row.try_get("minor_units").map_err(|_| Error::Unavailable)?,
-                    currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
-                },
-                pending: matches!(intent.state, IntentState::Created | IntentState::Pending),
-                // The legacy test checkout credits eligible coins. Held native
-                // purchases use the separate coin-purchase provider flow.
-                transferability: oteryn_store::web::CheckoutTransferability::Immediate,
-                status: match intent.state {
-                    IntentState::Created | IntentState::Pending => "checkout-pending",
-                    IntentState::Succeeded if credited => "checkout-credited",
-                    IntentState::Succeeded => "checkout-succeeded",
-                    IntentState::Failed => "checkout-failed",
-                    IntentState::Refunded => "checkout-refunded",
-                    IntentState::Chargeback => "checkout-chargeback",
+            // A terminal decision may have won before this request or while
+            // its signed event waited for the payment intent lock.
+            let conflicts = match intent.state {
+                IntentState::Created | IntentState::Pending => false,
+                IntentState::Failed => state != IntentState::Failed,
+                IntentState::Succeeded | IntentState::Refunded | IntentState::Chargeback => {
+                    state != IntentState::Succeeded
                 }
-                .into(),
-            }))
+            };
+            if conflicts {
+                return Err(Error::Conflict);
+            }
+            self.checkout_status(account, id).await
         })
     }
 
@@ -351,6 +384,9 @@ pub(super) fn router(pool: PgPool) -> axum::Router {
     router_for(pool, testing, enabled)
 }
 fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
+    let flags = PaymentFlags {
+        enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
+    };
     let topups = if testing && enabled {
         // Missing/removed/invalid packages disable new creation, while durable
         // operations can still resume using their persisted commercial terms.
@@ -362,17 +398,10 @@ fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
                 let provider = TestProvider::new(key.as_bytes()).ok()?;
                 Some(Arc::new(PaymentTopUps {
                     signer: provider.clone(),
-                    payments: Payments::new(
-                        pool.clone(),
-                        provider,
-                        Accounts(pool.clone()),
-                        PaymentFlags {
-                            enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref()
-                                == Ok("true"),
-                        },
-                    ),
+                    payments: Payments::new(pool.clone(), provider, Accounts(pool.clone()), flags),
                     pool: pool.clone(),
                     packages,
+                    flags,
                 }) as Arc<dyn TopUps>)
             })
     } else {
@@ -386,14 +415,7 @@ fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
         && let Ok(key) = std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
         && let Ok(provider) = TestProvider::new(key.as_bytes())
     {
-        let payments = Arc::new(Payments::new(
-            pool.clone(),
-            provider,
-            Accounts(pool),
-            PaymentFlags {
-                enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
-            },
-        ));
+        let payments = Arc::new(Payments::new(pool.clone(), provider, Accounts(pool), flags));
         router = router.merge(
             axum::Router::new()
                 .route(

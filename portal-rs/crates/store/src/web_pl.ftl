@@ -32,6 +32,7 @@ test-pay = Zapłać (test)
 test-reject = Odrzuć płatność
 test-cancel = Anuluj
 checkout-pending = Wybierz wynik płatności testowej.
+checkout-awaiting-result = Płatność testowa oczekuje.
 checkout-succeeded = Płatność przyjęta, środki zostaną zaksięgowane po przetworzeniu.
 checkout-failed = Płatność odrzucona lub anulowana. Nie przyznano coinów.
 checkout-refunded = Płatność zwrócona.

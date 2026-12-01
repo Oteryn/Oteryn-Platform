@@ -33,6 +33,7 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
     sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'fixture@example.invalid',now(),'unused-test-hash','active','en')").bind(account).execute(&pool).await?;
     let topups = PaymentTopUps {
         signer: TestProvider::new(&[5; 32])?,
+        flags: PaymentFlags { enabled: true },
         pool: pool.clone(),
         payments: Payments::new(
             pool.clone(),
@@ -325,6 +326,239 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
     Ok(())
 }
 
+#[tokio::test]
+async fn postgres_restricted_owner_can_read_test_checkout_status() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let (pool, admin, schema) = database().await?.ok_or("PostgreSQL is required")?;
+    let account = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES
+                 ($1,'status-owner@example.invalid',now(),'test','active','en'),
+                 ($2,'status-other@example.invalid',now(),'test','active','pl')",
+    )
+    .bind(account)
+    .bind(other)
+    .execute(&pool)
+    .await?;
+    let (cookie, csrf) = browser_session(&pool, account).await?;
+    let (other_cookie, _) = browser_session(&pool, other).await?;
+    let app = |topups: Option<Arc<dyn TopUps>>| {
+        oteryn_store::web::router(
+            pool.clone(),
+            oteryn_store::web::Flags {
+                shop: true,
+                top_ups: topups.is_some(),
+                ..Default::default()
+            },
+            oteryn_store::web::configured_backend(pool.clone(), topups),
+            vec!["https://portal.example".into()],
+        )
+    };
+    let get = |path: &str, cookie: &str| {
+        Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let initial = app(Some(recovery_topups(&pool, vec![recovery_package()])?));
+    let mut intents = Vec::new();
+    for lang in ["en", "pl"] {
+        let operation = Uuid::now_v7();
+        let response = initial
+            .clone()
+            .oneshot(browser_post(
+                &format!("/{lang}/shop/coins"),
+                &cookie,
+                format!("_csrf={csrf}&operation={operation}&package=fixture"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let checkout = response.headers()[header::LOCATION].to_str()?;
+        let id: Uuid = checkout
+            .rsplit('/')
+            .next()
+            .ok_or("missing intent")?
+            .parse()?;
+        let response = initial.clone().oneshot(get(checkout, &cookie)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(html_body(response).await?.contains("value=\"pay\""));
+        intents.push((id, operation));
+    }
+    let [(pending, operation), (paid, _)] = intents.as_slice() else {
+        return Err("expected two checkout intents".into());
+    };
+    let checkout = format!("/pl/shop/test-checkout/{paid}");
+    let returned = format!("/pl/shop/coins?checkout={paid}");
+    for _ in 0..2 {
+        let response = initial
+            .clone()
+            .oneshot(browser_post(
+                &checkout,
+                &cookie,
+                format!("_csrf={csrf}&action=pay"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], returned.as_str());
+    }
+    drop(initial);
+
+    let mut worker = crate::worker::Registry::default();
+    worker.register(
+        "wallet.top_up",
+        Arc::new(crate::wallet_topup::Delivery {
+            pool: pool.clone(),
+            payments_enabled: true,
+            wallet_enabled: true,
+        }),
+    )?;
+    worker.batch(&pool).await?;
+    // A bound checkout from before intended payment keys still has readable status.
+    sqlx::query(
+        "UPDATE store_web_topups SET intended_payment_intent_id=NULL WHERE payment_intent_id=$1",
+    )
+    .bind(paid)
+    .execute(&pool)
+    .await?;
+    let disabled = app(None);
+    for lang in ["en", "pl"] {
+        let checkout = format!("/{lang}/shop/test-checkout/{paid}");
+        let returned = format!("/{lang}/shop/coins?checkout={paid}");
+        let detail = disabled.clone().oneshot(get(&checkout, &cookie)?).await?;
+        assert_eq!(detail.status(), StatusCode::NOT_FOUND);
+        let normal_coins = disabled.clone().oneshot(get(&returned, &cookie)?).await?;
+        assert_eq!(normal_coins.status(), StatusCode::OK);
+        let html = html_body(normal_coins).await?;
+        assert!(!html.contains("/shop/test-checkout/") && !html.contains("method=\"post\""));
+        assert!(
+            !html.contains("coins have been credited")
+                && !html.contains("coiny zostały zaksięgowane")
+        );
+    }
+    sqlx::query(
+        "UPDATE accounts SET email_change_blocked_until=now()+interval '1 day' WHERE id=$1",
+    )
+    .bind(account)
+    .execute(&pool)
+    .await?;
+
+    let topups = recovery_topups(&pool, vec![recovery_package()])?;
+    let enabled = app(Some(topups.clone()));
+    assert!(matches!(
+        topups.checkout(account, *pending, Some("pay".into())).await,
+        Err(Error::Unavailable)
+    ));
+    for (lang, pending_status, credited_status) in [
+        (
+            "en",
+            "Test payment pending.",
+            "Payment accepted; coins have been credited.",
+        ),
+        (
+            "pl",
+            "Płatność testowa oczekuje.",
+            "Płatność przyjęta, coiny zostały zaksięgowane.",
+        ),
+    ] {
+        for (id, status) in [(pending, pending_status), (paid, credited_status)] {
+            let checkout = format!("/{lang}/shop/test-checkout/{id}");
+            let returned = format!("/{lang}/shop/coins?checkout={id}");
+            let detail = enabled.clone().oneshot(get(&checkout, &cookie)?).await?;
+            let summary = enabled.clone().oneshot(get(&returned, &cookie)?).await?;
+            assert_eq!(
+                (detail.status(), summary.status()),
+                (StatusCode::OK, StatusCode::OK),
+                "{lang} {status}"
+            );
+            for response in [detail, summary] {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let html = html_body(response).await?;
+                assert!(html.contains(status));
+                assert!(!html.contains("method=\"post\""));
+                assert!(!html.contains("No success has been confirmed"));
+                assert!(!html.contains("Powodzenie nie zostało potwierdzone"));
+            }
+            for url in [&checkout, &returned] {
+                assert_eq!(
+                    enabled
+                        .clone()
+                        .oneshot(get(url, &other_cookie)?)
+                        .await?
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
+                let anon = enabled
+                    .clone()
+                    .oneshot(Request::get(url).body(Body::empty())?)
+                    .await?;
+                assert_eq!(anon.status(), StatusCode::SEE_OTHER);
+                assert_eq!(anon.headers()[header::LOCATION], format!("/{lang}/login"));
+            }
+        }
+        for action in ["pay", "reject", "cancel"] {
+            let response = enabled
+                .clone()
+                .oneshot(browser_post(
+                    &format!("/{lang}/shop/test-checkout/{pending}"),
+                    &cookie,
+                    format!("_csrf={csrf}&action={action}"),
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let coins = format!("/{lang}/shop/coins");
+        assert_eq!(
+            enabled
+                .clone()
+                .oneshot(get(&coins, &cookie)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let retry = enabled
+            .clone()
+            .oneshot(browser_post(
+                &coins,
+                &cookie,
+                format!("_csrf={csrf}&operation={operation}&package=fixture"),
+            )?)
+            .await?;
+        assert_eq!(retry.status(), StatusCode::FORBIDDEN);
+        let invalid = enabled
+            .clone()
+            .oneshot(get(&format!("{coins}?checkout=invalid"), &cookie)?)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let state_and_events: (String, i64) = sqlx::query_as(
+        "SELECT state,(SELECT count(*) FROM payment_events WHERE intent_id=$1) FROM payment_intents WHERE id=$1",
+    ).bind(pending).fetch_one(&pool).await?;
+    assert_eq!(state_and_events, ("pending".to_owned(), 0));
+    let credit: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),COALESCE(sum(available_delta),0)::bigint FROM wallet_entries WHERE operation_id=$1 AND account_id=$2",
+    ).bind(paid).bind(account).fetch_one(&pool).await?;
+    assert_eq!(credit, (1, 100));
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
+}
+
+async fn html_body(
+    response: axum::response::Response,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+    Ok(String::from_utf8(body.to_vec())?)
+}
+
 async fn browser_session(pool: &PgPool, account: Uuid) -> Result<(String, String), sqlx::Error> {
     use sha2::{Digest, Sha256};
     let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
@@ -494,6 +728,7 @@ async fn postgres_dummy_checkout_browser_360px() -> TestResult {
     }
     let topups = Arc::new(PaymentTopUps {
         signer: TestProvider::new(&[5; 32])?,
+        flags: PaymentFlags { enabled: true },
         pool: pool.clone(),
         payments: Payments::new(
             pool.clone(),
@@ -591,6 +826,7 @@ fn recovery_topups(
 ) -> Result<Arc<PaymentTopUps>, oteryn_payments::Error> {
     Ok(Arc::new(PaymentTopUps {
         signer: TestProvider::new(&[5; 32])?,
+        flags: PaymentFlags { enabled: true },
         pool: pool.clone(),
         payments: Payments::new(
             pool.clone(),
@@ -873,6 +1109,7 @@ async fn postgres_non_rfc_v7_checkout_keys_never_claim_payments() -> TestResult 
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
     let topups = PaymentTopUps {
         signer: TestProvider::new(&[5; 32])?,
+        flags: PaymentFlags { enabled: true },
         pool: pool.clone(),
         payments: Payments::new(
             pool.clone(),

@@ -16,6 +16,17 @@ pub struct Checkout {
     /// The payment adapter supplies the server-side quote for the selected method.
     pub transferability: CheckoutTransferability,
 }
+
+impl Checkout {
+    pub(super) fn status_key(&self, value_eligible: bool) -> &str {
+        if self.pending && !value_eligible {
+            "checkout-awaiting-result"
+        } else {
+            &self.status
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(super) struct CheckoutStatus {
     pub checkout: Option<Uuid>,
@@ -36,21 +47,23 @@ pub(super) async fn checkout_page(
         Ok(l) => l,
         Err(e) => return e.into_response(),
     };
-    let a = match account(&s, &session, l).await {
+    let a = match signed_in(&session, l).await {
         Ok(a) => a,
         Err(r) => return *r,
     };
     let mut p = Page::new(l, "checkout");
-    p.csrf = match session.csrf_token().await {
-        Ok(token) => token,
-        Err(_) => return failure(l, Error::Unavailable),
-    };
     match s.backend.checkout(a, intent, None).await {
         Ok(Some(c)) => {
-            p.message = l.text(&c.status);
-            p.enabled = c.pending;
+            p.enabled = c.pending && matches!(s.backend.active(a).await, Ok(true));
+            if p.enabled {
+                p.csrf = match session.csrf_token().await {
+                    Ok(token) => token,
+                    Err(_) => return failure(l, Error::Unavailable),
+                };
+            }
+            p.message = l.text(c.status_key(p.enabled));
             p.checkout_price = l.currency(c.package.minor_units, &c.package.currency);
-            if s.coin_maturity && c.pending {
+            if s.coin_maturity && p.enabled {
                 p.checkout_quote = match c.transferability {
                     CheckoutTransferability::Immediate => l.text("transferable-immediately"),
                     CheckoutTransferability::On(date) => {

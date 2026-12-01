@@ -428,16 +428,19 @@ pub fn gift_code_page(
     private_response(response)
 }
 
+async fn signed_in(session: &BrowserSession, locale: Locale) -> Result<Uuid, Box<Response>> {
+    session
+        .account_id()
+        .await
+        .ok_or_else(|| Box::new(Redirect::to(&format!("/{}/login", locale.0)).into_response()))
+}
+
 async fn account(
     shop: &Shop,
     session: &BrowserSession,
     locale: Locale,
 ) -> Result<Uuid, Box<Response>> {
-    let Some(account) = session.account_id().await else {
-        return Err(Box::new(
-            Redirect::to(&format!("/{}/login", locale.0)).into_response(),
-        ));
-    };
+    let account = signed_in(session, locale).await?;
     match shop.backend.active(account).await {
         Ok(true) => Ok(account),
         Ok(false) => Err(Box::new(failure(locale, Error::Denied))),
@@ -558,7 +561,7 @@ struct PackageView {
 <label class="op-field">{{ own_transfer_label }}<input class="op-input" value="{{ own_transfer_id }}" readonly aria-describedby="transfer-id-hint"></label><p id="transfer-id-hint">{{ transfer_hint }}</p>
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_transfer %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "coins" %}
-{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}{% if enabled %}{% for package in packages %}<form method="post" class="op-card op-stack" action="/{{ lang }}/shop/coins"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ package.operation }}"><input type="hidden" name="package" value="{{ package.key }}"><h2>{{ package.heading }}</h2><p>{{ package.price }}</p><p>{{ top_up_hint }}</p><button class="op-button">{{ buy }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endfor %}{% else %}<p>{{ unavailable }}</p>{% endif %}
+{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}{% if enabled %}{% for package in packages %}<form method="post" class="op-card op-stack" action="/{{ lang }}/shop/coins"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ package.operation }}"><input type="hidden" name="package" value="{{ package.key }}"><h2>{{ package.heading }}</h2><p>{{ package.price }}</p><p>{{ top_up_hint }}</p><button class="op-button">{{ buy }}</button></form>{% else %}{% if message.is_empty() %}<p>{{ unavailable }}</p>{% endif %}{% endfor %}{% else if message.is_empty() %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "history" %}
 {% include "store/history.html" %}
 {% endif %}
@@ -713,6 +716,17 @@ async fn page(
 ) -> Result<(Uuid, Locale, Page), Box<Response>> {
     let locale = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     let account = account(shop, session, locale).await?;
+    let page = wallet_page(shop, session, locale, account, section).await?;
+    Ok((account, locale, page))
+}
+
+async fn wallet_page(
+    shop: &Shop,
+    session: &BrowserSession,
+    locale: Locale,
+    account: Uuid,
+    section: &'static str,
+) -> Result<Page, Box<Response>> {
     let mut page = Page::new(locale, section);
     let snapshot = shop
         .backend
@@ -740,7 +754,7 @@ async fn page(
         .csrf_token()
         .await
         .map_err(|_| Box::new(failure(locale, Error::Unavailable)))?;
-    Ok((account, locale, page))
+    Ok(page)
 }
 async fn offers(
     State(s): State<Shop>,
@@ -799,65 +813,83 @@ async fn coins(
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let (account, locale, mut p) = match page(&s, &session, &lang, "coins").await {
-        Ok(p) => p,
-        Err(r) => return *r,
+    let locale = match Locale::parse(&lang) {
+        Ok(locale) => locale,
+        Err(status) => return status.into_response(),
     };
-    if s.backend.test_checkout() {
-        let status = match serde_urlencoded::from_str::<CheckoutStatus>(
-            query.as_deref().unwrap_or_default(),
-        ) {
+    let account = match signed_in(&session, locale).await {
+        Ok(account) => account,
+        Err(response) => return *response,
+    };
+    let status = if s.backend.test_checkout() {
+        match serde_urlencoded::from_str::<CheckoutStatus>(query.as_deref().unwrap_or_default()) {
             Ok(status) => status,
             Err(_) => return failure(locale, Error::Invalid),
-        };
-        if let Some(id) = status.checkout {
-            match s.backend.checkout(account, id, None).await {
-                Ok(Some(checkout)) => {
-                    p.message = locale.text(&checkout.status);
-                    if s.coin_maturity && checkout.status == "checkout-credited" {
-                        // The legacy sandbox checkout credits eligible coins at posting.
-                        // Read the committed posting time only for this authenticated payer.
-                        let posted = sqlx::query_scalar(
-                            "SELECT created_at FROM wallet_operations
-                             WHERE id=$1 AND account_id=$2 AND kind='top_up'",
-                        )
-                        .bind(id)
-                        .bind(account)
-                        .fetch_optional(&s.pool)
-                        .await;
-                        match posted {
-                            Ok(Some(date)) => {
-                                p.checkout_quote = locale.credited_transferability(date);
-                            }
-                            Ok(None) => {}
-                            Err(_) => return failure(locale, Error::Unavailable),
-                        }
-                    }
-                }
-                Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-                Err(e) => return failure(locale, e),
+        }
+    } else {
+        CheckoutStatus::default()
+    };
+    let checkout = if let Some(id) = status.checkout {
+        match s.backend.checkout(account, id, None).await {
+            Ok(Some(checkout)) => Some((id, checkout)),
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return failure(locale, e),
+        }
+    } else {
+        None
+    };
+    let eligibility = s.backend.active(account).await;
+    let value_eligible = matches!(eligibility, Ok(true));
+    let mut p = match eligibility {
+        Ok(true) => match wallet_page(&s, &session, locale, account, "coins").await {
+            Ok(page) => page,
+            Err(response) => return *response,
+        },
+        _ if checkout.is_some() => Page::new(locale, "coins"),
+        Ok(false) => return failure(locale, Error::Denied),
+        Err(e) => return failure(locale, e),
+    };
+    if let Some((id, checkout)) = checkout {
+        p.message = locale.text(checkout.status_key(value_eligible));
+        if s.coin_maturity && checkout.status == "checkout-credited" {
+            // The legacy sandbox checkout credits eligible coins at posting.
+            // Read the committed posting time only for this authenticated payer.
+            let posted = sqlx::query_scalar(
+                "SELECT created_at FROM wallet_operations
+                 WHERE id=$1 AND account_id=$2 AND kind='top_up'",
+            )
+            .bind(id)
+            .bind(account)
+            .fetch_optional(&s.pool)
+            .await;
+            match posted {
+                Ok(Some(date)) => p.checkout_quote = locale.credited_transferability(date),
+                Ok(None) => {}
+                Err(_) => return failure(locale, Error::Unavailable),
             }
         }
     }
-    p.packages = s
-        .backend
-        .packages()
-        .into_iter()
-        .filter(|p| {
-            (1..=oteryn_wallet::MAX_BALANCE).contains(&p.coins)
-                && p.minor_units > 0
-                && p.currency.len() == 3
-                && p.currency.bytes().all(|b| b.is_ascii_uppercase())
-                && !p.key.is_empty()
-        })
-        .map(|p| PackageView {
-            key: p.key,
-            heading: locale.coin_count(p.coins),
-            price: locale.currency(p.minor_units, &p.currency),
-            operation: Uuid::now_v7(),
-        })
-        .collect();
-    p.enabled = s.flags.top_ups;
+    p.enabled = s.flags.top_ups && value_eligible;
+    if p.enabled {
+        p.packages = s
+            .backend
+            .packages()
+            .into_iter()
+            .filter(|p| {
+                (1..=oteryn_wallet::MAX_BALANCE).contains(&p.coins)
+                    && p.minor_units > 0
+                    && p.currency.len() == 3
+                    && p.currency.bytes().all(|b| b.is_ascii_uppercase())
+                    && !p.key.is_empty()
+            })
+            .map(|p| PackageView {
+                key: p.key,
+                heading: locale.coin_count(p.coins),
+                price: locale.currency(p.minor_units, &p.currency),
+                operation: Uuid::now_v7(),
+            })
+            .collect();
+    }
     oteryn_web::render(&p)
 }
 async fn transfer_page(
