@@ -283,7 +283,7 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     const firstReversal = await createCoinOrder(state);
     const {reversed, order} = await createCoinOrder(state);
     const [{hold_id: hold}] = await query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance') RETURNING hold_id", [account, firstReversal.order]);
-    // A review from the historical handler is visible, but has no evidence version.
+    // A review from the historical handler has no version for the current evidence.
     await query(`INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result)
       VALUES($1,$2,$3,'{"kind":"reconcile"}',repeat('a',64),false,
         jsonb_build_object('resolution_code','reviewed_no_payment_state_change'))`, [uuid7(), reviewerId, reversed]);
@@ -316,7 +316,7 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     await post(admin, reconcile, staleReview, 409);
     expect(await query("SELECT id FROM commerce_operations WHERE id=$1", [staleReview.request_id])).toEqual([]);
     await open(admin, `${base}&id=${reversed}`);
-    await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Ostatnia zapisana weryfikacja' : 'Last review recorded');
+    await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Brak zapisanej weryfikacji uzgodnienia.' : 'No reconciliation review recorded.');
     const beforeCredit = await readReview();
     const adjustment = uuid7();
     await post(admin, '/admin/commerce/adjust', {
