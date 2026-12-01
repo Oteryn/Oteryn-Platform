@@ -24,6 +24,8 @@ use crate::{
 use super::{transport::Reply, *};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+mod native_refund_status;
+
 const SECRET: &str = "whsec_checkout_signature_fixture";
 const KEY: &str = "sk_live_checkout_transport_fixture";
 const ORIGIN: &str = "https://oteryn.example";

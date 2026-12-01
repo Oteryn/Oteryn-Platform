@@ -363,12 +363,10 @@ macro_rules! order_columns {
     };
 }
 
-macro_rules! browser_order_code {
-    ($browser:literal) => {
+macro_rules! payer_order_code {
+    () => {
         concat!(
             "CASE WHEN ",
-            $browser,
-            " AND ",
             crate::refund_policy::refund_delivery_exhausted!(),
             " THEN 'COIN_ORDER_REFUND_EXHAUSTED' ELSE o.code END AS code"
         )
@@ -844,7 +842,7 @@ impl CoinPurchases {
     ) -> Result<Vec<CoinOrder>, CoinError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
-            order_columns!(browser_order_code!("$3")),
+            order_columns!(payer_order_code!()),
             " FROM coin_purchase_orders o WHERE payer_account_id=$1 AND (NOT $3 OR character_id IS NULL) ORDER BY created_at DESC, id DESC LIMIT $2"
         ))
         .bind(payer)
@@ -926,14 +924,22 @@ impl CoinPurchases {
     }
 
     async fn find(&self, payer: Uuid, request: Uuid) -> Result<Option<OrderRow>, CoinError> {
+        Self::find_in(&self.pool, payer, request).await
+    }
+
+    async fn find_in<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        payer: Uuid,
+        request: Uuid,
+    ) -> Result<Option<OrderRow>, CoinError> {
         let row = sqlx::query(concat!(
             "SELECT ",
-            order_columns!(),
-            " FROM coin_purchase_orders WHERE payer_account_id=$1 AND request_id=$2"
+            order_columns!(payer_order_code!()),
+            " FROM coin_purchase_orders o WHERE payer_account_id=$1 AND request_id=$2"
         ))
         .bind(payer)
         .bind(request)
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await?;
         row.as_ref().map(order_row).transpose()
     }
@@ -941,7 +947,7 @@ impl CoinPurchases {
     async fn find_order(&self, payer: Uuid, order: Uuid) -> Result<OrderRow, CoinError> {
         let row = sqlx::query(concat!(
             "SELECT ",
-            order_columns!(browser_order_code!("true")),
+            order_columns!(payer_order_code!()),
             " FROM coin_purchase_orders o WHERE id=$1 AND payer_account_id=$2"
         ))
         .bind(order)
@@ -1014,7 +1020,12 @@ impl CoinPurchases {
             return Err(CoinError::Conflict);
         }
         if order.order.state == OrderState::Paid {
-            return Ok(order.order);
+            // Read the outbox after acquiring the order lock, using a fresh
+            // statement snapshot if settlement made us wait on that lock.
+            return Self::find_in(&mut *tx, payer, request)
+                .await?
+                .map(|row| row.order)
+                .ok_or(CoinError::NotFound);
         }
         if order.order.state != OrderState::Processing
             || !order.order.review_required
@@ -1114,17 +1125,8 @@ impl CoinPurchases {
                 .await?;
             return Err(CoinError::Conflict);
         }
-        let prior = sqlx::query(concat!(
-            "SELECT ",
-            order_columns!(),
-            " FROM coin_purchase_orders WHERE payer_account_id=$1 AND request_id=$2"
-        ))
-        .bind(payer)
-        .bind(request.request_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(prior) = prior {
-            return Ok(Created::Existing(order_row(&prior)?));
+        if let Some(prior) = Self::find_in(&mut *tx, payer, request.request_id).await? {
+            return Ok(Created::Existing(prior));
         }
         let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,
                 maturity_policy->>'stripe_merchant' AS stripe_merchant,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
@@ -2149,8 +2151,13 @@ pub(super) mod cutover_tests {
     }
 
     impl CoinHost for Host {
-        fn payer<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
-            Box::pin(async { Err(CoinError::Unauthorized) })
+        fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
+            Box::pin(async move {
+                bearer
+                    .strip_prefix("test-account-services:")
+                    .and_then(crate::coin::canonical_id)
+                    .ok_or(CoinError::Unauthorized)
+            })
         }
 
         fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
