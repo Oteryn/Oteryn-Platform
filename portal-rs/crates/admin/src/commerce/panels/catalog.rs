@@ -44,6 +44,7 @@ struct Page {
     offers: Vec<Offer>,
     proposals: Vec<(String, i64)>,
     revisions: Vec<Comparison>,
+    next_revision: Option<String>,
     activation: bool,
 }
 
@@ -65,6 +66,7 @@ const GENERATION: &str =
     "SELECT COALESCE(max(activation_sequence),0) FROM store_catalog_activations";
 const DOCUMENT: &str =
     "SELECT canonical_bytes FROM store_price_list_imports WHERE catalog_revision=$1";
+const REVISION_PAGE_SIZE: usize = 10;
 
 fn parse(bytes: &[u8]) -> Result<Catalog, Error> {
     Catalog::parse(bytes).map_err(|_| Error::Unavailable)
@@ -115,8 +117,16 @@ async fn offer_page(
         offers,
         proposals,
         revisions: vec![],
+        next_revision: None,
         activation: false,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionQuery {
+    lang: Option<String>,
+    before: Option<String>,
 }
 
 async fn revisions(
@@ -124,10 +134,14 @@ async fn revisions(
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
     Extension(actor): Extension<CheckContext>,
-    Query(query): Query<Language>,
+    Query(query): Query<RevisionQuery>,
 ) -> Response {
     let chrome = localized(chrome, query.lang.as_deref());
-    match revision_page(&pool, &session, actor.account, chrome.clone()).await {
+    let before = query.before.as_deref();
+    if before.is_some_and(|revision| !revision_valid(revision)) {
+        return Error::Invalid.response(&chrome);
+    }
+    match revision_page(&pool, &session, actor.account, chrome.clone(), before).await {
         Ok(page) => render(&page),
         Err(error) => error.response(&chrome),
     }
@@ -138,6 +152,7 @@ async fn revision_page(
     session: &BrowserSession,
     actor: Uuid,
     chrome: Chrome,
+    cursor: Option<&str>,
 ) -> Result<Page, Error> {
     let csrf = session.csrf_token().await.map_err(|_| Error::Unavailable)?;
     let (current, generation): (Option<String>, i64) = sqlx::query_as(
@@ -146,21 +161,38 @@ async fn revision_page(
     )
     .fetch_one(pool)
     .await?;
-    let rows = sqlx::query_as::<_, (String, Vec<u8>, Option<Uuid>, Option<Uuid>)>(
-        r#"SELECT i.catalog_revision,i.canonical_bytes,r.request_id,r.requested_by
-           FROM store_price_list_imports i
-           LEFT JOIN store_catalog_activation_requests r
-             ON r.catalog_revision=i.catalog_revision AND r.generation=$2
-             AND r.previous_revision IS NOT DISTINCT FROM $1
-           WHERE i.catalog_revision IS DISTINCT FROM $1
+    // Keep pending approvals first and use the same ordering for the cursor.
+    let mut rows = sqlx::query_as::<_, (String, Vec<u8>, Option<Uuid>, Option<Uuid>)>(
+        r#"WITH revisions AS NOT MATERIALIZED (
+               SELECT i.catalog_revision,i.canonical_bytes,i.created_at,r.request_id,r.requested_by,
+                      (r.request_id IS NOT NULL) AS pending
+               FROM store_price_list_imports i
+               LEFT JOIN store_catalog_activation_requests r
+                 ON r.catalog_revision=i.catalog_revision AND r.generation=$2
+                 AND r.previous_revision IS NOT DISTINCT FROM $1
+           )
+           SELECT catalog_revision,canonical_bytes,request_id,requested_by FROM revisions
+           WHERE catalog_revision IS DISTINCT FROM $1
              AND position(convert_to('"schema":"OTERYN_STORE_RUNTIME_CATALOGUE/v1"','UTF8')
-                          IN i.canonical_bytes)>0
-           ORDER BY (r.request_id IS NOT NULL) DESC,i.created_at DESC,i.catalog_revision LIMIT 10"#,
+                          IN canonical_bytes)>0
+             AND ($3::text IS NULL OR (pending,created_at,catalog_revision) < (
+                 SELECT pending,created_at,catalog_revision FROM revisions WHERE catalog_revision=$3
+             ))
+           ORDER BY pending DESC,created_at DESC,catalog_revision DESC LIMIT $4"#,
     )
     .bind(&current)
     .bind(generation)
+    .bind(cursor)
+    .bind((REVISION_PAGE_SIZE + 1) as i64)
     .fetch_all(pool)
     .await?;
+    let has_older = rows.len() > REVISION_PAGE_SIZE;
+    rows.truncate(REVISION_PAGE_SIZE);
+    // Use the last candidate even when verification keeps it off the page.
+    let next_revision = rows
+        .last()
+        .filter(|_| has_older)
+        .map(|(revision, ..)| revision.clone());
     let before = if let Some(revision) = &current {
         let bytes: Vec<u8> = sqlx::query_scalar(DOCUMENT)
             .bind(revision)
@@ -219,6 +251,7 @@ async fn revision_page(
         offers: vec![],
         proposals: vec![],
         revisions,
+        next_revision,
         activation: true,
     })
 }

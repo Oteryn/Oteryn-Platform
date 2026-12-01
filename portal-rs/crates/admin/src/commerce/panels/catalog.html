@@ -23,6 +23,9 @@
 {% else %}<p>{% if chrome.lang == "pl" %}Oczekuje na zatwierdzenie przez drugą osobę{% else %}Awaiting approval from a second reviewer{% endif %}</p>{% endif %}
 </article>
 {% else %}<p>{{ chrome.text("commerce-no-revisions") }}</p>{% endfor %}
+{% if let Some(revision) = next_revision %}
+<p><a class="op-button" rel="next" href="?lang={{ chrome.lang }}&amp;before={{ revision }}">{% if chrome.lang == "pl" %}Starsze wersje{% else %}Older revisions{% endif %}</a></p>
+{% endif %}
 {% else %}
 {% if !proposals.is_empty() %}
 <section><h2>{{ chrome.text("commerce-price-proposals") }}</h2>

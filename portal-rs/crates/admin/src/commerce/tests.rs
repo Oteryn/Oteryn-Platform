@@ -1046,6 +1046,265 @@ async fn postgres_catalog_activation_requires_matching_request_and_distinct_appr
 }
 
 #[tokio::test]
+async fn postgres_catalog_rolls_back_an_older_revision_with_approval_and_generation_fence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_store::catalog::{Catalog, insert_revision};
+
+    const ROUTE: &str = "/admin/store-activation?lang=en";
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let mut revisions = Vec::new();
+    let mut conn = h.pool.acquire().await?;
+    for price in 1..=12 {
+        let catalog = Catalog::parse(&serde_json::to_vec(&serde_json::json!({
+            "schema": "OTERYN_STORE_RUNTIME_CATALOGUE/v1",
+            "source": {},
+            "offers": [{
+                "key": "store:charm-expansion", "category": "test", "title": "Charm Expansion",
+                "price": price, "currency": "TIBIA_COIN", "unlock_key": "charm-expansion",
+                "source_line": 1
+            }]
+        }))?)?;
+        assert!(insert_revision(&mut conn, &catalog, h.actor).await?);
+        revisions.push(catalog.revision().to_owned());
+    }
+    drop(conn);
+
+    let older = &revisions[0];
+    let current = &revisions[11];
+    let app_for = |actor| {
+        crate::web::guarded(
+            panels::catalog::activation(h.pool.clone()),
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::ActivateStoreCatalog,
+        )
+        .layer(axum::Extension(oteryn_ui::Chrome::default()))
+    };
+    let app = app_for(h.actor);
+    let first = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(ROUTE)
+                .header("host", "staff.test")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    let cookie = first.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    let cookie = cookie.to_owned();
+    let first = String::from_utf8(to_bytes(first.into_body(), 200_000).await?.to_vec())?;
+    let csrf = first
+        .split_once("name=\"_csrf\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let second_app = app_for(h.second);
+    let (proof, second_cookie) = crate::test_staff::proof_with_cookie(&h.pool, h.second).await?;
+    let second_csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+            .bind(proof.session_hash.as_slice())
+            .fetch_one(&h.pool)
+            .await?;
+    let post = async |app: &axum::Router,
+                      cookie: &str,
+                      current: &str,
+                      revision: &str,
+                      generation: &str,
+                      reason: &str,
+                      token: &str,
+                      request: &str| {
+        app.clone()
+            .oneshot(
+                HttpRequest::post(ROUTE)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={token}&current={current}&revision={revision}&generation={generation}&reason={reason}&request={request}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+
+    let reason = "game_catalog_verified";
+    let activate = async |previous: &str, revision: &str, generation: &str| {
+        assert_eq!(
+            post(
+                &app, &cookie, previous, revision, generation, reason, csrf, "new"
+            )
+            .await,
+            StatusCode::SEE_OTHER
+        );
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT request_id FROM store_catalog_activation_requests
+             WHERE generation=$1 AND catalog_revision=$2",
+        )
+        .bind(generation.parse::<i64>().unwrap())
+        .bind(revision)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            post(
+                &second_app,
+                &second_cookie,
+                previous,
+                revision,
+                generation,
+                reason,
+                &second_csrf,
+                &id.to_string()
+            )
+            .await,
+            StatusCode::SEE_OTHER
+        );
+        id
+    };
+    // Seed activation history through the same guarded write path used for rollback.
+    activate("", older, "0").await;
+    activate(older, current, "1").await;
+    let get = async |uri: &str| {
+        app.clone()
+            .oneshot(
+                HttpRequest::get(uri)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let latest = get(ROUTE).await;
+    let latest = String::from_utf8(to_bytes(latest.into_body(), 200_000).await?.to_vec())?;
+    assert!(!latest.contains(older));
+    let next = latest
+        .split_once("rel=\"next\" href=\"")
+        .expect("older revisions must be reachable")
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+        .replace("&amp;", "&");
+    let older_url = format!("/admin/store-activation{next}");
+    let page = get(&older_url).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(page.into_body(), 200_000).await?.to_vec())?;
+    assert!(html.contains("store:charm-expansion · 12 → 1</li>"));
+    assert!(html.contains(&format!("name=\"revision\" value=\"{older}\"")));
+    assert!(html.contains(&format!("name=\"current\" value=\"{current}\"")));
+    let generation = html
+        .split_once("name=\"generation\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(!html.contains("rel=\"next\""));
+    assert_eq!(
+        get(&format!("{ROUTE}&before=bad")).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        app_for(h.target)
+            .oneshot(
+                HttpRequest::get(&older_url)
+                    .header("host", "staff.test")
+                    .body(Body::empty())?
+            )
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            &app,
+            &cookie,
+            current,
+            older,
+            generation,
+            "unapproved",
+            csrf,
+            "new"
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post(
+            &app, &cookie, current, older, generation, reason, "bad", "new"
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            &app,
+            &cookie,
+            current,
+            &"0".repeat(64),
+            generation,
+            reason,
+            csrf,
+            "new"
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(h.count("store_catalog_activations").await, 2);
+
+    let rollback = activate(current, older, generation).await;
+    let active: String =
+        sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(&active, older);
+    let audit: (String, String, String) = sqlx::query_as(
+        "SELECT before->>'revision',after->>'revision',staff_reason FROM audit_log
+         WHERE actor=$1 AND action='store.catalog.activated' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(h.second)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(audit, (current.clone(), older.clone(), reason.into()));
+
+    activate(older, current, "3").await;
+    assert_eq!(
+        post(
+            &second_app,
+            &second_cookie,
+            current,
+            older,
+            generation,
+            reason,
+            &second_csrf,
+            &rollback.to_string()
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.count("store_catalog_activations").await, 4);
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_audit_failure_rolls_back_domain_effect_and_request() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(h) = Harness::new().await else {
