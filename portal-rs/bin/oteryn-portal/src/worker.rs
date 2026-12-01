@@ -813,7 +813,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         std::env::var(key).ok()
     });
     if enforcement.reader_enabled {
-        let profiles = crate::game_routes::Configuration::from_env()?.enforcement_profiles()?;
+        let profiles =
+            crate::game_routes::Configuration::from_env()?.enforcement_expiry_profiles()?;
         let character_expiry = (profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail))
             .then(|| enforcement::Expiry::new(pool.clone(), profiles));
         registry.cleanup(

@@ -74,6 +74,156 @@ impl Database {
 }
 
 #[tokio::test]
+async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> TestResult {
+    const TEST: &str =
+        "worker::tests::postgres_confirmed_character_expiry_runs_with_qualified_restore";
+    const SCHEMA: &str = "PORTAL_TEST_ENFORCEMENT_EXPIRY_SCHEMA";
+    const RESTORE_IDENTITY: &str = "PORTAL_GAME_RESTORE_NOTICE_IDENTITY";
+    const APPLY: &[u8] = include_bytes!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/command-apply.json"
+    );
+    const APPLIED: &[u8] = include_bytes!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+    );
+
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+        let pool = outbox::PgPoolOptions::new()
+            .connect_with(options.options([("search_path", schema)]))
+            .await?;
+        let mut registry = configured(pool.clone()).await?;
+        registry
+            .schedules
+            .retain(|kind, _| kind == ENFORCEMENT_EXPIRY_JOB);
+        registry.schedule(&pool).await?;
+        assert_eq!(registry.batch(&pool).await?, 1);
+        let done: bool = query_scalar("SELECT state='done' FROM outbox WHERE kind=$1")
+            .bind(ENFORCEMENT_EXPIRY_JOB)
+            .fetch_one(&pool)
+            .await?;
+        assert!(done, "expiry job must complete");
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PostgreSQL required for confirmed expiry")?;
+    let receipt =
+        enforcement::Receipt::decode(&oteryn_internal_api::canonical::decode(APPLIED, 4096, 4)?)?;
+    let command: serde_json::Value = serde_json::from_slice(APPLY)?;
+    let account: Uuid = serde_json::from_value(command["account_id"].clone())?;
+    let character: Uuid = serde_json::from_value(command["character_id"].clone())?;
+    let decided: i64 = serde_json::from_value(command["decided_at_ms"].clone())?;
+    let expires: i64 = serde_json::from_value(command["expires_at_ms"].clone())?;
+    query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+           VALUES ($1,'expiry@example.invalid','test-only','active','en')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    query(
+        "INSERT INTO sanctions(id, account_id, category, status, public_reason,
+                effective_at, expires_at, created_by, enforcement_profile, enforcement_character_id)
+           VALUES ($1,$2,'restriction','active','Test restriction',to_timestamp($3::bigint/1000.0),
+                to_timestamp($4::bigint/1000.0),$2,'MUTE',$5)",
+    )
+    .bind(receipt.sanction_stream_id)
+    .bind(account)
+    .bind(decided)
+    .bind(expires)
+    .bind(character)
+    .execute(&db.pool)
+    .await?;
+    query(
+        "INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,
+                decision_revision,intent,profile,account_id,character_id,command,command_digest)
+           VALUES (1,$1,$2,1,'APPLY','MUTE',$3,$4,$5,$6)",
+    )
+    .bind(receipt.operation_id)
+    .bind(receipt.sanction_stream_id)
+    .bind(account)
+    .bind(character)
+    .bind(APPLY)
+    .bind(enforcement::digest(APPLY))
+    .execute(&db.pool)
+    .await?;
+    query("UPDATE support_enforcement_counter SET position=1 WHERE singleton")
+        .execute(&db.pool)
+        .await?;
+    query(
+        "INSERT INTO support_character_enforcement_decisions(sanction_id,decision_revision,
+                operation_id,profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms)
+           VALUES ($1,1,$2,'MUTE',$3,'APPLY',7,$4,$5)",
+    )
+    .bind(receipt.sanction_stream_id)
+    .bind(receipt.operation_id)
+    .bind(character)
+    .bind(decided)
+    .bind(expires)
+    .execute(&db.pool)
+    .await?;
+    enforcement::ingest(&db.pool, &receipt, APPLIED).await?;
+    let armed: Option<i64> =
+        query_scalar("SELECT reconcile_at_ms FROM support_character_enforcement_decisions")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(armed, Some(expires));
+
+    for qualified in [false, true] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args(["--exact", TEST, "--nocapture"])
+            .env_clear()
+            .envs([
+                (SCHEMA, db.schema.as_str()),
+                ("OTERYN_ENV", "testing"),
+                ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+                ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
+                ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
+                ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
+                ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
+                ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
+                ("PORTAL_GAME_ENFORCEMENT_ENABLED", "true"),
+                ("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#),
+                (enforcement::READER_IDENTITY, "reader.example.invalid"),
+                (enforcement::RESULTS_IDENTITY, "results.example.invalid"),
+            ])
+            .env(
+                "PORTAL_TEST_DATABASE_URL",
+                std::env::var("PORTAL_TEST_DATABASE_URL")?,
+            );
+        if qualified {
+            child.env(RESTORE_IDENTITY, "restore.example.invalid");
+        }
+        let output = child.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let effects: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM support_enforcement_commands WHERE intent='EXPIRE'),
+                    (SELECT count(*) FROM audit_log WHERE action='game.enforcement.expiry_requested')",
+        ).fetch_one(&db.pool).await?;
+        let expected = i64::from(qualified);
+        assert_eq!(
+            effects,
+            (expected, expected),
+            "restore identity qualified: {qualified}"
+        );
+        query("DELETE FROM outbox WHERE kind=$1")
+            .bind(ENFORCEMENT_EXPIRY_JOB)
+            .execute(&db.pool)
+            .await?;
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn enqueue_rolls_back_with_caller() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
