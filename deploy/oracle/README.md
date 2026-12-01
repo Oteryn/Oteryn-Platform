@@ -224,11 +224,12 @@ transfer, new endpoint descriptor issuance, forward projection resync and the
 root-owned migration baseline are qualified. `game-supervisor.py` issues a new
 durable launch authorization superseding the retained node, records the new
 registered incarnation, replaces/reports its assignment, and waits for readiness.
-A retained ambiguous request is reconciled by its exact file. A registration gap
-or unresolved outcome leaves a reconciliation marker and stops; no floor reset,
-authorization replay or blind Docker restart is permitted. Docker restart is off
-for the node; systemd owns the controller at boot. Other services retain their
-normal Docker restart policies.
+A retained ambiguous request is reconciled by its exact file. A retained Docker
+container that was created before the controller dispatched its start can finish
+the same launch. A registration gap or unresolved outcome leaves a reconciliation
+marker and stops; no floor reset, authorization replay or blind Docker restart
+is permitted. Docker restart is off for the node; systemd owns the controller at
+boot. Other services retain their normal Docker restart policies.
 
 Step-pacing receipts (Game `OTERYN_STEP_WAIT_RECEIPTS`) stay off by default.
 For each new incarnation the controller reads the owner marker
@@ -241,10 +242,15 @@ plus one newline; otherwise it exports `0`. The value is logged as
 or roll back by writing or removing the marker and then
 `systemctl restart oteryn-game.service`, which issues a fresh durable incarnation.
 
-The certificate timer checks Caddy's renewed `game.oteryn.com` certificate daily,
-installs its private pair as UID 1001 mode 0600 and restarts through that same
-durable controller only when bytes changed. A refresh failure retains the serving
-node and reports failure. Focused controller custody tests:
+The certificate timer checks Caddy's `game.oteryn.com` certificate daily and
+installs a validated pair as UID 1001 mode 0600. The supervisor activates pending
+pairs through the durable launch flow and records which pair reached readiness.
+An in-flight launch can activate the pair itself. A refresh failure retains the
+serving node and reports failure. A new launch can use a valid installed pair
+when Caddy's files are temporarily unusable. With neither pair usable, systemd
+retries the retained launch. Activate a script upgrade with a planned restart of
+the Game service so the running supervisor picks up the new code.
+Focused controller custody tests:
 `python3 deploy/oracle/test_game_supervisor.py`. Real launch/restart acceptance is
 separate from those unit tests and must be recorded against the target host.
 

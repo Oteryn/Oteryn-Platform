@@ -5,15 +5,19 @@ An uncertain registration without its receipt stops for explicit reconciliation.
 No spent launch authorization is replayed by Docker or systemd.
 """
 from contextlib import contextmanager
+import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -28,6 +32,8 @@ REPORT = '/srv/oteryn/game-ops/report.toml'
 STOP = False
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 STEP_WAIT_ENV = 'OTERYN_STEP_WAIT_RECEIPTS'
+GAME_HOST = 'game.oteryn.com'
+NEVER_STARTED = '0001-01-01T00:00:00Z'
 
 
 def atomic(path, data, uid=0):
@@ -58,7 +64,12 @@ def invoke(args, *, check=True):
 
 def inspect():
     result = invoke(['docker', 'inspect', CONTAINER], check=False)
-    return json.loads(result.stdout)[0] if result.returncode == 0 else None
+    if result.returncode == 0:
+        return json.loads(result.stdout)[0]
+    diagnostic = [line.lower() for line in result.stdout.splitlines() if line not in ('', '[]')]
+    if diagnostic == ['error: no such object: ' + CONTAINER]:
+        return None
+    raise RetryableGameError('could not inspect the Game container')
 
 
 def save(state):
@@ -97,39 +108,132 @@ def certificate_refresh_state():
         return None
 
 
-def copy_certificate():
-    """Reconcile both files under the certificate lock and return any pending generation."""
+class RetryableGameError(RuntimeError):
+    pass
+
+
+def read_certificate_file(path):
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise RetryableGameError('certificate symlink refused') from None
+            raise
+        with os.fdopen(fd, 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise RetryableGameError('certificate file must be regular')
+            return source.read()
+    finally:
+        os.close(parent)
+
+
+def caddy_pair():
     directory = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
-    certificates = list(directory.glob('*/game.oteryn.com/game.oteryn.com.crt'))
+    certificates = list(directory.glob(f'*/{GAME_HOST}/{GAME_HOST}.crt'))
     if len(certificates) != 1:
-        raise RuntimeError('expected one managed game.oteryn.com certificate')
+        raise RetryableGameError('expected one managed game.oteryn.com certificate')
     cert = certificates[0]
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkhost', 'game.oteryn.com'])
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkend', '0'])
-    updates = []
-    for source, target in [(cert, BASE / 'node/secrets/gameplay.crt'),
-                           (cert.with_suffix('.key'), BASE / 'node/secrets/gameplay.key')]:
-        if source.is_symlink() or target.is_symlink():
-            raise RuntimeError('certificate symlink refused')
-        data = source.read_bytes()
-        if not target.exists() or target.read_bytes() != data:
-            updates.append((target, data))
+    return read_certificate_file(cert), read_certificate_file(cert.with_suffix('.key'))
+
+
+def certificate_paths():
+    return BASE / 'node/secrets/gameplay.crt', BASE / 'node/secrets/gameplay.key'
+
+
+def installed_pair():
+    pair = []
+    for path in certificate_paths():
+        try:
+            pair.append(read_certificate_file(path))
+        except FileNotFoundError:
+            pair.append(None)
+    return tuple(pair)
+
+
+def validate_pair(pair):
+    if not all(pair):
+        raise RetryableGameError('Game certificate pair is incomplete')
+    # OpenSSL and the TLS context see only the exact captured bytes. Caddy
+    # can replace either source pathname independently during renewal.
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        cert, key = Path(directory) / 'tls.crt', Path(directory) / 'tls.key'
+        cert.write_bytes(pair[0])
+        key.write_bytes(pair[1])
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password='')
+        except ssl.SSLError:
+            raise RetryableGameError('Game certificate and key could not be loaded together') from None
+        verify = invoke(['openssl', 'verify', '-partial_chain', '-trusted', str(cert),
+                         '-verify_hostname', GAME_HOST, str(cert)], check=False)
+        if verify.returncode:
+            raise RetryableGameError('Game certificate hostname or validity check failed')
+
+
+def pair_digest(pair):
+    cert, key = pair
+    return hashlib.sha256(hashlib.sha256(cert).digest() + hashlib.sha256(key).digest()).hexdigest()
+
+
+def refresh_pair_digest(refresh):
+    return refresh['generation'].partition(':')[2] if refresh else ''
+
+
+def copy_certificate(*, launch=False):
+    """Validate under the certificate lock and record any pending installed pair."""
+    try:
+        pair = caddy_pair()
+        validate_pair(pair)
+    except (RetryableGameError, OSError, subprocess.TimeoutExpired) as error:
+        if not launch:
+            raise RetryableGameError('Caddy certificate unavailable: ' + str(error)) from None
+        try:
+            pair = installed_pair()
+            validate_pair(pair)
+        except (RetryableGameError, OSError, subprocess.TimeoutExpired) as installed_error:
+            raise RetryableGameError('no usable Game certificate: ' + str(installed_error)) from None
+        print('oracle_game_using_installed_certificate: ' + str(error), file=sys.stderr, flush=True)
+
+    digest = pair_digest(pair)
     refresh = certificate_refresh_state()
-    if updates or refresh is None:
-        # Persist the restart intent before touching either file. The first run
-        # also establishes what legacy installations are actually serving.
-        refresh = dict(generation=uuid.uuid4().hex, pending=True)
-        atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
-    for target, data in updates:
-        atomic(target, data, 1001)
+    try:
+        installed = installed_pair()
+        if refresh_pair_digest(refresh) != digest or (installed != pair and not refresh['pending']):
+            # Persist intent before publishing either file, including when an
+            # older script installed matching bytes without a pair receipt.
+            # Keep the generation opaque to older supervisors during rollback.
+            refresh = dict(generation=uuid.uuid4().hex + ':' + digest, pending=True)
+            atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
+        for target, old, data in zip(certificate_paths(), installed, pair):
+            if old != data:
+                atomic(target, data, 1001)
+    except OSError as error:
+        raise RetryableGameError('could not publish Game certificate: ' + str(error)) from None
     return refresh['generation'] if refresh['pending'] else None
 
 
 def acknowledge_certificate(generation):
     """Acknowledge a ready launch under the certificate lock."""
-    if generation is not None and certificate_refresh_state() == dict(generation=generation, pending=True):
-        receipt = dict(generation=generation, pending=False)
-        atomic(ROOT / 'certificate-refresh.json', json.dumps(receipt).encode())
+    if generation is None:
+        return
+    refresh = certificate_refresh_state()
+    if refresh_pair_digest(refresh) and refresh['generation'] == generation and refresh['pending']:
+        atomic(ROOT / 'certificate-refresh.json', json.dumps(dict(refresh, pending=False)).encode())
+
+
+def certificate_restart_pending():
+    refresh = certificate_refresh_state()
+    if not refresh or not refresh['pending']:
+        return False
+    try:
+        pair = installed_pair()
+        if not all(pair) or pair_digest(pair) != refresh_pair_digest(refresh):
+            return False
+        validate_pair(pair)
+    except (RetryableGameError, OSError, subprocess.TimeoutExpired):
+        return False
+    return True
 
 
 def step_wait_receipts():
@@ -161,7 +265,7 @@ def request_stop(*_):
     STOP = True
 
 
-class RetryableStopError(RuntimeError):
+class RetryableStopError(RetryableGameError):
     pass
 
 
@@ -188,7 +292,7 @@ def wait_registration(state):
         if STOP:
             return False
         current = inspect()
-        if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
+        if not launch_matches(state, current):
             fail('launch container identity differs; reconcile the retained cycle')
         logs = invoke(['docker', 'logs', '--tail', '500', CONTAINER], check=False).stdout
         match = re.search(r'event=registered .*?node_id=(' + UUID + r') registration_revision=([1-9][0-9]*)', logs)
@@ -202,9 +306,26 @@ def wait_registration(state):
     fail('registered receipt deadline exceeded; reconcile before another launch')
 
 
-def start(state, baseline, certificate_generation):
+def launch_matches(state, current):
+    return current is not None and current['Config']['Labels'].get('io.oteryn.launch-cycle') == state['cycle'] \
+        and ('launch_container_id' not in state or current.get('Id') == state['launch_container_id'])
+
+
+def never_started(current):
+    status = current['State']
+    return status.get('Status') == 'created' and status.get('Running') is False \
+        and status.get('StartedAt') == status.get('FinishedAt') == NEVER_STARTED and status.get('Error') == ''
+
+
+def start(state, baseline):
     os.environ['OTERYN_GAME_CYCLE'] = state['cycle']
+    certificate_generation = None
+    prepared = False
     if state['phase'] == 'authorizing':
+        certificate_generation = copy_certificate(launch=True)
+        prepared = True
+        if STOP:
+            return
         launch = BASE / 'state' / state['launch']
         if launch.exists():
             result = ops(state, 'authorization', 'reconcile', '--file', state['launch'])
@@ -227,16 +348,34 @@ def start(state, baseline, certificate_generation):
         save(state)
     if state['phase'] == 'starting':
         current = inspect()
-        if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
-            # Game reads the switch once per process, so the marker applies per incarnation.
-            os.environ[STEP_WAIT_ENV] = step_wait_receipts()
-            print('oracle_game_step_wait_receipts=' + os.environ[STEP_WAIT_ENV], flush=True)
+        matches = launch_matches(state, current)
+        if not matches and ('launch_container_id' in state or 'certificate_generation' in state):
+            fail('launch container identity differs; reconcile the retained cycle')
+        if not matches or (never_started(current) and 'launch_container_id' not in state):
+            if not prepared:
+                certificate_generation = copy_certificate(launch=True)
+            if STOP:
+                return
+            if not matches:
+                # Create and start are separate so a crash during create can
+                # resume the exact container without replaying a start request.
+                os.environ[STEP_WAIT_ENV] = step_wait_receipts()
+                print('oracle_game_step_wait_receipts=' + os.environ[STEP_WAIT_ENV], flush=True)
+                invoke(COMPOSE + ['create', '--force-recreate', 'game'])
+                current = inspect()
+                if not launch_matches(state, current) or not never_started(current):
+                    fail('created container does not prove an unstarted retained launch')
+            if STOP:
+                return
             state['certificate_generation'] = certificate_generation
+            state['launch_container_id'] = current['Id']
             save(state)
-            invoke(COMPOSE + ['up', '-d', '--no-deps', '--force-recreate', 'game'])
+            invoke(['docker', 'start', current['Id']])
         if not wait_registration(state):
             return
     if state['phase'] == 'assigning':
+        if not launch_matches(state, inspect()):
+            fail('assignment container identity differs; reconcile the retained cycle')
         request = 'assign-oracle-' + state['cycle'] + '.json'
         common = ['--report-config', REPORT, '--node-config', INSIDE + '/node/node.toml']
         if (BASE / 'state' / request).exists():
@@ -254,15 +393,16 @@ def start(state, baseline, certificate_generation):
             if STOP:
                 return
             current = inspect()
+            if not launch_matches(state, current):
+                fail('assignment container identity differs; reconcile the retained cycle')
             logs = invoke(['docker', 'logs', '--tail', '500', CONTAINER], check=False).stdout
-            if current and current['State']['Running'] and re.search(r'readiness.*ready=true', logs):
+            if current['State']['Running'] and re.search(r'readiness.*ready=true', logs):
                 state['phase'] = 'ready'
                 save(state)
-                if current['Config']['Labels'].get('io.oteryn.launch-cycle') == state['cycle']:
-                    acknowledge_certificate(state.pop('certificate_generation', None))
+                acknowledge_certificate(state.pop('certificate_generation', None))
                 print('oracle_game_ready node_id=' + state['node_id'], flush=True)
                 return
-            if not current or not current['State']['Running']:
+            if not current['State']['Running']:
                 fail('assigned node stopped before readiness; retain receipts for reconciliation')
             time.sleep(1)
         fail('assigned node readiness deadline exceeded')
@@ -290,12 +430,15 @@ def supervise():
     while not STOP:
         current = inspect()
         if state and state['phase'] == 'ready' and current and current['State']['Running']:
-            if current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
+            if not launch_matches(state, current):
                 fail('running container differs from the retained ready incarnation')
-            generation = state.pop('certificate_generation', None)
-            if generation is not None:
-                with certificate_lock():
-                    acknowledge_certificate(generation)
+            with certificate_lock():
+                acknowledge_certificate(state.pop('certificate_generation', None))
+                # The timer only publishes. This controller owns the decision
+                # to stop its ready incarnation after any in-flight launch.
+                if not STOP and certificate_restart_pending():
+                    stop_game()
+                    continue
         if state is None or (state['phase'] == 'ready' and (not current or not current['State']['Running'])):
             previous = state['node_id'] if state else baseline['previous']
             cycle = uuid.uuid4().hex
@@ -304,9 +447,8 @@ def supervise():
         if state['phase'] != 'ready':
             # Keep the timer from changing either file while Game loads them.
             with certificate_lock():
-                generation = copy_certificate()
                 if not STOP:
-                    start(state, baseline, generation)
+                    start(state, baseline)
         time.sleep(3)
 
 
@@ -317,10 +459,7 @@ def main():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     if len(sys.argv) == 2 and sys.argv[1] == '--refresh-certificate':
         with certificate_lock():
-            pending = copy_certificate()
-        # The new supervisor needs the certificate lock while launching Game.
-        if pending is not None:
-            invoke(['systemctl', 'try-restart', 'oteryn-game.service'])
+            copy_certificate()
         return
     fd = os.open(ROOT / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'r+') as lock:
@@ -337,6 +476,9 @@ def exit_status():
         main()
     except RetryableStopError as error:
         print('oracle_game_supervisor_stop_retry: ' + str(error), file=sys.stderr, flush=True)
+        return 1
+    except RetryableGameError as error:
+        print('oracle_game_supervisor_retry: ' + str(error), file=sys.stderr, flush=True)
         return 1
     except Exception as error:
         print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)
