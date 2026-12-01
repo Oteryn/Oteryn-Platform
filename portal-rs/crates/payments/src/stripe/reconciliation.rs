@@ -80,9 +80,7 @@ impl Reconciliation {
     pub const JOB: &str = "stripe.payment-reconciliation";
 
     pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true")
-            || crate::coin::CoinSettings::from_lookup(&lookup).enabled
-        {
+        if !StripeProvider::selected(&lookup) {
             return None;
         }
         let (_, provider) = StripeProvider::configured_settlement(pool, lookup)?;
@@ -136,8 +134,22 @@ impl Reconciliation {
             return Ok(());
         }
 
+        // Save the window even if merchant verification or the first page fails.
+        sqlx::query(
+            "INSERT INTO stripe_reconciliation_pages(environment,merchant,window_start,resource,page)
+             VALUES ($1,$2,$3,'window','null'::jsonb) ON CONFLICT DO NOTHING",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(window.start)
+        .execute(pool)
+        .await?;
         provider.verify_merchant(merchant).await?;
-        let mut remote = provider.list_facts(window, Some(window.start)).await?;
+        let provider::ProviderScan {
+            facts: mut remote,
+            pending_refunds,
+            resolved_refunds,
+        } = provider.list_facts(window, Some(window.start)).await?;
         let revisits: Vec<String> = sqlx::query_scalar(
             "WITH cursor AS (
                  SELECT COALESCE((
@@ -147,13 +159,13 @@ impl Reconciliation {
                  ), '') AS after_id
              ), latest AS (
                  SELECT DISTINCT ON (dispute_id) dispute_id,status
-                 FROM stripe_dispute_revisions,cursor
-                 WHERE environment=$1 AND merchant=$2 AND dispute_id>after_id
+                 FROM stripe_dispute_revisions
+                 WHERE environment=$1 AND merchant=$2
                  ORDER BY dispute_id,provider_time DESC,
                           (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
              )
-             SELECT dispute_id FROM latest WHERE status IN ('open','inquiry')
-             ORDER BY dispute_id LIMIT 100",
+             SELECT dispute_id FROM latest,cursor WHERE status IN ('open','inquiry')
+             ORDER BY (dispute_id<=after_id),dispute_id LIMIT 100",
         )
         .bind(&provider.environment)
         .bind(merchant)
@@ -232,6 +244,33 @@ impl Reconciliation {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if !pending_refunds.is_empty() {
+            let (ids, charges): (Vec<_>, Vec<_>) = pending_refunds.into_iter().unzip();
+            sqlx::query(
+                "INSERT INTO stripe_reconciliation_pending_refunds
+                    (environment,merchant,refund_id,charge_id)
+                 SELECT $1,$2,refund_id,charge_id FROM unnest($3::text[],$4::text[])
+                    AS pending(refund_id,charge_id)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&provider.environment)
+            .bind(merchant)
+            .bind(ids)
+            .bind(charges)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if !resolved_refunds.is_empty() {
+            sqlx::query(
+                "DELETE FROM stripe_reconciliation_pending_refunds
+                 WHERE environment=$1 AND merchant=$2 AND refund_id=ANY($3)",
+            )
+            .bind(&provider.environment)
+            .bind(merchant)
+            .bind(resolved_refunds)
+            .execute(&mut *tx)
+            .await?;
+        }
         audit_order(
             &mut tx,
             None,
@@ -248,8 +287,13 @@ impl Reconciliation {
         )
         .await?;
         sqlx::query(
-            "DELETE FROM stripe_reconciliation_pages
-             WHERE environment=$1 AND merchant=$2 AND window_start<=$3",
+            "DELETE FROM stripe_reconciliation_pages p
+             WHERE p.environment=$1 AND p.merchant=$2 AND p.window_start<=$3
+               AND EXISTS (
+                   SELECT FROM payment_reconciliation_runs r
+                   WHERE r.environment=p.environment AND r.merchant=p.merchant
+                     AND r.window_start=p.window_start
+               )",
         )
         .bind(&provider.environment)
         .bind(merchant)

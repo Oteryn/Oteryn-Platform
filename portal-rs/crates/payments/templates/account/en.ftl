@@ -55,6 +55,7 @@ sandbox-no-orders = No account orders yet.
 sandbox-order = View order
 sandbox-reference = Order reference
 sandbox-review = This order requires staff review.
+sandbox-retry-credit = Retry adding coins
 sandbox-pay = Complete test payment
 sandbox-fail = Decline test payment
 sandbox-return = Back to sandbox orders

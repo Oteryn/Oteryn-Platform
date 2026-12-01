@@ -295,6 +295,15 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         }
         let lookup = |name: &str| vars.get(name).cloned();
         assert!(StripeProvider::configured_checkout(pool.clone(), lookup).is_none());
+        let status = StripeProvider::configured_coin_purchases(pool.clone(), lookup);
+        assert_eq!(status.is_some(), enabled == "true");
+        if let Some((settings, _)) = status {
+            assert!(settings.packages.is_empty());
+        }
+        assert_eq!(
+            Reconciliation::configured(pool.clone(), lookup).is_some(),
+            enabled == "true",
+        );
         let (settlement, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)
             .ok_or("Stripe settlement survives checkout pause")?;
         assert!(settlement.packages.is_empty());
@@ -2906,6 +2915,33 @@ async fn postgres_reviewed_refund_evidence_still_fences_payer_reconcile() -> Tes
     ));
     h.assert_state(&order, OrderState::Processing, 0).await?;
     h.run_recovery(&provider).await?;
+    let paused = CoinPurchases::with_stripe(
+        h.pool.clone(),
+        CoinSettings {
+            enabled: true,
+            environment: provider.environment.clone(),
+            origin: ORIGIN.into(),
+            packages: Vec::new(),
+        },
+        provider,
+        Arc::new(TestCoinHost(h.pool.clone())),
+    )
+    .with_test_maturity();
+    let status = paused.order(h.payer, order.request_id).await?;
+    assert_eq!(status.state, OrderState::Processing);
+    assert!(status.checkout_url.is_none());
+    assert!(matches!(
+        paused.catalogue(h.payer, None).await,
+        Err(CoinError::Unavailable)
+    ));
+    assert!(matches!(
+        paused.reconcile(Uuid::now_v7(), order.request_id).await,
+        Err(CoinError::NotFound)
+    ));
+    assert_eq!(
+        paused.reconcile(h.payer, order.request_id).await?.state,
+        OrderState::Paid
+    );
     h.coins.reconcile(h.payer, order.request_id).await?;
     h.assert_state(&order, OrderState::Paid, 75).await?;
     h.close().await

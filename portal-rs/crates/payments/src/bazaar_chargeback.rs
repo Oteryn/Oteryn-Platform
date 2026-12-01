@@ -46,6 +46,7 @@ struct ReversalOrder {
     state: String,
     receipt_id: Option<Uuid>,
     sandbox_expired: bool,
+    environment: String,
     intent_state: String,
     provider_reference: String,
     minor_units: i64,
@@ -317,6 +318,7 @@ impl CoinPurchases {
         let order = reversal_order(tx, event.intent_id, provider).await?;
         let minor = event.amount.minor_units;
         if order.payer != payer
+            || order.environment != self.environment()
             || order.sandbox_expired
             || order.provider_reference != event.provider_reference
             || order.minor_units != order.order_minor_units
@@ -598,6 +600,7 @@ impl CoinPurchases {
             return Ok(Disposition::Native);
         }
         if order.payer != payer
+            || order.environment != self.environment()
             || order.minor_units != event.amount.minor_units
             || order.order_minor_units != order.minor_units
             || order.currency != event.amount.currency
@@ -1046,7 +1049,7 @@ async fn reversal_order(
     provider: &str,
 ) -> Result<ReversalOrder, Error> {
     sqlx::query_as(
-        "SELECT o.id,o.payer_account_id AS payer,o.coins,o.state,o.receipt_id,
+        "SELECT o.id,o.payer_account_id AS payer,o.coins,o.state,o.receipt_id,o.environment,
                     o.sandbox_expired_at IS NOT NULL AS sandbox_expired,
                     i.state AS intent_state,i.provider_reference,i.amount AS minor_units,i.currency,
                     o.minor_units AS order_minor_units,o.currency AS order_currency
