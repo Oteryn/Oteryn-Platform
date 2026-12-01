@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import ssl
 import stat
 import subprocess
 import tempfile
+import time
 
 ROOT = Path('/opt/oteryn-oracle/game-db')
 # Reviewed deployment files travel together; the PostgreSQL templates sit beside this script.
@@ -20,6 +22,8 @@ SERVER_DAYS = 30
 RENEW_BEFORE_DAYS = 7
 SERVER_NAME = 'game-postgres'
 SECONDS_PER_DAY = 86400
+RELOAD_PROBE_ATTEMPTS = 5
+RELOAD_PROBE_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError)
 
 
 def run(*args):
@@ -78,6 +82,29 @@ def issue_server_certificate(ca, key, work):
     return certificate
 
 
+def verify_served_certificate(expected, ca_pem):
+    # Connect inside the database's network namespace. Only the public CA goes
+    # over stdin; the probe stops at TLS and needs no database role or password.
+    output = subprocess.check_output(
+        ['docker', 'exec', '-i', POSTGRES, 'openssl', 's_client',
+         '-connect', '127.0.0.1:5432', '-starttls', 'postgres', '-tls1_3',
+         '-servername', SERVER_NAME, '-verify_hostname', SERVER_NAME,
+         '-verify_return_error', '-CAfile', '/dev/stdin', '-no-CApath', '-no-CAstore',
+         '-showcerts', '-no_ign_eof'],
+        input=ca_pem, text=True, stderr=subprocess.PIPE, timeout=3,
+    )
+    _, start, chain = output.partition('-----BEGIN CERTIFICATE-----')
+    leaf, end, _ = chain.partition('-----END CERTIFICATE-----')
+    if not (start and end) or ssl.PEM_cert_to_DER_cert(start + leaf + end) != expected:
+        raise ValueError('Game PostgreSQL TLS listener is not serving the published leaf.')
+
+
+def mark_reload_pending(pending):
+    if not pending.exists():
+        write(pending, '')
+        sync_directory(pending.parent)
+
+
 def renew_server_certificate():
     ca = ROOT / 'signer'
     server = ROOT / 'server'
@@ -87,28 +114,48 @@ def renew_server_certificate():
 
     if not valid_for(ca_certificate, SERVER_DAYS):
         raise SystemExit('Game PostgreSQL CA expires soon: extend the retained CA and refresh client trust.')
-    if ca_certificate.read_bytes() != (ROOT / 'client/ca.crt').read_bytes():
+    client_ca = (ROOT / 'client/ca.crt').read_bytes()
+    if ca_certificate.read_bytes() != client_ca:
         raise SystemExit('Game PostgreSQL client and signer CA certificates differ: finish the CA upgrade.')
 
     if not valid_for(certificate, RENEW_BEFORE_DAYS):
         with tempfile.TemporaryDirectory(prefix='.renew-', dir=server) as temporary:
             staged = issue_server_certificate(ca, server / 'server.key', Path(temporary))
-            if not pending.exists():
-                write(pending, '')
-                sync_directory(ROOT)
+            mark_reload_pending(pending)
             publish_certificate(staged, certificate, 0o644)
 
-    # A retry after a failed reload must still signal PostgreSQL even when the
-    # new certificate on disk is already valid. A stopped server loads it on start.
-    if pending.exists():
-        running = subprocess.check_output(['docker', 'inspect', '--format', '{{.State.Running}}', POSTGRES],
-                                          text=True, timeout=30).strip()
-        if running == 'true':
-            run('docker', 'kill', '--signal', 'HUP', POSTGRES)
-        elif running != 'false':
-            raise ValueError('Could not determine Game PostgreSQL container state.')
-        pending.unlink()
-        sync_directory(ROOT)
+    running = subprocess.check_output(['docker', 'inspect', '--format', '{{.State.Running}}', POSTGRES],
+                                      text=True, timeout=30).strip()
+    if running == 'false':
+        return
+    if running != 'true':
+        raise ValueError('Could not determine Game PostgreSQL container state.')
+
+    expected = ssl.PEM_cert_to_DER_cert(certificate.read_text(encoding='ascii'))
+    ca_pem = client_ca.decode('ascii')
+    if not pending.exists():
+        try:
+            verify_served_certificate(expected, ca_pem)
+            return
+        except RELOAD_PROBE_ERRORS:
+            # A previous version could clear the marker while the disk and
+            # listener still disagreed. Recreate the intent before signaling.
+            mark_reload_pending(pending)
+
+    run('docker', 'kill', '--signal', 'HUP', POSTGRES)
+    for attempt in range(RELOAD_PROBE_ATTEMPTS):
+        try:
+            verify_served_certificate(expected, ca_pem)
+        except RELOAD_PROBE_ERRORS as error:
+            if attempt == RELOAD_PROBE_ATTEMPTS - 1:
+                raise RuntimeError(
+                    'Game PostgreSQL did not confirm the published certificate; reload remains pending.'
+                ) from error
+            time.sleep(1)
+        else:
+            pending.unlink()
+            sync_directory(ROOT)
+            return
 
 
 def extend_ca():

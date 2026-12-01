@@ -77,8 +77,16 @@ systemctl enable --now oteryn-game-db-certificate.timer
 The daily timer renews a 30-day leaf when it is within seven days of expiry.
 It signs for `game-postgres` with the retained CA and server key, verifies the
 chain and name, replaces the mounted certificate atomically, then sends
-PostgreSQL SIGHUP. A failed signal is retried on the next run. This timer is
+PostgreSQL SIGHUP. The reload marker remains until a fresh TLS connection
+inside the PostgreSQL container verifies the retained CA, hostname and exact
+published leaf. Failed signals and failed verification are retried on the next
+run. If the container is stopped, the marker stays pending until a run can
+verify the listener. With a fresh disk leaf and no marker, the timer still
+checks the listener and retries the reload if they differ. This timer is
 separate from the public Game TLS timer.
+
+Run `python3 deploy/oracle/game_db_certificate_pg_tests.py -v` to exercise
+renewal against a disposable container using the pinned PostgreSQL image.
 
 For an existing 30-day CA, first run
 `python3 /opt/oteryn-oracle/prepare-game-db.py extend-ca` as root. It extends the

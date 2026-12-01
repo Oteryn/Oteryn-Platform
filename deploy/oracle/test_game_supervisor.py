@@ -100,14 +100,16 @@ class DatabaseCertificateTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, args)
 
             with patch.multiple(DB, ROOT=root, run=run), patch.object(DB.os, 'fchown'), \
-                 patch.object(DB.subprocess, 'check_output', return_value='true\n') as inspect:
+                 patch.object(DB.subprocess, 'check_output', return_value='true\n') as inspect, \
+                 patch.object(DB, 'verify_served_certificate') as verify:
                 with self.assertRaises(subprocess.CalledProcessError):
                     DB.renew_server_certificate()
                 renewed = cert.read_bytes()
                 self.assertTrue((root / 'postgres-tls-reload-pending').exists())
                 DB.renew_server_certificate()
                 DB.renew_server_certificate()
-                self.assertEqual(inspect.call_count, 2)
+                self.assertEqual(inspect.call_count, 3)
+                self.assertEqual(verify.call_count, 2)
             self.assertEqual(reload_count, 2)
             self.assertFalse((root / 'postgres-tls-reload-pending').exists())
             self.assertEqual(cert.read_bytes(), renewed)
