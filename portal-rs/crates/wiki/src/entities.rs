@@ -111,6 +111,28 @@ impl EntityState {
         }
     }
 
+    async fn detail_entity(
+        &self,
+        kind: &str,
+        key: &str,
+        version: Option<uuid::Uuid>,
+    ) -> Result<Entity, StatusCode> {
+        match self.get_entity(kind, key).await? {
+            Some(entity) if version.is_none_or(|version| version == entity.version_id) => {
+                Ok(entity)
+            }
+            Some(_) => Err(StatusCode::CONFLICT),
+            None => {
+                if let Some(version) = version
+                    && self.active_version_id().await? != Some(version)
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
+                Err(StatusCode::NOT_FOUND)
+            }
+        }
+    }
+
     async fn delivery_link(&self, lang: &str, kind: &str, entity: &Entity) -> Option<String> {
         if !self.delivery {
             return None;
@@ -213,6 +235,8 @@ fn t(lang: &str, key: &str) -> String {
 fn error(status: StatusCode, lang: &str) -> Response {
     let key = match status {
         StatusCode::NOT_FOUND => "missing",
+        StatusCode::BAD_REQUEST => "version-invalid",
+        StatusCode::CONFLICT => "version-stale",
         StatusCode::UNPROCESSABLE_ENTITY => "invalid",
         _ => "unavailable",
     };
@@ -655,6 +679,11 @@ impl Detail {
         })
     }
 }
+#[derive(Deserialize)]
+struct DetailQuery {
+    version: Option<uuid::Uuid>,
+}
+
 async fn detail(
     State(state): State<EntityState>,
     OriginalUri(uri): OriginalUri,
@@ -677,10 +706,15 @@ async fn detail(
     {
         return error(StatusCode::NOT_FOUND, lang);
     }
-    let entity = match state.get_entity(world_kind(kind), key).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return error(StatusCode::NOT_FOUND, lang),
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+    let Ok(Query(query)) = Query::<DetailQuery>::try_from_uri(&uri) else {
+        return error(StatusCode::BAD_REQUEST, lang);
+    };
+    let entity = match state
+        .detail_entity(world_kind(kind), key, query.version)
+        .await
+    {
+        Ok(entity) => entity,
+        Err(status) => return error(status, lang),
     };
     let mut facts = Vec::new();
     for field in [
@@ -736,13 +770,20 @@ async fn detail(
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;
     // Recheck after editorial and delivery I/O so a world switch or visibility denial cannot mix versions.
-    match state.get_entity(world_kind(kind), key).await {
-        Ok(Some(current)) if current.version_id == entity.version_id => {}
-        Ok(None) => return error(StatusCode::NOT_FOUND, lang),
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+    match state
+        .detail_entity(world_kind(kind), key, query.version)
+        .await
+    {
+        Ok(current) if current.version_id == entity.version_id => {}
+        Ok(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        Err(status) => return error(status, lang),
+    }
+    let mut route = format!("/wiki/{kind}/{}", segment(key));
+    if let Some(version) = query.version {
+        route.push_str(&format!("?version={version}"));
     }
     render(Detail {
-        route: format!("/wiki/{kind}/{}", segment(key)),
+        route,
         lang,
         title: name(&entity, lang),
         kind: kind.into(),

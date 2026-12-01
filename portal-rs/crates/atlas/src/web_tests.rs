@@ -231,10 +231,30 @@ async fn postgres_viewer_routes() -> TestResult {
         .bind(&version)
         .execute(&pool)
         .await?;
-    sqlx::query("UPDATE world_active_version SET version_id=$1")
+    sqlx::query("UPDATE world_active_version SET previous_version_id=version_id, version_id=$1")
         .bind(next)
         .execute(&pool)
         .await?;
+    let publication = "01900000-0000-7000-8000-000000000001";
+    for (lang, path) in [
+        ("pl", "/pl/atlas/7/100/200?zoom=0"),
+        ("en", "/en/atlas?x=100&y=200&z=7&zoom=0"),
+    ] {
+        let stale = app
+            .clone()
+            .oneshot(Request::get(format!("{path}&version={publication}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
+        let body = String::from_utf8(to_bytes(stale.into_body(), 4096).await?.to_vec())?;
+        assert!(body.contains(&translate(lang, "version-stale")));
+        assert!(!body.contains("data-map="));
+        let current = app
+            .clone()
+            .oneshot(Request::get(format!("{path}&version={next}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(current.status(), StatusCode::OK);
+    }
     assert_eq!(
         app.clone()
             .oneshot(Request::get(&pinned_tile).body(Body::empty())?)
@@ -242,11 +262,16 @@ async fn postgres_viewer_routes() -> TestResult {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    sqlx::query(
-        "UPDATE world_active_version SET version_id='01900000-0000-7000-8000-000000000001'",
-    )
-    .execute(&pool)
-    .await?;
+    let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
+    assert_eq!(world.rollback().await?, Uuid::parse_str(publication)?);
+    let restored = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/pl/atlas/7/100/200?version={publication}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(restored.status(), StatusCode::OK);
     let mut publisher = pool.begin().await?;
     sqlx::query("LOCK TABLE world_entities IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *publisher)
@@ -268,17 +293,13 @@ async fn postgres_viewer_routes() -> TestResult {
             tokio::task::yield_now().await;
         }
     }).await??;
-    sqlx::query("UPDATE world_active_version SET version_id=$1")
+    sqlx::query("UPDATE world_active_version SET previous_version_id=version_id, version_id=$1")
         .bind(next)
         .execute(&mut *publisher)
         .await?;
     publisher.commit().await?;
     assert_eq!(page.await??.status(), StatusCode::SERVICE_UNAVAILABLE);
-    sqlx::query(
-        "UPDATE world_active_version SET version_id='01900000-0000-7000-8000-000000000001'",
-    )
-    .execute(&pool)
-    .await?;
+    assert_eq!(world.rollback().await?, Uuid::parse_str(publication)?);
     for path in [
         "/en/atlas/7/100/200?x=100",
         "/en/atlas/7/99/200",
@@ -288,6 +309,7 @@ async fn postgres_viewer_routes() -> TestResult {
         "/en/atlas?x=100",
         "/en/atlas?x=100&x=101&y=200",
         "/en/atlas?zoom=999",
+        "/en/atlas?version=invalid",
         "/en/atlas?unknown=1",
     ] {
         assert_eq!(

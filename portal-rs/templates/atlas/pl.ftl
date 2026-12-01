@@ -14,6 +14,7 @@ east = Wschód
 controls = Sterowanie mapą
 position = X: %x, Y: %y, piętro: %floor, przybliżenie: %zoom
 unavailable = Dane świata są obecnie niedostępne.
+version-stale = Ten link do atlasu dotyczy publikacji świata, która nie jest już aktywna.
 search-label = Znajdź NPC na mapie
 search-button = Szukaj
 search-empty = Nie znaleziono pasujących znaczników NPC.

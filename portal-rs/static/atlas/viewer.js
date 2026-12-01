@@ -7,6 +7,12 @@
   const lang = document.documentElement.lang;
   const atlasPath = `/${lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
+  // Pin the address immediately. Later pans and zooms can use the debounced update.
+  const entryUrl = new URL(location.href);
+  if (entryUrl.searchParams.get('version') !== data.publication) {
+    entryUrl.searchParams.set('version', data.publication);
+    replaceAtlasUrl(entryUrl.href);
+  }
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
   if (!ctx) return;
   const floor = document.getElementById('floor'), status = document.getElementById('status');
@@ -64,7 +70,7 @@
       if (updateMarkerList) {
         const li = document.createElement('li');
         const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        li.append(wikiEntityLabel(wikiEntities, lang, 'npcs', marker.entity_key, label));
+        li.append(wikiEntityLabel(wikiEntities, lang, 'npcs', marker.entity_key, data.publication, label));
         list.append(li);
       }
     }
@@ -75,17 +81,13 @@
     if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
     else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
     url.searchParams.set('zoom',zoom);
+    url.searchParams.set('version',data.publication);
     shareUrl = url.href;
     if (historyTimer === undefined && shareUrl !== location.href) {
       // Coalesce pointer moves and tile callbacks below Safari's history update limit.
       historyTimer = setTimeout(() => {
         historyTimer = undefined;
-        if (shareUrl === location.href) return;
-        try {
-          history.replaceState(null, '', shareUrl);
-        } catch (error) {
-          if (error.name !== 'SecurityError') throw error;
-        }
+        replaceAtlasUrl(shareUrl);
       }, 350);
     }
     overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx,shareUrl});
@@ -121,10 +123,19 @@ function announce(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 
-function wikiEntityLabel(enabled, lang, kind, key, label = key) {
+function replaceAtlasUrl(url) {
+  if (url === location.href) return;
+  try {
+    history.replaceState(null, '', url);
+  } catch (error) {
+    if (error.name !== 'SecurityError') throw error;
+  }
+}
+
+function wikiEntityLabel(enabled, lang, kind, key, publication, label = key) {
   if (!enabled) return document.createTextNode(label);
   const link = document.createElement('a');
-  link.href = `/${lang}/wiki/${kind}/${encodeURIComponent(key)}`;
+  link.href = `/${lang}/wiki/${kind}/${encodeURIComponent(key)}?version=${encodeURIComponent(publication)}`;
   link.textContent = label;
   return link;
 }
@@ -259,7 +270,7 @@ async function atlasSpawns(publication, wikiEntities, redraw, install) {
       item.append(link(cell,`${text.monsters}: ${group.length}; ${text.sites}: ${new Set(group.map(p=>p.spawn)).size} (${cell.x}, ${cell.y}, ${cell.floor})`));
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
-        const row=element('p'), wiki=wikiEntityLabel(wikiEntities, lang, 'creatures', point.creature);
+        const row=element('p'), wiki=wikiEntityLabel(wikiEntities, lang, 'creatures', point.creature, publication);
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;

@@ -62,7 +62,10 @@ pub fn router(viewer: Viewer) -> Router {
         .route("/{lang}/atlas/{floor}/{x}/{y}", get(coordinate_page))
         .route("/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}", get(tile))
         .route_layer(map_response(|mut response: Response| async {
-            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            if matches!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
+            ) {
                 response
                     .headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -203,15 +206,19 @@ struct Unavailable<'a> {
 }
 
 fn unavailable(lang: &str) -> Result<Response, StatusCode> {
+    notice(lang, StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+}
+
+fn notice(lang: &str, status: StatusCode, key: &str) -> Result<Response, StatusCode> {
     let template = Unavailable {
         lang,
         title: translate(lang, "title"),
-        message: translate(lang, "unavailable"),
+        message: translate(lang, key),
     };
     let html = template
         .render()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok((StatusCode::SERVICE_UNAVAILABLE, Html(html)).into_response())
+    Ok((status, Html(html)).into_response())
 }
 
 async fn page(
@@ -256,7 +263,7 @@ async fn render_page(
         return unavailable(lang);
     };
     if coords.version.is_some_and(|requested| requested != id) {
-        return unavailable(lang);
+        return notice(lang, StatusCode::CONFLICT, "version-stale");
     }
     let mut manifests = Vec::new();
     for floor in 0..=u8::MAX {

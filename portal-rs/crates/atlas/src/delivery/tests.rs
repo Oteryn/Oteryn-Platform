@@ -390,6 +390,11 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     )
     .await
     .unwrap();
+    let publication = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true })
+        .active_version_id()
+        .await
+        .unwrap()
+        .unwrap();
     let linked = http::with_static(
         pool.clone(),
         Options { enabled: true },
@@ -397,18 +402,24 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         "static".into(),
         None,
         true,
-    )
-    .oneshot(
-        Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(linked.status(), 200);
-    let linked = to_bytes(linked.into_body(), 1_000_000).await.unwrap();
-    let linked = std::str::from_utf8(&linked).unwrap();
-    assert!(linked.contains(r#"<h2><a href="/en/wiki/creatures/creature%3Arat">creature:rat</a>"#));
+    );
+    for lang in ["en", "pl"] {
+        let response = linked
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/delivery?item=item%3Aore&count=770"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains(&format!(
+            r#"<h2><a href="/{lang}/wiki/creatures/creature%3Arat?version={publication}">creature:rat</a>"#
+        )));
+    }
     cleanup(pool, schema).await;
 
     assert_eq!(response.status(), 200);

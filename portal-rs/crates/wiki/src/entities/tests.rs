@@ -1154,6 +1154,77 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
 }
 
 #[tokio::test]
+async fn postgres_atlas_entity_links_refuse_other_publications() {
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let replacement = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES($1,$2,'ready')")
+        .bind(replacement)
+        .bind("a".repeat(40))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (kind, key) in [("creatures", "creature:rat"), ("npcs", "guide")] {
+        db.entity(kind, key, json!({"name":"Original entity"}), true, true)
+            .await;
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,$2,$3,$4,true)")
+            .bind(replacement)
+            .bind(world_kind(kind))
+            .bind(key)
+            .bind(json!({"name":"Replacement entity"}))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE world_active_version SET previous_version_id=$1 WHERE singleton")
+        .bind(replacement)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    for lang in ["pl", "en"] {
+        for entity in ["creatures/creature%3Arat", "npcs/guide"] {
+            let current = format!("/{lang}/wiki/{entity}");
+            let pinned = format!("{current}?version={}", db.version);
+            let (status, html) = db.get(&pinned, true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains("<h1>Original entity</h1>"));
+            let other_lang = if lang == "pl" { "en" } else { "pl" };
+            assert!(html.contains(&format!(
+                "href=\"/{other_lang}/wiki/{entity}?version={}\"",
+                db.version
+            )));
+            assert_eq!(db.get(&pinned, false).await.0, StatusCode::NOT_FOUND);
+            for query in [
+                "version=bad".to_owned(),
+                format!("version={}&version={replacement}", db.version),
+            ] {
+                assert_eq!(
+                    db.get(&format!("{current}?{query}"), true).await.0,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+
+            assert_eq!(db.world().rollback().await.unwrap(), replacement);
+            let (status, html) = db.get(&pinned, true).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(html.contains(&t(lang, "version-stale")));
+            assert!(!html.contains("Replacement entity"));
+            let (status, html) = db.get(&current, true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains("<h1>Replacement entity</h1>"));
+            assert_eq!(db.world().rollback().await.unwrap(), db.version);
+            assert_eq!(db.get(&pinned, true).await.0, StatusCode::OK);
+        }
+    }
+    db.world().deny("Creature", "creature:rat").await.unwrap();
+    let pinned = format!("/en/wiki/creatures/creature%3Arat?version={}", db.version);
+    assert_eq!(db.get(&pinned, true).await.0, StatusCode::NOT_FOUND);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn encoded_entity_kind_shares_page_budget() {
     let Some(db) = Database::open().await else {
         return;

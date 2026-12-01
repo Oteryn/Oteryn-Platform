@@ -388,8 +388,9 @@ async fn page(
             let name = escape(&s.creature);
             let creature = if service.wiki_entities {
                 format!(
-                    "<a href=\"/{lang}/wiki/creatures/{}\">{name}</a>",
-                    encode(&s.creature)
+                    "<a href=\"/{lang}/wiki/creatures/{}?version={}\">{name}</a>",
+                    encode(&s.creature),
+                    data.version
                 )
             } else {
                 name

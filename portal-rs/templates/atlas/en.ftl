@@ -14,6 +14,7 @@ east = East
 controls = Map controls
 position = X: %x, Y: %y, floor: %floor, zoom: %zoom
 unavailable = World data is currently unavailable.
+version-stale = This Atlas link is for a world publication that is no longer active.
 search-label = Find an NPC on the map
 search-button = Search
 search-empty = No matching NPC markers.
