@@ -95,7 +95,14 @@ fn weekly_success_and_invalid_evidence() -> TestResult {
     assert!(build(id(2), week, snapshot(id(1))).is_err());
     let mut data = snapshot(id(1));
     data.complete = false;
-    assert!(build(id(1), week, data).is_err());
+    assert!(matches!(build(id(1), week, data), Err(Error::Unavailable)));
+    let mut data = snapshot(id(1));
+    data.covered_end -= 1;
+    assert!(matches!(build(id(1), week, data), Err(Error::Unavailable)));
+    let mut data = snapshot(id(1));
+    data.sessions.clear();
+    data.drops.clear();
+    assert_eq!(build(id(1), week, data)?.session_count, 0);
     let mut data = snapshot(id(1));
     data.sessions[0].experience_gained = "01".into();
     assert!(build(id(1), week, data).is_err());
@@ -129,7 +136,11 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
-        let html = render::weekly(locale, &report, "token", true, false)?;
+        let html = render::weekly(
+            locale,
+            &report,
+            &render::email_form(locale, "token", true, (false, 0))?,
+        )?;
         assert!(!html.contains("604800"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
             std::fs::write(format!("{directory}/week-{}.html", locale.code()), html)?;
@@ -471,7 +482,7 @@ async fn postgres_optional_email_deduplicates_and_denies_unknown_owner() -> Test
             .email_week(id(1), START, NOW, Locale::En, &notify)
             .await?
     );
-    service.email_preference(id(1), true).await?;
+    service.email_preference(id(1), true, 0).await?;
     assert!(
         !service
             .email_week(id(1), START, NOW, Locale::En, &notify)
@@ -532,7 +543,7 @@ async fn postgres_email_week_real_account_adapter_one_connection() -> TestResult
         .await?;
     let (mut service, _) = db.service();
     service.pool = pool.clone();
-    service.email_preference(id(1), true).await?;
+    service.email_preference(id(1), true, 0).await?;
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'news',true,false)").bind(id(1)).execute(&pool).await?;
     let notify = oteryn_notify::Notifications {
         pool: pool.clone(),
@@ -723,23 +734,7 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
     db.close().await
 }
 
-#[tokio::test]
-async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
-    let Some(db) = Database::new().await? else {
-        return Ok(());
-    };
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let week = now - (now - 345600).rem_euclid(604800) - 604800;
-    let report = format!("/en/account/journal/reports?week={week}");
-    let session_note = format!(
-        "/en/account/journal/reports/notes?kind=session&id={}",
-        id(3)
-    );
-    let character_note = format!(
-        "/en/account/journal/reports/notes?kind=character&id={}",
-        id(5)
-    );
-    let export = "/en/account/journal/reports/notes/export";
+async fn seed_reconciled_g9(db: &Database, week: i64, now: i64) -> TestResult {
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
         .bind(now).execute(&db.pool).await?;
     sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$3,decode(repeat('00',32),'hex')),($2,'fixture','1','1',$3,decode(repeat('00',32),'hex'))")
@@ -775,6 +770,27 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             .bind(Sha256::digest(&bytes).to_vec()).bind(bytes).bind(&envelope["record"])
             .bind(week + 70 + 90 * 86400).execute(&db.pool).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 604800;
+    let report = format!("/en/account/journal/reports?week={week}");
+    let session_note = format!(
+        "/en/account/journal/reports/notes?kind=session&id={}",
+        id(3)
+    );
+    let character_note = format!(
+        "/en/account/journal/reports/notes?kind=character&id={}",
+        id(5)
+    );
+    let export = "/en/account/journal/reports/notes/export";
+    seed_reconciled_g9(&db, week, now).await?;
 
     let disabled = http::configured_router_from(db.pool.clone(), |_| None);
     assert_eq!(
@@ -791,33 +807,38 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
         _ => report_settings(key),
     });
+    let (service, _) = db.service();
+    let qualified = http::router(service.clone());
     for (format, expected) in [
         ("html", None),
         ("csv&dataset=drops", Some("item:ruby")),
-        ("json", Some("\"experience_gained\":\"100\"")),
+        (
+            "json",
+            Some("\"experience_gained\":\"9223372036854775807\""),
+        ),
     ] {
         let (status, body) =
-            journal_request(&app, &format!("{report}&format={format}"), "a", None).await?;
+            journal_request(&qualified, &format!("{report}&format={format}"), "a", None).await?;
         assert_eq!(status, StatusCode::OK, "qualified owner: {format}");
         if let Some(expected) = expected {
             assert!(body.contains(expected));
         }
     }
     let (status, foreign) =
-        journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
+        journal_request(&qualified, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
     assert!(!foreign.contains("item:ruby"));
 
     let csrf = format!("_csrf={}", "c".repeat(64));
-    let optin = format!("{csrf}&enabled=true");
-    let invalid = format!("{csrf}&enabled=false");
-    let (service, _) = db.service();
     for (lang, optout_label) in [
         ("pl", "Wyłącz e-maile z raportem tygodniowym"),
         ("en", "Stop weekly report emails"),
     ] {
         let page = format!("/{lang}/account/journal/reports?week={week}");
         let email = format!("/{lang}/account/journal/reports/email");
+        let (_, revision) = service.email_settings(id(1)).await?;
+        let optin = format!("{csrf}&revision={revision}&enabled=true");
+        let invalid = format!("{csrf}&revision={revision}&enabled=false");
         assert_eq!(
             journal_request(&app, &email, "a", Some(&optin)).await?.0,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -825,11 +846,11 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         );
         assert!(!service.email_enabled(id(1)).await?);
         let (status, html) = journal_request(&app, &page, "a", None).await?;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!html.contains("action=\"reports/email\""));
 
         let (status, html) = journal_request(&smtp_app, &page, "a", None).await?;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(html.contains("name=\"enabled\" value=\"true\">"));
         assert!(html.contains(&render::message(Locale::parse(lang)?, "optin")?));
         assert_eq!(
@@ -841,7 +862,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         assert!(service.email_enabled(id(1)).await?);
 
         let (status, html) = journal_request(&app, &page, "a", None).await?;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(html.contains("action=\"reports/email\""));
         assert!(html.contains(optout_label));
         assert!(!html.contains("name=\"enabled\""));
@@ -856,12 +877,19 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             assert!(service.email_enabled(id(1)).await?);
         }
         assert_eq!(
-            journal_request(&app, &email, "a", Some(&csrf)).await?.0,
+            journal_request(
+                &app,
+                &email,
+                "a",
+                Some(&format!("{csrf}&revision={}", revision + 1))
+            )
+            .await?
+            .0,
             StatusCode::NO_CONTENT
         );
         assert!(!service.email_enabled(id(1)).await?);
         let (status, html) = journal_request(&app, &page, "a", None).await?;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!html.contains("action=\"reports/email\""));
     }
 
@@ -1052,4 +1080,441 @@ async fn journal_request(
         response.status(),
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
     ))
+}
+
+#[tokio::test]
+async fn postgres_configured_week_refuses_reconciled_prefix() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 604800;
+    seed_reconciled_g9(&db, week, now).await?;
+    let settings = |key: &str| match key {
+        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+        weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
+        _ => None,
+    };
+    let app = http::configured_router_from(db.pool.clone(), settings);
+    for locale in ["en", "pl"] {
+        let path = format!("/{locale}/account/journal/reports?week={week}");
+        for format in ["html", "json", "csv&dataset=sessions", "csv&dataset=drops"] {
+            let (status, html) =
+                journal_request(&app, &format!("{path}&format={format}"), "a", None).await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{locale} {format}");
+            assert!(!html.contains("item:ruby"));
+            assert!(!html.contains("format=csv"));
+        }
+        assert_eq!(
+            journal_request(&app, &format!("{path}&format=bad"), "a", None)
+                .await?
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+    }
+
+    sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+        .bind(id(1)).execute(&db.pool).await?;
+    let service = Reports::with_session_source(
+        db.pool.clone(),
+        Flags {
+            enabled: true,
+            weekly_email: true,
+        },
+        settings,
+    );
+    let worker = weekly::WeeklyEmail::new(
+        service,
+        Arc::new(oteryn_notify::CaptureSender::default()),
+        oteryn_notify::Unsubscribe::new(
+            vec![42; 32],
+            "https://portal.example.test/unsubscribe".into(),
+        )
+        .map_err(|error| error.to_string())?,
+        "https://portal.example.test".into(),
+    )?;
+    worker.clean().await?;
+    let reservations: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_report_deliveries")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(reservations, 0);
+    db.close().await
+}
+
+fn pref_revision(html: &str) -> std::result::Result<&str, &'static str> {
+    html.split_once("name=\"revision\" value=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(revision, _)| revision)
+        .ok_or("missing consent revision in form")
+}
+
+#[tokio::test]
+async fn postgres_report_email_replay_preserves_newer_opt_out() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (service, _) = db.service();
+    let app = http::router(service.clone());
+    // Treat this as an existing row from before the revision column existed.
+    sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,false)")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    let (_, page) = journal_request(&app, "/en/account/journal/reports", "a", None).await?;
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let first = format!("{csrf}&revision={}&enabled=true", pref_revision(&page)?);
+    let en = "/en/account/journal/reports/email";
+    let pl = "/pl/account/journal/reports/email";
+    assert_eq!(
+        journal_request(&app, en, "a", Some(&first)).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(service.email_enabled(id(1)).await?);
+    let (_, page) = journal_request(&app, "/pl/account/journal/reports", "a", None).await?;
+    let off = format!("{csrf}&revision={}", pref_revision(&page)?);
+    assert_eq!(
+        journal_request(&app, pl, "a", Some(&off)).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    let restarted = http::router(service.clone());
+    for (form, expected) in [
+        (first.as_str(), StatusCode::CONFLICT),
+        (off.as_str(), StatusCode::CONFLICT),
+        (csrf.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+        ("_csrf=wrong&revision=3&enabled=true", StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            journal_request(&restarted, en, "a", Some(form)).await?.0,
+            expected
+        );
+        assert!(!service.email_enabled(id(1)).await?);
+    }
+    let export = owner_account_export(&db).await?;
+    assert_eq!(export["pd_report_preferences"][0]["email_enabled"], false);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_atlas_participation_replay_preserves_newer_opt_out() -> TestResult {
+    use crate::places;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let store = places::PlacesStore::new(
+        db.pool.clone(),
+        places::Flags {
+            aggregate: true,
+            ingest: false,
+        },
+        Arc::new(places::UnresolvedSource),
+    );
+    let app = places::router(store.clone());
+    let en = "/en/atlas/places/participation";
+    let pl = "/pl/atlas/places/participation";
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let (_, page) = journal_request(&app, "/en/atlas/places", "a", None).await?;
+    let first = format!(
+        "{csrf}&revision={}&participating=true",
+        pref_revision(&page)?
+    );
+    assert_eq!(
+        journal_request(&app, en, "a", Some(&first)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    let (_, json) = journal_request(&app, pl, "a", None).await?;
+    let json: serde_json::Value = serde_json::from_str(&json)?;
+    assert_eq!(json["participating"], true);
+    let off = format!("{csrf}&revision={}&participating=false", json["revision"]);
+    assert_eq!(
+        journal_request(&app, pl, "a", Some(&off)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    let restarted = places::router(store);
+    for (form, expected) in [
+        (first.as_str(), StatusCode::CONFLICT),
+        (
+            "_csrf=wrong&revision=2&participating=true",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            journal_request(&restarted, en, "a", Some(form)).await?.0,
+            expected
+        );
+    }
+    let state: (bool, i64, i64) = sqlx::query_as(
+        "SELECT participating, privacy_revision, consent_revision FROM pd_places_preferences WHERE account_id=$1",
+    )
+    .bind(id(1)).fetch_one(&db.pool).await?;
+    assert_eq!(state, (false, 2, 2));
+    assert_eq!(
+        journal_request(&restarted, pl, "b", None).await?.1,
+        r#"{"participating":false,"revision":0}"#,
+    );
+    let disabled = places::router(places::PlacesStore::new(
+        db.pool.clone(),
+        places::Flags::default(),
+        Arc::new(places::UnresolvedSource),
+    ));
+    let (status, body) = journal_request(&disabled, "/pl/atlas/places", "a", None).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.contains("/atlas/places/participation"));
+    assert_eq!(
+        journal_request(&disabled, en, "a", Some(&first)).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let export = owner_account_export(&db).await?;
+    assert_eq!(export["pd_places_preferences"][0]["participating"], false);
+    assert_eq!(export["pd_places_preferences"][0]["privacy_revision"], 2);
+    db.close().await
+}
+
+async fn give_other_account_staff_role(pool: &PgPool) -> TestResult {
+    let assigned = sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(id(2))
+    .execute(pool)
+    .await?;
+    assert_eq!(assigned.rows_affected(), 1);
+    Ok(())
+}
+
+fn opt_out_app(pool: &PgPool) -> axum::Router {
+    use axum::{middleware, routing::get};
+    use oteryn_web::session::{self, SessionLayer};
+
+    axum::Router::new()
+        .route(
+            "/{lang}/account/privacy",
+            get(|| async { StatusCode::NO_CONTENT }).post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route_layer(crate::store::opt_out::privacy(pool.clone()))
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            session::middleware,
+        ))
+}
+
+async fn owner_account_export(
+    db: &Database,
+) -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use oteryn_identity::export::{ExportConfig, stream_download};
+
+    let config = ExportConfig { enabled: true };
+    let session = "a".repeat(64);
+    assert!(matches!(
+        stream_download(&db.pool, &config, &session).await,
+        Err(StatusCode::FORBIDDEN)
+    ));
+    sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '5 minutes' WHERE account_id=$1")
+        .bind(id(1)).execute(&db.pool).await?;
+    let export = stream_download(&db.pool, &config, &session)
+        .await
+        .map_err(|status| status.to_string())?;
+    Ok(serde_json::from_slice(
+        &to_bytes(export, 1024 * 1024).await?,
+    )?)
+}
+
+#[tokio::test]
+async fn postgres_weekly_note_saved_after_opt_out_survives_cleanup() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    give_other_account_staff_role(&db.pool).await?;
+    let app = http::configured_router_from(db.pool.clone(), |_| None);
+    let en = format!("/en/account/journal/reports/weekly-note?week={START}");
+    let pl = en.replacen("/en/", "/pl/", 1);
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    assert_eq!(
+        journal_request(&app, &en, "a", Some(&format!("{csrf}&body=before")))
+            .await?
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    let legacy = id(99);
+    sqlx::query("INSERT INTO pd_weekly_notes(id,account_id,week_start,body,updated_at) VALUES($1,$2,$3,'old',NULL)")
+        .bind(legacy).bind(id(1)).bind(START - 604800).execute(&db.pool).await?;
+    let privacy = opt_out_app(&db.pool);
+    let opt_out = "/en/account/privacy?action=journal-opt-out";
+    assert_eq!(
+        journal_request(&app, &en, "a", Some("_csrf=wrong&body=bad"))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        journal_request(&privacy, opt_out, "a", Some(&csrf))
+            .await?
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        journal_request(&app, &pl, "a", Some(&format!("{csrf}&body=after")))
+            .await?
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    let new_path = format!(
+        "/en/account/journal/reports/weekly-note?week={}",
+        START - 2 * 604800
+    );
+    assert_eq!(
+        journal_request(&app, &new_path, "a", Some(&format!("{csrf}&body=new")))
+            .await?
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    crate::retention::Retention(db.pool.clone())
+        .expire_batch()
+        .await?;
+    let restarted = http::configured_router_from(db.pool.clone(), |_| None);
+    let (status, body) = journal_request(&restarted, &en, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("after</textarea>"));
+    let export = "/pl/account/journal/reports/weekly-note/export";
+    let (_, json) = journal_request(&restarted, export, "a", None).await?;
+    let notes: Vec<serde_json::Value> = serde_json::from_str(&json)?;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["body"], "after");
+    assert_eq!(notes[1]["body"], "new");
+    assert_eq!(
+        journal_request(&restarted, &format!("{export}?id={legacy}"), "a", None)
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        journal_request(
+            &restarted,
+            &format!(
+                "{export}?id={}",
+                notes[0]["id"].as_str().ok_or("missing note")?
+            ),
+            "b",
+            None
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let export = owner_account_export(&db).await?;
+    assert_eq!(
+        export["pd_weekly_notes"]
+            .as_array()
+            .ok_or("missing weekly notes")?
+            .len(),
+        2
+    );
+    assert!(
+        export["pd_weekly_notes"]
+            .as_array()
+            .ok_or("missing weekly notes")?
+            .iter()
+            .any(|note| note["body"] == "after")
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_planner_goal_created_after_opt_out_survives_cleanup() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    give_other_account_staff_role(&db.pool).await?;
+    let app = crate::progress::web::router(db.pool.clone());
+    let privacy = opt_out_app(&db.pool);
+    let en = "/en/account/journal";
+    let pl = "/pl/account/journal";
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let goal = |id, name| format!("{csrf}&request_id={id}&kind=quest&title={name}&remind_on=");
+    let old = goal(id(40), "Old-private-goal");
+    assert_eq!(
+        journal_request(&app, en, "a", Some(&old)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    let edited = goal(id(42), "Completed-after-opt-out");
+    assert_eq!(
+        journal_request(&app, en, "a", Some(&edited)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    let opt_out = "/pl/account/privacy?action=journal-opt-out";
+    assert_eq!(
+        journal_request(&privacy, opt_out, "a", Some(&csrf))
+            .await?
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    let new = goal(id(41), "New-private-goal");
+    assert_eq!(
+        journal_request(&app, pl, "a", Some(&new)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        journal_request(&app, pl, "a", Some(&new.replace("quest", "invalid")))
+            .await?
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let action = format!("{pl}/goals/{}", id(41));
+    assert_eq!(
+        journal_request(&app, &action, "b", Some(&format!("{csrf}&action=complete")))
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        journal_request(&app, &action, "a", Some(&format!("{csrf}&action=complete")))
+            .await?
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    let edited_action = format!("{pl}/goals/{}", id(42));
+    assert_eq!(
+        journal_request(
+            &app,
+            &edited_action,
+            "a",
+            Some(&format!("{csrf}&action=complete"))
+        )
+        .await?
+        .0,
+        StatusCode::SEE_OTHER
+    );
+    crate::retention::Retention(db.pool.clone())
+        .expire_batch()
+        .await?;
+    let restarted = crate::progress::web::router(db.pool.clone());
+    assert_eq!(
+        journal_request(&restarted, en, "a", Some(&new)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    let (_, html) = journal_request(&restarted, en, "a", None).await?;
+    assert!(html.contains("New-private-goal"));
+    assert!(!html.contains("Old-private-goal"));
+    let saved: (i64, bool) = sqlx::query_as("SELECT count(*),bool_and(completed_at IS NOT NULL) FROM pd_journal_goals WHERE account_id=$1")
+        .bind(id(1)).fetch_one(&db.pool).await?;
+    assert_eq!(saved, (2, true));
+    let export = owner_account_export(&db).await?;
+    let goals = export["pd_journal_goals"]
+        .as_array()
+        .ok_or("missing goals")?;
+    assert!(goals.iter().all(|goal| goal["title"] != "Old-private-goal"));
+    assert!(
+        goals
+            .iter()
+            .any(|goal| goal["title"] == "Completed-after-opt-out")
+    );
+    assert!(goals.iter().any(|goal| goal["title"] == "New-private-goal"));
+    db.close().await
 }

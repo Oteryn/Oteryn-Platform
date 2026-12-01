@@ -14,6 +14,7 @@
   <p>{{ help }}</p>
   <p>{{ privacy }}</p>
   <form method="post" action="/{{ lang }}/atlas/places/participation">
+    <input type="hidden" name="revision" value="{{ revision }}">
     <fieldset>
       <legend>{{ participation }}</legend>
       <input type="hidden" name="_csrf" value="{{ csrf }}">

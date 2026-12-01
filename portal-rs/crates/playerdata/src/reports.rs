@@ -23,6 +23,8 @@ pub enum Error {
     Denied,
     Invalid,
     Unavailable,
+    Conflict,
+    HandoffUncertain,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -199,14 +201,11 @@ fn session_experience(value: &str) -> Result<u128> {
     Ok(amount)
 }
 fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
-    if data.account_id != account
-        || !data.complete
-        || data.covered_start > week.start
-        || data.covered_end < week.end
-        || data.sessions.len() > 10000
-        || data.drops.len() > 50000
-    {
+    if data.account_id != account || data.sessions.len() > 10000 || data.drops.len() > 50000 {
         return Err(Error::Denied);
+    }
+    if !data.complete || data.covered_start > week.start || data.covered_end < week.end {
+        return Err(Error::Unavailable);
     }
     let mut times = std::collections::HashMap::new();
     let mut duration = 0_u128;
@@ -286,7 +285,6 @@ impl Reports {
         get: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let source = Arc::new(source::SessionSource {
-            pool: pool.clone(),
             authority: crate::sessions::Settings::from_lookup(get).source,
         });
         Self {
@@ -335,23 +333,64 @@ impl Reports {
         tx.commit().await?;
         Ok(())
     }
-    pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
+    async fn email_settings(&self, account: Uuid) -> Result<(bool, i64)> {
         self.enabled()?;
-        let value: Option<bool> = sqlx::query_scalar(
-            "SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1",
+        Ok(sqlx::query_as(
+            "SELECT email_enabled,consent_revision FROM pd_report_preferences WHERE account_id=$1",
         )
         .bind(account)
         .fetch_optional(&self.pool)
-        .await?;
-        Ok(value == Some(true))
+        .await?
+        .unwrap_or((false, 0)))
     }
-    pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
+
+    pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
+        Ok(self.email_settings(account).await?.0)
+    }
+
+    pub async fn email_preference(
+        &self,
+        account: Uuid,
+        enabled: bool,
+        revision: i64,
+    ) -> Result<()> {
         self.enabled()?;
         if enabled && !self.flags.weekly_email {
             return Err(Error::Disabled);
         }
-        sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
-            .bind(account).bind(enabled).execute(&self.pool).await?;
+        if revision < 0 {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        // Serialize the absent-row case and recheck the browser actor under the lock.
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM accounts WHERE id=$1 AND status='active'
+             AND email_verified_at IS NOT NULL FOR NO KEY UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT consent_revision FROM pd_report_preferences WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.unwrap_or(0) != revision {
+            return Err(Error::Conflict);
+        }
+        sqlx::query(
+            "INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2)
+             ON CONFLICT(account_id) DO UPDATE SET email_enabled=excluded.email_enabled,
+                 consent_revision=pd_report_preferences.consent_revision+1,updated_at=clock_timestamp()",
+        )
+        .bind(account)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
     /// T09 composition seam: caller supplies the authenticated owner. Reauthorize

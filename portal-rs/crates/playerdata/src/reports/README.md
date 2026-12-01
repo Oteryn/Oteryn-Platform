@@ -1,32 +1,26 @@
 # Weekly reports and private annotations
 
-`Reports` is the T82 service. `http::router` accepts an explicitly supplied service;
-`http::configured_router` defaults to disabled and uses `DenySource`. No public
-character projection, browser account ID or direct Game database can supply authority.
-The binary mounts the configured router. `OTERYN_JOURNAL_REPORTS_ENABLED=true`
-only enables the surface: it cannot enable the missing source adapter.
+`OTERYN_JOURNAL_REPORTS_ENABLED=true` enables the authenticated report surface.
+The configured G-9 adapter authorizes annotations against retained sessions. G-9
+revision 3 proves a revision prefix but supplies no evidence that seals a UTC
+week. The report page and downloads therefore return unavailable with this
+adapter. A qualified `JournalSource` must prove coverage of the requested interval
+under current privacy, ownership, restore and retention fences.
 
-## Dependency integration
+## Delivery and retention
 
-T73 was not present at implementation time. Its adapter must implement
-`JournalSource` from accepted, private, complete journal projections. `snapshot`
-must establish current account privacy, authoritative transfer cut, restore
-fences, accepted retention and contiguous coverage of the requested interval,
-including known-empty intervals. It must fence response publication at an
-ownership/privacy change; a boolean copied from a historical row is insufficient.
-`authorize` applies the same requirements to a session or character annotation.
-Unknown source evidence denies access. A source outage is unavailable, not empty.
-The default source denies every operation. No ingest wire is invented here;
-G-9/G-10/G-11 ingestion belongs to the upstream private journal boundary.
+`OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp` also enables the worker schedule and
+delivery. Scheduling requires a complete report. Delivery rechecks report
+availability, the verified account and both the report and News preferences.
+A source outage defers a pending delivery. Before SMTP, the worker commits a
+handoff marker under the live outbox claim. An uncertain SMTP result or process
+crash after that point can leave an email unsent. A later claim never resubmits
+that handoff. The email contains only a sign-in link.
 
-T36 is used through its public `Notifications` API. A worker with a qualified
-source can invoke `email_week` once a completed week is ready. The operation
-requires both default-off flags, a report opt-in and the existing optional News
-email preference. It deduplicates account/week in the same transaction as the
-notification outbox. Mail contains a sign-in link only, never counts, drops or
-notes. Report opt-out prevents new enqueues; already queued links remain governed
-by T36's delivery-time account and News consent checks. An independent journal
-mail category and scheduling registration require the notification owner.
+Weekly notes are independent of G-9. Journal opt-out erases versions saved on
+or before the erasure request. Edits and new notes saved after that request
+survive the worker. Older notes with no stored edit timestamp are eligible for
+a pending erasure. Account closure still erases the notes.
 
 T09 has no section-provider registry. `export_notes` is the composition seam for
 its owner-scoped export; `weekly` provides retained session/drop projections.
@@ -62,11 +56,11 @@ second timestamp. `format=json` downloads the report; `format=csv` with
 `reports/notes?kind=session|character&id=<uuid7>` reads or updates a plain-text
 annotation; POST requires the current session CSRF token, and empty text deletes.
 `reports/notes/export` downloads authorized notes. `reports/email` updates the
-report opt-in through CSRF-protected POST. Only an active verified account with a
+report opt-in through CSRF-protected POST with the revision from the form.
+An intervening consent submission makes an older revision return HTTP 409. Only an active verified account with a
 current browser session can use the surface. All responses are private/no-store.
 Foreign targets return 404 and malformed or excessive notes return 422.
 
 The annotation tables cascade on account erasure. A journal adapter must suppress
 expired/deleted targets immediately and coordinate annotation payload purging with
-its retention job before activation. No upstream ingestion or mail scheduler is
-activated by this task.
+its retention job before activation.

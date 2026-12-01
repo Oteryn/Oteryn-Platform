@@ -48,14 +48,13 @@ pub fn message(locale: Locale, key: &str) -> Result<String> {
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul>{% if weekly_email || email_enabled %}<form class=\"op-stack\" method=\"post\" action=\"reports/email\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if weekly_email %}<label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label>{% endif %}<button class=\"op-button\">{{ email_button }}</button></form>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul>{{ email_form|safe }}</main></body></html>",
     ext = "html"
 )]
 struct Weekly<'a> {
     report: &'a Report,
     weekly_notes: String,
-    weekly_email: bool,
-    email_enabled: bool,
+    email_form: &'a str,
     note_label: String,
     character_note: String,
     lang: &'a str,
@@ -72,22 +71,12 @@ struct Weekly<'a> {
     seconds: &'a str,
     gain: &'a str,
     loss: &'a str,
-    csrf: &'a str,
-    optin: String,
-    email_button: String,
 }
-pub fn weekly(
-    locale: Locale,
-    report: &Report,
-    csrf: &str,
-    weekly_email: bool,
-    email_enabled: bool,
-) -> Result<String> {
+pub fn weekly(locale: Locale, report: &Report, email_form: &str) -> Result<String> {
     Weekly {
         report,
         weekly_notes: message(locale, "weekly-notes")?,
-        weekly_email,
-        email_enabled,
+        email_form,
         note_label: message(locale, "notes")?,
         character_note: message(locale, "character-note")?,
         lang: locale.code(),
@@ -110,7 +99,39 @@ pub fn weekly(
         seconds: &report.duration_seconds,
         gain: &report.experience_gained,
         loss: &report.experience_lost,
+    }
+    .render()
+    .map_err(|_| Error::Unavailable)
+}
+
+#[derive(Template)]
+#[template(
+    source = "<form class=\"op-stack\" method=\"post\" action=\"reports/email\"><input type=\"hidden\" name=\"revision\" value=\"{{ revision }}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if weekly_email %}<label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label>{% endif %}<button class=\"op-button\">{{ email_button }}</button></form>",
+    ext = "html"
+)]
+struct EmailForm<'a> {
+    weekly_email: bool,
+    email_enabled: bool,
+    csrf: &'a str,
+    revision: i64,
+    optin: String,
+    email_button: String,
+}
+
+pub fn email_form(
+    locale: Locale,
+    csrf: &str,
+    weekly_email: bool,
+    (email_enabled, revision): (bool, i64),
+) -> Result<String> {
+    if !weekly_email && !email_enabled {
+        return Ok(String::new());
+    }
+    EmailForm {
+        weekly_email,
+        email_enabled,
         csrf,
+        revision,
         optin: message(locale, "optin")?,
         email_button: message(
             locale,
@@ -124,6 +145,7 @@ pub fn weekly(
     .render()
     .map_err(|_| Error::Unavailable)
 }
+
 #[derive(Template)]
 #[template(
     source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"note\">{{ title }}</label><p id=\"hint\">{{ hint }}</p><textarea class=\"op-input\" id=\"note\" name=\"body\" rows=\"8\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"hint\">{{ body }}</textarea><button class=\"op-button\">{{ save }}</button></form></main></body></html>",
@@ -155,21 +177,23 @@ pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
     path = "playerdata/reports/unavailable.html",
     config = "src/hunts.askama.toml"
 )]
-struct Unavailable {
+struct Unavailable<'a> {
     lang: &'static str,
     title: String,
     unavailable: String,
     notes: String,
     week: i64,
+    email_form: &'a str,
 }
 
-pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
+pub fn unavailable(locale: Locale, week: i64, email_form: &str) -> Result<String> {
     Unavailable {
         lang: locale.code(),
         title: message(locale, "title")?,
         unavailable: message(locale, "report-unavailable")?,
         notes: message(locale, "weekly-notes")?,
         week,
+        email_form,
     }
     .render()
     .map_err(|_| Error::Unavailable)

@@ -50,7 +50,7 @@ impl Reports {
         } else {
             sqlx::query(
                 "INSERT INTO pd_weekly_notes(id,account_id,week_start,body) VALUES($1,$2,$3,$4)
-                 ON CONFLICT(account_id,week_start) DO UPDATE SET body=excluded.body",
+                 ON CONFLICT(account_id,week_start) DO UPDATE SET body=excluded.body,updated_at=clock_timestamp()",
             )
             .bind(Uuid::now_v7())
             .bind(account)

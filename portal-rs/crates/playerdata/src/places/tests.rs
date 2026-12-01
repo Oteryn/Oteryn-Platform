@@ -96,7 +96,8 @@ async fn account(pool: &PgPool) -> Uuid {
     id
 }
 async fn opt_in(store: &PlacesStore, id: Uuid) {
-    store.set_preference(id, id, true).await.unwrap();
+    let (_, revision) = store.preference_settings(id, id).await.unwrap();
+    store.set_preference(id, id, true, revision).await.unwrap();
     // Fictional prior consent, before capture; do not weaken the production cutoff.
     sqlx::query(
         "UPDATE pd_places_preferences SET updated_at=now()-interval '30 days' WHERE account_id=$1",
@@ -202,11 +203,13 @@ async fn postgres_owner_optout_recompute_and_replay_fence() {
         Err(Error::Denied)
     ));
     assert!(matches!(
-        store.set_preference(accounts[0], accounts[1], false).await,
+        store
+            .set_preference(accounts[0], accounts[1], false, 1)
+            .await,
         Err(Error::Denied)
     ));
     store
-        .set_preference(accounts[0], accounts[0], false)
+        .set_preference(accounts[0], accounts[0], false, 1)
         .await
         .unwrap();
     assert!(store.daily(accounts[1]).await.unwrap().is_empty());
@@ -250,7 +253,7 @@ async fn postgres_published_day_is_withdrawn_after_participation_changes() {
     assert_eq!(store.daily(reader).await.unwrap()[0].sessions, 12);
     let departing = accounts[5];
     store
-        .set_preference(departing, departing, false)
+        .set_preference(departing, departing, false, 1)
         .await
         .unwrap();
     assert!(store.daily(reader).await.unwrap().is_empty());
@@ -412,6 +415,13 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .split('"')
         .next()
         .unwrap();
+    let revision = html
+        .split("name=\"revision\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     let missing = app
         .clone()
         .oneshot(
@@ -439,7 +449,9 @@ async fn postgres_http_owner_form_csrf_and_localization() {
                     .method("POST")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("_csrf={csrf}&participating={value}")))
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&participating={value}&revision={revision}"
+                    )))
                     .unwrap(),
             )
             .await
@@ -455,7 +467,9 @@ async fn postgres_http_owner_form_csrf_and_localization() {
                 .header(header::ORIGIN, "https://other.example.invalid")
                 .header(header::COOKIE, &cookie)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={csrf}&participating=false")))
+                .body(Body::from(format!(
+                    "_csrf={csrf}&participating=false&revision={revision}"
+                )))
                 .unwrap(),
         )
         .await
@@ -584,7 +598,7 @@ async fn postgres_replay_fences_start_at_contribution_removal() {
                 .await
                 .unwrap();
         } else {
-            store.set_preference(owner, owner, false).await.unwrap();
+            store.set_preference(owner, owner, false, 1).await.unwrap();
         }
         let deadline: i64 = sqlx::query_scalar(
             "SELECT extract(epoch FROM expires_at)::bigint

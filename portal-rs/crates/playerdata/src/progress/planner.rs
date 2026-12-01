@@ -138,7 +138,8 @@ pub(super) async fn create(pool: &PgPool, account: Uuid, form: NewGoal) -> Resul
         return Err(Error::Limit);
     }
     let inserted = sqlx::query(
-        "INSERT INTO pd_journal_goals(id,account_id,kind,title,remind_on) VALUES($1,$2,$3,$4,$5)
+        "INSERT INTO pd_journal_goals(id,account_id,kind,title,remind_on,created_at)
+         VALUES($1,$2,$3,$4,$5,clock_timestamp())
          ON CONFLICT(account_id,id) DO NOTHING",
     )
     .bind(form.request_id)
@@ -165,7 +166,7 @@ pub(super) async fn change(
     lock_owner(&mut tx, account).await?;
     let sql = match action {
         Action::Complete => {
-            "UPDATE pd_journal_goals SET completed_at=COALESCE(completed_at,now()) WHERE account_id=$1 AND id=$2"
+            "UPDATE pd_journal_goals SET completed_at=COALESCE(completed_at,clock_timestamp()) WHERE account_id=$1 AND id=$2"
         }
         Action::Delete => "DELETE FROM pd_journal_goals WHERE account_id=$1 AND id=$2",
     };

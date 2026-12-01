@@ -529,6 +529,16 @@ impl Handler for weekly::WeeklyEmail {
                 .map_err(|e| e.to_string())
         })
     }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            match weekly::WeeklyEmail::deliver(self, job).await {
+                Ok(()) => Ok(DeliveryOutcome::Complete),
+                Err(reports::Error::Unavailable) => Ok(DeliveryOutcome::Deferred),
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    }
 }
 
 fn register_security_notifications(

@@ -1,6 +1,6 @@
 //! Bounded production retention and lifecycle erasure, preserving replay floors.
 use crate::store::{Flags, Store, TrustedTime, UnavailableAuthority};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Row, types::time::OffsetDateTime};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -132,7 +132,7 @@ impl Retention {
         for id in candidates {
             let mut tx = self.0.begin().await?;
             let Some(job) = sqlx::query(
-                "SELECT account_id,character_id,closed_revision::text,
+                "SELECT account_id,character_id,closed_revision::text,created_at,
                     floor(extract(epoch FROM created_at)*1000)::bigint AS job_ms,
                     floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS now_ms
                 FROM pd_erasure_jobs WHERE id=$1 FOR UPDATE SKIP LOCKED",
@@ -152,6 +152,7 @@ impl Retention {
             let batch_size = 512_i64;
             let limit = Some(batch_size);
             let requested_ms = job.try_get("job_ms")?;
+            let requested_at = job.try_get("created_at")?;
             let closed_revision: Option<String> = job.try_get("closed_revision")?;
             let account_id = Uuid::parse_str(&account)
                 .map_err(|_| sqlx::Error::Protocol("invalid erasure account".into()))?;
@@ -196,6 +197,7 @@ impl Retention {
                 character_id,
                 closed_revision.as_deref(),
                 batch_size,
+                requested_at,
             )
             .await?;
             let items_done = crate::items::store::erase_scope(
@@ -221,10 +223,12 @@ impl Retention {
                 sqlx::query(
                     "DELETE FROM pd_weekly_notes WHERE id IN (
                        SELECT id FROM pd_weekly_notes WHERE account_id=$1
+                       AND (updated_at IS NULL OR updated_at <= $3)
                        ORDER BY week_start LIMIT $2 FOR UPDATE)",
                 )
                 .bind(account_id)
                 .bind(batch_size)
+                .bind(requested_at)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected()
@@ -320,6 +324,7 @@ async fn erase_derived_views(
     character: Option<Uuid>,
     closed_revision: Option<&str>,
     limit: i64,
+    requested_at: OffsetDateTime,
 ) -> Result<bool, sqlx::Error> {
     // Hunt access rows cascade with their session.
     let hunts = sqlx::query(
@@ -374,11 +379,13 @@ async fn erase_derived_views(
         sqlx::query(
             "DELETE FROM pd_journal_goals WHERE ctid IN (
                 SELECT ctid FROM pd_journal_goals WHERE account_id=$1
+                  AND GREATEST(created_at, completed_at) <= $3
                 ORDER BY created_at,id LIMIT $2 FOR UPDATE
              )",
         )
         .bind(account)
         .bind(limit)
+        .bind(requested_at)
         .execute(&mut **tx)
         .await?
         .rows_affected()

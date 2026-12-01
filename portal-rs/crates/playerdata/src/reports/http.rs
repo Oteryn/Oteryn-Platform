@@ -38,6 +38,7 @@ struct PreferenceForm {
     #[serde(rename = "_csrf", alias = "csrf")]
     csrf: String,
     enabled: Option<String>,
+    revision: Option<i64>,
 }
 
 fn status(error: Error) -> StatusCode {
@@ -45,7 +46,8 @@ fn status(error: Error) -> StatusCode {
         Error::Disabled => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Unavailable | Error::HandoffUncertain => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Conflict => StatusCode::CONFLICT,
     }
 }
 fn cookie(headers: &HeaderMap) -> Option<&str> {
@@ -112,29 +114,27 @@ async fn report(
     ) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let email_form = if format == "html" {
+        let settings = service.email_settings(account).await.map_err(status)?;
+        render::email_form(locale, &token, service.flags.weekly_email, settings).map_err(status)?
+    } else {
+        String::new()
+    };
     let report = match service.weekly(account, query.week, now()?).await {
         Ok(report) => report,
         Err(Error::Unavailable) if format == "html" => {
             return Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
+                Html(render::unavailable(locale, query.week, &email_form).map_err(status)?),
             )
                 .into_response());
         }
         Err(error) => return Err(status(error)),
     };
     match (format, dataset) {
-        ("html", "sessions") => Ok(Html(
-            render::weekly(
-                locale,
-                &report,
-                &token,
-                service.flags.weekly_email,
-                service.email_enabled(account).await.map_err(status)?,
-            )
-            .map_err(status)?,
-        )
-        .into_response()),
+        ("html", "sessions") => {
+            Ok(Html(render::weekly(locale, &report, &email_form).map_err(status)?).into_response())
+        }
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -204,8 +204,13 @@ async fn preference(
     if form.enabled.as_deref().is_some_and(|v| v != "true") {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let enabled = form.enabled.is_some();
+    if enabled && !service.flags.weekly_email {
+        return Err(status(Error::Disabled));
+    }
+    let revision = form.revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     service
-        .email_preference(account, form.enabled.is_some())
+        .email_preference(account, enabled, revision)
         .await
         .map_err(status)?;
     Ok(StatusCode::NO_CONTENT)

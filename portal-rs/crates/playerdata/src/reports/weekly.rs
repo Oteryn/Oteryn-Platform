@@ -74,7 +74,7 @@ impl WeeklyEmail {
              JOIN accounts a ON a.id=r.account_id
              JOIN account_notification_prefs n ON n.account_id=r.account_id
              WHERE r.account_id>$1 AND r.email_enabled AND n.category='news' AND n.email_enabled
-               AND a.status='active' AND a.email_verified_at IS NOT NULL
+               AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out
                AND NOT EXISTS (SELECT 1 FROM pd_report_deliveries d
                                WHERE d.account_id=r.account_id AND d.week_start=$2)
              ORDER BY r.account_id LIMIT $3",
@@ -151,22 +151,30 @@ impl WeeklyEmail {
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if self
-            .reports
-            .weekly(reference.account_id, reference.week_start, now)
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        // Resolve the current verified address and both consents after the source
-        // check, immediately before rendering/sending. Queue payloads carry neither.
-        let Some((address, locale)) = recipient(
+        if recipient(
             &self.reports.pool,
             reference.account_id,
             Some(reference.week_start),
         )
         .await?
+        .is_none()
+        {
+            return Ok(());
+        }
+        match self
+            .reports
+            .weekly(reference.account_id, reference.week_start, now)
+            .await
+        {
+            Ok(_) => {}
+            Err(Error::Denied | Error::Invalid) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        // Resolve the current verified address and both consents again before
+        // reserving the SMTP handoff. Queue payloads carry neither.
+        let mut tx = self.reports.pool.begin().await?;
+        let Some((address, locale)) =
+            recipient(&mut *tx, reference.account_id, Some(reference.week_start)).await?
         else {
             return Ok(());
         };
@@ -190,7 +198,35 @@ impl WeeklyEmail {
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
-        // The job ID is the SMTP Message-ID on every retry.
+        // Lock the live claim until the handoff marker commits. The marker
+        // survives claim expiry and a lost SMTP or outbox acknowledgement.
+        let live: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM outbox WHERE id=$1 AND kind=$2 AND idempotency_key=$3
+               AND attempts=$4 AND state='running' AND leased_until>clock_timestamp()
+             FOR UPDATE",
+        )
+        .bind(job.id)
+        .bind(DELIVERY_JOB)
+        .bind(format!("{}:{}", reference.account_id, reference.week_start))
+        .bind(job.attempts)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Ok(());
+        }
+        let marked = sqlx::query(
+            "UPDATE pd_report_deliveries SET handoff_started_at=clock_timestamp()
+             WHERE account_id=$1 AND week_start=$2 AND handoff_started_at IS NULL",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if marked.rows_affected() == 0 {
+            return Ok(());
+        }
+
         self.sender
             .send(&Email {
                 id: job.id,
@@ -201,7 +237,7 @@ impl WeeklyEmail {
                 unsubscribe: Some(unsubscribe),
             })
             .await
-            .map_err(|_| Error::Unavailable)
+            .map_err(|_| Error::HandoffUncertain)
     }
 }
 
@@ -220,10 +256,10 @@ async fn recipient<'e>(
         "SELECT a.email,a.locale FROM accounts a
          JOIN pd_report_preferences r ON r.account_id=a.id
          JOIN account_notification_prefs n ON n.account_id=a.id
-         WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
+         WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out
            AND r.email_enabled AND n.category='news' AND n.email_enabled
            AND ($2::bigint IS NULL OR EXISTS (
-               SELECT 1 FROM pd_report_deliveries d WHERE d.account_id=a.id AND d.week_start=$2
+               SELECT 1 FROM pd_report_deliveries d WHERE d.account_id=a.id AND d.week_start=$2 AND d.handoff_started_at IS NULL
            ))
          FOR SHARE OF a,r,n",
     )
