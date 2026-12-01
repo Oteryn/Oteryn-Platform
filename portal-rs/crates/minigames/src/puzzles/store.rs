@@ -36,23 +36,33 @@ impl Puzzles {
         }
     }
     async fn visible(&self, definition: &Definition) -> Result<(), Error> {
+        if self.sources_visible(definition).await? {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
+    }
+
+    async fn sources_visible(&self, definition: &Definition) -> Result<bool, Error> {
         definition.validate()?;
         // The published definition is pinned, but every source must still be
         // approved and present together in the current world projection.
         let mut active_version = None;
         for choice in &definition.choices {
-            let entity = self
+            let Some(entity) = self
                 .world
                 .get_entity(&choice.source.kind, &choice.source.key)
                 .await
                 .map_err(|_| Error::Unavailable)?
-                .ok_or(Error::Unavailable)?;
+            else {
+                return Ok(false);
+            };
             if active_version.is_some_and(|version| version != entity.version_id) {
-                return Err(Error::Unavailable);
+                return Ok(false);
             }
             active_version = Some(entity.version_id);
         }
-        Ok(())
+        Ok(true)
     }
     async fn visible_locked(
         &self,
@@ -147,10 +157,13 @@ impl Puzzles {
         self.eligible(account).await?;
         let rows = sqlx::query("SELECT p.id,p.day,p.definition,p.image IS NOT NULL AS has_image,a.choice,a.correct FROM puzzles_daily p LEFT JOIN puzzles_answers a ON a.puzzle_id=p.id AND a.account_id=$1 WHERE p.day=(clock_timestamp() AT TIME ZONE 'UTC')::date ORDER BY p.kind")
             .bind(account).fetch_all(&self.pool).await?;
+        let has_scheduled_puzzles = !rows.is_empty();
         let mut daily = Vec::new();
         for row in rows {
             let definition: sqlx::types::Json<Definition> = row.try_get("definition")?;
-            self.visible(&definition).await?;
+            if !self.sources_visible(&definition).await? {
+                continue;
+            }
             let choice: Option<i16> = row.try_get("choice")?;
             daily.push(Daily {
                 id: row.try_get("id")?,
@@ -174,6 +187,9 @@ impl Puzzles {
                     })
                     .transpose()?,
             });
+        }
+        if has_scheduled_puzzles && daily.is_empty() {
+            return Err(Error::Unavailable);
         }
         Ok(daily)
     }
