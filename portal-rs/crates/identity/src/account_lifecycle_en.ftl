@@ -1,4 +1,5 @@
 preferences = Notification preferences
+settings-changed = This form is out of date. Review the current settings below and save your changes again.
 unsubscribe = Unsubscribe
 unsubscribe-link-required = Open the unsubscribe link from your email.
 unsubscribe-info = Disable optional e-mail for this category. Security messages remain enabled.

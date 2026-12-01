@@ -1,6 +1,7 @@
 //! Account-owned email preferences. Security messages have no editable preference.
 use crate::{AccountId, mutation_actor::MutationActor};
-use sqlx::PgPool;
+use sha2::{Digest, Sha256};
+use sqlx::{PgExecutor, PgPool, types::time::OffsetDateTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,6 +32,7 @@ pub struct Choices {
 pub struct Preferences {
     pub language: String,
     pub choices: Choices,
+    pub revision: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -39,20 +41,24 @@ struct PreferenceRow {
     category: Option<String>,
     email_enabled: Option<bool>,
     portal_enabled: Option<bool>,
+    updated_at: Option<OffsetDateTime>,
 }
 
-pub async fn current(
-    pool: &PgPool,
+pub async fn current<'e>(
+    executor: impl PgExecutor<'e>,
     account: AccountId,
 ) -> Result<Option<Preferences>, sqlx::Error> {
     let rows: Vec<PreferenceRow> = sqlx::query_as(
-        "SELECT coalesce(a.mail_locale, a.locale) AS language, p.category, p.email_enabled, p.portal_enabled
+        "SELECT coalesce(a.mail_locale, a.locale) AS language, p.category,
+                p.email_enabled, p.portal_enabled, p.updated_at
          FROM accounts a
          LEFT JOIN account_notification_prefs p ON p.account_id = a.id
-         WHERE a.id = $1 AND a.status = 'active' AND a.email_verified_at IS NOT NULL",
+             AND p.category IN ('news', 'support', 'events', 'forum_digest', 'operational')
+         WHERE a.id = $1 AND a.status = 'active' AND a.email_verified_at IS NOT NULL
+         ORDER BY p.category",
     )
     .bind(account)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     let Some(first) = rows.first() else {
         return Ok(None);
@@ -62,31 +68,51 @@ pub async fn current(
         support: (false, true),
         ..Choices::default()
     };
+    let mut revision = Sha256::new();
+    revision.update(account.as_bytes());
+    revision.update(first.language.as_bytes());
+    revision.update([0]);
     for row in &rows {
+        let Some((category, updated_at)) = row.category.as_deref().zip(row.updated_at) else {
+            continue;
+        };
         let email = row.email_enabled.unwrap_or(false);
         let portal = row.portal_enabled.unwrap_or(true);
-        match row.category.as_deref() {
-            Some("news") => choices.news = (email, portal),
-            Some("support") => choices.support = (email, portal),
-            Some("events") => choices.events = email,
-            Some("forum_digest") => choices.forum_digest = email,
-            Some("operational") => choices.operational = Some(email),
+        revision.update(category.as_bytes());
+        revision.update([0, u8::from(email), u8::from(portal)]);
+        // An opt-in followed by another withdrawal must also invalidate old forms.
+        revision.update(updated_at.unix_timestamp_nanos().to_be_bytes());
+        match category {
+            "news" => choices.news = (email, portal),
+            "support" => choices.support = (email, portal),
+            "events" => choices.events = email,
+            "forum_digest" => choices.forum_digest = email,
+            "operational" => choices.operational = Some(email),
             _ => continue,
         }
     }
     Ok(Some(Preferences {
         language: first.language.clone(),
         choices,
+        revision: format!("{:x}", revision.finalize()),
     }))
 }
 
-/// A missing language indicates a submission from the earlier two-category form.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveResult {
+    Saved,
+    Forbidden,
+    Stale,
+}
+
+/// A missing language leaves the mail language, Events and Forum digest unchanged.
 pub async fn save(
     pool: &PgPool,
     actor: &MutationActor,
+    expected_revision: Option<&str>,
     language: Option<MailLanguage>,
     choices: Choices,
-) -> Result<bool, sqlx::Error> {
+) -> Result<SaveResult, sqlx::Error> {
     let mut tx = pool.begin().await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     let account = actor.account;
@@ -100,7 +126,12 @@ pub async fn save(
     .await?
     .is_some();
     if !eligible || !actor.live(&mut tx).await? {
-        return Ok(false);
+        return Ok(SaveResult::Forbidden);
+    }
+    // Unsubscribe takes the same account lock before updating preferences.
+    let latest = current(&mut *tx, account).await?;
+    if !latest.is_some_and(|prefs| Some(prefs.revision.as_str()) == expected_revision) {
+        return Ok(SaveResult::Stale);
     }
     let mut categories = vec!["news", "support"];
     let mut email = vec![choices.news.0, choices.support.0];
@@ -140,7 +171,7 @@ pub async fn save(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(SaveResult::Saved)
 }
 
 #[cfg(test)]

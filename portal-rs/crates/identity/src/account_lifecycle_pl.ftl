@@ -1,4 +1,5 @@
 preferences = Preferencje powiadomień
+settings-changed = Ten formularz jest nieaktualny. Sprawdź bieżące ustawienia poniżej i ponownie zapisz zmiany.
 unsubscribe = Wypisz się
 unsubscribe-link-required = Otwórz link do wypisania się z wiadomości e-mail.
 unsubscribe-info = Wyłącz opcjonalne wiadomości e-mail w tej kategorii. Powiadomienia bezpieczeństwa pozostają włączone.

@@ -8,7 +8,7 @@ use axum::{
     routing::get,
 };
 use oteryn_identity::{
-    notification_preferences::{self, Choices, MailLanguage},
+    notification_preferences::{self, Choices, MailLanguage, SaveResult},
     sessions::NotificationAccounts as AccountState,
     termination::{
         self, ActorProof, BoundaryFuture,
@@ -139,19 +139,23 @@ pub fn configured_router(pool: PgPool, termination: termination::Terminations) -
         pool,
         termination,
         oteryn_identity::navigation::game_closure_enabled(),
+        oteryn_notify::Unsubscribe::configured().ok(),
     )
 }
 
-fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bool) -> Router {
-    let notifications = oteryn_notify::Unsubscribe::configured()
-        .ok()
-        .map(|unsubscribe| {
-            Arc::new(oteryn_notify::Notifications {
-                pool: pool.clone(),
-                accounts: Arc::new(AccountState(pool.clone())),
-                unsubscribe,
-            })
-        });
+fn router(
+    pool: PgPool,
+    termination: termination::Terminations,
+    game_enabled: bool,
+    unsubscribe: Option<oteryn_notify::Unsubscribe>,
+) -> Router {
+    let notifications = unsubscribe.map(|unsubscribe| {
+        Arc::new(oteryn_notify::Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(AccountState(pool.clone())),
+            unsubscribe,
+        })
+    });
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -258,6 +262,8 @@ struct Page {
     token: String,
     mail_locale: String,
     choices: Choices,
+    revision: String,
+    settings_changed: bool,
 }
 impl Page {
     fn shell_text(&self, key: &str) -> String {
@@ -317,6 +323,8 @@ async fn page(
         token,
         mail_locale: l.code().into(),
         choices: Choices::default(),
+        revision: String::new(),
+        settings_changed: false,
     })
 }
 fn render(p: Page) -> Response {
@@ -332,20 +340,30 @@ async fn preferences(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
+    Ok(render(preferences_page(&st, l, &s).await?))
+}
+
+async fn preferences_page(
+    st: &Services,
+    l: Language,
+    s: &BrowserSession,
+) -> Result<Page, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    let mut p = page(l, &s, "", false, false, String::new()).await?;
+    let mut p = page(l, s, "", false, false, String::new()).await?;
     let preferences = notification_preferences::current(&st.pool, id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
     p.mail_locale = preferences.language;
     p.choices = preferences.choices;
-    Ok(render(p))
+    p.revision = preferences.revision;
+    Ok(p)
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreferenceInput {
     _csrf: String,
+    revision: Option<String>,
     news_email: Option<String>,
     news_portal: Option<String>,
     support_email: Option<String>,
@@ -440,13 +458,28 @@ async fn save(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     );
-    if !notification_preferences::save(&st.pool, &actor, input.mail_locale, choices)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    match notification_preferences::save(
+        &st.pool,
+        &actor,
+        input.revision.as_deref(),
+        input.mail_locale,
+        choices,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        return Err(StatusCode::FORBIDDEN);
+        SaveResult::Saved => {
+            Ok(Redirect::to(&format!("/{}/account/notifications", l.code())).into_response())
+        }
+        SaveResult::Forbidden => Err(StatusCode::FORBIDDEN),
+        SaveResult::Stale => {
+            let mut page = preferences_page(&st, l, &s).await?;
+            page.settings_changed = true;
+            let mut response = render(page);
+            *response.status_mut() = StatusCode::CONFLICT;
+            Ok(response)
+        }
     }
-    Ok(Redirect::to(&format!("/{}/account/notifications", l.code())).into_response())
 }
 #[derive(serde::Deserialize, Default)]
 struct Token {
@@ -1075,19 +1108,24 @@ mod deletion_tests {
             ("confirmation", "TERMINATE"),
         ])?;
         let peer: SocketAddr = "127.0.0.1:12345".parse()?;
-        let response = router(pool.clone(), test_game_terminations(pool)?, true)
-            .layer(Extension(Language::En))
-            .layer(Extension(ConnectInfo(peer)))
-            .oneshot(
-                Request::post("/en/account/privacy/delete")
-                    .header(
-                        "cookie",
-                        format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0),
-                    )
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(form))?,
-            )
-            .await?;
+        let response = router(
+            pool.clone(),
+            test_game_terminations(pool)?,
+            true,
+            oteryn_notify::Unsubscribe::configured().ok(),
+        )
+        .layer(Extension(Language::En))
+        .layer(Extension(ConnectInfo(peer)))
+        .oneshot(
+            Request::post("/en/account/privacy/delete")
+                .header(
+                    "cookie",
+                    format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0),
+                )
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))?,
+        )
+        .await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             response
@@ -1129,3 +1167,7 @@ mod proof_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "account_notification_http_tests.rs"]
+mod notification_tests;

@@ -53,22 +53,44 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         operational: Some(true),
     };
     let inactive_session = MutationActor::browser(account, "absent session".into());
-    assert!(
-        !save(
+    assert_eq!(
+        save(
             pool,
             &inactive_session,
+            Some(&initial.revision),
             Some(MailLanguage::Pl),
             Choices::default()
         )
-        .await?
+        .await?,
+        SaveResult::Forbidden
     );
-    assert!(save(pool, &account.into(), Some(MailLanguage::Pl), choices).await?);
+    assert_eq!(
+        save(
+            pool,
+            &account.into(),
+            Some(&initial.revision),
+            Some(MailLanguage::Pl),
+            choices
+        )
+        .await?,
+        SaveResult::Saved
+    );
     let saved = current(pool, account).await?.ok_or("missing preferences")?;
     assert_eq!(saved.language, "pl");
     assert_eq!(saved.choices.news, (true, false));
     assert!(saved.choices.events && saved.choices.forum_digest);
     assert_eq!(saved.choices.operational, Some(true));
-    assert!(save(pool, &account.into(), None, Choices::default()).await?);
+    assert_eq!(
+        save(
+            pool,
+            &account.into(),
+            Some(&saved.revision),
+            None,
+            Choices::default()
+        )
+        .await?,
+        SaveResult::Saved
+    );
     let saved = current(pool, account).await?.ok_or("missing preferences")?;
     assert_eq!(saved.language, "pl");
     assert_eq!(saved.choices.news, (false, false));
@@ -79,14 +101,16 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         .execute(pool)
         .await?;
     assert!(current(pool, account).await?.is_none());
-    assert!(
-        !save(
+    assert_eq!(
+        save(
             pool,
             &account.into(),
+            Some(&saved.revision),
             Some(MailLanguage::En),
             Choices::default()
         )
-        .await?
+        .await?,
+        SaveResult::Forbidden
     );
     Ok(())
 }

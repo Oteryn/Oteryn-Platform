@@ -21,6 +21,8 @@
 {% else if unsubscribe %}
 <p>{{ self.text("unsubscribe-info") }}</p><input type="hidden" name="token" value="{{ token }}"><button class="op-button" type="submit">{{ self.text("unsubscribe") }}</button>
 {% else %}
+{% if settings_changed %}<p role="alert">{{ self.text("settings-changed") }}</p>{% endif %}
+<input type="hidden" name="revision" value="{{ revision }}">
 <p>{{ self.text("security") }}</p>
 <label>{{ self.text("mail-language") }}<select class="op-input" name="mail_locale" required>
 <option value="pl" lang="pl"{% if mail_locale == "pl" %} selected{% endif %}>{{ self.text("polish-autonym") }}</option>
