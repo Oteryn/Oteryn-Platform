@@ -189,8 +189,20 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    #[cfg(test)]
+    pub(crate) fn without_test_refunds(mut self) -> Self {
+        self.refunds = None;
+        self
+    }
+
+    pub(crate) async fn refund_available(&self, order: Uuid) -> bool {
+        match &self.refunds {
+            Some(refunds) => refunds
+                .refundable_orders(&[order])
+                .await
+                .is_ok_and(|orders| !orders.is_empty()),
+            None => false,
+        }
     }
 
     pub async fn refund_order(
@@ -346,12 +358,33 @@ impl CoinPurchases {
         .bind(order.id)
         .fetch_one(&mut **tx)
         .await?;
+        let (label, dispute) = phase.fields();
+        if let Some(dispute) = dispute {
+            let contradictory: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM stripe_events WHERE pending_loss_order=$1
+                 AND (pending_loss_dispute<>$2 OR pending_loss_amount<>$3 OR $4))",
+            )
+            .bind(order.id)
+            .bind(dispute)
+            .bind(minor)
+            .bind(label == "won")
+            .fetch_one(&mut **tx)
+            .await?;
+            if contradictory {
+                return Err(Error::InvalidInput);
+            }
+        }
+        let advanced = totals.advance(phase, minor)?;
+        if advanced.is_none() && matches!(phase, CapturePhase::Lost(..)) {
+            return Ok(Some(Outcome::Ignored));
+        }
         let voluntary = match crate::refund_policy::paid_refund_in(tx, order.id).await {
             Ok(voluntary) => voluntary,
             Err(Error::Unavailable)
                 if qualified
-                    && matches!(phase, CapturePhase::Refund)
-                    && (minor == order.minor_units || payout.is_some()) =>
+                    && ((minor == order.minor_units
+                        && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..)))
+                        || (matches!(phase, CapturePhase::Refund) && payout.is_some())) =>
             {
                 let needs_dispute_proof = minor < order.minor_units
                     && (1..order.minor_units).contains(&totals.disputed)
@@ -380,9 +413,15 @@ impl CoinPurchases {
             voluntary.coins,
         )
         .map_err(|_| Error::InvalidInput)?;
+        // Absorption accounts for the reserved coins without a provider payout.
+        let voluntary_payout = if voluntary.absorbed {
+            0
+        } else {
+            voluntary_minor
+        };
         let known_refunded = voluntary
             .prior_capture_refunded_minor
-            .saturating_add(voluntary_minor)
+            .saturating_add(voluntary_payout)
             .min(order.minor_units);
         if matches!(phase, CapturePhase::Refund) && minor <= known_refunded && !voluntary.absorbed {
             return Ok(Some(Outcome::Ignored));
@@ -392,23 +431,7 @@ impl CoinPurchases {
                 .bind(order.id)
                 .fetch_optional(&mut **tx)
                 .await?;
-        let (label, dispute) = phase.fields();
-        if let Some(dispute) = dispute {
-            let contradictory: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM stripe_events WHERE pending_loss_order=$1
-                 AND (pending_loss_dispute<>$2 OR pending_loss_amount<>$3 OR $4))",
-            )
-            .bind(order.id)
-            .bind(dispute)
-            .bind(minor)
-            .bind(label == "won")
-            .fetch_one(&mut **tx)
-            .await?;
-            if contradictory {
-                return Err(Error::InvalidInput);
-            }
-        }
-        let Some((refunded, disputed)) = totals.advance(phase, minor)? else {
+        let Some((refunded, disputed)) = advanced else {
             return Ok(Some(Outcome::Ignored));
         };
         let refunded = refunded.max(known_refunded);
@@ -421,9 +444,9 @@ impl CoinPurchases {
         // A dispute for exactly the unpaid remainder after a verified local
         // payout covers the remaining principal on a qualified capture.
         let exact_residual = qualified
-            && voluntary_minor > 0
-            && refunded == voluntary_minor
-            && disputed == order.minor_units - voluntary_minor;
+            && voluntary_payout > 0
+            && refunded == voluntary_payout
+            && disputed == order.minor_units - voluntary_payout;
         let distinct = distinct || exact_residual;
         let ambiguous = !historical
             && !distinct
@@ -646,9 +669,6 @@ impl CoinPurchases {
         {
             return Err(Error::IllegalTransition);
         }
-        if first.is_none() {
-            order.coins -= crate::refund_policy::returned_coins_in(db, order.id).await?;
-        }
         if first.is_none() && awaiting_game(db, &order, &event.event_id).await? {
             return Ok(Disposition::Done(None));
         }
@@ -656,8 +676,30 @@ impl CoinPurchases {
         let review = if let Some(first) = first {
             first != "debited"
         } else {
-            let key = oteryn_core::new_id();
-            let recovered = recover(db, key, &order, order.coins, false, true).await?;
+            let booking = crate::refund_policy::full_reversal_booking_in(
+                db,
+                order.id,
+                event.intent_id,
+                &event.event_id,
+            )
+            .await?;
+            let fully_booked = booking.request.filter(|_| booking.coins == order.coins);
+            let (key, recovered) = if let Some(key) = fully_booked {
+                (
+                    key,
+                    Recovered {
+                        debited: booking.coins,
+                        ..Recovered::default()
+                    },
+                )
+            } else {
+                order.coins -= booking.coins;
+                let key = oteryn_core::new_id();
+                (
+                    key,
+                    recover(db, key, &order, order.coins, false, true).await?,
+                )
+            };
             if recovered.payer_short(order.coins) {
                 hold_payer(db, payer, order.id).await?;
             }
@@ -1522,6 +1564,149 @@ mod tests {
     #[tokio::test]
     async fn bazaar_chargeback_records_seller_shortfall_once() -> TestResult {
         seller_reversal(225, IntentState::Refunded).await
+    }
+
+    #[tokio::test]
+    async fn postgres_signed_sandbox_whole_reversal_absorbs_native_and_bazaar_bookings()
+    -> TestResult {
+        let (admin, pool, schema) = payment_test_pool().await?;
+        let secret = "provider-full-recovery-secret-0123456789abcdef";
+        let webhook = WebhookSettings::from_lookup(|key| match key {
+            "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED" => Some("true".into()),
+            "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET" => Some(secret.into()),
+            _ => None,
+        })
+        .ok_or("invalid provider webhook settings")?;
+        let settings = CoinSettings {
+            enabled: true,
+            packages: parse_packages(PACKAGE).ok_or("invalid package fixture")?,
+            origin: "https://portal.example".into(),
+            environment: "testing".into(),
+        };
+        let provider = TestProvider::new(&[9; 32])?;
+        for (bazaar, coins) in [(false, 40), (false, 500), (true, 40), (true, 500)] {
+            let payer = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,$2,now(),'unused','active','en')",
+            )
+            .bind(payer)
+            .bind(format!("{payer}@example.invalid"))
+            .execute(&pool)
+            .await?;
+            let mut service = CoinPurchases::new(
+                pool.clone(),
+                settings.clone(),
+                provider.clone(),
+                Arc::new(crate::coin_store::TestCoinHost(pool.clone())),
+            )
+            .with_test_maturity()
+            .with_test_refunds("testing");
+            service.bazaar_reversals = bazaar;
+            let catalogue = service.catalogue(payer, None).await?;
+            let package = catalogue.packages.first().ok_or("missing package")?;
+            let order = service
+                .create_order(
+                    payer,
+                    &CoinOrderRequest {
+                        request_id: Uuid::now_v7(),
+                        package_id: package.id,
+                        quote_id: package.quote_id,
+                        character_id: None,
+                    },
+                )
+                .await?;
+            assert_eq!(
+                service
+                    .sandbox_complete(payer, order.order_id, true)
+                    .await?
+                    .state,
+                OrderState::Paid
+            );
+            let booking = service
+                .refund_order(payer, order.order_id, Uuid::now_v7(), coins)
+                .await?;
+            let reference: String =
+                sqlx::query_scalar("SELECT provider_reference FROM payment_intents WHERE id=$1")
+                    .bind(booking.intent)
+                    .fetch_one(&pool)
+                    .await?;
+            let service = Arc::new(service.without_test_refunds());
+            let app = router(Some(Arc::new(ProviderWebhook::new(
+                pool.clone(),
+                service.clone(),
+                provider.clone(),
+                webhook.clone(),
+            ))));
+            let event_id = format!("sandbox-loss-{}", booking.request_id);
+            let mut event = json!({
+                "version": 1,
+                "event_id": event_id,
+                "type": "chargeback",
+                "order_reference": reference,
+                "amount": {"minor_units": order.price.minor_units-1, "currency": order.price.currency},
+            });
+            let call = async |event: &Value| -> TestResult<_> {
+                let body = serde_json::to_vec(event)?;
+                let timestamp = i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs(),
+                )?;
+                let signature =
+                    sign(secret.as_bytes(), timestamp, &body).ok_or("cannot sign event")?;
+                Ok(app
+                    .clone()
+                    .oneshot(
+                        Request::post(PATH)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(TIMESTAMP_HEADER, timestamp)
+                            .header(SIGNATURE_HEADER, signature)
+                            .body(Body::from(body))?,
+                    )
+                    .await?)
+            };
+            assert_eq!(
+                call(&event).await?.status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert_eq!(service.balance(payer).await?.total_coins, 500 - coins);
+            event["event_id"] = json!(format!("correct-{event_id}"));
+            event["amount"]["minor_units"] = json!(order.price.minor_units);
+            for replay in [false, true] {
+                let response = call(&event).await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+                assert_eq!(body["replay"], replay);
+            }
+            let audit: (String, i64, bool, i64) = sqlx::query_as(
+                "SELECT i.state,r.debited,
+                        EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                        (SELECT count(*) FROM audit_log WHERE request_id=$2
+                         AND action='coin_purchase.refund_superseded')
+                 FROM payment_intents i JOIN coin_purchase_reversals r ON r.order_id=$3 WHERE i.id=$1",
+            ).bind(booking.intent).bind(booking.request_id).bind(order.order_id).fetch_one(&pool).await?;
+            assert_eq!(
+                audit,
+                (
+                    "chargeback".into(),
+                    if coins == 500 { 500 } else { 500 - coins },
+                    false,
+                    1
+                )
+            );
+            assert_eq!(
+                service.order(payer, order.request_id).await?.state,
+                OrderState::Chargeback
+            );
+            assert_eq!(service.balance(payer).await?.total_coins, 0);
+        }
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
     }
 
     async fn provider_full_recovery(payer_debit: i64, bazaar_gross: i64) -> TestResult {

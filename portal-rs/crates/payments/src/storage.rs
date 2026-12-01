@@ -22,6 +22,7 @@ pub struct Payments<P, A> {
     accounts: A,
     flags: PaymentFlags,
     browser_refunds: bool,
+    browser_reversals: bool,
     native_refunds: bool,
 }
 
@@ -51,12 +52,14 @@ pub(crate) async fn prepare_intent_account(
 
 impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     pub fn new(pool: PgPool, provider: P, accounts: A, flags: PaymentFlags) -> Self {
+        let browser_reversals = browser_reversals_enabled(|key| std::env::var(key).ok());
         Self {
             pool,
             provider,
             accounts,
             flags,
-            browser_refunds: browser_refunds_enabled(),
+            browser_refunds: browser_reversals && oteryn_wallet::coin_maturity_enabled(),
+            browser_reversals,
             native_refunds: native_test_refunds_enabled(),
         }
     }
@@ -331,7 +334,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(event.intent_id)
             .fetch_one(&mut *tx)
             .await?;
-            if (browser && delivered && !(self.browser_refunds && self.provider.name() == "test"))
+            if (browser && delivered && !(self.browser_reversals && self.provider.name() == "test"))
                 || (!browser && event.state == IntentState::Refunded)
             {
                 return Err(Error::IllegalTransition);
@@ -401,11 +404,12 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     }
 }
 
-fn browser_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
-        && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
-        && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
+fn browser_reversals_enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    // The signed event can reverse an existing receipt after maturity issuance
+    // is disabled. The test checkout and Wallet still need their own gates.
+    lookup("OTERYN_ENV").as_deref() == Some("testing")
+        && lookup("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Some("true")
+        && lookup("OTERYN_WALLET_ENABLED").as_deref() == Some("true")
 }
 
 pub(crate) fn native_test_refunds_enabled() -> bool {
@@ -578,9 +582,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn browser_reversal_policy_retains_testing_wallet_and_shop_gates() {
+        for (env, shop, wallet, expected) in [
+            ("testing", "true", "true", true),
+            ("preprod", "true", "true", false),
+            ("production", "true", "true", false),
+            ("testing", "false", "true", false),
+            ("testing", "true", "false", false),
+        ] {
+            for maturity in ["false", "true"] {
+                assert_eq!(
+                    browser_reversals_enabled(|key| match key {
+                        "OTERYN_ENV" => Some(env.into()),
+                        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED" => Some(shop.into()),
+                        "OTERYN_WALLET_ENABLED" => Some(wallet.into()),
+                        "OTERYN_COIN_MATURITY_ENABLED" => Some(maturity.into()),
+                        _ => None,
+                    }),
+                    expected
+                );
+            }
+        }
+        assert!(!browser_reversals_enabled(|_| None));
+    }
+
     #[tokio::test]
     async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
     -> Result<(), Box<dyn std::error::Error>> {
+        browser_credit_reversal(true, IntentState::Refunded).await
+    }
+
+    #[tokio::test]
+    async fn postgres_signed_browser_refund_and_chargeback_survive_maturity_rollback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for state in [IntentState::Refunded, IntentState::Chargeback] {
+            browser_credit_reversal(false, state).await?;
+        }
+        Ok(())
+    }
+
+    async fn browser_credit_reversal(
+        maturity: bool,
+        first_reversal: IntentState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
         let schema = format!("browser_reversal_{}", Uuid::now_v7().simple());
@@ -612,6 +657,7 @@ mod tests {
             PaymentFlags { enabled: true },
         );
         payments.browser_refunds = false;
+        payments.browser_reversals = false;
         let payer = Uuid::now_v7();
         let amount = Amount {
             minor_units: 149,
@@ -631,7 +677,7 @@ mod tests {
         let mut event = PaymentEvent {
             event_id: "test-credit".to_owned(),
             intent_id: intent.id,
-            provider_reference: intent.provider_reference,
+            provider_reference: intent.provider_reference.clone(),
             amount,
             state: IntentState::Succeeded,
         };
@@ -649,14 +695,37 @@ mod tests {
         tx.commit().await?;
 
         event.event_id = "test-refund".to_owned();
-        event.state = IntentState::Refunded;
+        event.state = first_reversal;
         let refund = serde_json::to_vec(&event)?;
         let signature = provider.sign(&refund)?;
         assert!(matches!(
             payments.webhook(&refund, &signature).await,
             Err(Error::IllegalTransition)
         ));
-        payments.browser_refunds = true;
+        let payments = Payments {
+            browser_reversals: browser_reversals_enabled(|key| match key {
+                "OTERYN_ENV" => Some("testing".into()),
+                "OTERYN_SHOP_TEST_PAYMENTS_ENABLED" | "OTERYN_WALLET_ENABLED" => {
+                    Some("true".into())
+                }
+                _ => None,
+            }),
+            browser_refunds: maturity,
+            ..Payments::new(
+                pool.clone(),
+                provider.clone(),
+                Active,
+                PaymentFlags { enabled: true },
+            )
+        };
+        let mut db = pool.acquire().await?;
+        let eligible = payments.ensure_refundable_credit_in(&mut db, &intent).await;
+        if maturity {
+            eligible?;
+        } else {
+            assert!(matches!(eligible, Err(Error::IllegalTransition)));
+        }
+        drop(db);
         assert!(matches!(
             payments.webhook(&refund, &[0; 32]).await,
             Err(Error::BadSignature)
@@ -683,15 +752,17 @@ mod tests {
             Err(Error::InvalidInput)
         ));
         event.amount.minor_units += 1;
-        event.event_id = "test-chargeback".to_owned();
-        event.state = IntentState::Chargeback;
-        let chargeback = serde_json::to_vec(&event)?;
-        assert_eq!(
-            payments
-                .webhook(&chargeback, &provider.sign(&chargeback)?)
-                .await?,
-            WebhookOutcome::Applied
-        );
+        if first_reversal == IntentState::Refunded {
+            event.event_id = "test-chargeback".to_owned();
+            event.state = IntentState::Chargeback;
+            let chargeback = serde_json::to_vec(&event)?;
+            assert_eq!(
+                payments
+                    .webhook(&chargeback, &provider.sign(&chargeback)?)
+                    .await?,
+                WebhookOutcome::Applied
+            );
+        }
         let result: (i64, i64, i64) = sqlx::query_as(
             "SELECT r.coins,r.debited,d.owed FROM browser_topup_reversals r
              JOIN invoices i ON i.id=r.receipt_id JOIN coin_outstanding_debts d ON d.reversal_id=r.id

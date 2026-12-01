@@ -1850,15 +1850,36 @@ impl CoinPurchases {
             .execute(&mut **tx)
             .await?;
         let mut remaining = order.clone();
-        if reversal.is_none() {
-            remaining.order.coins -=
-                crate::refund_policy::returned_coins_in(tx, order.order.order_id).await?;
-        }
-        let order = &remaining;
-        let outcome = match reversal {
+        let fully_booked = if reversal.is_none() {
+            let booking = crate::refund_policy::full_reversal_booking_in(
+                tx,
+                order.order.order_id,
+                event.intent_id,
+                &event.event_id,
+            )
+            .await?;
+            remaining.order.coins -= booking.coins;
+            booking.request.filter(|_| remaining.order.coins == 0)
+        } else {
+            None
+        };
+        let outcome = match (reversal, fully_booked) {
             // Refund then chargeback: the credit was reversed (or held) once.
-            Some((_, outcome)) => outcome,
-            None => {
+            (Some((_, outcome)), _) => outcome,
+            (None, Some(booking)) => {
+                self.record_reversal(
+                    tx,
+                    booking,
+                    event,
+                    order,
+                    kind,
+                    ("debited", order.order.coins),
+                )
+                .await?;
+                "debited".to_owned()
+            }
+            (None, None) => {
+                let order = &remaining;
                 // The wallet account lock serializes this debit, and the debt
                 // it may record, with every credit that would settle the debt.
                 sqlx::query(
@@ -2620,6 +2641,123 @@ pub(super) mod cutover_tests {
             1
         );
         db.close().await
+    }
+
+    #[tokio::test]
+    async fn postgres_sandbox_refund_cleanup_settles_or_acknowledges_expired_final_lease()
+    -> TestResult {
+        use crate::refund_policy::{Dispatch, JOB_KIND, Refusal as RefundRefusal};
+        use oteryn_db::outbox::{self, Cleanup};
+
+        for already_settled in [false, true] {
+            let mut fixture = Fixture::open().await?;
+            fixture.service.coin_maturity = true;
+            let payer = fixture.payer;
+            let service = crate::coin_store::CoinPurchases::new(
+                fixture.pool.clone(),
+                fixture.service.settings.clone(),
+                TestProvider::new(&[9; 32])?,
+                Arc::new(Host(fixture.pool.clone())),
+            )
+            .with_test_maturity()
+            .with_test_refunds("testing");
+            let order = service
+                .create_order(payer, &fixture.request().await?)
+                .await?;
+            service
+                .sandbox_complete(payer, order.order_id, true)
+                .await?;
+            let request = Uuid::now_v7();
+            assert_eq!(
+                service
+                    .refund_order(Uuid::now_v7(), order.order_id, request, 100)
+                    .await,
+                Err(RefundRefusal::UnavailablePurchase)
+            );
+            let booked = service
+                .refund_order(payer, order.order_id, request, 100)
+                .await?;
+            assert_eq!(
+                service
+                    .refund_order(payer, order.order_id, request, 100)
+                    .await?,
+                booked
+            );
+            assert_eq!(service.balance(payer).await?.total_coins, 0);
+            let config = |enabled| {
+                move |key: &str| match key {
+                    "OTERYN_ENV" => Some("testing".into()),
+                    "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+                    "OTERYN_REFUNDS_ENABLED" if enabled => Some("true".into()),
+                    _ => None,
+                }
+            };
+            let delivery = Dispatch::configured(fixture.pool.clone(), config(true))
+                .ok_or("sandbox delivery")?;
+            sqlx::query("UPDATE outbox SET max_attempts=1 WHERE kind=$1 AND idempotency_key=$2")
+                .bind(JOB_KIND)
+                .bind(order.order_id.to_string())
+                .execute(&fixture.pool)
+                .await?;
+            let jobs = outbox::claim(&fixture.pool, 5, 60).await?;
+            let job = jobs.first().ok_or("claimed sandbox refund")?;
+            if already_settled {
+                delivery.deliver(job).await?;
+            }
+            assert!(Dispatch::configured(fixture.pool.clone(), config(false)).is_none());
+            let cleanup = Dispatch::configured_recovery(fixture.pool.clone(), config(false))
+                .ok_or("sandbox cleanup with payouts off")?;
+            let durable = async || -> TestResult<(String, i32, bool, i64)> {
+                Ok(sqlx::query_as(
+                    "SELECT state,attempts,EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                            (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_dispatched')
+                     FROM outbox WHERE id=$1",
+                ).bind(job.id).bind(request).fetch_one(&fixture.pool).await?)
+            };
+            cleanup.clean().await?;
+            assert_eq!(
+                durable().await?,
+                (
+                    "running".into(),
+                    1,
+                    !already_settled,
+                    i64::from(already_settled)
+                )
+            );
+            sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+                .bind(job.id)
+                .execute(&fixture.pool)
+                .await?;
+            if already_settled {
+                // A worker with payouts off excludes this kind from lease expiry.
+                // Cleanup can still acknowledge the committed disposition.
+                cleanup.clean().await?;
+            } else {
+                assert!(outbox::claim(&fixture.pool, 5, 60).await?.is_empty());
+                cleanup.clean().await?;
+                assert_eq!(durable().await?, ("dead".into(), 1, true, 0));
+
+                let cleanup = Dispatch::configured_recovery(fixture.pool.clone(), config(true))
+                    .ok_or("sandbox cleanup with payouts on")?;
+                let (first, second) = tokio::join!(cleanup.clean(), cleanup.clean());
+                assert_eq!((first, second), (Ok(()), Ok(())));
+            }
+            assert_eq!(durable().await?, ("done".into(), 1, false, 1));
+            delivery.deliver(job).await?;
+            assert_eq!(durable().await?, ("done".into(), 1, false, 1));
+            let state: String = sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+                .bind(booked.intent)
+                .fetch_one(&fixture.pool)
+                .await?;
+            assert_eq!(state, "refunded");
+            assert_eq!(
+                service.order(payer, order.request_id).await?.state,
+                OrderState::Refunded
+            );
+            fixture.close().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ pub(crate) mod webhook;
 use std::{io::Read, sync::Arc};
 
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -400,6 +400,37 @@ pub(crate) enum RefundOutcome {
 }
 
 impl StripeProvider {
+    pub(crate) async fn refund_capture_in(
+        &self,
+        db: &mut PgConnection,
+        order: Uuid,
+    ) -> Result<Option<RefundReadback>, sqlx::Error> {
+        Ok(self.refund_captures_in(db, &[order]).await?.pop())
+    }
+
+    pub(crate) async fn refund_captures_in(
+        &self,
+        db: &mut PgConnection,
+        orders: &[Uuid],
+    ) -> Result<Vec<RefundReadback>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT o.id AS order_id,c.capture_id,c.payment_intent,c.minor_units AS principal
+             FROM stripe_capture_evidence c
+             JOIN stripe_checkouts s USING(order_id)
+             JOIN coin_purchase_orders o ON o.id=c.order_id
+             JOIN payment_intents i ON i.id=o.payment_intent_id
+             WHERE o.id=ANY($1) AND i.provider='stripe' AND s.captured_at IS NOT NULL
+               AND i.provider_reference=s.session_id AND c.payment_intent=s.payment_intent
+               AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
+               AND i.currency=c.currency AND i.amount=c.minor_units",
+        )
+        .bind(orders)
+        .bind(&self.environment)
+        .bind(self.merchant())
+        .fetch_all(db)
+        .await
+    }
+
     pub(crate) async fn refund_outcome(
         &self,
         intent_id: Uuid,
@@ -419,7 +450,7 @@ impl StripeProvider {
                AND o.environment=$4 AND s.captured_at IS NOT NULL
                AND ($5::text IS NULL OR EXISTS (
                    SELECT 1 FROM stripe_capture_evidence c WHERE c.order_id=o.id
-                       AND c.environment=$4 AND c.merchant=$5 AND c.payment_intent=s.payment_intent
+                       AND i.provider_reference=s.session_id AND c.environment=$4 AND c.merchant=$5 AND c.payment_intent=s.payment_intent
                        AND c.minor_units=i.amount AND c.currency=i.currency
                ))",
         )

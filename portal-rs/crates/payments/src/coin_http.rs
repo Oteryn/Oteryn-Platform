@@ -347,10 +347,10 @@ async fn page(
         price: order.price.display(),
         state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
-        refundable: service.refunds_enabled()
-            && order.state == OrderState::Paid
+        refundable: order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()
-            && !order.review_required,
+            && !order.review_required
+            && service.refund_available(order.order_id).await,
         refund_request: oteryn_core::new_id(),
         sandbox,
     }
