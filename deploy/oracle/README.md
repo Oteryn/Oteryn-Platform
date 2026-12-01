@@ -230,6 +230,14 @@ authorization replay or blind Docker restart is permitted. Docker restart is off
 for the node; systemd owns the controller at boot. Other services retain their
 normal Docker restart policies.
 
+On shutdown, the controller cancels its current command and verifies that Game
+and any retained one-off ops worker have stopped. The unit repeats this check
+after the controller exits, including when it dies before taking ownership.
+Install the updated unit alongside the supervisor and reload systemd. A restart
+can finish reconciling the exact assignment of a stopped, identified incarnation
+and then issue a fresh launch. A retained launch whose attempted container is
+missing or has a different cycle requires explicit reconciliation.
+
 Step-pacing receipts (Game `OTERYN_STEP_WAIT_RECEIPTS`) stay off by default.
 For each new incarnation the controller reads the owner marker
 `/opt/oteryn-game/run/step-wait-receipts` (Game `BASE/run/step-wait-receipts`)
@@ -245,8 +253,9 @@ The certificate timer checks Caddy's renewed `game.oteryn.com` certificate daily
 installs its private pair as UID 1001 mode 0600 and restarts through that same
 durable controller only when bytes changed. A refresh failure retains the serving
 node and reports failure. Focused controller custody tests:
-`python3 deploy/oracle/test_game_supervisor.py`. Real launch/restart acceptance is
-separate from those unit tests and must be recorded against the target host.
+`python3 -m unittest discover -s deploy/oracle -p 'test_game_supervisor*.py'`.
+Real launch/restart acceptance is separate from those tests and must be
+recorded against the target host.
 
 Migration extraction must restore original numeric UID/GID and ordinary directory
 mode bits from the verified source archive after safe extraction. Python's data

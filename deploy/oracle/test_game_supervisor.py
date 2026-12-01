@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 SPEC = importlib.util.spec_from_file_location('oracle_supervisor', Path(__file__).with_name('game-supervisor.py'))
 SUP = importlib.util.module_from_spec(SPEC)
@@ -225,24 +225,39 @@ class CustodyTests(unittest.TestCase):
                     commands.append(args)
                     with lock.open('r') as contender, self.assertRaises(BlockingIOError):
                         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if args == probe:
-                        # Verify the handler before raising the real signal in this process.
-                        self.assertIs(signal.getsignal(signal.SIGTERM), SUP.request_stop)
-                        signal.raise_signal(signal.SIGTERM)
-                        self.assertLess(kwargs['timeout'], 5)
-                        if health == 'timed out':
-                            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
-                        return self.result(json.dumps([{'State': {'Health': {'Status': health}}}]))
                     if args == stop:
                         serving = False
                         return self.result()
                     self.assertEqual(args, verify)
                     return self.result(b'game-id\n' if serving else b'')
 
+                def probe_child(args, **_):
+                    self.assertEqual(args, probe)
+                    commands.append(args)
+                    with lock.open('r') as contender, self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    child = MagicMock()
+                    child.__enter__.return_value = child
+                    child.returncode = 0
+
+                    def communicate(*, timeout):
+                        self.assertLess(timeout, 5)
+                        # Verify the handler before raising the real signal in this process.
+                        self.assertIs(signal.getsignal(signal.SIGTERM), SUP.request_stop)
+                        signal.raise_signal(signal.SIGTERM)
+                        if health == 'timed out':
+                            raise subprocess.TimeoutExpired(args, timeout)
+                        return json.dumps([{'State': {'Health': {'Status': health}}}]), None
+
+                    child.communicate.side_effect = communicate
+                    return child
+
                 with patch.object(SUP, 'STOP', False), \
                      patch.object(SUP.os, 'geteuid', return_value=0), \
                      patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
                      patch.object(SUP.subprocess, 'run', side_effect=docker), \
+                     patch.object(SUP.subprocess, 'Popen', side_effect=probe_child), \
+                     patch.object(SUP.os, 'killpg'), \
                      patch.object(SUP, 'copy_certificate') as certificate, \
                      patch.object(SUP.time, 'sleep') as sleep:
                     SUP.main()
@@ -296,7 +311,7 @@ class CustodyTests(unittest.TestCase):
         state = self.state()
         (self.base / 'state' / state['launch']).write_bytes(b'opaque retained authorization')
         with patch.object(SUP, 'ops', return_value=self.result()) as ops, \
-             patch.object(SUP, 'inspect', return_value=None), \
+             patch.object(SUP, 'inspect', side_effect=[None, self.created(state), self.created(state)]), \
              patch.object(SUP, 'invoke', return_value=self.result()), \
              patch.object(SUP, 'wait_registration', return_value=False):
             SUP.start(state, {})
@@ -315,7 +330,7 @@ class CustodyTests(unittest.TestCase):
 
     def test_registration_gap_stops_without_reminting(self):
         state = self.state('starting')
-        current = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        current = {'Id': 'container-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': False}}
         with patch.object(SUP, 'inspect', return_value=current), \
              patch.object(SUP, 'invoke', return_value=self.result('event=registering node_id=uncertain')), \
@@ -329,7 +344,8 @@ class CustodyTests(unittest.TestCase):
         state = self.state('assigning')
         state.update(node_id=state['previous'], revision='17')
         (self.base / 'state' / ('assign-oracle-' + state['cycle'] + '.json')).write_bytes(b'retained')
-        with patch.object(SUP, 'ops', return_value=self.result('assignment=absent')) as ops:
+        with patch.object(SUP, 'ops', return_value=self.result('assignment=absent')) as ops, \
+             patch.object(SUP, 'inspect', return_value=self.created(state)):
             with self.assertRaises(RuntimeError):
                 SUP.start(state, {})
         self.assertEqual(ops.call_count, 1)
@@ -369,12 +385,17 @@ class CustodyTests(unittest.TestCase):
             if 'up' in args:
                 seen['value'] = SUP.os.environ.get(SUP.STEP_WAIT_ENV)
             return self.result()
+        state = self.state('creating')
         with patch.dict(SUP.os.environ, {SUP.STEP_WAIT_ENV: 'stale'}), \
-             patch.object(SUP, 'inspect', return_value=None), \
+             patch.object(SUP, 'inspect', side_effect=[None, self.created(state), self.created(state)]), \
              patch.object(SUP, 'invoke', side_effect=record), \
              patch.object(SUP, 'wait_registration', return_value=False):
-            SUP.start(self.state('starting'), {})
+            SUP.start(state, {})
         return seen['value']
+
+    def created(self, state):
+        return {'Id': 'container-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                'State': {'Status': 'created', 'Running': False}}
 
     def test_new_incarnation_exports_marker_state(self):
         self.assertEqual(self.launch_environment(), '0')
