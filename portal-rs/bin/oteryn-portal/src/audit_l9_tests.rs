@@ -166,6 +166,12 @@ async fn fixture(name: &str, mode: &str) -> Result {
             .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
             .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32));
     }
+    if name == "production_staff_invitation_delivers_localized_links" {
+        command
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.test")
+            .env("OTERYN_MFA_KEY", "07".repeat(32));
+    }
     if name == "production_suspended_report_notification" {
         command
             .env("OTERYN_ACCOUNT_SESSIONS", "true")
@@ -227,6 +233,20 @@ async fn fixture(name: &str, mode: &str) -> Result {
     }
     if name == "production_smtp_senders_both_tls_modes" {
         assert_eq!(count, 4);
+    }
+    if name == "production_staff_invitation_delivers_localized_links" {
+        assert_eq!(count, 2);
+        for lang in ["en", "pl"] {
+            assert!(
+                emails.iter().any(
+                    |email| email.contains(&format!("invite-{lang}@example.test"))
+                        && email
+                            .replace("=\r\n", "")
+                            .contains(&format!("/{lang}/staff-invitation?token="))
+                ),
+                "missing {lang} invitation"
+            );
+        }
     }
     Ok(())
 }
@@ -970,6 +990,82 @@ async fn production_suspended_report_notification() -> Result {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn production_staff_invitation_delivers_localized_links() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture(
+            "production_staff_invitation_delivers_localized_links",
+            "starttls",
+        )
+        .await;
+    }
+    let db = empty_database().await?;
+    let pool = &db.pool;
+    let staff = account(pool, "staff@example.test").await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'",
+    ).bind(staff).execute(pool).await?;
+    let role: uuid::Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+        .fetch_one(pool)
+        .await?;
+    let browser = browser(pool, Some(staff)).await?;
+    crate::test_staff::browser(pool, staff, &browser.0).await?;
+    let admin = oteryn_admin::web::configured_router(pool.clone())?;
+    for lang in ["en", "pl"] {
+        let mut form = request(
+            "POST",
+            "/admin/roles/invitations",
+            &browser,
+            "10.0.0.1:1234",
+            "192.0.2.90",
+            &format!("email=invite-{lang}%40example.test&role={role}&days=1"),
+        )?;
+        form.headers_mut()
+            .insert(header::HOST, "staff.test".parse()?);
+        form.headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, lang.parse()?);
+        assert_eq!(
+            admin.clone().oneshot(form).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    for lang in ["en", "pl"] {
+        let mut list = request(
+            "GET",
+            "/admin/roles/invitations",
+            &browser,
+            "10.0.0.1:1234",
+            "192.0.2.90",
+            "",
+        )?;
+        list.headers_mut()
+            .insert(header::HOST, "staff.test".parse()?);
+        list.headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, lang.parse()?);
+        let page = admin.clone().oneshot(list).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+        assert!(html.contains("invite-en@example.test"));
+        assert!(html.contains("invite-pl@example.test"));
+    }
+    drain(pool).await?;
+    let states: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT i.locale,o.state,o.attempts FROM staff_invitations i JOIN outbox o
+         ON o.idempotency_key=i.id::text WHERE o.kind='email.staff_invitation' ORDER BY i.locale",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        states,
+        [
+            ("en".into(), "done".into(), 1),
+            ("pl".into(), "done".into(), 1)
+        ]
+    );
+    db.close().await
 }
 
 #[tokio::test]

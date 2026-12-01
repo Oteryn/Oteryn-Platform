@@ -29,24 +29,28 @@ pub(crate) async fn page<B: Backend>(
     state.check(actor, "admin.roles.manage").await?;
     let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let mut page = Page::new(lang, "approvals");
-    let pending = state.backend.for_session(session).approvals(actor).await?;
-    let lines = if let Some(rows) = pending {
-        let mut lines = Vec::new();
-        for row in rows.into_iter().take(100) {
-            let preview = if state.backend.advertised(&row.operation).await {
-                format!("{} · {}", row.preview_digest, row.preview.join(" · "))
-            } else {
-                tr(lang, "unavailable")
-            };
-            lines.push(format!(
-                "R4 · {} · {} · {} · {} · {} · {}",
-                row.request_id, row.requester, row.operation, row.target, row.expires_at, preview
-            ));
-        }
-        Some(lines)
-    } else {
-        None
-    };
+    let lines = state
+        .backend
+        .for_session(session)
+        .approvals(actor)
+        .await?
+        .map(|rows| {
+            rows.into_iter()
+                .take(100)
+                .map(|row| {
+                    let preview = format!("{} · {}", row.preview_digest, row.preview.join(" · "));
+                    format!(
+                        "R4 · {} · {} · {} · {} · {} · {}",
+                        row.request_id,
+                        row.requester,
+                        row.operation,
+                        row.target,
+                        row.expires_at,
+                        preview
+                    )
+                })
+                .collect()
+        });
     page.section("pending", lines);
     page.section("review", Some(vec![tr(lang, "read-only")]));
     page.response()

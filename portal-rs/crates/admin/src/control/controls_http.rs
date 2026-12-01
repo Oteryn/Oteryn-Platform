@@ -49,23 +49,6 @@ fn routes<A: Authority, T: TotpVerifier>(s: Arc<Controls<A, T>>) -> Router {
         )
         .with_state(s)
 }
-/// Catalog/RBAC authority remains fail-closed until wired by the application.
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let enabled = std::env::var("OTERYN_ADMIN_CONTROL").as_deref() == Ok("true");
-    if !enabled {
-        return Ok(Router::new());
-    }
-    let s = Arc::new(Controls::new(
-        pool.clone(),
-        SessionAuthority {
-            pool: pool.clone(),
-            mfa: oteryn_identity::mfa::Mfa::configured(pool.clone())?,
-        },
-        oteryn_identity::mfa::Mfa::configured(pool.clone())?,
-        enabled,
-    ));
-    crate::web::configured_guard(routes(s), pool, rbac::Permission::Access)
-}
 #[derive(Clone, Copy)]
 struct Locale(&'static str);
 impl Locale {
@@ -290,57 +273,4 @@ fn refusal(locale: Locale, e: Refusal) -> Response {
 fn message(locale: Locale, status: StatusCode, key: &str) -> Response {
     let title = locale.text(key);
     (status, axum::response::Html(format!("<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body><main><h1>{title}</h1><a href=\"/admin\">{}</a></main></body></html>", locale.0, locale.text("back")))).into_response()
-}
-
-/// The guarded step-up page resolves current account-bound staff MFA. Operation
-/// execution still requires an accepted target-specific catalog authority.
-struct SessionAuthority {
-    pool: PgPool,
-    mfa: oteryn_identity::mfa::Mfa,
-}
-impl Authority for SessionAuthority {
-    async fn staff(&self, session: &BrowserSession) -> Result<Uuid, Refusal> {
-        let account = session.account_id().await.ok_or(Refusal::Denied)?;
-        let grant = session
-            .get(oteryn_web::session::SessionKey::<String>::new(
-                oteryn_identity::mfa::SESSION_GRANT_KEY,
-            ))
-            .await?
-            .ok_or(Refusal::Denied)?;
-        if !self.mfa.satisfied(account, &grant).await? {
-            return Err(Refusal::Denied);
-        }
-        let auth = rbac::Authorizer::new(
-            self.pool.clone(),
-            crate::web::PortalIdentity::configured(self.pool.clone()),
-        );
-        auth.check(
-            rbac::CheckContext {
-                account,
-                require_staff_mfa: true,
-                mfa_verified: true,
-                session_proof: None,
-            },
-            rbac::Permission::Access,
-        )
-        .await
-        .map_err(|_| Refusal::Denied)?;
-        Ok(account)
-    }
-    async fn authorize(
-        &self,
-        _connection: &mut sqlx::PgConnection,
-        _: &BrowserSession,
-        _: &str,
-    ) -> Result<(Identity, Operation), Refusal> {
-        Err(Refusal::Unavailable)
-    }
-    async fn approver(
-        &self,
-        _connection: &mut sqlx::PgConnection,
-        _: Uuid,
-        _: &Operation,
-    ) -> Result<(), Refusal> {
-        Err(Refusal::Unavailable)
-    }
 }

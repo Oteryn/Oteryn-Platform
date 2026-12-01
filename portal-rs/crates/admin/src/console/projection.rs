@@ -301,21 +301,3 @@ pub(super) fn target(v: &Value) -> Result<String, Error> {
         .find_map(|key| optional(v, key))
         .ok_or_else(bad)
 }
-pub(super) fn preview(v: &Value) -> Result<Vec<String>, Error> {
-    let effects = array(v, "effects")?;
-    if effects.len() > 100 {
-        return Err(Error::Unavailable);
-    }
-    effects
-        .iter()
-        .map(|e| {
-            Ok(format!(
-                "{} · {} · {} → {}",
-                text(e, "aggregate")?,
-                text(e, "id")?,
-                optional(e, "before_revision").unwrap_or_default(),
-                optional(e, "after_revision").unwrap_or_default()
-            ))
-        })
-        .collect()
-}

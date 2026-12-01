@@ -36,8 +36,8 @@ control sign-in, sign-out, MFA and recovery. Password reset email links use
 the configured public origin.
 
 Staff sign in with a password and MFA on the dedicated host. The sign-in flow
-returns to `/admin` by default and preserves a requested same-host path under
-`/admin` through MFA. The public host continues to serve the player portal.
+returns to `/admin` by default and preserves same-host `/admin` and `/console`
+destinations, including their English and Polish URL prefixes, through MFA. The public host continues to serve the player portal.
 
 ## Native login protocol 3 and recovery (contract §19, testing only)
 

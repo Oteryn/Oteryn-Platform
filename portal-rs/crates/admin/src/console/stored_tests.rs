@@ -439,7 +439,12 @@ async fn exercise_reads(
         let audited: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='admin.ledger.query' AND operation='admin.ledger.query' AND correlation_id=$1)").bind(query_id).fetch_one(&pool).await?;
         assert!(audited, "ledger read must reference its verified query");
     }
-    browser_get(&reads, cookie, "/admin/console/approvals?lang=en").await?;
+    assert_eq!(
+        browser_response(&reads, cookie, "/admin/console/approvals?lang=en")
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND,
+    );
     Ok(())
 }
 async fn stored_console_browser_query_verified_result_and_ownership(

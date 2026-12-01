@@ -176,7 +176,6 @@ system-flag-oteryn-admin-analytics-ingest = Umożliwia przyjmowanie danych anali
 system-flag-oteryn-admin-analytics-present = Udostępnia widoki analityczne zespołu.
 system-flag-oteryn-admin-commerce = Udostępnia narzędzia handlowe zespołu.
 system-flag-oteryn-admin-console = Udostępnia konsolę operacyjną gry.
-system-flag-oteryn-admin-control = Udostępnia zespołowi operacje sterowania grą.
 system-flag-oteryn-admin-panel = Udostępnia panel zespołu.
 system-flag-oteryn-admin-players = Udostępnia zespołowi wyszukiwanie graczy.
 system-flag-oteryn-admin-player-characters = Pokazuje postacie w widokach graczy dla zespołu.

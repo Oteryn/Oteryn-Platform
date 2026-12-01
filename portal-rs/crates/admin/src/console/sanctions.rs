@@ -168,7 +168,7 @@ enum Action {
 struct Advance {
     _csrf: String,
     lang: String,
-    revision: u8,
+    revision: i64,
     action: Action,
     reason: Option<LiftReason>,
 }
@@ -196,13 +196,14 @@ fn valid_id(id: Uuid) -> Result<(), Error> {
 
 fn transition(
     stage: u8,
-    revision: u8,
+    current_revision: i64,
+    revision: i64,
     action: Action,
     requester: Uuid,
     actor: Uuid,
     eligible: bool,
 ) -> Result<u8, Error> {
-    if stage != revision || !eligible {
+    if current_revision != revision || !eligible {
         return Err(Error::Conflict);
     }
     match (stage, action) {
@@ -237,6 +238,8 @@ struct Review {
     lift_reason: Option<String>,
     lift_approved_by: Option<Uuid>,
     lift_approved_at: Option<OffsetDateTime>,
+    archived: bool,
+    lift_generation: i32,
 }
 
 impl Review {
@@ -256,8 +259,20 @@ impl Review {
         self.lift_requested_by.unwrap_or(self.requested_by)
     }
 
+    fn revision(&self) -> i64 {
+        i64::from(self.stage()) + 2 * i64::from(self.lift_generation)
+    }
+
+    fn active(&self, now: OffsetDateTime) -> bool {
+        !self.archived && self.expires_at.is_none_or(|expiry| now < expiry)
+    }
+
+    fn can_lift(&self, now: OffsetDateTime) -> bool {
+        self.active(now) && (self.stage() == 2 || (self.stage() == 3 && !self.eligible(now)))
+    }
+
     fn eligible(&self, now: OffsetDateTime) -> bool {
-        self.expires_at.is_none_or(|expiry| now < expiry)
+        self.active(now)
             && match self.stage() {
                 1 => now < self.created_at + Duration::minutes(30),
                 3 => self
@@ -292,10 +307,12 @@ fn locale(lang: Option<&str>) -> Result<&'static str, Error> {
 }
 
 async fn lock_scope(conn: &mut PgConnection, staff: Uuid, target: Uuid) -> Result<Target, Error> {
+    // Serialize each target slot before the RBAC fence, including a first proposal
+    // with no review row to lock. Advance takes the same lock before its row lock.
     sqlx::query_as(
         "SELECT t.* FROM admin_sanction_review_targets t
          JOIN admin_sanction_review_grants g ON g.target_id=t.id
-         WHERE t.id=$1 AND g.staff_id=$2 FOR SHARE OF t,g",
+         WHERE t.id=$1 AND g.staff_id=$2 FOR NO KEY UPDATE OF t FOR SHARE OF g",
     )
     .bind(target)
     .bind(staff)
@@ -377,7 +394,7 @@ impl<A: AccountStateReader> Service<A> {
         let now = clock(&mut tx).await?;
         let expires = expiry(input.kind, &input.expires, now)?;
         let recent: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM admin_sanction_reviews
+            "SELECT count(*) FROM admin_sanction_review_history
              WHERE requested_by=$1 AND created_at>$2::timestamptz - interval '1 hour'",
         )
         .bind(actor.account)
@@ -387,6 +404,23 @@ impl<A: AccountStateReader> Service<A> {
         if recent >= 20 {
             return Err(Error::Limited);
         }
+        sqlx::query(
+            "WITH expired AS (
+                 DELETE FROM admin_sanction_reviews
+                 WHERE target_id=$1 AND report_id=$2 AND kind=$3 AND apply_approved_by IS NULL
+                 AND (created_at <= $4::timestamptz - interval '30 minutes' OR expires_at <= $4)
+                 RETURNING id,target_id,report_id,kind,reason,expires_at,requested_by,created_at
+             )
+             INSERT INTO admin_sanction_expired_apply_reviews
+                 (id,target_id,report_id,kind,reason,expires_at,requested_by,created_at,archived_at)
+             SELECT expired.*,$4 FROM expired",
+        )
+        .bind(input.target)
+        .bind(input.report)
+        .bind(input.kind)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         let id = sqlx::query_scalar(
             "INSERT INTO admin_sanction_reviews
              (target_id,report_id,kind,reason,expires_at,requested_by)
@@ -419,9 +453,7 @@ impl<A: AccountStateReader> Service<A> {
 
     async fn advance(&self, actor: CheckContext, id: Uuid, input: Advance) -> Result<(), Error> {
         valid_id(id)?;
-        if !(1..=4).contains(&input.revision)
-            || (input.action == Action::Lift) != input.reason.is_some()
-        {
+        if input.revision < 1 || (input.action == Action::Lift) != input.reason.is_some() {
             return Err(Error::BadInput);
         }
         let mut tx = self.pool.begin().await?;
@@ -430,7 +462,7 @@ impl<A: AccountStateReader> Service<A> {
         // domain row. Acquire actor and requester locks in canonical order.
         let (target_id, requester): (Uuid, Uuid) = sqlx::query_as(
             "SELECT r.target_id,coalesce(r.lift_requested_by,r.requested_by)
-             FROM admin_sanction_reviews r JOIN admin_sanction_review_grants g ON g.target_id=r.target_id
+             FROM admin_sanction_review_history r JOIN admin_sanction_review_grants g ON g.target_id=r.target_id
              WHERE r.id=$1 AND g.staff_id=$2",
         )
         .bind(id)
@@ -459,7 +491,7 @@ impl<A: AccountStateReader> Service<A> {
             },
         )
         .await?;
-        let row: Review = sqlx::query_as("SELECT * FROM admin_sanction_reviews WHERE id=$1")
+        let row: Review = sqlx::query_as("SELECT * FROM admin_sanction_review_history WHERE id=$1")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
@@ -468,14 +500,28 @@ impl<A: AccountStateReader> Service<A> {
             return Err(Error::Conflict);
         }
         let now = clock(&mut tx).await?;
+        let reopening_lift = input.action == Action::Lift && row.stage() == 3 && row.can_lift(now);
         let next = transition(
-            row.stage(),
+            if reopening_lift { 2 } else { row.stage() },
+            row.revision(),
             input.revision,
             input.action,
             requester,
             actor.account,
-            row.eligible(now),
+            reopening_lift || row.eligible(now),
         )?;
+        if reopening_lift {
+            sqlx::query(
+                "INSERT INTO admin_sanction_expired_lift_reviews
+                 (review_id,revision,requested_by,requested_at,reason)
+                 SELECT id,$2,lift_requested_by,lift_requested_at,lift_reason
+                 FROM admin_sanction_reviews WHERE id=$1",
+            )
+            .bind(id)
+            .bind(row.revision())
+            .execute(&mut *tx)
+            .await?;
+        }
         if input.action == Action::Approve {
             for permission in [
                 Permission::Access,
@@ -494,7 +540,7 @@ impl<A: AccountStateReader> Service<A> {
             ),
             3 => (
                 "sanctions.lift_review_requested",
-                "UPDATE admin_sanction_reviews SET lift_requested_by=$2,lift_requested_at=$3,lift_reason=$4 WHERE id=$1",
+                "UPDATE admin_sanction_reviews SET lift_requested_by=$2,lift_requested_at=$3,lift_reason=$4,lift_generation=lift_generation+$5 WHERE id=$1",
             ),
             4 => (
                 "sanctions.lift_review_approved",
@@ -507,7 +553,11 @@ impl<A: AccountStateReader> Service<A> {
             .bind(actor.account)
             .bind(now);
         if let Some(reason) = input.reason {
-            change.bind(reason).execute(&mut *tx).await?;
+            change
+                .bind(reason)
+                .bind(i32::from(reopening_lift))
+                .execute(&mut *tx)
+                .await?;
         } else {
             change.execute(&mut *tx).await?;
         }
@@ -517,12 +567,21 @@ impl<A: AccountStateReader> Service<A> {
             id,
             row.kind,
             action,
-            Some(row.stage()),
-            next,
+            Some(row.revision()),
+            if reopening_lift {
+                row.revision() + 2
+            } else {
+                row.revision() + 1
+            },
         )
         .await?;
         self.authorize(&mut tx, actor, row.kind).await?;
-        if !row.eligible(clock(&mut tx).await?) {
+        let finish = clock(&mut tx).await?;
+        if !(if input.action == Action::Lift {
+            row.can_lift(finish)
+        } else {
+            row.eligible(finish)
+        }) {
             return Err(Error::Conflict);
         }
         tx.commit().await?;
@@ -536,8 +595,8 @@ async fn record(
     id: Uuid,
     kind: Kind,
     action: &str,
-    before: Option<u8>,
-    after: u8,
+    before: Option<i64>,
+    after: i64,
 ) -> Result<(), Error> {
     audit::append(
         tx,
@@ -603,7 +662,7 @@ struct ReviewView {
     kind: &'static str,
     reason: String,
     expires: String,
-    revision: u8,
+    revision: i64,
     status: &'static str,
     approve: bool,
     lift: bool,
@@ -615,6 +674,7 @@ struct Event {
     action: &'static str,
     actor: Uuid,
     at: String,
+    reason: Option<String>,
 }
 
 fn stamp(at: OffsetDateTime) -> String {
@@ -628,10 +688,11 @@ impl ReviewView {
         actor: Uuid,
         now: OffsetDateTime,
         can_change: bool,
+        expired_lifts: Vec<Event>,
     ) -> Self {
-        let revision = row.stage();
+        let stage = row.stage();
         let eligible = row.eligible(now);
-        let status = match revision {
+        let status = match stage {
             4 => "sanctions-lift-approved",
             _ if !eligible => "sanctions-expired",
             3 => "sanctions-lift-pending",
@@ -643,7 +704,7 @@ impl ReviewView {
             Kind::Mute => "sanctions-mute",
             Kind::Jail => "sanctions-jail",
         };
-        let events = [
+        let mut events: Vec<_> = [
             (
                 Some(row.requested_by),
                 Some(row.created_at),
@@ -671,9 +732,11 @@ impl ReviewView {
                 action,
                 actor: actor?,
                 at: stamp(at?),
+                reason: None,
             })
         })
         .collect();
+        events.splice(2.min(events.len())..2.min(events.len()), expired_lifts);
         Self {
             id: row.id,
             target,
@@ -681,13 +744,10 @@ impl ReviewView {
             kind,
             reason: format!("sanctions-{}", row.reason),
             expires: row.expires_at.map(stamp).unwrap_or_default(),
-            revision,
+            revision: row.revision(),
             status,
-            approve: can_change
-                && eligible
-                && matches!(revision, 1 | 3)
-                && actor != row.requester(),
-            lift: can_change && eligible && revision == 2,
+            approve: can_change && eligible && matches!(stage, 1 | 3) && actor != row.requester(),
+            lift: can_change && row.can_lift(now),
             events,
             lift_reason: row
                 .lift_reason
@@ -780,7 +840,7 @@ async fn page<A: AccountStateReader>(
     };
     let mut rows = sqlx::query_as::<_, Review>(
         "SELECT r.* FROM admin_sanction_review_grants g
-         JOIN admin_sanction_reviews r ON r.target_id=g.target_id
+         JOIN admin_sanction_review_history r ON r.target_id=g.target_id
          JOIN admin_sanction_review_targets t ON t.id=g.target_id
          WHERE g.staff_id=$1 AND t.account_id<>$1 AND ($2::uuid IS NULL OR r.id=$2)
          AND ($3::uuid IS NULL OR r.id<$3) ORDER BY r.id DESC LIMIT 51",
@@ -820,7 +880,34 @@ async fn page<A: AccountStateReader>(
             } else {
                 can_write
             };
-        reviews.push(ReviewView::new(row, target, actor.account, now, can_change));
+        let expired_lifts = if filter.id.is_some() && row.lift_generation > 0 {
+            let history: Vec<(Uuid, OffsetDateTime, String)> = sqlx::query_as(
+                "SELECT requested_by,requested_at,reason FROM admin_sanction_expired_lift_reviews
+                 WHERE review_id=$1 ORDER BY revision",
+            )
+            .bind(row.id)
+            .fetch_all(&mut *tx)
+            .await?;
+            history
+                .into_iter()
+                .map(|(actor, at, reason)| Event {
+                    action: "sanctions-expired",
+                    actor,
+                    at: stamp(at),
+                    reason: Some(format!("sanctions-lift-{reason}")),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        reviews.push(ReviewView::new(
+            row,
+            target,
+            actor.account,
+            now,
+            can_change,
+            expired_lifts,
+        ));
     }
     tx.commit().await?;
     let mut response = oteryn_web::render(&Page {

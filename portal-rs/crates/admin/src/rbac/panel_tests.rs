@@ -141,6 +141,39 @@ async fn role_page(
     crate::test_staff::browser(&db.pool, actor, &cookie).await?;
     Ok((cookie, csrf, html))
 }
+async fn permission_form_revision(
+    routes: Router,
+    cookie: &str,
+    role: Uuid,
+    lang: &str,
+) -> TestResult<String> {
+    let response = routes
+        .oneshot(
+            Request::get(format!("/admin/roles?lang={lang}"))
+                .header("host", "staff.test")
+                .header("cookie", cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 200_000).await?.to_vec())?;
+    assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+    let (_, role_form) = html
+        .split_once(&format!("<details data-role=\"{role}\">"))
+        .ok_or("missing role form")?;
+    let (form, _) = role_form
+        .split_once("</details>")
+        .ok_or("missing role form end")?;
+    let (_, value) = form
+        .split_once("name=\"permission_revision\" value=\"")
+        .ok_or("missing permission revision")?;
+    Ok(value
+        .split_once('"')
+        .ok_or("invalid revision field")?
+        .0
+        .to_owned())
+}
+
 async fn post(db: &Fixture, cookie: &str, csrf: &str, body: String) -> TestResult<StatusCode> {
     post_role(app(db), cookie, csrf, body).await
 }
@@ -311,13 +344,14 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
         auth.check(context, Permission::ManageWikiArticles).await,
         Err(super::Error::Denied)
     ));
+    let revision = permission_form_revision(app(&db), &cookie, role, "en").await?;
     assert_eq!(
         post(
             &db,
             &cookie,
             &csrf,
             format!(
-                "action=set-permissions&role={role}&permissions=admin.access%20{}",
+                "action=set-permissions&role={role}&permission_revision={revision}&permissions=admin.access%20{}",
                 Permission::ManageWikiArticles.as_str()
             )
         )
@@ -325,12 +359,13 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
         StatusCode::SEE_OTHER
     );
     auth.check(context, Permission::ManageWikiArticles).await?;
+    let revision = permission_form_revision(app(&db), &cookie, role, "pl").await?;
     assert_eq!(
         post(
             &db,
             &cookie,
             &csrf,
-            format!("action=set-permissions&role={role}&permissions=admin.roles.manage")
+            format!("action=set-permissions&role={role}&permission_revision={revision}&permissions=admin.roles.manage")
         )
         .await?,
         StatusCode::FORBIDDEN
@@ -348,12 +383,13 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
     let protected: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
         .fetch_one(&db.pool)
         .await?;
+    let protected_revision = permission_form_revision(app(&db), &cookie, protected, "en").await?;
     assert_eq!(
         post(
             &db,
             &cookie,
             &csrf,
-            format!("action=set-permissions&role={protected}&permissions=")
+            format!("action=set-permissions&role={protected}&permission_revision={protected_revision}&permissions=")
         )
         .await?,
         StatusCode::FORBIDDEN
@@ -363,7 +399,7 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
             &db,
             &cookie,
             &csrf,
-            format!("action=set-permissions&role={role}&permissions=admin.access")
+            format!("action=set-permissions&role={role}&permission_revision={revision}&permissions=admin.access")
         )
         .await?,
         StatusCode::SEE_OTHER
@@ -505,9 +541,9 @@ async fn postgres_role_pages_and_survivor_batches_are_bounded() -> TestResult {
         if page.is_empty() {
             break;
         }
-        cursor = page.last().map(|r| r.0);
-        for (id, _) in page {
-            assert!(seen.insert(id));
+        cursor = page.last().map(|r| r.id);
+        for role in page {
+            assert!(seen.insert(role.id));
         }
     }
     assert!(seen.len() > 125);
@@ -1272,17 +1308,132 @@ async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestR
         .await?;
     let (cookie, csrf) = browser(&db).await?;
     let routes = app(&db);
+    let revision = permission_form_revision(routes.clone(), &cookie, role, "en").await?;
     let edit = Request::post("/admin/roles")
         .header("host", "staff.test")
         .header("origin", "https://staff.test")
         .header("cookie", cookie)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(format!(
-            "_csrf={csrf}&action=set-permissions&role={role}&permissions=admin.access"
+            "_csrf={csrf}&action=set-permissions&role={role}&permission_revision={revision}&permissions=admin.access"
         )))?;
     let response =
         crate::test_staff::race_account_before_fence(&db.pool, holder, routes.oneshot(edit))
             .await??;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    db.close().await
+}
+
+#[tokio::test]
+async fn panel_permission_replacement_refuses_stale_and_replayed_forms() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(4).await?;
+    insert_account(&db, db.actor.account, "active").await?;
+    let other = Uuid::now_v7();
+    insert_account(&db, other, "active").await?;
+    sqlx::query("INSERT INTO account_roles SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(other)
+        .execute(&db.pool)
+        .await?;
+    let role: Uuid = sqlx::query_scalar(
+        "WITH r AS (INSERT INTO roles(key) VALUES('reviewed_role') RETURNING id)
+         INSERT INTO role_permissions(role_id,permission)
+         SELECT id,'audit.view' FROM r RETURNING role_id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let first = app(&db);
+    let second = app_for(&db, other);
+    let (cookie, csrf) = browser(&db).await?;
+    let (other_cookie, other_csrf, _) = role_page(&db, second.clone(), other).await?;
+    let reviewed = permission_form_revision(first.clone(), &cookie, role, "en").await?;
+    assert_eq!(
+        reviewed,
+        permission_form_revision(second.clone(), &other_cookie, role, "pl").await?
+    );
+    let body = format!("action=set-permissions&role={role}");
+    for malformed in [body.clone(), format!("{body}&permission_revision=bad")] {
+        assert_eq!(
+            post_role(first.clone(), &cookie, &csrf, malformed).await?,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let edit = |revision: &str, permissions: &str| {
+        format!("{body}&permission_revision={revision}&permissions={permissions}")
+    };
+    assert_eq!(
+        post_role(first.clone(), &cookie, &csrf, edit(&reviewed, "")).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post_role(
+            second.clone(),
+            &other_cookie,
+            &other_csrf,
+            edit(&reviewed, "audit.view")
+        )
+        .await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post_role(first, &cookie, &csrf, edit(&reviewed, "")).await?,
+        StatusCode::CONFLICT
+    );
+    let identity = PortalIdentity::configured(db.pool.clone());
+    let access = crate::console::access::router(
+        db.pool.clone(),
+        crate::console::access::Flags { console: true },
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(other, db.pool.clone()),
+        identity.clone(),
+        crate::console::access::StoredMetadata::new(
+            db.pool.clone(),
+            crate::console::access::Flags { console: true },
+            identity,
+            crate::control::Config::default(),
+        ),
+    );
+    let overview = access
+        .oneshot(
+            Request::get("/admin/console/access?lang=pl")
+                .header("host", "staff.test")
+                .header("cookie", &other_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(overview.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(overview.into_body(), 200_000).await?.to_vec())?;
+    assert!(html.contains("reviewed_role:"));
+    assert!(!html.contains("reviewed_role: audit.view"));
+    let permissions: Vec<String> =
+        sqlx::query_scalar("SELECT permission FROM role_permissions WHERE role_id=$1")
+            .bind(role)
+            .fetch_all(&db.pool)
+            .await?;
+    assert!(permissions.is_empty());
+    let current = permission_form_revision(second.clone(), &other_cookie, role, "pl").await?;
+    assert_ne!(current, reviewed);
+    assert_eq!(
+        post_role(
+            second,
+            &other_cookie,
+            &other_csrf,
+            edit(&current, "audit.view")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let after_return_to_old_set = permission_form_revision(app(&db), &cookie, role, "en").await?;
+    assert_ne!(after_return_to_old_set, reviewed);
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='rbac.role.permissions_changed' AND target=$1",
+    )
+    .bind(role.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(audit_count, 2);
     db.close().await
 }

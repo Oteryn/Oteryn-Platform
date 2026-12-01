@@ -11,11 +11,13 @@ struct Fake {
     snapshot: Option<Snapshot>,
 }
 impl Backend for Fake {
+    const APPROVAL_REVIEW: bool = true;
+
     async fn permitted(&self, _: CheckContext, _: &'static str) -> bool {
         self.allowed
     }
-    async fn advertised(&self, _: &str) -> bool {
-        self.advertised
+    async fn advertised(&self, operation: &str) -> bool {
+        self.advertised && operation != "world.retire"
     }
     async fn players(
         &self,
@@ -489,6 +491,7 @@ async fn postgres_http_four_pages_filters_host_and_read_only()
         ),
         ("/admin/console/access?lang=en".into(), "game.world.admin"),
         ("/admin/console/approvals?lang=en".into(), "safe preview"),
+        ("/admin/console/approvals?lang=pl".into(), "safe preview"),
     ] {
         let response = available
             .clone()

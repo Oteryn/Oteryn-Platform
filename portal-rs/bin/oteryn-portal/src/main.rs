@@ -312,6 +312,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // Legacy redirects are the site fallback (oteryn_web::router), so
             // module routes on the same paths never overlap with them.
             let app = app.merge(oteryn_web::seo::router(seo));
+            // Game browser review stays closed until a request-bound authority can
+            // carry the same verified preview through step-up and decision.
             let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::status::configured_router(db.clone())?);
@@ -396,7 +398,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             ));
             let app = app.merge(email_change_http::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::commerce::configured_router(db.clone())?);
-            let app = app.merge(oteryn_admin::controls::http::configured_router(db.clone())?);
             let app = sessions_http::configured(app, db.clone());
             let app = app.merge(privacy_web::configured_router(db.clone()));
             let app = app.merge(account_lifecycle_http::configured_router(

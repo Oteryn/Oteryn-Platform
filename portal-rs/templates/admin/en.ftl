@@ -176,7 +176,6 @@ system-flag-oteryn-admin-analytics-ingest = Accepts staff analytics feed updates
 system-flag-oteryn-admin-analytics-present = Shows staff analytics views.
 system-flag-oteryn-admin-commerce = Enables staff commerce tools.
 system-flag-oteryn-admin-console = Enables the Game operations console.
-system-flag-oteryn-admin-control = Enables staff Game control workflows.
 system-flag-oteryn-admin-panel = Enables the staff panel.
 system-flag-oteryn-admin-players = Enables staff player lookup.
 system-flag-oteryn-admin-player-characters = Includes characters in staff player views.

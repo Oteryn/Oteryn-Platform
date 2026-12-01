@@ -84,6 +84,9 @@ pub struct Policy {
 /// None means unavailable, never an empty successful response. No raw result JSON
 /// or unfiltered free-text secrets may be passed to these presentation types.
 pub trait Backend: Clone + Send + Sync + 'static {
+    /// Requires a qualified adapter for request-bound browser review and decision.
+    const APPROVAL_REVIEW: bool = false;
+
     fn for_session(&self, _: oteryn_web::session::BrowserSession) -> Self {
         self.clone()
     }
@@ -132,10 +135,14 @@ pub trait Backend: Clone + Send + Sync + 'static {
         &self,
         actor: CheckContext,
     ) -> impl Future<Output = Result<Option<Vec<Policy>>, Error>> + Send;
+    /// Review-capable adapters return only verified, actionable command previews.
+    /// Query-only adapters leave approval review unavailable.
     fn approvals(
         &self,
-        actor: CheckContext,
-    ) -> impl Future<Output = Result<Option<Vec<super::approvals::Pending>>, Error>> + Send;
+        _actor: CheckContext,
+    ) -> impl Future<Output = Result<Option<Vec<super::approvals::Pending>>, Error>> + Send {
+        async { Ok(None) }
+    }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct PendingBackend;
@@ -167,17 +174,10 @@ impl Backend for PendingBackend {
     async fn policy(&self, _: CheckContext) -> Result<Option<Vec<Policy>>, Error> {
         Ok(None)
     }
-    async fn approvals(
-        &self,
-        _: CheckContext,
-    ) -> Result<Option<Vec<super::approvals::Pending>>, Error> {
-        Ok(None)
-    }
 }
-/// Bridge to current RBAC, verified query results and immutable approval evidence.
+/// Bridge to current RBAC and verified Game query results.
 #[derive(Debug, Clone)]
 pub struct StoredMetadata<A> {
-    pool: PgPool,
     auth: crate::rbac::Authorizer<A>,
     store: crate::control::Store,
     channel: Option<super::StoredChannel>,
@@ -191,7 +191,6 @@ impl<A: crate::rbac::AccountStateReader> StoredMetadata<A> {
 
     pub fn new(pool: PgPool, flags: Flags, accounts: A, config: crate::control::Config) -> Self {
         Self {
-            pool: pool.clone(),
             auth: crate::rbac::Authorizer::new(pool.clone(), accounts).with_game_flags(
                 crate::rbac::GamePermissionFlags {
                     enabled: flags.console,
@@ -393,43 +392,6 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         };
         Ok(Some(super::projection::policy(&value)?))
     }
-
-    async fn approvals(
-        &self,
-        actor: CheckContext,
-    ) -> Result<Option<Vec<super::approvals::Pending>>, Error> {
-        if !self.permitted(actor, "admin.roles.manage").await {
-            return Err(Error::Denied);
-        }
-        let rows = sqlx::query("SELECT r.request_id,r.actor,r.operation,r.target,r.expires_at::text,p.preview_digest,p.preview,p.permission FROM admin_control_requests r JOIN admin_control_previews p ON p.id=r.request_id WHERE r.risk_class='R4' AND r.dry_run AND r.status='succeeded' AND p.requester=r.actor AND p.operation=r.operation AND EXISTS(SELECT 1 FROM admin_control_agents g WHERE g.agent_id=r.agent_id AND g.last_seen_at>clock_timestamp()-interval '30 seconds' AND g.last_seen_at<=clock_timestamp() AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds)) AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes)) AND g.advertised_operations @> jsonb_build_array(jsonb_build_object('operation',r.operation,'operation_version',r.operation_version,'kind',r.kind)) AND NOT EXISTS(SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch AND (r.target->>'world_id'=ANY(other.served_worlds) OR r.target->>'node_id'=ANY(other.served_nodes)))) AND r.expires_at>clock_timestamp() AND p.requester<>$1 AND p.created_at>clock_timestamp()-interval '30 minutes' AND NOT EXISTS(SELECT 1 FROM admin_control_approvals a WHERE a.preview_id=p.id) ORDER BY p.created_at DESC LIMIT 100")
-            .bind(actor.account).fetch_all(&self.pool).await?;
-        use sqlx::Row;
-        let mut pending = Vec::new();
-        for row in rows {
-            let operation: String = row.try_get("operation")?;
-            let permission: String = row.try_get("permission")?;
-            let permission: &'static str = match permission.parse::<Permission>() {
-                Ok(p) => p.as_str(),
-                Err(_) => continue,
-            };
-            if !self.permitted(actor, permission).await {
-                continue;
-            }
-            let target: serde_json::Value = row.try_get("target")?;
-            pending.push(super::approvals::Pending {
-                request_id: row.try_get("request_id")?,
-                requester: row.try_get("actor")?,
-                operation,
-                target: super::projection::target(&target)?,
-                expires_at: row.try_get("expires_at")?,
-                preview_digest: row.try_get("preview_digest")?,
-                preview: super::projection::preview(
-                    &row.try_get::<serde_json::Value, _>("preview")?,
-                )?,
-            });
-        }
-        Ok(Some(pending))
-    }
 }
 pub(crate) struct Console<B> {
     pub pool: PgPool,
@@ -472,11 +434,6 @@ where
         ("/admin/console/players", Permission::Access, "players"),
         ("/admin/console/audit", Permission::Access, "audit"),
         ("/admin/console/access", Permission::ManageRoles, "access"),
-        (
-            "/admin/console/approvals",
-            Permission::ManageRoles,
-            "approvals",
-        ),
     ] {
         let page = match area {
             "players" => Router::new().route(
@@ -484,7 +441,6 @@ where
                 get(super::players::page::<B>).post(super::players::search::<B>),
             ),
             "audit" => Router::new().route(path, get(super::audit::page::<B>)),
-            "approvals" => Router::new().route(path, get(super::approvals::page::<B>)),
             _ => Router::new().route(path, get(page::<B>)),
         }
         .with_state(state.clone());
@@ -495,6 +451,18 @@ where
             identity.clone(),
             accounts.clone(),
             permission,
+        ));
+    }
+    if flags.console && B::APPROVAL_REVIEW {
+        routes = routes.merge(crate::web::guarded(
+            Router::new()
+                .route("/admin/console/approvals", get(super::approvals::page::<B>))
+                .with_state(state),
+            pool.clone(),
+            panel.clone(),
+            identity.clone(),
+            accounts.clone(),
+            Permission::ManageRoles,
         ));
     }
     if flags.console {
@@ -573,7 +541,6 @@ pub(crate) struct Page {
     pub access: String,
     pub invitations: Option<String>,
     pub is_access: bool,
-    pub approvals: String,
     pub sanction_reviews: Option<String>,
     pub search: bool,
     pub csrf: String,
@@ -609,7 +576,6 @@ impl Page {
             access: tr(lang, "access"),
             invitations: None,
             is_access: title == "access",
-            approvals: tr(lang, "approvals"),
             sanction_reviews: None,
             search: false,
             csrf: String::new(),

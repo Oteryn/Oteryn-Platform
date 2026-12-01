@@ -24,7 +24,7 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
  }else await context.addCookies(cookies);
  let target=sample(row.route,lang);
  if (row.route==='/admin/control/step-up' && row.method==='GET') {
-   expect((await page.request.get(target)).status()).toBe(422);
+   expect((await page.request.get(target)).status()).toBe(404);
    target+='?request_id=019a541b-a000-7000-8000-000000000001';
  }
  if (row.route==='/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}') {

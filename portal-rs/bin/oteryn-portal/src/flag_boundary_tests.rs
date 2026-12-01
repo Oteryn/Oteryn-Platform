@@ -344,6 +344,11 @@ mod flag_boundary {
         run_case("game_staff_browser_permissions", false)
     }
 
+    #[test]
+    fn game_control_browser_waits_for_request_adapter() -> TestResult {
+        run_case("game_control_browser_waits_for_request_adapter", false)
+    }
+
     fn run_case(test: &str, referrals_enabled: bool) -> TestResult {
         if std::env::var_os(CHILD).is_some() {
             return tokio::runtime::Builder::new_current_thread()
@@ -357,6 +362,10 @@ mod flag_boundary {
         let route_profiles = tempfile::tempdir()?;
         if test == "game_staff_browser_permissions" {
             return launch_case(test, false, route_profiles.path(), "game-staff");
+        }
+        if test == "game_control_browser_waits_for_request_adapter" {
+            launch_case(test, false, route_profiles.path(), "game-controls-off")?;
+            return launch_case(test, false, route_profiles.path(), "game-controls-on");
         }
         if test == "flags_off_keep_routes_jobs_and_tables_inert" {
             launch_case(test, false, route_profiles.path(), "enabled")?;
@@ -471,6 +480,14 @@ mod flag_boundary {
         if test == "game_staff_browser_permissions" {
             enable_route_profile(&mut command, tls.path())?;
             command.env(ROUTE_PROFILE, route_profile);
+        }
+        if test == "game_control_browser_waits_for_request_adapter" {
+            command.env(ROUTE_PROFILE, route_profile)
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_ADMIN_CONSOLE", "true")
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "flag-boundary-notification-key-00000000")
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://localhost/unsubscribe")
+                .env("OTERYN_ADMIN_CONTROL", if route_profile == "game-controls-on" { "true" } else { "false" });
         }
         if test == "flags_off_keep_routes_jobs_and_tables_inert" {
             let route_dir = if route_profile.is_empty() {
@@ -646,6 +663,9 @@ mod flag_boundary {
             if profile == "game-staff" {
                 return exercise_game_staff_routes(pool).await;
             }
+            if matches!(profile, "game-controls-off" | "game-controls-on") {
+                return exercise_unavailable_game_controls(pool).await;
+            }
             if profile == "enabled" {
                 game_purposes_share_the_internal_mtls_address().await?;
             }
@@ -777,6 +797,71 @@ mod flag_boundary {
         )
         .await?;
         Ok((account, staff))
+    }
+
+    async fn exercise_unavailable_game_controls(pool: &PgPool) -> TestResult {
+        let (actor, reviewer) = seed_browser_accounts(pool).await?;
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission)
+             SELECT id,'game.world.ops' FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING",
+        ).execute(pool).await?;
+        sqlx::query(
+            "INSERT INTO admin_control_agents(agent_id,build,catalog_digest,advertised_operations,
+                served_worlds,served_nodes,owner_epoch)
+             VALUES('fixture','fixture',sha256('fixture'::bytea),
+                 '[{\"operation\":\"world.retire\",\"operation_version\":1,\"kind\":\"command\"}]',
+                 ARRAY['world-a'],ARRAY[]::text[],1)",
+        ).execute(pool).await?;
+        sqlx::query(
+            "INSERT INTO admin_control_requests(request_id,admin_operation_id,operation,operation_version,
+                kind,target,params,params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,
+                nonce,signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES($1,$1,'world.retire',1,'command','{\"world_id\":\"world-a\"}','{}',sha256('{}'::bytea),
+                 true,'R4',$2,'{}','[]',now(),now()+interval '10 minutes',
+                 decode(repeat('01',16),'hex'),'fixture','{}'::bytea,decode(repeat('01',64),'hex'),
+                 'succeeded','fixture',now())",
+        ).bind(id).bind(actor).execute(pool).await?;
+        sqlx::query(
+            "INSERT INTO admin_control_previews(id,requester,operation,permission,intent_digest,preview_digest,preview,reason)
+             VALUES($1,$2,'world.retire','game.world.ops',repeat('a',64),repeat('b',64),
+                '{\"effects\":[{\"aggregate\":\"world\",\"id\":\"world-a\"}]}',
+                '{\"code\":\"TEST\",\"text\":\"fixture\"}')",
+        ).bind(id).bind(actor).execute(pool).await?;
+
+        let addr = std::env::var("OTERYN_BIND")?.parse()?;
+        for path in [
+            format!("/admin/control/approvals/{id}"),
+            format!("/admin/control/step-up?request_id={id}"),
+            format!("/admin/control/step-up?request_id={}", Uuid::now_v7()),
+            "/admin/control/step-up?request_id=invalid".into(),
+        ] {
+            for method in ["GET", "POST"] {
+                let response = exchange(addr, None, method, &path).await?;
+                assert_eq!(response.split_whitespace().nth(1), Some("404"), "{method} {path}");
+            }
+        }
+        for lang in ["en", "pl"] {
+            let page = exchange(addr, None, "GET", &format!("/admin/console/access?lang={lang}")).await?;
+            assert_eq!(page.split_whitespace().nth(1), Some("200"));
+            assert!(page.contains(&format!("<html lang=\"{lang}\"")));
+            assert!(!page.contains("href=\"/admin/console/approvals"));
+            let system = exchange(addr, None, "GET", &format!("/admin/system?lang={lang}")).await?;
+            assert_eq!(system.split_whitespace().nth(1), Some("200"));
+            assert!(!system.contains("OTERYN_ADMIN_CONTROL"));
+            let queue = exchange(addr, None, "GET", &format!("/admin/console/approvals?lang={lang}")).await?;
+            assert_eq!(queue.split_whitespace().nth(1), Some("404"));
+            assert!(!queue.contains(&id.to_string()));
+        }
+        let durable: (i64, i64, i64, i64, bool) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM admin_control_approvals),
+                    (SELECT count(*) FROM admin_control_step_up_attempts),
+                    (SELECT count(*) FROM admin_control_requests),
+                    (SELECT count(*) FROM admin_control_previews),
+                    EXISTS(SELECT FROM web_sessions WHERE account_id=$1 AND data ? 'admin_control_request_step_up')",
+        ).bind(reviewer).fetch_one(pool).await?;
+        assert_eq!(durable, (0, 0, 1, 1, false));
+        Ok(())
     }
 
     async fn exercise_game_staff_routes(pool: &PgPool) -> TestResult {
@@ -1977,6 +2062,30 @@ mod flag_boundary {
                 }
             }
         }
+        // Browser Game controls stay unmounted until a request-bound adapter is available.
+        for method in ['G', 'P'] {
+            for path in [
+                "/admin/control/step-up",
+                "/admin/control/approvals/019ad000-0000-7000-8000-000000000001",
+            ] {
+                probes.insert(Probe {
+                    listener: Listener::Public,
+                    method,
+                    path: path.into(),
+                    status: 404,
+                    location: None,
+                    fallback: true,
+                });
+            }
+        }
+        probes.insert(Probe {
+            listener: Listener::Public,
+            method: 'G',
+            path: "/admin/console/approvals".into(),
+            status: 404,
+            location: None,
+            fallback: true,
+        });
         // Staff invitations use the existing admin host guard. Public
         // confirmation with a missing token also returns 404.
         for (method, path) in [
@@ -2027,10 +2136,15 @@ mod flag_boundary {
                 "/admin/system",
                 "/console",
                 "/admin/console",
-                "/admin/control",
                 "/{lang}/admin/store/codes",
             ],
             registration_removed: false,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_ADMIN_PANEL"],
+            paths: &["/{lang}/staff-invitation"],
+            registration_removed: true,
             disabled_status: None,
         },
         RoutePrerequisites {
@@ -2066,12 +2180,6 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_ADMIN_CONSOLE"],
             paths: &["/console", "/admin/console"],
-            registration_removed: true,
-            disabled_status: None,
-        },
-        RoutePrerequisites {
-            flags: &["OTERYN_ADMIN_CONTROL"],
-            paths: &["/admin/control"],
             registration_removed: true,
             disabled_status: None,
         },
@@ -2676,7 +2784,9 @@ mod flag_boundary {
         } else {
             ("localhost", SESSION)
         };
-        let fields = if path.ends_with("/account/privacy/delete/cancel") {
+        let fields = if path.starts_with("/admin/control/step-up") {
+            "&code=123456"
+        } else if path.ends_with("/account/privacy/delete/cancel") {
             "&current_password=boundary+test+password"
         } else if path.contains("/support/tickets/") && path.ends_with("/status") {
             "&lock_version=1&status=closed"

@@ -108,8 +108,8 @@
     "route": "/admin/console/approvals",
     "actor": "staff",
     "method": "GET",
-    "status": 200,
-    "reason": "page, redirect alias or resource read"
+    "status": 404,
+    "reason": "request-bound Game approval adapter is unavailable"
   },
   {
     "crate": "admin",
@@ -148,16 +148,16 @@
     "route": "/admin/control/step-up",
     "actor": "staff",
     "method": "GET",
-    "status": 200,
-    "reason": "step-up form for a valid request ID"
+    "status": 404,
+    "reason": "request-bound Game approval adapter is unavailable"
   },
   {
     "crate": "admin",
     "route": "/admin/control/approvals/{id}",
     "actor": "staff",
     "method": "GET",
-    "status": 403,
-    "reason": "missing fixture reference is refused"
+    "status": 404,
+    "reason": "request-bound Game approval adapter is unavailable"
   },
   {
     "crate": "admin",

@@ -29,7 +29,7 @@ fn flags_are_strict_booleans_and_labels_exist_in_both_locales() {
     for lang in ["en", "pl"] {
         let locale = Locale::new(lang);
         let flags = registry::flags(&locale, |name| match name {
-            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_PANEL" | "OTERYN_ADMIN_CONTROL" => Some("true".into()),
             "OTERYN_ACCOUNT_LOGIN" => Some("TRUE".into()),
             "OTERYN_ACCOUNT_MFA" => Some("false".into()),
             "OTERYN_ACCOUNT_SESSIONS" => Some("1".into()),
@@ -37,6 +37,7 @@ fn flags_are_strict_booleans_and_labels_exist_in_both_locales() {
             _ => None,
         });
         assert!(flags.iter().all(|flag| !flag.description.is_empty()));
+        assert!(flags.iter().all(|flag| flag.name != "OTERYN_ADMIN_CONTROL"));
         let enabled: Vec<_> = flags
             .iter()
             .filter(|flag| flag.enabled)

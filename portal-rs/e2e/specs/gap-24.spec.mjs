@@ -12,7 +12,9 @@ test('staff can track a verified Console result and see agent readiness', async 
   const agent = adminControlAgent();
   await agent.connect();
   try {
-    expect((await page.goto(`/admin/console/approvals?lang=${lang}`)).status()).toBe(200);
+    expect((await page.goto(`/admin/console/approvals?lang=${lang}`)).status()).toBe(404);
+    expect((await page.goto(`/admin/console/players?lang=${lang}`)).status()).toBe(200);
+    await expect(page.locator('nav a[href^="/admin/console/approvals"]')).toHaveCount(0);
     await page.getByRole('navigation').getByRole('link', {name: localized('Dostęp', 'Access'), exact: true}).click();
     const authority = page.locator('main section').filter({
       has: page.getByRole('heading', {name: localized('Weryfikacja wyników agentów', 'Agent result verification')}),

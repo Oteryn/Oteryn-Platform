@@ -79,8 +79,7 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
             origin: config.csrf_origin(),
             destination,
         });
-    } else if !under(unlocalized(path), "/admin")
-        && !under(unlocalized(path), "/console")
+    } else if !oteryn_admin::web::staff_route_path(path)
         && !path.starts_with("/static/")
         && path != "/favicon.ico"
     {

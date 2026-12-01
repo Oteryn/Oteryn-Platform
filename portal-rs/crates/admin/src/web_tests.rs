@@ -160,17 +160,26 @@ async fn client_build_qualification_uses_the_staff_session() {
 }
 
 #[test]
-fn staff_return_path_stays_inside_admin_after_url_normalization() {
+fn staff_return_path_stays_inside_staff_families_after_url_normalization() {
     for target in [
         "/admin",
         "/admin/roles?view=active",
         "/admin/items/caf%C3%A9",
+        "/console/worlds?lang=pl",
+        "/pl/admin/support/tickets/123?filter=active",
+        "/en/admin/support/tickets/123",
+        "/en/console/database",
     ] {
         assert_eq!(admin_return_path(target), Some(target));
     }
     for target in [
         "/en/",
         "/administrator",
+        "/pl/consolex/worlds",
+        "/en/administer",
+        "/console/%2e%2e/en/news",
+        "/pl/admin/..%5cen/news",
+        "/pl//outside.example.test",
         "admin",
         "https://staff.example.test/admin",
         "//outside.example.test/admin",
@@ -243,7 +252,12 @@ fn localized_responsive_labelled_template() {
             grant: text(lang, "grant"),
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
-            roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
+            roles: vec![RoleOverview {
+                id: Uuid::now_v7(),
+                key: "<unsafe>".into(),
+                permissions: "<unsafe>".into(),
+                revision: String::new(),
+            }],
             manage: true,
             next: None,
             invitations_label: None,

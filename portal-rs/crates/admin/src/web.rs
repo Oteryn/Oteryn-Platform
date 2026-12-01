@@ -209,14 +209,15 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         })
         && std::env::var("OTERYN_REPORTS_UNJUSTIFIED_LIMIT")
             .map_or(true, |v| v.parse::<u8>().is_ok_and(|n| n > 0));
+    let config = config_from_env()?;
     let router = panel_router(
         pool.clone(),
-        config_from_env()?,
+        config.clone(),
         PortalIdentity::configured(pool.clone()),
         PortalIdentity::configured(pool.clone()),
         std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
     );
-    let router = router.merge(invitations::acceptance_router(pool.clone()));
+    let router = router.merge(invitations::acceptance_router(pool.clone(), &config));
     let router = router.merge(crate::errors::configured_router(pool.clone())?);
     let router = router.merge(crate::newsletter::configured_router(pool)?);
     let router = if std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() == Ok("true") {
@@ -511,7 +512,22 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept only origin-relative admin paths that stay under /admin after URL normalization.
+/// Route families admitted by the dedicated staff host.
+pub fn staff_route_path(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/en")
+        .or_else(|| path.strip_prefix("/pl"))
+        .filter(|tail| tail.starts_with('/'))
+        .unwrap_or(path);
+    ["/admin", "/console"].iter().any(|root| {
+        path == *root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|tail| tail.starts_with('/'))
+    })
+}
+
+/// Accept only origin-relative paths that stay in a staff route family after URL normalization.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -522,10 +538,7 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     }
     let uri: axum::http::Uri = target.parse().ok()?;
     let path = uri.path();
-    if uri.scheme().is_some()
-        || uri.authority().is_some()
-        || !(path == "/admin" || path.starts_with("/admin/"))
-    {
+    if uri.scheme().is_some() || uri.authority().is_some() || !staff_route_path(path) {
         return None;
     }
     let path = path.to_ascii_lowercase();
@@ -790,7 +803,7 @@ struct Page {
     grant: String,
     revoke: String,
     csrf: String,
-    roles: Vec<(Uuid, String)>,
+    roles: Vec<RoleOverview>,
     manage: bool,
     invitations_label: Option<String>,
     next: Option<Uuid>,
@@ -825,17 +838,34 @@ struct RolePageQuery {
     grant_after: Option<Uuid>,
     lang: Option<String>,
 }
+pub(crate) struct RoleOverview {
+    pub(crate) id: Uuid,
+    key: String,
+    permissions: String,
+    revision: String,
+}
 pub(crate) async fn role_page(
     pool: &PgPool,
     after: Option<Uuid>,
-) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id,key FROM roles WHERE ($1::uuid IS NULL OR id>$1) ORDER BY id LIMIT $2",
+) -> Result<Vec<RoleOverview>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, time::OffsetDateTime, Vec<String>)> = sqlx::query_as(
+        "SELECT r.id,r.key,r.updated_at,ARRAY(
+             SELECT permission FROM role_permissions WHERE role_id=r.id ORDER BY permission
+         ) FROM roles r WHERE ($1::uuid IS NULL OR r.id>$1) ORDER BY r.id LIMIT $2",
     )
     .bind(after)
     .bind(ROLE_PAGE_SIZE)
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, key, updated_at, permissions)| RoleOverview {
+            id,
+            key,
+            revision: crate::rbac::permission_revision(id, updated_at, &permissions),
+            permissions: permissions.join(" "),
+        })
+        .collect())
 }
 pub(crate) async fn holder_batch(
     pool: &PgPool,
@@ -1166,7 +1196,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         audit_evidence_link,
         csrf,
         next: (roles.len() == ROLE_PAGE_SIZE as usize)
-            .then(|| roles.last().map(|r| r.0))
+            .then(|| roles.last().map(|r| r.id))
             .flatten(),
         roles,
         manage,
@@ -1250,6 +1280,7 @@ struct RoleForm {
     grant_request: Uuid,
     #[serde(default)]
     version: i32,
+    permission_revision: Option<String>,
 }
 async fn change<I: StaffSession, A: AccountStateReader>(
     State(s): State<Arc<Panel<I, A>>>,
@@ -1281,21 +1312,33 @@ async fn change<I: StaffSession, A: AccountStateReader>(
             let Ok(permissions) = permissions else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
-            let change = if form.action == "create" {
-                Change::CreateRole {
-                    key: &form.key,
-                    permissions: &permissions,
-                }
+            let request_id = Uuid::now_v7();
+            if form.action == "create" {
+                s.auth
+                    .change_from_panel(
+                        context,
+                        request_id,
+                        Change::CreateRole {
+                            key: &form.key,
+                            permissions: &permissions,
+                        },
+                    )
+                    .await
             } else {
-                Change::SetPermissions {
-                    role: form.role,
-                    permissions: &permissions,
-                }
-            };
-            s.auth
-                .change_from_panel(context, Uuid::now_v7(), change)
-                .await
-                .map(|_| ())
+                let Some(revision) = form.permission_revision.as_deref() else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                s.auth
+                    .replace_permissions_from_panel(
+                        context,
+                        request_id,
+                        form.role,
+                        &permissions,
+                        revision,
+                    )
+                    .await
+            }
+            .map(|_| ())
         }
         "grant" if !form.account.is_nil() && !form.role.is_nil() => s
             .auth

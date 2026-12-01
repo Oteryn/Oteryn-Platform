@@ -64,7 +64,9 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         origin: origin.trim_end_matches('/').into(),
     });
     registry.register("email.verify", mailer.clone())?;
-    if InvitationKey::configured().is_some() {
+    if oteryn_admin::web::PanelConfig::configured()?.admin_panel
+        && InvitationKey::configured().is_some()
+    {
         registry.register(staff::MAIL_JOB, mailer.clone())?;
     }
     registry.register("email.account_exists", mailer)?;
@@ -459,4 +461,86 @@ fn admission_with_readiness(app: axum::Router, ready: bool) -> axum::Router {
             next.run(request).await
         },
     ))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn postgres_worker_pauses_invitation_lease_and_resumes_after_panel_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    const SCHEMA: &str = "INVITATION_WORKER_TEST_SCHEMA";
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(move |conn, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1,false)")
+                        .bind(schema)
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        let registry = crate::worker::configured(pool.clone()).await?;
+        registry.batch(&pool).await?;
+        pool.close().await;
+        return Ok(());
+    }
+    let db = crate::reset_http::tests::db::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(pool)
+        .await?;
+    let invite = uuid::Uuid::now_v7();
+    let account = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,state,attempts,leased_until)
+         VALUES ($1,jsonb_build_object('invitation',$2::uuid),'invite','running',1,now()-interval '1 second'),
+                ('email.verify',jsonb_build_object('account_id',$3::uuid,'locale','en','token',repeat('0',64)),
+                 'verification','pending',0,NULL),
+                ('email.staff-invite',jsonb_build_object('invitation',$2::uuid),'rollback','pending',0,NULL)",
+    ).bind(staff::MAIL_JOB).bind(invite).bind(account).execute(pool).await?;
+    for (panel, expected) in [
+        ("false", ("running", 1)),
+        ("true", ("done", 2)),
+        ("true", ("done", 2)),
+    ] {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "postgres_worker_pauses_invitation_lease_and_resumes_after_panel_restart",
+                "--nocapture",
+            ])
+            .env(SCHEMA, &schema)
+            .env("OTERYN_ADMIN_PANEL", panel)
+            .env("OTERYN_ADMIN_HOST", "staff.example.test")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_SMTP_HOST", "smtp.example.test")
+            .env("OTERYN_SMTP_PORT", "587")
+            .env("OTERYN_SMTP_TLS_MODE", "starttls")
+            .env("OTERYN_SMTP_USERNAME", "fixture")
+            .env("OTERYN_SMTP_PASSWORD", "fixture")
+            .env("OTERYN_SMTP_FROM", "portal@example.test")
+            .env("OTERYN_MAIL_FROM", "portal@example.test")
+            .status()?;
+        assert!(result.success(), "panel={panel}");
+        let jobs: Vec<(String, String, i32)> = sqlx::query_as(
+            "SELECT idempotency_key,state,attempts FROM outbox ORDER BY idempotency_key",
+        )
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(
+            jobs,
+            [
+                ("invite".into(), expected.0.into(), expected.1),
+                ("rollback".into(), "pending".into(), 0),
+                ("verification".into(), "done".into(), 1),
+            ]
+        );
+    }
+    db.close().await
 }

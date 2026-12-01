@@ -145,12 +145,18 @@ async fn finish_mfa(
     app: &Router,
     host: &str,
     sign_in: &str,
-    recovery_code: &str,
+    (attempt, recovery_code): (usize, &str),
     destination: &str,
 ) -> TestResult<String> {
+    // Each independent sign-in originates from a distinct fixture address.
+    let peer = ConnectInfo(SocketAddr::from((
+        [127, 0, 0, u8::try_from(attempt + 1)?],
+        1234,
+    )));
+    let request = |path: &str| browser_request(path, host).extension(peer);
     let response = app
         .clone()
-        .oneshot(browser_request(sign_in, host).body(Body::empty())?)
+        .oneshot(request(sign_in).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
     if host == STAFF {
@@ -163,7 +169,7 @@ async fn finish_mfa(
     }
 
     let post = |path: &str, cookie: &str, data: String| {
-        browser_request(path, host)
+        request(path)
             .method(Method::POST)
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, format!("https://{host}"))
@@ -185,7 +191,7 @@ async fn finish_mfa(
     let response = app
         .clone()
         .oneshot(
-            browser_request("/en/mfa/challenge", host)
+            request("/en/mfa/challenge")
                 .header(header::COOKIE, &pending_cookie)
                 .body(Body::empty())?,
         )
@@ -233,6 +239,16 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_ADMIN_CONSOLE", "true")
+            .env("OTERYN_SUPPORT_TICKETS", "true")
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_KEY",
+                "staff-host-test-notification-00000000",
+            )
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                format!("https://{PUBLIC}/unsubscribe"),
+            )
             .env("OTERYN_MFA_KEY", "07".repeat(32))
             .status()?;
         assert!(result.success());
@@ -263,6 +279,21 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
 
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+         SELECT id,unnest(ARRAY['game.world.read','support.tickets.manage'])
+         FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING",
+    )
+    .execute(pool)
+    .await?;
+    let ticket: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO tickets(account_id,request_key,category,subject)
+         VALUES($1,uuidv7(),'account','Existing staff case') RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
         .merge(oteryn_content::news::configured_router(pool.clone())?)
@@ -272,6 +303,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             identity.clone(),
             identity,
         ))
+        .merge(oteryn_admin::console::configured_router(pool.clone())?)
+        .merge(oteryn_support::tickets::configured_router(pool.clone())?)
         .merge(crate::login_http::configured_router(pool.clone()));
     let app = crate::mfa_http::configured(app, pool.clone())?;
     let app = app.layer(middleware::from_fn_with_state(
@@ -297,7 +330,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
     assert!(location.starts_with("/login?"));
-    let mut codes = codes.iter();
+    let mut codes = codes.iter().map(String::as_str).enumerate();
     let cookie = finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, "/admin").await?;
     let admin = app
         .clone()
@@ -317,6 +350,39 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
     finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, path).await?;
+    for (path, lang, marker) in [
+        ("/console/worlds?lang=pl".to_owned(), "pl", "lang=\"pl\""),
+        (
+            format!("/en/admin/support/tickets/{ticket}"),
+            "en",
+            "Existing staff case",
+        ),
+        (
+            format!("/pl/admin/support/tickets/{ticket}"),
+            "pl",
+            "Existing staff case",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(browser_request(&path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+        let location = response.headers()[header::LOCATION].to_str()?;
+        let cookie = finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, &path).await?;
+        let response = app
+            .clone()
+            .oneshot(
+                browser_request(&path, STAFF)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!("lang=\"{lang}\"")), "{path}");
+        assert!(html.contains(marker), "{path}");
+    }
     for rejected in ["/en/news", "https://outside.example.test/admin"] {
         let query = serde_urlencoded::to_string([("next", rejected)])?;
         finish_mfa(
@@ -368,4 +434,168 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
     ));
     assert!(!shares_public_host("staff.example", None));
     assert!(!shares_public_host("", Some("https://portal.example")));
+}
+
+#[tokio::test]
+async fn postgres_staff_invitation_panel_gate_preserves_membership_and_sessions() -> TestResult {
+    const CHILD: &str = "STAFF_INVITATION_GATE_TEST_CHILD";
+    let Ok(enabled) = std::env::var(CHILD) else {
+        for panel in ["false", "true"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "postgres_staff_invitation_panel_gate_preserves_membership_and_sessions",
+                    "--nocapture",
+                ])
+                .env(CHILD, panel)
+                .env("OTERYN_ADMIN_PANEL", panel)
+                .env("OTERYN_ADMIN_HOST", STAFF)
+                .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+                .status()?;
+            assert!(result.success(), "panel={panel}");
+        }
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let inviter: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('inviter@example.test','test','active','en',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(inviter)
+    .execute(pool)
+    .await?;
+    let app = configured(
+        public_routes(pool.clone())
+            .merge(oteryn_admin::web::configured_router(pool.clone())?)
+            .layer(axum::Extension(oteryn_web::ratelimit::RateLimiter::new(
+                pool.clone(),
+            ))),
+    )?;
+    for (index, lang) in ["pl", "en"].into_iter().enumerate() {
+        let email = format!("invitee-{lang}@example.test");
+        let account: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,'test','active',$2,now()) RETURNING id",
+        )
+        .bind(&email)
+        .bind(lang)
+        .fetch_one(pool)
+        .await?;
+        sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+            .bind(account)
+            .bind(vec![42_u8; 32])
+            .execute(pool)
+            .await?;
+        let token = char::from(b'a' + u8::try_from(index)?)
+            .to_string()
+            .repeat(86);
+        let invite: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+             SELECT $1,$2,id,$3,sha256(convert_to($4,'UTF8')),now()+interval '1 day'
+             FROM roles WHERE key='support' RETURNING staff_invitations.id",
+        )
+        .bind(inviter)
+        .bind(&email)
+        .bind(lang)
+        .bind(&token)
+        .fetch_one(pool)
+        .await?;
+        let session = format!("{:064x}", index + 1);
+        let csrf = "c".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                 idle_expires_at,absolute_expires_at,authorization_generation)
+             SELECT sha256(convert_to($2,'UTF8')),id,$3,'fixture',now()+interval '1 hour',
+                 now()+interval '1 day',native_security_generation FROM accounts WHERE id=$1",
+        )
+        .bind(account)
+        .bind(&session)
+        .bind(&csrf)
+        .execute(pool)
+        .await?;
+        let cookie = format!("{COOKIE_NAME}={session}");
+        let path = format!("/{lang}/staff-invitation");
+        let confirmation = app
+            .clone()
+            .oneshot(
+                browser_request(&format!("{path}?token={token}"), PUBLIC)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let post = |token: &str, csrf: &str| {
+            browser_request(&path, PUBLIC)
+                .method(Method::POST)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, format!("https://{PUBLIC}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token}&_csrf={csrf}")))
+        };
+        if enabled == "true" {
+            assert_eq!(confirmation.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(confirmation.into_body(), 32_768).await?.to_vec())?;
+            assert!(html.contains(&format!("action=\"{path}\"")));
+            assert!(html.contains(&format!("lang=\"{lang}\"")));
+            for (input, proof, status) in [
+                (token.as_str(), "bad-csrf", StatusCode::FORBIDDEN),
+                ("invalid", csrf.as_str(), StatusCode::NOT_FOUND),
+            ] {
+                assert_eq!(
+                    app.clone().oneshot(post(input, proof)?).await?.status(),
+                    status
+                );
+            }
+        } else {
+            assert_eq!(confirmation.status(), StatusCode::NOT_FOUND);
+        }
+        let response = app.clone().oneshot(post(&token, &csrf)?).await?;
+        let accepted = enabled == "true";
+        assert_eq!(
+            response.status(),
+            if accepted {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+        let html = String::from_utf8(to_bytes(response.into_body(), 32_768).await?.to_vec())?;
+        assert_eq!(
+            html.contains(&format!("https://{STAFF}/{lang}/login")),
+            accepted
+        );
+        if accepted {
+            assert_eq!(
+                app.clone().oneshot(post(&token, &csrf)?).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let durable: (bool, bool, bool, i64) = sqlx::query_as(
+            "SELECT accepted_at IS NOT NULL,
+                EXISTS(SELECT FROM account_roles WHERE account_id=$2 AND role_id=i.role_id),
+                EXISTS(SELECT FROM web_sessions WHERE account_id=$2),
+                (SELECT count(*) FROM audit_log WHERE target=i.id::text AND action='rbac.invitation.accepted')
+             FROM staff_invitations i WHERE id=$1",
+        ).bind(invite).bind(account).fetch_one(pool).await?;
+        assert_eq!(
+            durable,
+            (accepted, accepted, !accepted, i64::from(accepted))
+        );
+    }
+    assert_eq!(
+        app.oneshot(browser_request("/en/", PUBLIC).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    db.close().await?;
+    Ok(())
 }

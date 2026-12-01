@@ -1,6 +1,8 @@
 use super::{AccountState, AccountStateReader, Authorizer, CheckContext, Error, Permission};
 use crate::audit::{self, AuditContext, Entry};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Changes require `admin.roles.manage`. Protected panel grants use the
@@ -55,7 +57,8 @@ impl<A: AccountStateReader> Authorizer<A> {
         request_id: Uuid,
         change: Change<'_>,
     ) -> Result<Option<Uuid>, Error> {
-        self.change_impl(context, request_id, change, false).await
+        self.change_impl(context, request_id, change, false, None)
+            .await
     }
 
     /// Browser role edits cannot bypass privileged-grant approval or alter the
@@ -66,7 +69,26 @@ impl<A: AccountStateReader> Authorizer<A> {
         request_id: Uuid,
         change: Change<'_>,
     ) -> Result<Option<Uuid>, Error> {
-        self.change_impl(context, request_id, change, true).await
+        self.change_impl(context, request_id, change, true, None)
+            .await
+    }
+
+    pub(crate) async fn replace_permissions_from_panel(
+        &self,
+        context: CheckContext,
+        request_id: Uuid,
+        role: Uuid,
+        permissions: &[Permission],
+        revision: &str,
+    ) -> Result<Option<Uuid>, Error> {
+        self.change_impl(
+            context,
+            request_id,
+            Change::SetPermissions { role, permissions },
+            true,
+            Some(revision),
+        )
+        .await
     }
 
     async fn change_impl(
@@ -75,6 +97,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         request_id: Uuid,
         change: Change<'_>,
         panel: bool,
+        revision: Option<&str>,
     ) -> Result<Option<Uuid>, Error> {
         if request_id.is_nil() {
             return Err(Error::InvalidInput);
@@ -156,8 +179,8 @@ impl<A: AccountStateReader> Authorizer<A> {
             Change::SetPermissions { role, permissions } => {
                 validate_permissions(permissions)?;
                 require_role(&mut tx, role).await?;
-                let (key, built_in): (String, bool) =
-                    sqlx::query_as("SELECT key,built_in FROM roles WHERE id=$1")
+                let (key, built_in, updated_at): (String, bool, OffsetDateTime) =
+                    sqlx::query_as("SELECT key,built_in,updated_at FROM roles WHERE id=$1")
                         .bind(role)
                         .fetch_one(&mut *tx)
                         .await?;
@@ -165,6 +188,17 @@ impl<A: AccountStateReader> Authorizer<A> {
                 let before: Vec<String> = sqlx::query_scalar(
                     "SELECT permission FROM role_permissions WHERE role_id = $1 ORDER BY permission")
                     .bind(role).fetch_all(&mut *tx).await?;
+                if panel && revision.is_none() {
+                    return Err(Error::InvalidInput);
+                }
+                if let Some(revision) = revision {
+                    if revision.len() != 64 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(Error::InvalidInput);
+                    }
+                    if revision != permission_revision(role, updated_at, &before) {
+                        return Err(Error::Conflict);
+                    }
+                }
                 let after = permission_ids(permissions);
                 // Nobody widens a role they hold themselves; narrowing stays allowed.
                 if after.iter().any(|p| !before.iter().any(|b| b == p)) {
@@ -193,7 +227,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                     .execute(&mut *tx)
                     .await?;
                 write_permissions(&mut tx, role, permissions).await?;
-                sqlx::query("UPDATE roles SET updated_at = now() WHERE id = $1")
+                sqlx::query("UPDATE roles SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') WHERE id = $1")
                     .bind(role)
                     .execute(&mut *tx)
                     .await?;
@@ -418,4 +452,20 @@ async fn role_holders(
         .bind(role)
         .fetch_all(connection)
         .await
+}
+
+/// Includes the actual set so maintenance and migrations changing grants also invalidate a form.
+pub(crate) fn permission_revision(
+    role: Uuid,
+    updated_at: OffsetDateTime,
+    permissions: &[String],
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(role.as_bytes());
+    digest.update(updated_at.unix_timestamp_nanos().to_be_bytes());
+    for permission in permissions {
+        digest.update(permission.as_bytes());
+        digest.update([0]);
+    }
+    format!("{:x}", digest.finalize())
 }

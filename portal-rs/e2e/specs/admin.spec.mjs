@@ -32,8 +32,14 @@ test('staff bootstrap, mandatory MFA, admin navigation and non-staff refusal',as
  expect(response.status()).toBe(200);
  fs.writeFileSync(path.join(process.env.PORTAL_E2E_AUTH_DIRECTORY,`staff-${info.project.name}.json`),JSON.stringify(await page.context().storageState()),{mode:0o600});
  const linked=await page.locator('nav a[href]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')).filter(h=>/^\/(?:pl\/|en\/)?admin(?:\/|$)|^\/console(?:\/|$)/.test(h)));
- // The step-up form is rendered only for a syntactically valid request ID.
- const stepUp='/admin/control/step-up?request_id=019b0760-3bc0-7000-8000-000000000001';
+ // A legacy control flag cannot expose review without the request-bound adapter.
+ const controlPaths=[
+   '/admin/control/step-up?request_id=019b0760-3bc0-7000-8000-000000000001',
+   '/admin/control/approvals/019b0760-3bc0-7000-8000-000000000001',
+   `/admin/console/approvals?lang=${lang}`,
+ ];
+ expect(linked.filter(h=>h.startsWith('/admin/control/')||h.startsWith('/admin/console/approvals'))).toEqual([]);
+ for(const path of controlPaths) expect((await page.request.get(path)).status(),path).toBe(404);
  const media = `/admin/media?lang=${lang}`;
  const paths = [...new Set([
    ...linked.map(path => path === '/admin/media' ? media : path),
@@ -41,8 +47,8 @@ test('staff bootstrap, mandatory MFA, admin navigation and non-staff refusal',as
    '/admin/news', '/admin/pages', '/admin/events', media, '/admin/wiki',
    '/admin/world', '/admin/commerce', '/admin/support/tickets', `/${lang}/admin/support/tickets`,
    '/admin/moderation/reports', '/admin/moderation/enforcement', `/admin/${lang}/bazaar`,
-   stepUp, `/console/dashboard?lang=${lang}`, `/admin/console/access?lang=${lang}`,
-   `/admin/console/players?lang=${lang}`, `/admin/console/approvals?lang=${lang}`,
+   `/console/dashboard?lang=${lang}`, `/admin/console/access?lang=${lang}`,
+   `/admin/console/players?lang=${lang}`,
  ])];
  const failures=[];
  const staffContext=page.context();
@@ -109,6 +115,7 @@ test('staff bootstrap, mandatory MFA, admin navigation and non-staff refusal',as
    }finally{await db.end();}
  });
  expect((await ordinary.goto('/admin')).status()).toBe(403);
- for(const path of ['/admin/support/tickets','/admin/moderation/reports','/admin/moderation/enforcement','/admin/control/step-up','/console/dashboard','/admin/console/players']) expect((await ordinary.goto(path)).status(),path).toBe(403);
+ for(const path of ['/admin/support/tickets','/admin/moderation/reports','/admin/moderation/enforcement','/console/dashboard','/admin/console/players']) expect((await ordinary.goto(path)).status(),path).toBe(403);
+ for(const path of controlPaths) expect((await ordinary.goto(path)).status(),path).toBe(404);
  await context.close();
 });
