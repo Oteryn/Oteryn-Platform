@@ -831,6 +831,220 @@ pub(crate) async fn assert_reset_completions(
 }
 
 #[tokio::test]
+async fn staff_cancelled_legacy_reset_can_be_resent_in_both_locales() -> TestResult {
+    use axum::{body::Body, http::Request};
+    use oteryn_admin::web::{PanelConfig, PortalIdentity};
+
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    let staff: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES('staff@example.test','fixture','en','active',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let role: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('mail_operator') RETURNING id")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(staff)
+        .bind(role)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission) VALUES
+         ($1,'admin.access'),($1,'mail.outbox.view')",
+    )
+    .bind(role)
+    .execute(pool)
+    .await?;
+    let admin = |admin_panel| {
+        let identity = PortalIdentity::configured_from(pool.clone(), &|name| {
+            (name == "OTERYN_MFA_KEY").then(|| "07".repeat(32))
+        });
+        oteryn_admin::web::router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel,
+                host: "staff.example.test".into(),
+            },
+            identity.clone(),
+            identity,
+        )
+    };
+    let outbox = "/admin/mail-outbox";
+    let staff_request = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("host", "staff.example.test")
+            .header("origin", "https://staff.example.test")
+    };
+
+    for (lang, source) in [("en", 2), ("pl", 3)] {
+        let public = |request_enabled| {
+            router(
+                pool.clone(),
+                key.clone(),
+                SessionLayer::new(pool.clone()),
+                Enabled(true),
+                request_enabled,
+            )
+            .layer(Extension(ConnectInfo(SocketAddr::from((
+                [127, 0, 0, source],
+                1234,
+            )))))
+        };
+        let recovery = format!("/{lang}/forgot-password");
+        let (cookie, form) = reissue_browser(&public(true), &recovery).await?;
+        let csrf = reissue_field(&form, "_csrf")?;
+        let (staff_cookie, staff_form) = reissue_browser(&public(true), &recovery).await?;
+        let staff_csrf = reissue_field(&staff_form, "_csrf")?;
+        crate::test_staff::browser(pool, staff, &staff_cookie).await?;
+
+        let email = format!("{lang}@example.test");
+        let account: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES($1,'fixture',$2,'active',now()) RETURNING id",
+        )
+        .bind(&email)
+        .bind(lang)
+        .fetch_one(pool)
+        .await?;
+        let request = || post(&recovery, &cookie, format!("_csrf={csrf}&email={email}"));
+        assert_eq!(
+            public(false).oneshot(request()).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let reissue = format!("/{lang}/reset-password/reissue/start");
+        for enabled in [false, true] {
+            let response = public(enabled)
+                .oneshot(post(
+                    &reissue,
+                    &cookie,
+                    format!("_csrf={csrf}&email=invalid"),
+                ))
+                .await?;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 100_000)
+                    .await?
+                    .to_vec(),
+            )?;
+            assert_eq!(html.contains(&format!("href=\"{recovery}\"")), enabled);
+        }
+        sqlx::query("ALTER TABLE outbox DISABLE TRIGGER capture_mail_reset_issuance")
+            .execute(pool)
+            .await?;
+        assert_eq!(
+            public(true).oneshot(request()).await?.status(),
+            StatusCode::FOUND
+        );
+        sqlx::query("ALTER TABLE outbox ENABLE TRIGGER capture_mail_reset_issuance")
+            .execute(pool)
+            .await?;
+        let job: uuid::Uuid = sqlx::query_scalar(
+            "SELECT id FROM outbox WHERE kind='email.password-reset'
+             AND payload->>'account_id'=$1::uuid::text AND mail_reset_issued_at IS NULL",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        let cancel = |csrf: &str, id: &str| {
+            let filters = format!("lang={lang}");
+            staff_request("/admin/mail-outbox/cancel")
+                .method("POST")
+                .header("cookie", &staff_cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string([
+                    ("_csrf", csrf),
+                    ("id", id),
+                    ("attempts", "0"),
+                    ("filters", &filters),
+                ])?))
+                .map_err(Box::<dyn std::error::Error>::from)
+        };
+        let job_id = job.to_string();
+        let denied = admin(false).oneshot(cancel(staff_csrf, &job_id)?).await?;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let denied = admin(true).oneshot(cancel(staff_csrf, &job_id)?).await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission) VALUES($1,'mail.outbox.cancel')",
+        )
+        .bind(role)
+        .execute(pool)
+        .await?;
+        for (csrf, id, status) in [
+            ("bad", job_id.as_str(), StatusCode::FORBIDDEN),
+            (staff_csrf, "bad", StatusCode::BAD_REQUEST),
+            (staff_csrf, job_id.as_str(), StatusCode::SEE_OTHER),
+            (staff_csrf, job_id.as_str(), StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                admin(true).oneshot(cancel(csrf, id)?).await?.status(),
+                status
+            );
+        }
+        sqlx::query(
+            "DELETE FROM role_permissions WHERE role_id=$1 AND permission='mail.outbox.cancel'",
+        )
+        .bind(role)
+        .execute(pool)
+        .await?;
+        let original: Vec<u8> = sqlx::query_scalar(
+            "UPDATE account_password_resets SET created_at=now()-interval '61 seconds'
+             WHERE account_id=$1 RETURNING token_hash",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(
+            public(true).oneshot(request()).await?.status(),
+            StatusCode::FOUND
+        );
+        let (fresh, pending, cancelled): (Vec<u8>, i64, i64) = sqlx::query_as(
+            "SELECT r.token_hash, count(*) FILTER (WHERE m.state='pending' AND o.mail_reset_issued_at=r.created_at),
+                    count(*) FILTER (WHERE m.state='cancelled' AND o.mail_reset_issued_at IS NOT NULL)
+             FROM outbox o JOIN admin_mail_outbox m ON m.id=o.id
+             JOIN account_password_resets r ON o.payload->>'account_id'=r.account_id::text
+             WHERE r.account_id=$1 GROUP BY r.token_hash",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_ne!(fresh, original);
+        assert_eq!((pending, cancelled), (1, 1));
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mail.outbox.cancelled' AND target=$2",
+        )
+        .bind(staff)
+        .bind(&job_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(audited, 1);
+        let list = admin(true)
+            .oneshot(
+                staff_request(&format!("{outbox}?lang={lang}&kind=email.password-reset"))
+                    .header("cookie", staff_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(list.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+        assert!(html.contains(&format!("data-job-id=\"{job}\" data-state=\"cancelled\"")));
+        assert!(!html.contains(&email));
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn forgot_password_replaces_unclaimed_link_after_cooldown() -> TestResult {
     let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
     let id = resend_account(&db.pool).await?;

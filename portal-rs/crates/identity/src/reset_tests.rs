@@ -53,6 +53,248 @@ fn input_and_ciphertext_refusals() -> Result<(), Box<dyn std::error::Error>> {
     assert!(DeliveryKey([18; 32]).open(&key().seal("secret")?).is_none());
     Ok(())
 }
+
+async fn legacy_reset(pool: &PgPool) -> Result<AccountId, sqlx::Error> {
+    let id = account(pool).await?;
+    sqlx::query("ALTER TABLE outbox DISABLE TRIGGER capture_mail_reset_issuance")
+        .execute(pool)
+        .await?;
+    request_with_replacement(pool, "reset@example.test", &key()).await?;
+    sqlx::query("ALTER TABLE outbox ENABLE TRIGGER capture_mail_reset_issuance")
+        .execute(pool)
+        .await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn legacy_reset_resend_recovers_cancelled_issuance_after_cooldown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let id = legacy_reset(pool).await?;
+    let email = "reset@example.test";
+    let original = token(pool).await?;
+    let (job, historical): (uuid::Uuid, serde_json::Value) = sqlx::query_as(
+        "UPDATE outbox SET state='dead',mail_cancelled_at=now()
+         WHERE kind='email.password-reset' AND mail_reset_issued_at IS NULL
+         RETURNING id,to_jsonb(outbox)",
+    )
+    .fetch_one(pool)
+    .await?;
+    request_with_replacement(pool, email, &key()).await?;
+    assert_eq!(token(pool).await?, original, "resend bypassed cooldown");
+
+    let issued_at: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+         WHERE account_id=$1 RETURNING created_at",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    request_with_replacement(pool, "invalid", &key()).await?;
+    assert_eq!(token(pool).await?, original);
+
+    // Restore the saved cancelled row with its historical NULL witness and a
+    // new PostgreSQL row version, as a logical restore would.
+    let mut restore = pool.begin().await?;
+    sqlx::query("ALTER TABLE outbox DISABLE TRIGGER capture_mail_reset_issuance")
+        .execute(&mut *restore)
+        .await?;
+    sqlx::query("DELETE FROM outbox WHERE id=$1")
+        .bind(job)
+        .execute(&mut *restore)
+        .await?;
+    sqlx::query("INSERT INTO outbox SELECT * FROM jsonb_populate_record(NULL::outbox,$1)")
+        .bind(historical)
+        .execute(&mut *restore)
+        .await?;
+    sqlx::query("ALTER TABLE outbox ENABLE TRIGGER capture_mail_reset_issuance")
+        .execute(&mut *restore)
+        .await?;
+    restore.commit().await?;
+    request_with_replacement(pool, email, &DeliveryKey([18; 32])).await?;
+    assert_eq!(token(pool).await?, original);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT mail_reset_issued_at IS NOT NULL FROM outbox WHERE id=$1"
+        )
+        .bind(job)
+        .fetch_one(pool)
+        .await?
+    );
+
+    // A transaction holding the outbox row prevents replacement.
+    let mut holder = pool.begin().await?;
+    sqlx::query("SELECT id FROM outbox WHERE id=$1 FOR UPDATE")
+        .bind(job)
+        .fetch_one(&mut *holder)
+        .await?;
+    request_with_replacement(pool, email, &key()).await?;
+    assert_eq!(token(pool).await?, original);
+    holder.rollback().await?;
+
+    sqlx::query(
+        "ALTER TABLE outbox ADD CONSTRAINT fixture_refuse_enqueue
+         CHECK (kind<>'email.password-reset' OR state<>'pending')",
+    )
+    .execute(pool)
+    .await?;
+    assert!(request_with_replacement(pool, email, &key()).await.is_err());
+    sqlx::query("ALTER TABLE outbox DROP CONSTRAINT fixture_refuse_enqueue")
+        .execute(pool)
+        .await?;
+    assert_eq!(token(pool).await?, original);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT mail_reset_issued_at IS NOT NULL FROM outbox WHERE id=$1"
+        )
+        .bind(job)
+        .fetch_one(pool)
+        .await?
+    );
+
+    request_with_replacement(pool, email, &key()).await?;
+    let fresh = token(pool).await?;
+    assert_ne!(fresh, original);
+    let recovered: Option<sqlx::types::time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT mail_reset_issued_at FROM outbox WHERE id=$1")
+            .bind(job)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(recovered, Some(issued_at));
+    request_with_replacement(pool, email, &key()).await?;
+    assert_eq!(token(pool).await?, fresh);
+    assert_eq!(
+        complete(pool, input(email, &original)).await?,
+        Completion::Refused
+    );
+    assert_eq!(
+        complete(pool, input(email, &fresh)).await?,
+        Completion::Completed
+    );
+    assert_eq!(
+        complete(pool, input(email, &fresh)).await?,
+        Completion::Refused
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn legacy_reset_resend_recovers_pending_issuance_and_preserves_claimed_link()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let id = legacy_reset(pool).await?;
+    let email = "reset@example.test";
+    let original = token(pool).await?;
+    sqlx::query(
+        "UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+         WHERE account_id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    request_with_replacement(pool, email, &key()).await?;
+    let pending_replacement = token(pool).await?;
+    assert_ne!(pending_replacement, original);
+
+    let job: uuid::Uuid = sqlx::query_scalar(
+        "UPDATE outbox SET mail_reset_issued_at=NULL WHERE kind='email.password-reset'
+         AND mail_reset_issued_at=(SELECT created_at FROM account_password_resets WHERE account_id=$1)
+         RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    let jobs = oteryn_db::outbox::claim(pool, 10, 60).await?;
+    assert_eq!(jobs.len(), 2);
+    let claimed = jobs
+        .iter()
+        .find(|claimed| claimed.id == job)
+        .ok_or("claim")?;
+    sqlx::query("UPDATE account_password_resets SET created_at=now()-interval '61 seconds'")
+        .execute(pool)
+        .await?;
+    request_with_replacement(pool, email, &key()).await?;
+    assert_eq!(token(pool).await?, pending_replacement);
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job)
+        .execute(pool)
+        .await?;
+    request_with_replacement(pool, email, &key()).await?;
+    assert_eq!(token(pool).await?, pending_replacement);
+    let reclaimed = oteryn_db::outbox::claim(pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("reclaim")?;
+    assert_eq!(reclaimed.id, job);
+    assert!(reclaimed.attempts > claimed.attempts);
+    assert!(!oteryn_db::outbox::finish(pool, claimed, None, false).await?);
+    assert!(oteryn_db::outbox::finish(pool, &reclaimed, None, false).await?);
+    request_with_replacement(pool, email, &key()).await?;
+    assert_eq!(token(pool).await?, pending_replacement);
+    db.close().await
+}
+
+#[tokio::test]
+async fn legacy_reset_resend_recovers_only_matching_smtp_rejected_issuance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let id = legacy_reset(pool).await?;
+    let email = "reset@example.test";
+    let stale = token(pool).await?;
+    let legacy: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM outbox WHERE kind='email.password-reset'")
+            .fetch_one(pool)
+            .await?;
+    let first = oteryn_db::outbox::claim(pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("claim")?;
+    // Model a definitive SMTP rejection recorded while the worker owns the job.
+    sqlx::query("UPDATE outbox SET mail_reset_rejected_attempts=attempts WHERE id=$1")
+        .bind(first.id)
+        .execute(pool)
+        .await?;
+    assert!(oteryn_db::outbox::finish(pool, &first, Some("reset delivery failed"), true).await?);
+    sqlx::query("UPDATE account_password_resets SET created_at=now()-interval '61 minutes',expires_at=now()-interval '1 minute' WHERE account_id=$1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE outbox DISABLE TRIGGER capture_mail_reset_issuance")
+        .execute(pool)
+        .await?;
+    request_with_replacement(pool, email, &key()).await?;
+    sqlx::query("ALTER TABLE outbox ENABLE TRIGGER capture_mail_reset_issuance")
+        .execute(pool)
+        .await?;
+    let original = token(pool).await?;
+    assert_ne!(original, stale);
+    let latest = oteryn_db::outbox::claim(pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("claim")?;
+    request_with_replacement(pool, email, &key()).await?;
+    assert_eq!(token(pool).await?, original);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT mail_reset_issued_at IS NOT NULL FROM outbox WHERE id=$1"
+        )
+        .bind(legacy)
+        .fetch_one(pool)
+        .await?
+    );
+
+    sqlx::query("UPDATE outbox SET mail_reset_rejected_attempts=attempts WHERE id=$1")
+        .bind(latest.id)
+        .execute(pool)
+        .await?;
+    assert!(oteryn_db::outbox::finish(pool, &latest, Some("reset delivery failed"), true).await?);
+    request_with_replacement(pool, email, &key()).await?;
+    assert_ne!(token(pool).await?, original);
+    db.close().await
+}
 #[tokio::test]
 async fn resend_preserves_delivered_live_reset_after_cooldown()
 -> Result<(), Box<dyn std::error::Error>> {

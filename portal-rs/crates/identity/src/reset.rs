@@ -146,10 +146,16 @@ async fn request_with_policy(
     .await?;
     let mut actor = None;
     if let Some(id) = candidate {
+        let legacy_jobs = if replace_live {
+            matching_legacy_jobs(&mut tx, id, key).await?
+        } else {
+            Vec::new()
+        };
         let token = new_token()?;
         // Lock the delivery witness against a worker claim. An unattempted
         // cancellation permits replacement after cooldown. Missing evidence
-        // leaves the link valid until its original expiry.
+        // leaves the link valid until its original expiry. Any recovered
+        // witness commits with the request, including during cooldown.
         let issued: Option<bool> = sqlx::query_scalar(
             "WITH owners AS (
                 SELECT a.id,a.status,b.verified_at FROM accounts a
@@ -160,17 +166,23 @@ async fn request_with_policy(
                 SELECT id,verified_at FROM owners WHERE id=$1 AND status IN ('active','pending_verification')
                     AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
             ), replaceable_delivery AS MATERIALIZED (
-                SELECT o.state, o.mail_cancelled_at IS NOT NULL AS cancelled FROM outbox o
+                SELECT o.id, o.state, o.mail_cancelled_at IS NOT NULL AS cancelled,
+                    o.mail_reset_issued_at IS NULL AS legacy, r.created_at
+                FROM outbox o
                 JOIN account_password_resets r ON r.account_id=$1
                 WHERE $4 AND EXISTS(SELECT FROM eligible)
                   AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
-                  AND o.mail_reset_issued_at=r.created_at
+                  AND (o.mail_reset_issued_at=r.created_at
+                       OR (o.mail_reset_issued_at IS NULL AND o.id=ANY($5)))
                   AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
                   AND ((o.state='pending' AND o.attempts=0) OR
                        (o.state='dead' AND o.mail_cancelled_at IS NOT NULL AND o.attempts=0) OR
                        (o.state='dead' AND o.mail_cancelled_at IS NULL
                         AND o.attempts>0 AND o.mail_reset_rejected_attempts=o.attempts))
                 FOR UPDATE OF o SKIP LOCKED
+            ), recovered AS (
+                UPDATE outbox o SET mail_reset_issued_at=d.created_at
+                FROM replaceable_delivery d WHERE d.legacy AND o.id=d.id
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
                 SELECT id,$2,clock_timestamp()+interval '60 minutes',$3,verified_at FROM eligible
@@ -210,6 +222,7 @@ async fn request_with_policy(
         .bind(token_hash(&token))
         .bind(&email)
         .bind(replace_live)
+        .bind(&legacy_jobs)
         .fetch_optional(&mut *tx)
         .await?;
         actor = issued.map(|_| id);
@@ -229,6 +242,39 @@ async fn request_with_policy(
     }
     audit(&mut tx, actor, "identity.password_reset_requested").await?;
     tx.commit().await
+}
+
+/// Match immutable legacy job payloads against the reset under the account lock.
+/// The caller locks and rechecks their delivery state before using the matches.
+async fn matching_legacy_jobs(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    key: &DeliveryKey,
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    let candidates: Vec<(uuid::Uuid, Vec<u8>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT o.id, r.token_hash, o.payload->'ciphertext'
+         FROM account_password_resets r CROSS JOIN outbox o
+         WHERE r.account_id=$1 AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
+           AND o.kind='email.password-reset' AND o.mail_reset_issued_at IS NULL
+           AND o.payload->>'account_id'=$1::uuid::text
+           AND ((o.state='pending' AND o.attempts=0) OR
+                (o.state='dead' AND o.mail_cancelled_at IS NOT NULL AND o.attempts=0) OR
+                (o.state='dead' AND o.mail_cancelled_at IS NULL
+                 AND o.attempts>0 AND o.mail_reset_rejected_attempts=o.attempts))",
+    )
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    // Account and queue timestamps alone cannot distinguish superseded links.
+    Ok(candidates
+        .into_iter()
+        .filter_map(|(job, expected_hash, ciphertext)| {
+            let ciphertext = serde_json::from_value::<Vec<u8>>(ciphertext?).ok()?;
+            let token = key.open(&ciphertext)?;
+            bool::from(token_hash(&token).ct_eq(&expected_hash)).then_some(job)
+        })
+        .collect())
 }
 /// Result of a reset submission. Only `Completed` changes the password or uses the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
