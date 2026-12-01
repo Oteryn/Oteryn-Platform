@@ -32,8 +32,10 @@ pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Erro
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
     if shares_public_host(&config.host, public.as_deref()) {
-        // The panel on the public host is not a dedicated staff host.
-        return Ok(app);
+        if !oteryn_identity::navigation::mfa_enabled() {
+            return Ok(app);
+        }
+        return Ok(app.layer(middleware::from_fn_with_state(config, shared_boundary)));
     }
     Ok(layer(app, config))
 }
@@ -43,6 +45,44 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
         .and_then(|origin| origin.split_once("://"))
         .map(|(_, authority)| authority.trim_end_matches('/'))
         .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
+}
+
+/// The shared host keeps public login and carries only role confirmation returns.
+#[derive(Clone)]
+pub(crate) struct SharedStaffReturn(Option<String>);
+
+impl SharedStaffReturn {
+    pub(crate) async fn remember(self, session: &BrowserSession) -> Result<(), sqlx::Error> {
+        keep_return(session, self.0).await
+    }
+}
+
+fn shared_return_path(target: &str) -> Option<&str> {
+    let target = oteryn_admin::web::admin_return_path(target)?;
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    matches!(path, "/en/admin/roles/confirm" | "/pl/admin/roles/confirm").then_some(target)
+}
+
+async fn shared_boundary(
+    State(config): State<PanelConfig>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let login = login_path(path);
+    if (login || unlocalized(path) == "/mfa/challenge") && config.matches_host(request.headers()) {
+        let target = if login && request.method() == Method::GET {
+            request
+                .uri()
+                .query()
+                .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
+                .and_then(|input| shared_return_path(&input.next).map(str::to_owned))
+        } else {
+            None
+        };
+        request.extensions_mut().insert(SharedStaffReturn(target));
+    }
+    next.run(request).await
 }
 
 fn layer(app: Router, config: PanelConfig) -> Router {
@@ -174,7 +214,7 @@ pub(crate) async fn keep_return(
     Ok(())
 }
 
-pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
+async fn take_return(session: &BrowserSession) -> Result<Option<String>, StatusCode> {
     let target = pending_return(session)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -184,6 +224,19 @@ pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Respo
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
+    Ok(target)
+}
+
+pub(crate) async fn take_shared_return(
+    session: &BrowserSession,
+) -> Result<Option<String>, StatusCode> {
+    Ok(take_return(session)
+        .await?
+        .filter(|target| shared_return_path(target).is_some()))
+}
+
+pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
+    let target = take_return(session).await?;
     Ok(Redirect::to(
         target
             .as_deref()
