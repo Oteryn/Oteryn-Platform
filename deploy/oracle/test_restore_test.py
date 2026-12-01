@@ -94,7 +94,7 @@ class RestoreTest(unittest.TestCase):
         wait_until(lambda: docker('exec', source, 'bash', '-ec',
                                   'test "$(head -n1 "$PGDATA/postmaster.pid")" = 1 && echo ready'))
         cls.roots = {cluster: cls.root / cluster for cluster in backup.CLUSTERS}
-        cls.enterClassContext(patch.object(backup, 'spools', return_value=cls.roots))
+        cls.enterClassContext(patch.object(backup, 'cluster_spool', side_effect=cls.roots.__getitem__))
         stamp = dt.datetime.now(backup.UTC).strftime(backup.FORMAT)
         sql(source, 'postgres', 'CREATE ROLE oteryn_portal LOGIN')
         databases = {'platform': 'portal', 'game': 'oteryn_game'}
