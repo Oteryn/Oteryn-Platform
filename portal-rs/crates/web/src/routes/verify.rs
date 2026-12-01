@@ -66,6 +66,8 @@ struct VerifyPage {
     csrf: String,
     authenticated: bool,
     correction_enabled: bool,
+    native_return: Option<String>,
+    native_expired: bool,
 }
 impl VerifyPage {
     fn text(&self, key: &str) -> String {
@@ -81,12 +83,25 @@ pub(crate) async fn message(
     key: &'static str,
     status: StatusCode,
 ) -> Result<Response, StatusCode> {
+    verification_message(language, session, key, status, None, false).await
+}
+
+async fn verification_message(
+    language: Language,
+    session: &BrowserSession,
+    key: &'static str,
+    status: StatusCode,
+    native_return: Option<String>,
+    native_expired: bool,
+) -> Result<Response, StatusCode> {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
         authenticated: session.account_id().await.is_some(),
         correction_enabled: correction_enabled(),
+        native_return,
+        native_expired,
         csrf: session
             .csrf_token()
             .await
@@ -177,15 +192,31 @@ async fn verification(
         )
         .await;
     }
-    let valid = verify::consume(&state.db, token)
+    let guest = session.account_id().await.is_none();
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let valid = verify::consume_in(&mut tx, token)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
+        let native_attempt = if guest && oauth_return_policy.enabled() {
+            oteryn_gameauth::oauth::browser_attempt::for_signup(&mut tx, id)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        } else {
+            None
+        };
+        tx.commit()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let referral = session
             .get(REFERRAL)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let oauth_return = if session.account_id().await.is_none() {
+        let oauth_return = if guest && native_attempt.is_none() {
             session
                 .get(OAUTH_RETURN)
                 .await
@@ -204,6 +235,10 @@ async fn verification(
         {
             return message(language, &session, "verify-success", StatusCode::OK).await;
         }
+        let legacy_expired = oauth_return
+            .as_ref()
+            .and_then(|target| target.as_str())
+            .is_some_and(|target| target.starts_with("/oauth/authorize?"));
         if let Some(target) = oauth_return {
             session
                 .set(OAUTH_RETURN, &target)
@@ -220,8 +255,30 @@ async fn verification(
             .set(FLASH, &language.text("verify-success"))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        message(language, &session, "verify-success", StatusCode::OK).await
+        let native_return = native_attempt.and_then(|(oauth_attempt, live)| {
+            live.then(|| {
+                format!(
+                    "/{}/login{}",
+                    language.code(),
+                    crate::login_return::LoginReturn {
+                        oauth_attempt: Some(oauth_attempt)
+                    }
+                    .query()
+                )
+            })
+        });
+        let native_expired = legacy_expired || native_attempt.is_some_and(|(_, live)| !live);
+        verification_message(
+            language,
+            &session,
+            "verify-success",
+            StatusCode::OK,
+            native_return,
+            native_expired,
+        )
+        .await
     } else {
+        drop(tx);
         message(
             language,
             &session,

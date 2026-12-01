@@ -17,6 +17,7 @@ use oteryn_identity::{
 use oteryn_web::{
     CspNonce, Language, OAuthReturnPolicy,
     chrome::TurnstileCsp,
+    login_return::LoginReturn,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
@@ -81,6 +82,7 @@ struct LoginPage {
     failed: bool,
     passkeys_enabled: bool,
     recovery_notice: String,
+    return_query: String,
     turnstile: Widget,
 }
 impl LoginPage {
@@ -126,12 +128,14 @@ async fn page(
     failed: bool,
     passkeys_enabled: bool,
     staff: bool,
+    selection: LoginReturn,
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
         language,
         staff,
+        return_query: selection.query(),
         csrf: session
             .csrf_token()
             .await
@@ -185,11 +189,12 @@ async fn show(
     if let Some(staff) = &staff {
         staff.remember_return(&session).await?;
     }
+    let selection = public_return(&uri, staff.is_some());
     if session.account_id().await.is_some() {
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(redirect(&format!("/{}/", language.code())));
+        return Ok(signed_in(language, selection));
     }
     let failed = session
         .get(LOGIN_FAILED)
@@ -208,6 +213,7 @@ async fn show(
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         staff.is_some(),
+        selection,
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
     )
     .await
@@ -238,6 +244,7 @@ async fn submit(
     staff: Option<Extension<StaffHost>>,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    let selection = public_return(&uri, staff.is_some());
     if rejection.is_some() {
         return page(
             language,
@@ -245,6 +252,7 @@ async fn submit(
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             staff.is_some(),
+            selection,
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
         )
         .await;
@@ -264,7 +272,7 @@ async fn submit(
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refuse(language, &session).await;
+        return refuse_with_return(language, &session, selection).await;
     };
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
     if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
@@ -276,7 +284,7 @@ async fn submit(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(redirect(&format!("/{}/", language.code())));
+        return Ok(signed_in(language, selection));
     }
     let email = input.email.clone();
     let account = login::authenticate_authorized(&pool, input).await;
@@ -288,10 +296,10 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof, staff.is_some()).await
+        establish_with_return(&pool, language, &session, proof, staff.is_some(), selection).await
     } else {
         record_failure(&pool).await;
-        refuse(language, &session).await
+        refuse_with_return(language, &session, selection).await
     }
 }
 
@@ -408,12 +416,13 @@ pub(crate) async fn record_failure(pool: &PgPool) {
 }
 
 /// The proof remains immutable while credential mutations may commit before rotation.
-async fn establish(
+async fn establish_with_return(
     pool: &PgPool,
     language: Language,
     session: &BrowserSession,
     proof: login::Authorization,
     staff: bool,
+    selection: LoginReturn,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     session
@@ -434,32 +443,75 @@ async fn establish(
         if valid.is_err() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(language, session).await;
+        return refuse_with_return(language, session, selection).await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
     if staff {
         return staff_host::return_after_login(session).await;
     }
-    let target = take_return(session)
+    let target = return_after_login(session, language, selection)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(
-        &target.unwrap_or_else(|| format!("/{}/", language.code())),
+    Ok(target.map_or_else(
+        || signed_in(language, selection),
+        |target| redirect(&target),
     ))
 }
+pub(crate) fn public_return(uri: &Uri, staff: bool) -> LoginReturn {
+    if staff {
+        LoginReturn::default()
+    } else {
+        LoginReturn::from_uri(uri)
+    }
+}
+
+pub(crate) fn signed_in(language: Language, selection: LoginReturn) -> Response {
+    redirect(
+        &selection
+            .destination(language.code())
+            .unwrap_or_else(|| format!("/{}/", language.code())),
+    )
+}
+
+pub(crate) async fn return_after_login(
+    session: &BrowserSession,
+    language: Language,
+    selection: LoginReturn,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some(target) = selection.destination(language.code()) {
+        return Ok(Some(target));
+    }
+    Ok(take_return(session).await?.map(|target| {
+        if target.starts_with("/oauth/authorize?") {
+            // A legacy string has no listener lease. Honor the intent by
+            // showing the restart prompt, without recreating a lease.
+            format!(
+                "{}?lang={}",
+                oteryn_gameauth::oauth::browser_attempt::RESTART,
+                language.code()
+            )
+        } else {
+            target
+        }
+    }))
+}
+
 async fn logout(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     staff: Option<Extension<StaffHost>>,
+    uri: Uri,
 ) -> Result<Response, StatusCode> {
+    let selection = public_return(&uri, staff.is_some());
+    let login = format!("/{}/login{}", language.code(), selection.query());
     if session.account_id().await.is_none() {
-        return Ok(redirect(&format!("/{}/login", language.code())));
+        return Ok(redirect(&login));
     }
     session::rotate(&session, PrivilegeChange::LogoutUnlessRotated)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if staff.is_some() {
-        return Ok(redirect(&format!("/{}/login", language.code())));
+    if staff.is_some() || selection.oauth_attempt.is_some() {
+        return Ok(redirect(&login));
     }
     Ok(redirect(&format!("/{}/", language.code())))
 }
@@ -518,10 +570,18 @@ fn redirect(path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-async fn refuse(language: Language, session: &BrowserSession) -> Result<Response, StatusCode> {
+async fn refuse_with_return(
+    language: Language,
+    session: &BrowserSession,
+    selection: LoginReturn,
+) -> Result<Response, StatusCode> {
     session
         .set(LOGIN_FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!("/{}/login", language.code())))
+    Ok(redirect(&format!(
+        "/{}/login{}",
+        language.code(),
+        selection.query()
+    )))
 }

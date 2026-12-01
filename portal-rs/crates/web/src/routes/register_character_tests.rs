@@ -43,6 +43,16 @@ async fn submit_form(
     address: &str,
     character: &str,
 ) -> Result<StatusCode, Box<dyn std::error::Error>> {
+    submit_form_to(app, pool, address, character, "/en/register").await
+}
+
+async fn submit_form_to(
+    app: &Router,
+    pool: &sqlx::PgPool,
+    address: &str,
+    character: &str,
+    path: &str,
+) -> Result<StatusCode, Box<dyn std::error::Error>> {
     let raw = oteryn_identity::AccountId::now_v7()
         .simple()
         .to_string()
@@ -60,7 +70,7 @@ async fn submit_form(
         .ok_or("could not solve test work challenge")?;
     let response = app
         .clone()
-        .oneshot(Request::post("/en/register")
+        .oneshot(Request::post(path)
             .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!("_csrf={csrf}&work_token={token}&work_nonce={nonce}&email={address}%40example.test&password=long-test-password99&password_confirmation=long-test-password99&terms={VERSION}&privacy={VERSION}{character}")))?)
@@ -327,5 +337,130 @@ async fn character_signup_skips_closed_recipient() -> Result<(), Box<dyn std::er
             .await?,
         0
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_character_signup_rolls_back_oauth_binding_with_the_create()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_CHARACTER_OAUTH_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test = "register::character_tests::postgres_character_signup_rolls_back_oauth_binding_with_the_create";
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[{"client_id":"native","redirect_uris":["http://127.0.0.1/callback"]}]}"#)
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+    let (db, app) = setup(signup_settings(5)).await?;
+    let fields = concat!(
+        "/oauth/authorize?response_type=code&client_id=native&scope=game%3Aticket",
+        "&redirect_uri=http%3A%2F%2F127.0.0.1%3A50345%2Fcallback",
+        "&state=character-signup-state",
+        "&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256",
+    );
+    let oauth = app
+        .clone()
+        .oneshot(
+            Request::get(fields)
+                .header("accept-language", "en")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(oauth.status(), StatusCode::SEE_OTHER);
+    let login = oauth.headers()["location"].to_str()?;
+    let attempt: oteryn_identity::AccountId = login
+        .strip_prefix("/en/login?oauth_attempt=")
+        .ok_or("signup continuation")?
+        .parse()?;
+    let register = format!("/en/register?oauth_attempt={attempt}");
+    sqlx::query(
+        "ALTER TABLE character_commands ADD CONSTRAINT test_block_signup_create CHECK(false)",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        submit_form_to(&app, &db.pool, "new", CHARACTER, &register).await?,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let sql = "SELECT signup_account FROM oauth_browser_attempts WHERE id=$1";
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<oteryn_identity::AccountId>>(sql)
+            .bind(attempt)
+            .fetch_one(&db.pool)
+            .await?,
+        None
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE kind='email.verify'")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    sqlx::query("ALTER TABLE character_commands DROP CONSTRAINT test_block_signup_create")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        submit_form_to(&app, &db.pool, "new", CHARACTER, &register).await?,
+        StatusCode::SEE_OTHER
+    );
+    let (account, token): (oteryn_identity::AccountId, String) = sqlx::query_as(
+        "SELECT c.account_id,o.payload->>'token' FROM character_commands c JOIN outbox o
+         ON o.payload->>'account_id'=c.account_id::text WHERE o.kind='email.verify'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<oteryn_identity::AccountId>>(sql)
+            .bind(attempt)
+            .fetch_one(&db.pool)
+            .await?,
+        Some(account)
+    );
+
+    let url = format!("/en/verify-email?token={token}");
+    let confirmation = app
+        .clone()
+        .oneshot(Request::get(&url).body(Body::empty())?)
+        .await?;
+    assert_eq!(confirmation.status(), StatusCode::OK);
+    let guest = confirmation.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?;
+    let guest = guest.to_owned();
+    let html = String::from_utf8(
+        axum::body::to_bytes(confirmation.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .ok_or("csrf")?;
+    let confirmed = app
+        .oneshot(
+            Request::post(url)
+                .header("cookie", guest)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))?,
+        )
+        .await?;
+    assert_eq!(confirmed.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(confirmed.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains(&format!("href=\"{login}\"")));
     db.close().await
 }

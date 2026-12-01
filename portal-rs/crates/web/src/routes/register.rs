@@ -1,4 +1,5 @@
 //! Localized registration forms; session middleware enforces CSRF before extraction.
+use crate::login_return::LoginReturn;
 use crate::{
     AppState, CspNonce, Language,
     chrome::TurnstileCsp,
@@ -7,7 +8,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::{ConnectInfo, RawForm, State, rejection::RawFormRejection},
+    extract::{ConnectInfo, OriginalUri, RawForm, State, rejection::RawFormRejection},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -41,6 +42,7 @@ struct RegisterPage {
     lang: &'static str,
     language: Language,
     csrf: String,
+    return_query: String,
     config: ConsentConfig,
     email: String,
     errors: BTreeMap<&'static str, String>,
@@ -131,7 +133,7 @@ fn paused(language: Language) -> Response {
 
 async fn show(
     State(state): State<AppState>,
-    Extension(language): Extension<Language>,
+    (Extension(language), OriginalUri(uri)): (Extension<Language>, OriginalUri),
     Extension(session): Extension<BrowserSession>,
     value: Option<Extension<ConsentConfig>>,
     settings: Option<Extension<Settings>>,
@@ -144,7 +146,15 @@ async fn show(
         false,
         language.code(),
     );
-    show_form(state, language, session, value, settings, turnstile).await
+    show_form(
+        state,
+        language,
+        session,
+        value,
+        settings,
+        (turnstile, LoginReturn::from_uri(&uri)),
+    )
+    .await
 }
 
 async fn show_form(
@@ -153,7 +163,7 @@ async fn show_form(
     session: BrowserSession,
     value: Option<Extension<ConsentConfig>>,
     settings: Option<Extension<Settings>>,
-    turnstile: Widget,
+    (turnstile, selection): (Widget, LoginReturn),
 ) -> Result<Response, StatusCode> {
     if turnstile.error.is_empty() && session.account_id().await.is_some() {
         return Ok(Redirect::to("/account").into_response());
@@ -185,6 +195,7 @@ async fn show_form(
     let page = RegisterPage {
         lang: language.code(),
         language,
+        return_query: selection.query(),
         csrf: session
             .csrf_token()
             .await
@@ -216,7 +227,7 @@ type TurnstileForm = (
 
 async fn submit(
     State(state): State<AppState>,
-    Extension(language): Extension<Language>,
+    (Extension(language), OriginalUri(uri)): (Extension<Language>, OriginalUri),
     Extension(session): Extension<BrowserSession>,
     (limiter, headers, peer): (
         Extension<crate::ratelimit::RateLimiter>,
@@ -230,6 +241,7 @@ async fn submit(
     (nonce, verifier, rejection): TurnstileForm,
     form: Result<RawForm, RawFormRejection>,
 ) -> Result<Response, StatusCode> {
+    let selection = LoginReturn::from_uri(&uri);
     let rejected = rejection.is_some();
     let turnstile = Widget::new(
         verifier.as_deref(),
@@ -238,7 +250,15 @@ async fn submit(
         language.code(),
     );
     if rejected {
-        return show_form(state, language, session, value, settings, turnstile).await;
+        return show_form(
+            state,
+            language,
+            session,
+            value,
+            settings,
+            (turnstile, selection),
+        )
+        .await;
     }
     // Registration starts an identity; it must never replace an authenticated
     // identity or reuse that account's authorization generation for a new one.
@@ -289,6 +309,7 @@ async fn submit(
     let mut page = RegisterPage {
         lang: language.code(),
         language,
+        return_query: selection.query(),
         csrf: String::new(),
         errors: register::validate(&input, &config)
             .into_iter()
@@ -302,6 +323,7 @@ async fn submit(
     };
 
     if page.errors.is_empty() {
+        let oauth_attempt = selection.oauth_attempt;
         let result = match &page.character {
             Some(character) => match character.fields.selection(&character.worlds) {
                 Some(selection) => {
@@ -311,17 +333,33 @@ async fn submit(
                         &page.config,
                         page.lang,
                         source,
-                        &settings,
-                        selection,
+                        (&settings, selection, oauth_attempt),
                     )
                     .await
                 }
                 None => Err(character::Error::InvalidCharacter),
             },
-            None => register::register(&state.db, input, &page.config, page.lang, Some(source))
-                .await
-                .map(|_| ())
-                .map_err(Into::into),
+            None => register::register_with::<register::Error, _>(
+                &state.db,
+                input,
+                &page.config,
+                page.lang,
+                Some(source),
+                move |tx, account| {
+                    Box::pin(async move {
+                        oteryn_gameauth::oauth::browser_attempt::bind_signup(
+                            tx,
+                            oauth_attempt,
+                            account,
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(Into::into),
         };
         match result {
             Ok(()) => {

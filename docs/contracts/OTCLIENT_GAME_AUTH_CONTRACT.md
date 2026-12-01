@@ -121,6 +121,7 @@ GET https://account.oteryn.com/oauth/authorize
     &state=<state>
     &code_challenge=<challenge>
     &code_challenge_method=S256
+    &attempt_expires_at=<listener-deadline-unix-seconds>
 ```
 
 Actual production hostname is deployment configuration and remains outside this contract until production topology is verified.
@@ -128,6 +129,14 @@ Actual production hostname is deployment configuration and remains outside this 
 OTClient must use the operating system's default/external browser.
 
 Embedded credential webviews are not accepted for the first-party Oteryn login flow.
+
+Send `attempt_expires_at` as the listener's absolute UTC deadline in Unix
+seconds. Platform caps the authorization lease at 120 seconds from its first
+accepted browser request, or at the supplied deadline if it is earlier. Requests
+from existing clients that omit the parameter get the 120-second lease. An
+expired or completed request cannot extend that lease by reloading or returning
+from sign-up. Start a fresh client attempt with a new state, verifier and listener.
+The browser can enforce the deadline but cannot detect an early local cancellation.
 
 ### Step 4 — callback
 

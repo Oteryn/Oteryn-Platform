@@ -328,6 +328,7 @@ pub(crate) fn run_oauth_return_test(test: &str, mode: &str) -> TestResult {
     let output = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", test, "--nocapture"])
         .env(OAUTH_RETURN_TEST_CHILD, mode)
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
         .env(
             "PORTAL_NATIVE_LOGIN_CHALLENGE",
@@ -431,7 +432,11 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    let expected = if mode == "enabled" { target } else { "/en/" };
+    let expected = if mode == "enabled" {
+        "/oauth/restart?lang=en"
+    } else {
+        "/en/"
+    };
     assert_eq!(response.headers()[header::LOCATION], expected);
     let left: Option<String> = sqlx::query_scalar(stored).bind(id).fetch_one(&pool).await?;
     assert_eq!(left, None);
@@ -584,7 +589,15 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, false).await
+                    establish_with_return(
+                        &pool,
+                        Language::En,
+                        &session,
+                        proof,
+                        false,
+                        LoginReturn::default(),
+                    )
+                    .await
                 }
             }),
         )
@@ -977,7 +990,7 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
 async fn postgres_signup_verification_oauth_return_reaches_consent_or_local_home() -> TestResult {
     let Ok(mode) = std::env::var(OAUTH_RETURN_TEST_CHILD) else {
         let test = "login_http::tests::postgres_signup_verification_oauth_return_reaches_consent_or_local_home";
-        for mode in ["enabled", "disabled", "malformed"] {
+        for mode in ["enabled", "disabled", "malformed", "expired"] {
             run_oauth_return_test(test, mode)?;
         }
         return Ok(());
@@ -994,13 +1007,17 @@ async fn postgres_signup_verification_oauth_return_reaches_consent_or_local_home
         .execute(&db.pool)
         .await?;
     let (target, status) = match mode.as_str() {
-        "enabled" => (OAUTH_RETURN_TARGET, StatusCode::SEE_OTHER),
+        "enabled" | "expired" => (OAUTH_RETURN_TARGET, StatusCode::SEE_OTHER),
         "disabled" => (OAUTH_RETURN_TARGET, StatusCode::NOT_FOUND),
         "malformed" => ("/oauth/authorize?state=s", StatusCode::BAD_REQUEST),
         _ => return Err("unexpected OAuth test mode".into()),
     };
     for locale in ["pl", "en"] {
-        signup_oauth_return(&db.pool, locale, target, status).await?;
+        let target = target.replace(
+            "random-state-for-test",
+            &format!("random-state-for-{locale}"),
+        );
+        signup_oauth_return(&db.pool, locale, &target, status, mode == "expired").await?;
     }
     db.close().await
 }
@@ -1010,6 +1027,7 @@ async fn signup_oauth_return(
     locale: &'static str,
     target: &str,
     oauth_status: StatusCode,
+    expire: bool,
 ) -> TestResult {
     use sha2::{Digest, Sha256};
 
@@ -1043,14 +1061,29 @@ async fn signup_oauth_return(
     let first = app();
     let oauth = send(&first, "GET", target, "", "").await?;
     assert_eq!(oauth.status(), oauth_status);
-    if resume {
+    let selection = if resume {
+        let login = oauth.headers()[header::LOCATION].to_str()?;
+        let id = login
+            .strip_prefix(&format!("/{locale}/login?oauth_attempt="))
+            .ok_or("missing authorization attempt")?;
+        let attempt: uuid::Uuid = id.parse()?;
         assert_eq!(
-            oauth.headers()[header::LOCATION],
-            format!("/{locale}/login")
+            sqlx::query_scalar::<_, String>(
+                "SELECT target FROM oauth_browser_attempts WHERE id=$1"
+            )
+            .bind(attempt)
+            .fetch_one(pool)
+            .await?,
+            target,
         );
-    }
-
-    let register = format!("/{locale}/register");
+        Some(attempt)
+    } else {
+        None
+    };
+    let suffix = selection
+        .map(|id| format!("?oauth_attempt={id}"))
+        .unwrap_or_default();
+    let register = format!("/{locale}/register{suffix}");
     let initial_cookie = if oauth_status == StatusCode::NOT_FOUND {
         assert!(!oauth.headers().contains_key(header::LOCATION));
         None
@@ -1080,9 +1113,10 @@ async fn signup_oauth_return(
             .fetch_one(pool)
             .await?
             .as_deref(),
-        resume.then_some(target),
+        None,
     );
     let html = body(form).await?;
+    assert!(html.contains(&format!("action=\"{register}\"")));
     let csrf_before = csrf(&html)?;
     let work_token = oteryn_identity::abuse::issue(pool, csrf_before).await?;
     let nonce = (0..5_000_000)
@@ -1116,6 +1150,21 @@ async fn signup_oauth_return(
     let (account, token): (uuid::Uuid, String) = sqlx::query_as(
         "SELECT a.id,o.payload->>'token' FROM accounts a JOIN outbox o ON o.payload->>'account_id'=a.id::text WHERE a.email=$1 AND a.status='pending_verification' AND o.kind='email.verify'"
     ).bind(&email).fetch_one(pool).await?;
+    if let Some(attempt) = selection {
+        assert_eq!(
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                "SELECT signup_account FROM oauth_browser_attempts WHERE id=$1"
+            )
+            .bind(attempt)
+            .fetch_one(pool)
+            .await?,
+            account
+        );
+        if expire {
+            sqlx::query("UPDATE oauth_browser_attempts SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+                .bind(attempt).execute(pool).await?;
+        }
+    }
     let verify = format!("/{locale}/verify-email?token={token}");
     let second = app();
     let response = send(&second, "POST", &verify, &signed_up, "").await?;
@@ -1123,6 +1172,32 @@ async fn signup_oauth_return(
     let confirmation = send(&second, "GET", &verify, &signed_up, "").await?;
     let html = body(confirmation).await?;
     let verify_csrf = csrf(&html)?;
+    if expire && locale == "en" {
+        sqlx::query("ALTER TABLE oauth_browser_attempts RENAME TO unavailable_browser_attempts")
+            .execute(pool)
+            .await?;
+        let failed = send(
+            &second,
+            "POST",
+            &verify,
+            &signed_up,
+            &format!("_csrf={verify_csrf}"),
+        )
+        .await?;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        sqlx::query("ALTER TABLE unavailable_browser_attempts RENAME TO oauth_browser_attempts")
+            .execute(pool)
+            .await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT a.status='pending_verification' AND t.used_at IS NULL
+             FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1",
+            )
+            .bind(account)
+            .fetch_one(pool)
+            .await?
+        );
+    }
     let response = send(
         &second,
         "POST",
@@ -1140,12 +1215,23 @@ async fn signup_oauth_return(
             .fetch_one(pool)
             .await?
             .as_deref(),
-        resume.then_some(target),
+        None,
     );
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT a.status='active' AND a.email_verified_at IS NOT NULL AND t.used_at IS NOT NULL FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1 AND t.purpose='verify_email'"
     ).bind(account).fetch_one(pool).await?);
-    let login = format!("/{locale}/login");
+    let verified_page = body(response).await?;
+    let login = format!("/{locale}/login{suffix}");
+    assert_eq!(
+        verified_page.contains(&format!("href=\"{login}\"")),
+        resume && !expire,
+    );
+    let restart = if locale == "en" {
+        "Start sign-in again in the game client."
+    } else {
+        "Rozpocznij logowanie ponownie w kliencie gry."
+    };
+    assert_eq!(verified_page.contains(restart), expire);
     let response = send(&second, "GET", &login, &verified, "").await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = body(response).await?;
@@ -1187,7 +1273,9 @@ async fn signup_oauth_return(
     )
     .await?;
     let home = format!("/{locale}/");
-    let redirect = if resume { target } else { home.as_str() };
+    let redirect = selection.map_or(home, |id| {
+        format!("/oauth/continue?oauth_attempt={id}&lang={locale}")
+    });
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], redirect);
     let authenticated = cookie(&response)?;
@@ -1199,13 +1287,227 @@ async fn signup_oauth_return(
     .fetch_one(pool)
     .await?;
     assert_eq!((owner, remaining), (account, None));
-    let destination = send(&second, "GET", redirect, &authenticated, "").await?;
-    assert_eq!(destination.status(), StatusCode::OK);
-    let html = body(destination).await?;
-    if resume {
-        assert!(html.contains("name=\"decision\" value=\"approve\""));
+    let destination = send(&second, "GET", &redirect, &authenticated, "").await?;
+    if expire {
+        assert_eq!(destination.status(), StatusCode::GONE);
+        assert!(!destination.headers().contains_key(header::LOCATION));
+        let html = body(destination).await?;
+        assert!(html.contains(restart));
+        assert!(!html.contains("name=\"decision\""));
+        let raw_replay = send(&second, "GET", target, &authenticated, "").await?;
+        assert_eq!(raw_replay.status(), StatusCode::GONE);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM oauth_authorization_codes WHERE account_id=$1"
+            )
+            .bind(account)
+            .fetch_one(pool)
+            .await?,
+            0
+        );
+    } else if resume {
+        assert_eq!(destination.status(), StatusCode::SEE_OTHER);
+        assert_eq!(destination.headers()[header::LOCATION], target);
+        let consent = send(&second, "GET", target, &authenticated, "").await?;
+        assert_eq!(consent.status(), StatusCode::OK);
+        assert!(
+            body(consent)
+                .await?
+                .contains("name=\"decision\" value=\"approve\"")
+        );
     } else {
-        assert!(!html.contains("href=\"/oauth/authorize"));
+        assert_eq!(destination.status(), StatusCode::OK);
+        assert!(!body(destination).await?.contains("href=\"/oauth/authorize"));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_rejected_oauth_preserves_checkout_and_tabs_keep_their_callbacks() -> TestResult {
+    let Ok(mode) = std::env::var(OAUTH_RETURN_TEST_CHILD) else {
+        let test = "login_http::tests::postgres_rejected_oauth_preserves_checkout_and_tabs_keep_their_callbacks";
+        for mode in ["enabled", "disabled"] {
+            run_oauth_return_test(test, mode)?;
+        }
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = || {
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(router(
+            db.pool.clone(),
+            true,
+            SessionLayer::new(db.pool.clone()),
+        ))
+    };
+    let first = app();
+    let address = "tabs@example.test";
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,$2,'active','en',now()) RETURNING id",
+    )
+    .bind(address)
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let open = first
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&open)?;
+    let checkout = oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7());
+    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text) WHERE account_id IS NULL")
+        .bind(&checkout).execute(&db.pool).await?;
+
+    let get = |path: &str, cookie: &str| -> Result<Request<Body>, Box<dyn std::error::Error>> {
+        let mut request = request("GET", path, cookie, "")?;
+        request
+            .headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, "en".parse()?);
+        Ok(request)
+    };
+    let rejected = if mode == "enabled" {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    let too_long = format!("{OAUTH_RETURN_TARGET}&state={}", "x".repeat(8192));
+    for path in ["/oauth/authorize?state=invalid", &too_long] {
+        let response = first.clone().oneshot(get(path, &guest)?).await?;
+        assert_eq!(response.status(), rejected);
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored.as_deref(), Some(checkout.as_str()));
+
+    if mode == "disabled" {
+        let unavailable = first
+            .clone()
+            .oneshot(get(
+                &format!("/oauth/continue?oauth_attempt={}", uuid::Uuid::now_v7()),
+                &guest,
+            )?)
+            .await?;
+        assert_eq!(unavailable.status(), StatusCode::NOT_FOUND);
+        assert!(!unavailable.headers().contains_key(header::LOCATION));
+        let probe = format!("/en/login?oauth_attempt={}", uuid::Uuid::now_v7());
+        let response = first.clone().oneshot(get(&probe, &guest)?).await?;
+        let html = body(response).await?;
+        assert!(!html.contains("oauth_attempt"));
+        let token = csrf(&html)?;
+        let signed_in = first
+            .oneshot(request(
+                "POST",
+                "/en/login",
+                &guest,
+                &format!("_csrf={token}&email={address}&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(signed_in.headers()[header::LOCATION], checkout);
+        return db.close().await;
+    }
+
+    let second_target = OAUTH_RETURN_TARGET
+        .replace("50123", "50124")
+        .replace("random-state-for-test", "random-state-for-second-tab");
+    let (a, b) = tokio::join!(
+        first.clone().oneshot(get(OAUTH_RETURN_TARGET, &guest)?),
+        first.clone().oneshot(get(&second_target, &guest)?),
+    );
+    let (a, b) = (a?, b?);
+    assert_eq!(a.status(), StatusCode::SEE_OTHER);
+    assert_eq!(b.status(), StatusCode::SEE_OTHER);
+    let login_a = a.headers()[header::LOCATION].to_str()?;
+    let login_b = b.headers()[header::LOCATION].to_str()?;
+    assert!(login_a.starts_with("/en/login?oauth_attempt="));
+    assert!(login_b.starts_with("/en/login?oauth_attempt="));
+    assert_ne!(login_a, login_b);
+    let html = body(first.clone().oneshot(get(login_a, &guest)?).await?).await?;
+    assert!(html.contains(&format!("action=\"{login_a}\"")));
+    let token = csrf(&html)?;
+    let password = format!("_csrf={token}&email={address}&password=test+password");
+    let second = app();
+    let refused = second
+        .clone()
+        .oneshot(request("POST", login_a, &guest, "")?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let signed_in = second
+        .clone()
+        .oneshot(request("POST", login_a, &guest, &password)?)
+        .await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    let authenticated = cookie(&signed_in)?;
+    let resumed = second
+        .clone()
+        .oneshot(get(login_b, &authenticated)?)
+        .await?;
+    assert_eq!(resumed.status(), StatusCode::FOUND);
+    for (continuation, target) in [
+        (&signed_in, OAUTH_RETURN_TARGET),
+        (&resumed, second_target.as_str()),
+    ] {
+        let destination = continuation.headers()[header::LOCATION].to_str()?;
+        let oauth = second
+            .clone()
+            .oneshot(get(destination, &authenticated)?)
+            .await?;
+        assert_eq!(oauth.status(), StatusCode::SEE_OTHER);
+        assert_eq!(oauth.headers()[header::LOCATION], target);
+        let page = second.clone().oneshot(get(target, &authenticated)?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body(page).await?;
+        let token = csrf(&html)?;
+        let fields = target.split_once('?').ok_or("OAuth query")?.1;
+        let approved = second
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/oauth/authorize",
+                &authenticated,
+                &format!("{fields}&_csrf={token}&decision=approve"),
+            )?)
+            .await?;
+        assert_eq!(approved.status(), StatusCode::FOUND);
+        let redirect = approved.headers()[header::LOCATION].to_str()?;
+        let expected_port = if target == OAUTH_RETURN_TARGET {
+            50123
+        } else {
+            50124
+        };
+        let code = redirect
+            .strip_prefix(&format!("http://127.0.0.1:{expected_port}/callback?code="))
+            .ok_or("wrong native callback")?;
+        let (code, state) = code.split_once("&state=").ok_or("missing callback state")?;
+        assert!(!code.is_empty());
+        assert!(target.contains(&format!("&state={state}&")));
+    }
+    let durable: Vec<String> = sqlx::query_scalar(
+        "SELECT redirect_uri FROM oauth_authorization_codes WHERE account_id=$1 ORDER BY redirect_uri",
+    )
+    .bind(account).fetch_all(&db.pool).await?;
+    assert_eq!(
+        durable,
+        [
+            "http://127.0.0.1:50123/callback",
+            "http://127.0.0.1:50124/callback",
+        ]
+    );
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored.as_deref(), Some(checkout.as_str()));
+    db.close().await
 }

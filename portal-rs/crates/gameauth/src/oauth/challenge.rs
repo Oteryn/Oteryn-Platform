@@ -240,8 +240,8 @@ pub struct Retention {
 }
 impl Retention {
     pub const BATCH: i64 = 1000;
-    /// Deletes at most [`Self::BATCH`] rows of each table and returns how
-    /// many it removed. The configured windows and retention apply whenever
+    /// Cleans at most [`Self::BATCH`] rows of each table and returns how
+    /// many it changed. The configured windows and retention apply whenever
     /// they are in range, with or without a signing key; only out-of-range
     /// windows or retention prune on the defaults.
     pub async fn prune(&self) -> Result<u64, Error> {
@@ -254,7 +254,8 @@ impl Retention {
             ChallengeConfig::default()
         };
         let mut db = self.pool.acquire().await?;
-        sweep(&mut db, &config, Self::BATCH).await
+        let challenges = sweep(&mut db, &config, Self::BATCH).await?;
+        Ok(challenges + super::browser_attempt::prune(&mut db, Self::BATCH).await?)
     }
 }
 
@@ -693,6 +694,34 @@ fn bind_attempt(row: &sqlx::postgres::PgRow, attempt: &Attempt) -> Result<bool, 
         _ => Err(Error::InvalidRequest),
     }
 }
+/// The unsigned browser may only start sign-in for an existing, live
+/// challenge. The signed-in handlers still enforce account and session proof.
+pub(super) async fn browser_deadline(
+    pool: &PgPool,
+    config: &ChallengeConfig,
+    id: Uuid,
+    attempt: &Attempt,
+) -> Result<Option<i64>, Error> {
+    let version = i32::try_from(config.policy_version).map_err(|_| Error::Unavailable)?;
+    let max = i32::try_from(config.max_answer_attempts).map_err(|_| Error::Unavailable)?;
+    Ok(sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM LEAST(n.expires_at,c.expires_at)))::bigint
+         FROM native_login_challenges n JOIN oauth_authorization_codes c ON c.code_hash=n.code_hash
+         WHERE n.id=$1 AND n.client_id=$2 AND n.policy_version=$3 AND n.answer_attempts<$4
+           AND n.completed_at IS NULL AND n.expires_at>clock_timestamp()
+           AND c.used_at IS NULL AND c.revoked_at IS NULL AND c.expires_at>clock_timestamp()
+           AND (n.return_uri IS NULL OR (n.return_uri=$5 AND n.return_state_hash=$6))",
+    )
+    .bind(id)
+    .bind(&attempt.client_id)
+    .bind(version)
+    .bind(max)
+    .bind(&attempt.redirect_uri)
+    .bind(hash(&attempt.state))
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// A view writes nothing: it shows the current code, so a reload or second
 /// tab keeps it valid. Binding waits for the CSRF-checked answer.
 pub(crate) async fn show(

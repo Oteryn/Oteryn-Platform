@@ -7,7 +7,7 @@ use axum::{
     Extension,
     body::{Body, to_bytes},
     extract::ConnectInfo,
-    http::{Request, StatusCode},
+    http::{Request, StatusCode, header},
 };
 use std::{
     fmt::Debug,
@@ -1091,7 +1091,36 @@ async fn postgres_challenge_page_validates_binding_identity_and_csrf() -> TestRe
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(r.headers()["location"], "/en/login");
+    let location = r.headers()["location"].to_str()?;
+    let return_id = location
+        .strip_prefix("/en/login?oauth_attempt=")
+        .ok_or("challenge continuation")?;
+    let _: Uuid = return_id.parse()?;
+    let guest = browser_app(&db, None, config.clone()).await?;
+    let invalid = guest
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/oauth/challenge?{}",
+                attempt_query(&Uuid::now_v7().to_string(), RETURN, STATE)
+            ))
+            .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert!(!invalid.headers().contains_key(header::LOCATION));
+    let resumed = mine
+        .clone()
+        .oneshot(
+            Request::get(format!("/oauth/continue?oauth_attempt={return_id}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(resumed.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resumed.headers()["location"],
+        format!("/oauth/challenge?{}", attempt_query(&id, RETURN, STATE))
+    );
     // Only an IPv4 loopback URI registered for the client is a return target.
     for redirect in [
         "http://[::1]:50123/callback",

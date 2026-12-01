@@ -1,4 +1,5 @@
 //! Root OAuth endpoints and opaque, account-bound PKCE grants.
+pub mod browser_attempt;
 pub mod challenge;
 #[cfg(test)]
 mod challenge_tests;
@@ -61,8 +62,9 @@ impl Config {
             return false;
         }
         match uri.path() {
-            "/oauth/authorize" => Query::<Authorization>::try_from_uri(uri)
-                .is_ok_and(|Query(request)| request.valid(self)),
+            "/oauth/authorize" => {
+                oauth_http::authorization_query(uri).is_some_and(|(request, _)| request.valid(self))
+            }
             "/oauth/challenge" => {
                 challenge.usable()
                     && Query::<challenge::Attempt>::try_from_uri(uri)
@@ -199,6 +201,7 @@ pub enum Error {
     UnsupportedGrant,
     Unavailable,
     Disabled,
+    BrowserAttemptExpired,
 }
 impl From<sqlx::Error> for Error {
     fn from(_: sqlx::Error) -> Self {
@@ -309,6 +312,26 @@ async fn approve_browser(
 ) -> Result<Option<String>, Error> {
     approve_inner(pool, config, account, false, Some(proof), request).await
 }
+/// Recheck the signed-in browser under the account lock before finishing an attempt.
+async fn lock_browser_session(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+    proof: &BrowserProof,
+) -> Result<Option<String>, Error> {
+    let grant: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT s.data->>'mfa_grant' FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+         WHERE s.id_hash=$1 AND s.account_id=$2
+         AND (s.authorization_generation IS NULL OR s.authorization_generation=a.native_security_generation)
+         AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()
+         FOR UPDATE OF s",
+    )
+    .bind(&proof.session_hash)
+    .bind(account)
+    .fetch_optional(&mut **tx)
+    .await?;
+    grant.ok_or(Error::InvalidGrant)
+}
+
 async fn approve_inner(
     pool: &PgPool,
     config: &Config,
@@ -325,9 +348,7 @@ async fn approve_inner(
     // this same account lock and cannot slip between validation and code commit.
     credentials(&mut tx, account).await?;
     let mfa = if let Some(proof) = proof {
-        let grant: Option<Option<String>> = sqlx::query_scalar("SELECT s.data->>'mfa_grant' FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.account_id=$2 AND (s.authorization_generation IS NULL OR s.authorization_generation=a.native_security_generation) AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() FOR UPDATE OF s")
-            .bind(&proof.session_hash).bind(account).fetch_optional(&mut *tx).await?;
-        let grant = grant.ok_or(Error::InvalidGrant)?;
+        let grant = lock_browser_session(&mut tx, account, proof).await?;
         if let Some(grant) =
             grant.filter(|grant| proof.mfa_grant_hash.as_ref() == Some(&hash(grant)))
         {
@@ -353,6 +374,14 @@ async fn approve_inner(
     sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash,scope) VALUES($1,$2,$3,$4,$5,$6,$7)")
         .bind(hash(&code)).bind(account).bind(&request.client_id).bind(&request.redirect_uri).bind(&request.code_challenge).bind(stamp).bind(scope).execute(&mut *tx).await?;
     event(&mut tx, Some(account), "authorization_approved").await?;
+    if proof.is_some() {
+        browser_attempt::finish(
+            &mut tx,
+            &browser_attempt::authorization_hash(request),
+            account,
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(Some(code))
 }

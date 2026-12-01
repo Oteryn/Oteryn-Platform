@@ -2537,6 +2537,11 @@ async fn token_retention_prunes_only_eligible_rows() -> TestResult {
     query("INSERT INTO oauth_security_events(account_id,event) VALUES($1,'refresh_reuse_or_credentials_changed')")
         .bind(accounts[0]).execute(&db.pool).await?;
 
+    query("INSERT INTO oauth_browser_attempts(request_hash,target,challenge,expires_at)
+           VALUES(sha256('past attempt'::bytea),'/oauth/authorize?old',false,now()-interval '1 second'),
+                 (sha256('live attempt'::bytea),'/oauth/authorize?live',false,now()+interval '1 hour')")
+        .execute(&db.pool).await?;
+
     let registry = configured(db.pool.clone()).await?;
     let resets = || {
         query_scalar::<_, Uuid>(
@@ -2569,6 +2574,13 @@ async fn token_retention_prunes_only_eligible_rows() -> TestResult {
                 .await?;
         }
     }
+    let continuations: Vec<Option<String>> = query_scalar(
+        "SELECT target FROM oauth_browser_attempts ORDER BY expires_at",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(continuations, [None, Some("/oauth/authorize?live".into())]);
+
     let mut retained = accounts[1..3].to_vec();
     retained.sort();
     assert_eq!(resets().fetch_all(&db.pool).await?, retained);

@@ -75,8 +75,7 @@ pub(super) async fn register(
     config: &ConsentConfig,
     locale: &str,
     ip: IpAddr,
-    settings: &Settings,
-    character: Selection,
+    (settings, character, oauth_attempt): (&Settings, Selection, Option<sqlx::types::Uuid>),
 ) -> Result<(), Error> {
     abuse::check_password(pool, &input.password)
         .await
@@ -152,6 +151,8 @@ pub(super) async fn register(
             return Err(IdentityError::LegalUnavailable.into());
         }
         verify::issue(&mut tx, account.id, locale).await?;
+        oteryn_gameauth::oauth::browser_attempt::bind_signup(&mut tx, oauth_attempt, account.id)
+            .await?;
         enqueue(
             &mut tx,
             account.id,

@@ -12,3 +12,8 @@ challenge-alternative-label = Ten sam kod słownie
 challenge-answer-label = Wpisz kod
 challenge-submit = Potwierdź i wróć do gry
 challenge-error = Kod się nie zgadza. Pokazano nowy kod; wpisz go, aby kontynuować.
+
+oauth-expired-title = Logowanie do gry zakończyło się
+oauth-expired-instruction = Rozpocznij logowanie ponownie w kliencie gry.
+oauth-step-up-title = Potwierdź tożsamość, aby kontynuować logowanie do gry
+oauth-step-up-action = Wyloguj się i zaloguj ponownie

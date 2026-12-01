@@ -100,11 +100,11 @@ async fn flow(db: &Database) -> Result {
             app.clone().oneshot(show(cookie)?).await?,
             app.clone().oneshot(approve(cookie)?).await?,
         ] {
-            assert_eq!(response.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                response.headers().get(header::LOCATION).ok_or("location")?,
-                "/en/login"
-            );
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains("action=\"/en/logout?oauth_attempt="));
+            assert!(html.contains(CSRF));
+            assert!(!html.contains("name=\"decision\""));
         }
     }
     assert_eq!(db.codes().await?, 0);
@@ -476,19 +476,18 @@ async fn challenge_flow(db: &Database) -> Result {
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        r.headers().get(header::LOCATION).ok_or("login")?,
-        "/en/login"
-    );
-    // The anonymous session keeps exactly this path and query for the login
-    // to return to (`login_http_tests`: the login side of the same target).
+    let login = r.headers().get(header::LOCATION).ok_or("login")?.to_str()?;
+    let attempt: AccountId = login
+        .strip_prefix("/en/login?oauth_attempt=")
+        .ok_or("continuation")?
+        .parse()?;
     let guest = set_cookie(&r)?;
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
-    )
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(stored.as_deref(), Some(target.as_str()));
+    let stored: String =
+        sqlx::query_scalar("SELECT target FROM oauth_browser_attempts WHERE id=$1")
+            .bind(attempt)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored, target);
     assert!(guest.starts_with("__Host-oteryn_session="));
     let signed_in = cookie;
     let r = app

@@ -12,3 +12,8 @@ challenge-alternative-label = The same code in words
 challenge-answer-label = Type the code
 challenge-submit = Confirm and return to the game
 challenge-error = That code did not match. A new code is shown; type it to continue.
+
+oauth-expired-title = Game sign-in has ended
+oauth-expired-instruction = Start sign-in again in the game client.
+oauth-step-up-title = Verify your identity to continue game sign-in
+oauth-step-up-action = Sign out and sign in again

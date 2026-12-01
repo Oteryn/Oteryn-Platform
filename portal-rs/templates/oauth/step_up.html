@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
+<body class="op-theme"><main class="op-card op-stack">
+<h1>{{ title }}</h1>
+<form method="post" action="/{{ lang }}/logout?oauth_attempt={{ id }}">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<button class="op-button" type="submit">{{ action }}</button>
+</form>
+</main></body>
+</html>

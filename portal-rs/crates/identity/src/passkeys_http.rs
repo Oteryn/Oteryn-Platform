@@ -1,7 +1,7 @@
 //! Browser composition adapter; identity does not depend on the web crate.
 use axum::{
     Extension, Form, Json, Router,
-    extract::{ConnectInfo, FromRequest, Path, Request, State},
+    extract::{ConnectInfo, FromRequest, OriginalUri, Path, Request, State},
     http::{HeaderMap, StatusCode, Uri, header, uri::Authority},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -9,6 +9,7 @@ use axum::{
 use oteryn_identity::passkeys::{Completion, Error, Passkeys};
 use oteryn_web::{
     Language,
+    login_return::LoginReturn,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionLayer},
 };
@@ -108,6 +109,7 @@ struct Page {
     csrf: String,
     account: bool,
     ids: Vec<Uuid>,
+    return_query: String,
 }
 impl Page {
     fn overview_enabled(&self) -> bool {
@@ -150,6 +152,7 @@ impl Page {
 async fn page(
     State(service): State<Passkeys>,
     Path(lang): Path<String>,
+    OriginalUri(uri): OriginalUri,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
@@ -169,6 +172,7 @@ async fn page(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         account: account.is_some(),
+        return_query: LoginReturn::from_uri(&uri).query(),
         ids,
     };
     let mut response = oteryn_web::render(&page);
@@ -269,7 +273,7 @@ macro_rules! endpoint {
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            headers: HeaderMap,
+            (headers, OriginalUri(uri)): (HeaderMap, OriginalUri),
             payload: Result<Json<$payload>, axum::extract::rejection::JsonRejection>,
         ) -> Response {
             let Ok(lang) = language(path.get("lang").map_or("", String::as_str)) else {
@@ -282,7 +286,15 @@ macro_rules! endpoint {
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
                 let binding = session.csrf_token().await?;
-                $body(&service, &session, &binding, input, &path).await
+                $body(
+                    &service,
+                    &session,
+                    &binding,
+                    input,
+                    &path,
+                    LoginReturn::from_uri(&uri),
+                )
+                .await
             }
             .await;
             refused(&service, &session, result).await
@@ -295,6 +307,7 @@ async fn begin_register(
     binding: &str,
     input: Password,
     _: &std::collections::HashMap<String, String>,
+    _: LoginReturn,
 ) -> Result<serde_json::Value, Error> {
     let account = confirm(service, session, input).await?;
     serde_json::to_value(
@@ -310,6 +323,7 @@ async fn end_register(
     binding: &str,
     input: Completion,
     path: &std::collections::HashMap<String, String>,
+    _: LoginReturn,
 ) -> Result<serde_json::Value, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
@@ -323,6 +337,7 @@ async fn begin_authenticate(
     binding: &str,
     _: Empty,
     _: &std::collections::HashMap<String, String>,
+    _: LoginReturn,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -334,7 +349,8 @@ async fn end_authenticate(
     session: &BrowserSession,
     binding: &str,
     input: Completion,
-    _: &std::collections::HashMap<String, String>,
+    path: &std::collections::HashMap<String, String>,
+    selection: LoginReturn,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -366,7 +382,8 @@ async fn end_authenticate(
         .await
         .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::take_return(session).await? {
+    let lang = language(path.get("lang").map_or("", String::as_str)).map_err(|_| Error::Refused)?;
+    if let Some(target) = crate::login_http::return_after_login(session, lang, selection).await? {
         result["location"] = target.into();
     }
     Ok(result)

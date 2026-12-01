@@ -314,7 +314,7 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
     db.close().await.unwrap();
 }
 
-async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value) {
+async fn finish_browser_login(db: &database::Database, scoped: bool) -> (Uuid, serde_json::Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -346,12 +346,60 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
     .execute(&db.pool)
     .await
     .unwrap();
-    let app = app(db, None).await;
+    let app = app(db, None).await.merge(oteryn_web::router(
+        oteryn_web::AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    ));
+    let browser = format!("{}={COOKIE}", session::COOKIE_NAME);
+    let suffix = if scoped {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(RETURN_TARGET)
+                    .header("cookie", &browser)
+                    .header("accept-language", "en")
+                    .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let suffix = response.headers()["location"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("/en/login")
+            .unwrap();
+        assert!(suffix.starts_with("?oauth_attempt="));
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/en/account/passkeys{suffix}"))
+                    .header("cookie", &browser)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html =
+            String::from_utf8(to_bytes(page.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains(&format!("data-return-query=\"{suffix}\"")));
+        suffix.to_owned()
+    } else {
+        String::new()
+    };
     sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$1::text,'mfa_pending','previous challenge','mfa_grant','previous grant')")
-        .bind(RETURN_TARGET).execute(&db.pool).await.unwrap();
+        .bind((!scoped).then_some(RETURN_TARGET)).execute(&db.pool).await.unwrap();
     let start = app
         .clone()
-        .oneshot(request("authenticate/start", "{}", CSRF, true))
+        .oneshot(request(
+            &format!("authenticate/start{suffix}"),
+            "{}",
+            CSRF,
+            true,
+        ))
         .await
         .unwrap();
     assert_eq!(start.status(), StatusCode::OK);
@@ -369,20 +417,49 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
         "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
     }});
+    let url = format!("authenticate/finish{suffix}");
+    if scoped {
+        let refused = app
+            .clone()
+            .oneshot(request(&url, &finish.to_string(), "", true))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
     let response = app
-        .oneshot(request(
-            "authenticate/finish",
-            &finish.to_string(),
-            CSRF,
-            true,
-        ))
+        .clone()
+        .oneshot(request(&url, &finish.to_string(), CSRF, true))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    (
-        account,
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
-    )
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    if scoped {
+        let destination = result["location"].as_str().unwrap();
+        assert_eq!(destination, format!("/oauth/continue{suffix}&lang=en"));
+        let response = app
+            .oneshot(
+                Request::get(destination)
+                    .header("cookie", cookie)
+                    .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["location"], RETURN_TARGET);
+    }
+    (account, result)
 }
 
 use crate::login_http::tests::OAUTH_RETURN_TARGET as RETURN_TARGET;
@@ -393,7 +470,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db).await;
+    let (account, _) = finish_browser_login(&db, false).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -413,17 +490,19 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
 async fn passkey_login_consumes_oauth_return() -> Result<(), Box<dyn std::error::Error>> {
     use crate::login_http::tests::{OAUTH_RETURN_TEST_CHILD, run_oauth_return_test};
     if std::env::var_os(OAUTH_RETURN_TEST_CHILD).is_none() {
-        return run_oauth_return_test(
-            "passkeys_http::tests::passkey_login_consumes_oauth_return",
-            "enabled",
-        );
+        let test = "passkeys_http::tests::passkey_login_consumes_oauth_return";
+        run_oauth_return_test(test, "enabled")?;
+        return run_oauth_return_test(test, "scoped");
     }
     let db = database::Database::open()
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db).await;
-    assert_eq!(result["location"], RETURN_TARGET);
+    let scoped = std::env::var(OAUTH_RETURN_TEST_CHILD).as_deref() == Ok("scoped");
+    let (account, result) = finish_browser_login(&db, scoped).await;
+    if !scoped {
+        assert_eq!(result["location"], "/oauth/restart?lang=en");
+    }
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
             .bind(account)

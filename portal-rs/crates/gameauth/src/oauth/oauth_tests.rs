@@ -2,7 +2,7 @@ use super::*;
 use axum::{
     Extension,
     body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    http::{Request, StatusCode, header},
 };
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -567,6 +567,16 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
     assert!(html.contains("Authorize game sign-in"));
     assert!(html.contains("name=\"_csrf\""));
     for (decision, expected) in [("deny", "error=access_denied"), ("approve", "code=")] {
+        let fields = if decision == "deny" {
+            fields.clone()
+        } else {
+            fields.replace("random-state-for-test", "random-state-for-approval")
+        };
+        let response = app
+            .clone()
+            .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
         let r = app
             .clone()
             .oneshot(
@@ -581,7 +591,14 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
         assert_eq!(r.status(), StatusCode::FOUND);
         let location = r.headers()["location"].to_str()?;
         assert!(location.contains(expected));
-        assert!(location.contains("state=random-state-for-test"));
+        assert!(location.contains(if decision == "deny" {
+            "state=random-state-for-test"
+        } else {
+            "state=random-state-for-approval"
+        }));
+        let replay = approve_post(&app, &fields).await?;
+        assert_eq!(replay.status(), StatusCode::GONE);
+        assert!(!replay.headers().contains_key(header::LOCATION));
     }
     for suffix in [
         "decision=approve",
@@ -612,6 +629,8 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
             .await?;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
+    assert_eq!(codes(&db, account).await?, 1);
+    let fields = fields.replace("random-state-for-test", "random-state-for-guest");
     let anonymous = browser_routes(db.pool.clone(), config()).layer(Extension(Browser {
         account: None,
         ..browser.clone()
@@ -621,7 +640,9 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
         .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(r.headers()["location"], "/en/login");
+    let location = r.headers()["location"].to_str()?;
+    assert!(location.starts_with("/en/login?oauth_attempt="));
+    let _: Uuid = location.split_once('=').ok_or("attempt")?.1.parse()?;
     let r = anonymous
         .oneshot(
             Request::post("/oauth/authorize")
@@ -902,21 +923,22 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
     let other = db.account().await?;
     let fields = authorize_query();
     for (language, mfa, expected) in [
-        ("en", None, "/en/login"),
-        ("pl", Some(other), "/pl/login"),
-        ("//evil.example/x", None, "/pl/login"),
+        ("en", None, "/en/logout"),
+        ("pl", Some(other), "/pl/logout"),
+        ("//evil.example/x", None, "/pl/logout"),
     ] {
         let app = browser_app(&db, account, language, mfa).await?;
         let r = app
             .clone()
             .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
             .await?;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
-        assert_eq!(r.headers()["cache-control"], "no-store");
-        let r = approve_post(&app, &fields).await?;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        for r in [r, approve_post(&app, &fields).await?] {
+            assert_eq!(r.status(), StatusCode::OK, "{language}");
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            let html = String::from_utf8(to_bytes(r.into_body(), 16384).await?.to_vec())?;
+            assert!(html.contains(&format!("action=\"{expected}?oauth_attempt=")));
+            assert!(!html.contains("name=\"decision\""));
+        }
     }
     // A client-supplied MFA or return claim is never accepted.
     let app = browser_app(&db, account, "en", None).await?;
@@ -1135,16 +1157,29 @@ async fn postgres_ida_consent_rechecks_live_session_and_mfa_after_revocation() -
             }
             _ => unreachable!(),
         };
-        sqlx::query(sql).bind(account).execute(&db.pool).await?;
-        let response = approve_post(&app, &authorize_query()).await?;
-        assert!(
-            matches!(
-                response.status(),
-                StatusCode::BAD_REQUEST | StatusCode::SEE_OTHER
-            ),
-            "{change}: {}",
-            response.status()
+        let fields = authorize_query().replace(
+            "random-state-for-test",
+            &format!("random-state-for-{change}"),
         );
+        let consent = app
+            .clone()
+            .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(consent.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(consent.into_body(), 16384).await?.to_vec())?;
+        assert!(html.contains("name=\"decision\""));
+        sqlx::query(sql).bind(account).execute(&db.pool).await?;
+        let response = approve_post(&app, &fields).await?;
+        if response.status() == StatusCode::OK {
+            let html = String::from_utf8(to_bytes(response.into_body(), 16384).await?.to_vec())?;
+            assert!(
+                html.contains("action=\"/en/logout?oauth_attempt="),
+                "{change}"
+            );
+            assert!(!html.contains("name=\"decision\""), "{change}");
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{change}");
+        }
         assert_eq!(codes(&db, account).await?, 0, "{change}");
     }
     db.close().await?;
@@ -1267,5 +1302,111 @@ async fn postgres_code_exchange_on_selected_loopback_port() -> TestResult {
     );
     input.redirect_uri = a.redirect_uri;
     exchange(&db.pool, &config(), &input).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_browser_attempt_expiry_rollback_and_concurrent_approval() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let account = db.account().await?;
+    let app = browser_app(&db, account, "en", None).await?;
+    let fields = authorize_query();
+    let show =
+        |fields: &str| Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty());
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&db.pool)
+            .await?;
+    let expired = format!(
+        "{}&attempt_expires_at={}",
+        fields.replace("random-state-for-test", "random-state-expired-already"),
+        now - 2,
+    );
+    let page = app.clone().oneshot(show(&expired)?).await?;
+    assert_eq!(page.status(), StatusCode::GONE);
+    assert!(!page.headers().contains_key(header::LOCATION));
+    assert_eq!(
+        app.clone()
+            .oneshot(show(&format!("{fields}&attempt_expires_at=garbage"))?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let fields = format!("{fields}&attempt_expires_at={}", now + 90);
+    assert_eq!(
+        app.clone().oneshot(show(&fields)?).await?.status(),
+        StatusCode::OK
+    );
+    let deadline: i64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM expires_at)::bigint FROM oauth_browser_attempts WHERE target=$1",
+    )
+    .bind(format!("/oauth/authorize?{fields}"))
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(deadline, now + 90);
+
+    let mut tx = db.pool.begin().await?;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM oauth_browser_attempts WHERE target=$1")
+        .bind(format!("/oauth/authorize?{fields}"))
+        .fetch_one(&mut *tx)
+        .await?;
+    super::browser_attempt::bind_signup(&mut tx, Some(id), account).await?;
+    tx.commit().await?;
+    let other = db.account().await?;
+    let foreign = browser_app(&db, other, "en", None).await?;
+    assert_eq!(
+        foreign.clone().oneshot(show(&fields)?).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        approve_post(&foreign, &fields).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(codes(&db, other).await?, 0);
+
+    sqlx::query("ALTER TABLE oauth_authorization_codes ADD CONSTRAINT test_oauth_insert_refusal CHECK (false)")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        approve_post(&app, &fields).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(codes(&db, account).await?, 0);
+    sqlx::query("ALTER TABLE oauth_authorization_codes DROP CONSTRAINT test_oauth_insert_refusal")
+        .execute(&db.pool)
+        .await?;
+    let (a, b) = tokio::join!(approve_post(&app, &fields), approve_post(&app, &fields));
+    let mut statuses = [a?.status(), b?.status()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [StatusCode::FOUND, StatusCode::GONE]);
+    assert_eq!(codes(&db, account).await?, 1);
+
+    let stale = authorize_query().replace("random-state-for-test", "random-state-stale-consent");
+    assert_eq!(
+        app.clone().oneshot(show(&stale)?).await?.status(),
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE oauth_browser_attempts SET expires_at=clock_timestamp()-interval '1 second' WHERE target=$1")
+        .bind(format!("/oauth/authorize?{stale}")).execute(&db.pool).await?;
+    let polish = browser_app(&db, account, "pl", None).await?;
+    let refused = approve_post(&polish, &stale).await?;
+    assert_eq!(refused.status(), StatusCode::GONE);
+    assert!(!refused.headers().contains_key(header::LOCATION));
+    let html = String::from_utf8(to_bytes(refused.into_body(), 16384).await?.to_vec())?;
+    assert!(html.contains("Rozpocznij logowanie ponownie w kliencie gry."));
+    assert_eq!(codes(&db, account).await?, 1);
+
+    super::challenge::Retention {
+        pool: db.pool.clone(),
+    }
+    .prune()
+    .await?;
+    let reordered = stale.split('&').rev().collect::<Vec<_>>().join("&");
+    let replay = app.oneshot(show(&reordered)?).await?;
+    assert_eq!(replay.status(), StatusCode::GONE);
+    assert!(!replay.headers().contains_key(header::LOCATION));
     db.close().await
 }

@@ -16,6 +16,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             failed: true,
             recovery_notice: String::new(),
             passkeys_enabled: false,
+            return_query: String::new(),
             recovery_enabled: false,
             secret: String::new(),
             codes: vec![],
@@ -40,10 +41,9 @@ async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::login_http::tests::{OAUTH_RETURN_TEST_CHILD, run_oauth_return_test};
     if std::env::var_os(OAUTH_RETURN_TEST_CHILD).is_none() {
-        return run_oauth_return_test(
-            "mfa_http::tests::postgres_mfa_browser_csrf_limiter_and_login_challenge",
-            "enabled",
-        );
+        let test = "mfa_http::tests::postgres_mfa_browser_csrf_limiter_and_login_challenge";
+        run_oauth_return_test(test, "enabled")?;
+        return run_oauth_return_test(test, "scoped");
     }
     // Schema creation and migrations are setup, not the guarded flow; in a full
     // parallel test binary they contend with every other migrating test.
@@ -88,25 +88,65 @@ async fn browser_flow(
         .ok_or("confirm")?;
     let mut layer = SessionLayer::new(db.pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
+    let scoped =
+        std::env::var(crate::login_http::tests::OAUTH_RETURN_TEST_CHILD).as_deref() == Ok("scoped");
+    let target = crate::login_http::tests::OAUTH_RETURN_TARGET;
+    let web = oteryn_web::router(
+        oteryn_web::AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    );
+    let app = compose(web, db.pool.clone(), mfa.clone(), layer).layer(Extension(ConnectInfo(
+        "127.0.0.1:1234".parse::<SocketAddr>()?,
+    )));
+    let initial = if scoped {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(target)
+                    .header(header::ACCEPT_LANGUAGE, "en")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let login = response.headers()[header::LOCATION].to_str()?;
+        let query = login.strip_prefix("/en/login").ok_or("login path")?;
+        assert!(query.starts_with("?oauth_attempt="));
+        let guest = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("cookie")?;
+        (query.to_owned(), guest.to_owned())
+    } else {
+        (String::new(), String::new())
+    };
+    let login = format!("/en/login{}", initial.0);
+    let challenge_path = format!("/en/mfa/challenge{}", initial.0);
     let response = app
         .clone()
         .oneshot(
             axum::http::Request::builder()
-                .uri("/en/login")
+                .uri(&login)
+                .header(header::COOKIE, &initial.1)
                 .body(axum::body::Body::empty())?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .ok_or("cookie")?
-        .to_str()?
-        .split(';')
-        .next()
-        .ok_or("cookie")?
-        .to_owned();
+    let cookie = if scoped {
+        initial.1
+    } else {
+        response
+            .headers()
+            .get(header::SET_COOKIE)
+            .ok_or("cookie")?
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("cookie")?
+            .to_owned()
+    };
     let bytes = axum::body::to_bytes(response.into_body(), 32768).await?;
     let body = String::from_utf8(bytes.to_vec())?;
     let csrf = body
@@ -114,10 +154,11 @@ async fn browser_flow(
         .nth(1)
         .and_then(|v| v.split('"').next())
         .ok_or("csrf")?;
+    assert!(body.contains(&format!("action=\"{login}\"")));
     let request = |token: &str| -> Result<_, Box<dyn std::error::Error>> {
         Ok(axum::http::Request::builder()
             .method("POST")
-            .uri("/en/login")
+            .uri(&login)
             .header(header::COOKIE, &cookie)
             .header(header::ORIGIN, "https://portal.example.test")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -128,9 +169,9 @@ async fn browser_flow(
     };
     // A stored authorize target survives the challenge rotation and is the
     // post-MFA destination, consumed once.
-    let target = crate::login_http::tests::OAUTH_RETURN_TARGET;
+    let legacy = (!scoped).then_some(target);
     sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text,'referral.code','invite-code') WHERE account_id IS NULL")
-        .bind(target)
+        .bind(legacy)
         .execute(&db.pool)
         .await?;
     let stored = || {
@@ -161,7 +202,7 @@ async fn browser_flow(
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         response.headers().get(header::LOCATION).ok_or("location")?,
-        "/en/mfa/challenge"
+        challenge_path.as_str()
     );
     let cookie = response
         .headers()
@@ -177,7 +218,7 @@ async fn browser_flow(
         .clone()
         .oneshot(
             axum::http::Request::builder()
-                .uri("/en/mfa/challenge")
+                .uri(&challenge_path)
                 .header(header::COOKIE, cookie)
                 .body(axum::body::Body::empty())?,
         )
@@ -208,7 +249,7 @@ async fn browser_flow(
     let challenge_request = |code: &str| -> Result<_, Box<dyn std::error::Error>> {
         Ok(axum::http::Request::builder()
             .method("POST")
-            .uri("/en/mfa/challenge")
+            .uri(&challenge_path)
             .header(header::COOKIE, cookie)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
@@ -216,10 +257,22 @@ async fn browser_flow(
                 "_csrf={csrf}&code={code}&remember=yes"
             )))?)
     };
-    assert_eq!(stored().await?.as_deref(), Some(target));
+    assert_eq!(stored().await?.as_deref(), legacy);
+    if scoped {
+        let mut other_tab = challenge_request(&codes[0])?;
+        *other_tab.uri_mut() =
+            format!("/en/mfa/challenge?oauth_attempt={}", uuid::Uuid::now_v7()).parse()?;
+        let response = app.clone().oneshot(other_tab).await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(
+            response.headers()[header::LOCATION]
+                .to_str()?
+                .starts_with("/en/login?oauth_attempt=")
+        );
+    }
     let refused = app.clone().oneshot(challenge_request("bad")?).await?;
     assert_eq!(refused.status(), StatusCode::FOUND);
-    assert_eq!(stored().await?.as_deref(), Some(target));
+    assert_eq!(stored().await?.as_deref(), legacy);
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mfa.refused'",
     )
@@ -252,10 +305,43 @@ async fn browser_flow(
     }
     let accepted = app.clone().oneshot(challenge_request(&codes[0])?).await?;
     assert_eq!(accepted.status(), StatusCode::FOUND);
-    assert_eq!(
-        accepted.headers().get(header::LOCATION).ok_or("location")?,
-        target
-    );
+    let location = accepted.headers()[header::LOCATION].to_str()?;
+    if scoped {
+        assert_eq!(location, format!("/oauth/continue{}&lang=en", initial.0));
+        let cookie = accepted
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with(session::COOKIE_NAME))
+            .and_then(|value| value.split(';').next())
+            .ok_or("session cookie")?;
+        let continuation = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(location)
+                    .header(header::COOKIE, cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(continuation.headers()[header::LOCATION], target);
+        let consent = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(target)
+                    .header(header::COOKIE, cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        let html = String::from_utf8(
+            axum::body::to_bytes(consent.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains("name=\"decision\" value=\"approve\""));
+    } else {
+        assert_eq!(location, "/oauth/restart?lang=en");
+    }
     assert_eq!(stored().await?, None);
     assert!(
         accepted
@@ -356,7 +442,7 @@ async fn browser_flow(
         .oneshot(
             axum::http::Request::builder()
                 .method("POST")
-                .uri("/en/mfa/challenge")
+                .uri(&challenge_path)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(axum::body::Body::from("code=bad"))?,
         )

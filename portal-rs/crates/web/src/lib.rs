@@ -4,6 +4,7 @@
 #[path = "../../../test-support/rate_clock.rs"]
 mod rate_clock;
 
+pub mod login_return;
 pub mod observability;
 
 use askama::Template;
@@ -140,6 +141,10 @@ impl OAuthReturnPolicy {
         }
     }
 
+    pub fn enabled(&self) -> bool {
+        self.oauth.enabled
+    }
+
     pub fn allows(&self, target: &str) -> bool {
         oteryn_identity::login::authorize_return(target)
             && target
@@ -163,7 +168,6 @@ fn router_with_oauth(
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
     let oauth_config = oauth_return.oauth.clone();
     let oauth_challenge = oauth_return.challenge.clone();
-    let oauth_browser_return = oauth_return.clone();
     let oauth_flags = (
         state.db.clone(),
         oauth_config.enabled,
@@ -177,7 +181,6 @@ fn router_with_oauth(
     .route_layer(axum::middleware::from_fn(
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
             let oauth_mfa = oauth_mfa.clone();
-            let oauth_return = oauth_browser_return.clone();
             async move {
                 use axum::response::IntoResponse;
                 let Some(session) = request
@@ -196,19 +199,6 @@ fn router_with_oauth(
                     .map_or("pl", |_| "en")
                     .to_owned();
                 let account = session.account_id().await;
-                if request.method() == axum::http::Method::GET {
-                    let pending = session::SessionKey::<Option<&str>>::new(
-                        oteryn_identity::login::RETURN_KEY,
-                    );
-                    let target = request
-                        .uri()
-                        .path_and_query()
-                        .map(|path| path.as_str())
-                        .filter(|target| account.is_none() && oauth_return.allows(target));
-                    if session.set(pending, &target).await.is_err() {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                }
                 let csrf = match session.csrf_token().await {
                     Ok(v) => v,
                     Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -582,7 +572,11 @@ async fn oauth_policy(
 ) -> Response {
     if matches!(
         request.uri().path(),
-        "/oauth/authorize" | "/oauth/token" | "/oauth/challenge"
+        "/oauth/authorize"
+            | "/oauth/token"
+            | "/oauth/challenge"
+            | oteryn_gameauth::oauth::browser_attempt::CONTINUE
+            | oteryn_gameauth::oauth::browser_attempt::RESTART
     ) {
         if !enabled {
             return StatusCode::NOT_FOUND.into_response();
@@ -608,7 +602,9 @@ async fn oauth_policy(
         // and challenges past 20 a minute; the hard cap on its token
         // and challenge routes sits above that, so a challenged client
         // can still complete the check and retry.
-        let policy = if request.uri().path() != "/oauth/authorize" && challenge_enabled {
+        let policy = if matches!(request.uri().path(), "/oauth/token" | "/oauth/challenge")
+            && challenge_enabled
+        {
             ratelimit::NamedPolicy::OAuthChallengeSource
         } else {
             ratelimit::NamedPolicy::IdentityLoginSource

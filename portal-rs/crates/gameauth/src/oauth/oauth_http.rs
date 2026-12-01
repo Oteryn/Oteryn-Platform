@@ -1,10 +1,11 @@
+use super::browser_attempt as browser_flow;
 use super::challenge::{self, Attempt, ChallengeConfig, Completion, Outcome};
 use super::*;
 use askama::Template;
 use axum::{
     Extension, Form, Json, Router,
-    extract::{Query, State},
-    http::{StatusCode, header},
+    extract::{OriginalUri, Query, State},
+    http::{Method, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -42,7 +43,10 @@ pub fn browser_routes(pool: PgPool, config: Config) -> Router {
 }
 /// [`browser_routes`] with an explicit native login challenge policy.
 pub fn browser_routes_with(pool: PgPool, config: Config, challenge: ChallengeConfig) -> Router {
-    let mut router = Router::new().route("/oauth/authorize", get(show).post(consent));
+    let mut router = Router::new()
+        .route("/oauth/authorize", get(show).post(consent))
+        .route(browser_flow::CONTINUE, get(resume))
+        .route(browser_flow::RESTART, get(restart));
     // Flag off: the path stays unrouted, exactly as before the challenge existed.
     if challenge.enabled {
         router = router.route(
@@ -84,7 +88,7 @@ fn response(error: Error) -> Response {
             "invalid_request",
             "The request is missing a required parameter or is malformed.",
         ),
-        Error::InvalidGrant => (
+        Error::InvalidGrant | Error::BrowserAttemptExpired => (
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "The provided authorization grant is invalid.",
@@ -186,15 +190,185 @@ fn texts(language: &str, scope: &str) -> Result<[String; 5], Error> {
     }
     output.try_into().map_err(|_| Error::Unavailable)
 }
-/// The existing sign-in page; the language is one of the two fixed site prefixes.
-fn sign_in(language: &str) -> Response {
-    let path = if language == "en" {
-        "/en/login"
-    } else {
-        "/pl/login"
-    };
-    no_store(Redirect::to(path).into_response())
+fn sign_in(language: &str, id: Uuid) -> Response {
+    let language = if language == "en" { "en" } else { "pl" };
+    no_store(Redirect::to(&format!("/{language}/login?oauth_attempt={id}")).into_response())
 }
+
+#[derive(Template)]
+#[template(
+    path = "oauth/step_up.html",
+    config = "../../templates/oauth/askama.toml"
+)]
+struct StepUpPage {
+    lang: &'static str,
+    title: String,
+    action: String,
+    csrf: String,
+    id: Uuid,
+}
+
+fn reauthenticate(language: &str, id: Uuid, csrf: String) -> Response {
+    let lang = if language == "en" { "en" } else { "pl" };
+    let Ok([title, action]) = messages(lang, ["oauth-step-up-title", "oauth-step-up-action"])
+    else {
+        return response(Error::Unavailable);
+    };
+    match (StepUpPage {
+        lang,
+        title,
+        action,
+        csrf,
+        id,
+    })
+    .render()
+    {
+        Ok(html) => no_store(Html(html).into_response()),
+        Err(_) => response(Error::Unavailable),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResumeQuery {
+    oauth_attempt: Uuid,
+    lang: Option<String>,
+}
+
+async fn resume(
+    State(state): State<HttpState>,
+    Extension(browser): Extension<Browser>,
+    Query(query): Query<ResumeQuery>,
+) -> Response {
+    if !state.config.enabled {
+        return response(Error::Disabled);
+    }
+    let attempt = match browser_flow::load(&state.pool, query.oauth_attempt).await {
+        Ok(Some(attempt)) => attempt,
+        Ok(None) => return refused(&state, browser.account, Error::InvalidRequest).await,
+        Err(error) => return refused(&state, browser.account, error).await,
+    };
+    if attempt.challenge && challenge_off(&state) {
+        return response(Error::Disabled);
+    }
+    if !attempt.permits(browser.account) {
+        return refused(&state, browser.account, Error::InvalidRequest).await;
+    }
+    if !attempt.live {
+        return expired(
+            &state,
+            browser.account,
+            query.lang.as_deref().unwrap_or(&browser.language),
+        )
+        .await;
+    }
+    let Some(target) = attempt.target.filter(|target| {
+        target
+            .parse()
+            .is_ok_and(|uri| state.config.accepts_browser_return(&uri, &state.challenge))
+    }) else {
+        return refused(&state, browser.account, Error::InvalidRequest).await;
+    };
+    no_store(Redirect::to(&target).into_response())
+}
+
+#[derive(Deserialize)]
+struct RestartQuery {
+    lang: Option<String>,
+}
+
+async fn restart(
+    State(state): State<HttpState>,
+    Extension(browser): Extension<Browser>,
+    Query(query): Query<RestartQuery>,
+) -> Response {
+    if !state.config.enabled {
+        return response(Error::Disabled);
+    }
+    expired(
+        &state,
+        browser.account,
+        query.lang.as_deref().unwrap_or(&browser.language),
+    )
+    .await
+}
+
+#[derive(Template)]
+#[template(
+    path = "oauth/restart.html",
+    config = "../../templates/oauth/askama.toml"
+)]
+struct RestartPage {
+    lang: &'static str,
+    title: String,
+    instruction: String,
+}
+
+async fn expired(state: &HttpState, account: Option<Uuid>, language: &str) -> Response {
+    if audit(&state.pool, account, "oauth_refused").await.is_err() {
+        return response(Error::Unavailable);
+    }
+    let lang = if language == "en" { "en" } else { "pl" };
+    let Ok([title, instruction]) =
+        messages(lang, ["oauth-expired-title", "oauth-expired-instruction"])
+    else {
+        return response(Error::Unavailable);
+    };
+    match (RestartPage {
+        lang,
+        title,
+        instruction,
+    })
+    .render()
+    {
+        Ok(html) => no_store((StatusCode::GONE, Html(html)).into_response()),
+        Err(_) => response(Error::Unavailable),
+    }
+}
+
+/// Use the same relative path bound for initial requests, retries and returns.
+fn browser_target(uri: &axum::http::Uri) -> Option<&str> {
+    let target = uri.path_and_query()?.as_str();
+    (uri.scheme().is_none()
+        && uri.authority().is_none()
+        && target.len() <= 8192
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\'))
+    .then_some(target)
+}
+
+fn unique_fields(pairs: Vec<(String, String)>) -> Option<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    for (key, value) in pairs {
+        if fields.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+fn browser_authorization(
+    mut fields: BTreeMap<String, String>,
+) -> Option<(Authorization, Option<i64>)> {
+    let deadline = match fields.remove("attempt_expires_at") {
+        Some(raw) => {
+            let seconds = raw.parse::<i64>().ok()?;
+            if !(1..=253_402_300_799).contains(&seconds) || seconds.to_string() != raw {
+                return None;
+            }
+            Some(seconds)
+        }
+        None => None,
+    };
+    let request = serde_json::from_value(serde_json::json!(fields)).ok()?;
+    Some((request, deadline))
+}
+
+pub(super) fn authorization_query(uri: &axum::http::Uri) -> Option<(Authorization, Option<i64>)> {
+    let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(uri).ok()?;
+    browser_authorization(unique_fields(pairs)?)
+}
+
 /// True only for a server-supplied proof bound to the same account.
 fn mfa_proven(mfa: Option<Extension<MfaSession>>, account: Uuid) -> bool {
     mfa.is_some_and(|Extension(m)| m.account == account)
@@ -203,25 +377,52 @@ async fn show(
     State(state): State<HttpState>,
     Extension(browser): Extension<Browser>,
     mfa: Option<Extension<MfaSession>>,
-    query: Result<Query<Authorization>, axum::extract::rejection::QueryRejection>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
 ) -> Response {
     if !state.config.enabled {
         return response(Error::Disabled);
     }
-    let Ok(Query(request)) = query else {
+    if method != Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let Some(target) = browser_target(&uri) else {
+        return refused(&state, browser.account, Error::InvalidRequest).await;
+    };
+    let Some((request, deadline)) = authorization_query(&uri) else {
         return refused(&state, browser.account, Error::InvalidRequest).await;
     };
     if !request.valid(&state.config) {
         return refused(&state, browser.account, Error::InvalidRequest).await;
     }
+    let digest = browser_flow::authorization_hash(&request);
+    let attempt = match browser_flow::start(&state.pool, &digest, target, false, deadline).await {
+        Ok(attempt) => attempt,
+        Err(error) => return refused(&state, browser.account, error).await,
+    };
+    if !attempt.permits(browser.account) {
+        return refused(&state, browser.account, Error::InvalidRequest).await;
+    }
+    if !attempt.live {
+        return expired(&state, browser.account, &browser.language).await;
+    }
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return sign_in(&browser.language, attempt.id);
     };
     let mfa = mfa_proven(mfa, account);
     let language = browser.language.clone();
+    let csrf = browser.csrf.clone();
     let result = async {
         let mut tx = state.pool.begin().await?;
-        if step_up(&mut tx, account, mfa).await?.is_none() {
+        let proof = step_up(&mut tx, account, mfa).await?;
+        let current = browser_flow::by_hash(&mut *tx, &digest).await?;
+        if !current
+            .as_ref()
+            .is_some_and(|attempt| attempt.live && attempt.permits(Some(account)))
+        {
+            return Err(Error::BrowserAttemptExpired);
+        }
+        if proof.is_none() {
             tx.commit().await?;
             return Ok(None);
         }
@@ -249,7 +450,8 @@ async fn show(
     .await;
     match result {
         Ok(Some(response)) => no_store(response),
-        Ok(None) => sign_in(&language),
+        Ok(None) => reauthenticate(&language, attempt.id, csrf),
+        Err(Error::BrowserAttemptExpired) => expired(&state, Some(account), &language).await,
         Err(e) => refused(&state, Some(account), e).await,
     }
 }
@@ -268,49 +470,69 @@ async fn consent(
     let Ok(Form(pairs)) = form else {
         return refused(&state, Some(account), Error::InvalidRequest).await;
     };
-    let mut fields = BTreeMap::new();
-    for (key, value) in pairs {
-        if fields.insert(key, value).is_some() {
-            return refused(&state, Some(account), Error::InvalidRequest).await;
-        }
-    }
+    let Some(mut fields) = unique_fields(pairs) else {
+        return refused(&state, Some(account), Error::InvalidRequest).await;
+    };
     let csrf = fields.remove("_csrf").unwrap_or_default();
     if !same(csrf.as_bytes(), browser.csrf.as_bytes()) || csrf.len() != 64 {
         return refused(&state, Some(account), Error::InvalidRequest).await;
     }
     let decision = fields.remove("decision").unwrap_or_default();
-    let Ok(request) = serde_json::from_value::<Authorization>(serde_json::json!(fields)) else {
+    let Some((request, _)) = browser_authorization(fields) else {
         return refused(&state, Some(account), Error::InvalidRequest).await;
     };
     if !request.valid(&state.config) || !matches!(decision.as_str(), "approve" | "deny") {
         return refused(&state, Some(account), Error::InvalidRequest).await;
     }
+    let digest = browser_flow::authorization_hash(&request);
+    let attempt = match browser_flow::by_hash(&state.pool, &digest).await {
+        Ok(Some(attempt)) if attempt.permits(Some(account)) => attempt,
+        Ok(_) => return refused(&state, Some(account), Error::InvalidGrant).await,
+        Err(error) => return refused(&state, Some(account), error).await,
+    };
+    if !attempt.live {
+        return expired(&state, Some(account), &browser.language).await;
+    }
     let mut redirect = match url::Url::parse(&request.redirect_uri) {
         Ok(u) => u,
         Err(_) => return refused(&state, Some(account), Error::InvalidRequest).await,
     };
+    let Some(Extension(proof)) = proof else {
+        return refused(&state, Some(account), Error::InvalidGrant).await;
+    };
     if decision == "deny" {
-        if audit(&state.pool, Some(account), "consent_denied")
-            .await
-            .is_err()
-        {
-            return response(Error::Unavailable);
+        let result = async {
+            let mut tx = state.pool.begin().await?;
+            credentials(&mut tx, account).await?;
+            lock_browser_session(&mut tx, account, &proof).await?;
+            event(&mut tx, Some(account), "consent_denied").await?;
+            browser_flow::finish(&mut tx, &digest, account).await?;
+            tx.commit().await?;
+            Ok::<_, Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => {}
+            Err(Error::BrowserAttemptExpired) => {
+                return expired(&state, Some(account), &browser.language).await;
+            }
+            Err(error) => return refused(&state, Some(account), error).await,
         }
         redirect
             .query_pairs_mut()
             .append_pair("error", "access_denied")
             .append_pair("state", &request.state);
     } else {
-        let Some(Extension(proof)) = proof else {
-            return refused(&state, Some(account), Error::InvalidGrant).await;
-        };
         match approve_browser(&state.pool, &state.config, account, &proof, &request).await {
-            Ok(None) => return sign_in(&browser.language),
+            Ok(None) => return reauthenticate(&browser.language, attempt.id, browser.csrf),
             Ok(Some(code)) => {
                 redirect
                     .query_pairs_mut()
                     .append_pair("code", &code)
                     .append_pair("state", &request.state);
+            }
+            Err(Error::BrowserAttemptExpired) => {
+                return expired(&state, Some(account), &browser.language).await;
             }
             Err(e) => return refused(&state, Some(account), e).await,
         }
@@ -540,6 +762,8 @@ async fn show_challenge(
     State(state): State<HttpState>,
     Extension(browser): Extension<Browser>,
     proof: Option<Extension<BrowserProof>>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
     query: Result<Query<Attempt>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if challenge_off(&state) {
@@ -548,14 +772,42 @@ async fn show_challenge(
     if !state.challenge.usable() {
         return refused(&state, browser.account, Error::Unavailable).await;
     }
+    if method != Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let Ok(Query(attempt)) = query else {
         return refused(&state, browser.account, Error::InvalidRequest).await;
     };
     let Some(id) = attempt.valid(&state.config) else {
         return refused(&state, browser.account, Error::InvalidRequest).await;
     };
+    let Some(target) = browser_target(&uri) else {
+        return refused(&state, browser.account, Error::InvalidRequest).await;
+    };
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        match challenge::browser_deadline(&state.pool, &state.challenge, id, &attempt).await {
+            Ok(Some(deadline)) => {
+                let digest = hash(
+                    &serde_json::json!([
+                        "challenge",
+                        id,
+                        attempt.client_id,
+                        attempt.redirect_uri,
+                        attempt.state
+                    ])
+                    .to_string(),
+                );
+                return match browser_flow::start(&state.pool, &digest, target, true, Some(deadline))
+                    .await
+                {
+                    Ok(attempt) if attempt.live => sign_in(&browser.language, attempt.id),
+                    Ok(_) => expired(&state, None, &browser.language).await,
+                    Err(error) => refused(&state, None, error).await,
+                };
+            }
+            Ok(None) => return refused(&state, None, Error::InvalidRequest).await,
+            Err(error) => return refused(&state, None, error).await,
+        }
     };
     let Some(Extension(proof)) = proof else {
         return refused(&state, Some(account), Error::InvalidRequest).await;

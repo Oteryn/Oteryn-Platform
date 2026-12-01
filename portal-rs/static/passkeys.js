@@ -7,7 +7,8 @@
     const decode = value => Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
     const encode = value => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     async function post(path, body) {
-        const response = await fetch(root.dataset.base + path, {
+        const query = path.startsWith("/authenticate/") ? (root.dataset.returnQuery ?? "") : "";
+        const response = await fetch(root.dataset.base + path + query, {
             method: "POST", credentials: "same-origin", cache: "no-store",
             headers: {"Content-Type": "application/json", "X-CSRF-Token": root.dataset.csrf},
             body: JSON.stringify(body)
