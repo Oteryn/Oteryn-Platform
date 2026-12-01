@@ -2886,6 +2886,347 @@ async fn exercise_conflict_receipt(legacy: bool) {
 }
 
 #[tokio::test]
+async fn round4_free_conflict_resolves_after_two_clean_replacements() {
+    use crate::restore::operator::{Decision, Error as ReviewError, Operator, Recorded};
+
+    const TEST: &str =
+        "services::tests::round4_free_conflict_resolves_after_two_clean_replacements";
+    if std::env::var_os("PORTAL_TEST_FREE_RESTORE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("PORTAL_TEST_FREE_RESTORE_CHILD", "1")
+            .env("OTERYN_MFA_KEY", "c".repeat(64))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("test database required");
+    let services = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&services, account, character, 0).await;
+    let actor: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+         VALUES (uuidv7(),'restore-staff@example.invalid','test','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(actor)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let grant = "d".repeat(64);
+    let generation: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true) RETURNING generation",
+    )
+    .bind(actor)
+    .bind(vec![0u8; 32])
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+         VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')",
+    )
+    .bind(oteryn_identity::mfa::digest(&grant))
+    .bind(actor)
+    .bind(generation)
+    .bind(oteryn_identity::mfa::digest("test"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(account)
+    .bind("b".repeat(64))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let schedule = || Request {
+        accepted_price: None,
+        request_id: Uuid::now_v7(),
+        character_id: character,
+        action: Action::Schedule,
+    };
+    let command = services.request(account, schedule()).await.unwrap();
+    let app = router(Services::new(db.pool.clone(), settings()), identities());
+    let path = "/internal/v2/game-auth/character-commands/receipt";
+    let restore = restore_exchange(&db.pool);
+    let operator = Operator::new(db.pool.clone(), true);
+    assert_eq!(
+        http(app.clone(), path, &receipt(&command, false, 3), 1)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, to_four) = restore_notice(3);
+    assert!(
+        restore
+            .notice(to_four.as_bytes())
+            .await
+            .unwrap()
+            .contains("RECONCILING")
+    );
+    let conflict = receipt(&command, false, 4)
+        .replace("CHAR_CMD_INTENT_EXPIRED", "CHAR_CMD_OPERATION_CONFLICT");
+    assert_eq!(
+        http(app.clone(), path, &conflict, 1).await.0,
+        StatusCode::OK
+    );
+    let pending = operator.inspect(actor, 0, 10).await.unwrap().remove(0);
+    assert_eq!(pending.operation_id, Some(command.operation_id));
+    assert_eq!(pending.reason, "character_authority.operation_conflict");
+    assert!(matches!(
+        operator
+            .record(actor, pending.id, &pending.version, Decision::Resolve)
+            .await,
+        Err(ReviewError::MissingEvidence)
+    ));
+
+    let (_, to_five) = restore_notice(4);
+    assert!(
+        restore
+            .notice(to_five.as_bytes())
+            .await
+            .unwrap()
+            .contains("RECONCILING")
+    );
+    assert_eq!(
+        http(app, path, &receipt(&command, false, 5), 1).await.0,
+        StatusCode::OK
+    );
+    for notice in [&to_four, &to_five] {
+        assert!(
+            restore
+                .notice(notice.as_bytes())
+                .await
+                .unwrap()
+                .contains("ACKNOWLEDGED")
+        );
+    }
+    let previous = operator.inspect(actor, 0, 10).await.unwrap().remove(0);
+    assert_eq!(previous.id, pending.id);
+    assert!(previous.releasable);
+
+    // New instances recover the hold and receipt history from PostgreSQL.
+    let restore = restore_exchange(&db.pool);
+    let (_, to_six) = restore_notice(5);
+    assert!(
+        restore
+            .notice(to_six.as_bytes())
+            .await
+            .unwrap()
+            .contains("RECONCILING")
+    );
+    let app = router(Services::new(db.pool.clone(), settings()), identities());
+    let pending_path = "/internal/v2/game-auth/character-commands/pending";
+    let (status, queued) = http(app.clone(), pending_path, &list(2), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(queued.contains(&command.operation_id.to_string()));
+    let sixth = receipt(&command, false, 6);
+    for _ in 0..2 {
+        assert_eq!(http(app.clone(), path, &sixth, 1).await.0, StatusCode::OK);
+    }
+    assert!(
+        restore
+            .notice(to_six.as_bytes())
+            .await
+            .unwrap()
+            .contains("ACKNOWLEDGED")
+    );
+    // Both projections must publish fresh watermarks after the restore before
+    // the character service reaches its independent operation-conflict fence.
+    sqlx::raw_sql(
+        "UPDATE character_service_feed SET updated_at=clock_timestamp(),
+            complete_through=floor(extract(epoch FROM statement_timestamp())),
+            observed_at=floor(extract(epoch FROM statement_timestamp()));
+         UPDATE account_character_feed SET updated_at=clock_timestamp(),
+            complete_through=floor(extract(epoch FROM statement_timestamp())),
+            observed_at=floor(extract(epoch FROM statement_timestamp()));",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        services.request(account, schedule()).await,
+        Err(Error::Conflict)
+    ));
+    assert_service_conflict_page(&services, account, character, true).await;
+    assert_restore_conflict_readers(&db.pool, actor, account, &grant, &token, true).await;
+
+    let operator = Operator::new(db.pool.clone(), true);
+    let current = operator.inspect(actor, 0, 10).await.unwrap().remove(0);
+    assert_eq!(current.id, pending.id);
+    assert!(matches!(
+        operator
+            .record(actor, current.id, &previous.version, Decision::Resolve)
+            .await,
+        Err(ReviewError::StaleReview)
+    ));
+    assert!(matches!(
+        operator
+            .record(actor, current.id, "bad", Decision::Resolve)
+            .await,
+        Err(ReviewError::BadInput)
+    ));
+    assert!(matches!(
+        operator
+            .record(account, current.id, &current.version, Decision::Resolve)
+            .await,
+        Err(ReviewError::Denied)
+    ));
+    let off = Operator::new(db.pool.clone(), false);
+    assert!(matches!(
+        off.record(actor, current.id, &current.version, Decision::Resolve)
+            .await,
+        Err(ReviewError::Disabled)
+    ));
+    assert_eq!(
+        operator
+            .record(actor, current.id, &current.version, Decision::Resolve)
+            .await
+            .unwrap(),
+        Recorded::Applied
+    );
+    assert!(current.releasable);
+    assert!(current.evidence_receipt_id.is_some());
+    let audit: (String, bool, bool) = sqlx::query_as(
+        "SELECT d.decision,q.resolved_at IS NOT NULL,r.receipt_json=$2
+         FROM character_restore_dispositions d JOIN character_restore_queue q ON q.id=d.queue_id
+         JOIN audit_log a ON a.id=d.audit_id AND a.actor=$3
+         JOIN character_restore_receipts r ON r.id=(a.before->>'evidence_receipt_id')::bigint
+         WHERE q.id=$1",
+    )
+    .bind(current.id)
+    .bind(&sixth)
+    .bind(actor)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, ("resolve".into(), true, true));
+    let restarted = Operator::new(db.pool.clone(), true);
+    assert_eq!(
+        restarted
+            .record(actor, current.id, &current.version, Decision::Resolve)
+            .await
+            .unwrap(),
+        Recorded::Replay
+    );
+    assert!(restarted.inspect(actor, 0, 10).await.unwrap().is_empty());
+    assert!(restore.queue().await.unwrap().is_empty());
+    assert_service_conflict_page(&services, account, character, false).await;
+    assert_restore_conflict_readers(&db.pool, actor, account, &grant, &token, false).await;
+
+    let retry = schedule();
+    let op = services.request(account, retry.clone()).await.unwrap();
+    assert_ne!(op.operation_id, command.operation_id);
+    assert_eq!(
+        services.request(account, retry).await.unwrap().operation_id,
+        op.operation_id
+    );
+    let (status, queued) = http(app, pending_path, &list(2), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(queued.contains(&op.operation_id.to_string()));
+    assert!(!queued.contains(&command.operation_id.to_string()));
+    db.close().await;
+}
+
+async fn assert_restore_conflict_readers(
+    pool: &PgPool,
+    actor: Uuid,
+    account: Uuid,
+    grant: &str,
+    token: &str,
+    held: bool,
+) {
+    for lang in ["pl", "en"] {
+        let page = operator_status(pool, Some(actor), Some(grant.into()), lang).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 65536).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(&format!(
+            r#"data-counter="operator-review">{}</dd>"#,
+            u8::from(held)
+        )));
+    }
+    use oteryn_identity::export::{ExportConfig, stream_download};
+    let export = stream_download(pool, &ExportConfig { enabled: true }, token)
+        .await
+        .unwrap();
+    let raw = to_bytes(export, 65536).await.unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(document["account"]["id"], account.to_string());
+    let [alarm] = document["character_restore_queue"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one account restore alarm");
+    };
+    assert_eq!(alarm["resolved_at"].is_null(), held);
+}
+
+async fn assert_service_conflict_page(
+    services: &Services,
+    account: Uuid,
+    character: Uuid,
+    held: bool,
+) {
+    let off = Services::new(
+        services.pool.clone(),
+        Settings {
+            enabled: false,
+            ..settings()
+        },
+    );
+    assert!(!off.has_owner_view(account, character).await);
+    assert!(services.has_owner_view(account, character).await);
+    for lang in ["pl", "en"] {
+        let disabled = browser::show_with(
+            &off,
+            Some(account),
+            &character.to_string(),
+            lang,
+            String::new(),
+            true,
+        )
+        .await;
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+        let page = browser::show_with(
+            services,
+            Some(account),
+            &character.to_string(),
+            lang,
+            String::new(),
+            true,
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 65536).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(&format!(r#"<html lang="{lang}""#)));
+        assert_eq!(html.contains(r#"name="action" value="schedule""#), !held);
+        assert_eq!(html.contains(&browser::text(lang, "reconciling")), held);
+        assert_eq!(html.contains(&browser::text(lang, "rejected")), !held);
+    }
+}
+
+#[tokio::test]
 async fn round3_historical_ack_does_not_authorize_paid_rename() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open().await.expect("test database required");

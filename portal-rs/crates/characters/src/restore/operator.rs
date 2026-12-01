@@ -219,7 +219,7 @@ async fn reviews(
     limit: i64,
 ) -> Result<Vec<Review>, Error> {
     // A completed restore proves exchange recovery for that event. A service
-    // conflict requires a replacement receipt linked to the recorded conflict.
+    // conflict requires the current receipt's restore chain to cover the conflict.
     // Only free orders without recovery credits can be released by this path.
     Ok(sqlx::query_as(
         "WITH page AS MATERIALIZED (
@@ -246,11 +246,24 @@ async fn reviews(
                                 AND r.receipt_json::jsonb->>'operation_id'=q.operation_id::text
                               ELSE false END
                           AND EXISTS (
-                              SELECT 1 FROM character_restore_reopens x
-                              JOIN character_restore_receipts prior ON prior.operation_id=x.operation_id
-                                AND prior.id>=x.superseded_receipt_id
-                              WHERE x.operation_id=q.operation_id AND x.new_receipt_id=r.id
-                                AND prior.operation_id=q.operation_id AND prior.superseded_at IS NOT NULL
+                              WITH RECURSIVE lineage AS (
+                                  SELECT r.id AS predecessor_id, r.recovery_generation AS predecessor_generation,
+                                         r.id AS replacement_id, r.recovery_generation AS replacement_generation
+                                  UNION
+                                  SELECT p.id, p.recovery_generation, l.predecessor_id, l.predecessor_generation
+                                  FROM lineage l
+                                  JOIN character_restore_reopens x ON x.operation_id=q.operation_id
+                                    AND x.new_receipt_id=l.predecessor_id
+                                  JOIN character_restore_receipts p ON p.id=x.superseded_receipt_id
+                                    AND p.operation_id=q.operation_id AND p.superseded_at IS NOT NULL
+                                    AND p.id<l.predecessor_id
+                              )
+                              -- Conflict evidence may be archived while a reopen is pending.
+                              SELECT 1 FROM lineage l
+                              JOIN character_restore_receipts prior ON prior.operation_id=q.operation_id
+                                AND prior.id>=l.predecessor_id AND prior.id<l.replacement_id
+                                AND prior.superseded_at IS NOT NULL
+                              WHERE prior.recovery_generation<l.replacement_generation
                                 AND prior.recovery_generation<r.recovery_generation
                                 AND CASE WHEN prior.receipt_json IS JSON OBJECT
                                     THEN prior.receipt_json::jsonb->>'result_code'='CHAR_CMD_OPERATION_CONFLICT'
