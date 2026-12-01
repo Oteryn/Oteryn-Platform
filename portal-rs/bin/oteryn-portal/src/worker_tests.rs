@@ -79,6 +79,9 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
         "worker::tests::postgres_confirmed_character_expiry_runs_with_qualified_restore";
     const SCHEMA: &str = "PORTAL_TEST_ENFORCEMENT_EXPIRY_SCHEMA";
     const RESTORE_IDENTITY: &str = "PORTAL_GAME_RESTORE_NOTICE_IDENTITY";
+    const TLS_BIND: &str = "OTERYN_INTERNAL_TLS_BIND";
+    const ENFORCEMENT_ENABLED: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
+    const TOKEN_JOB: &str = "cleanup.tokens";
     const APPLY: &[u8] = include_bytes!(
         "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/command-apply.json"
     );
@@ -87,22 +90,46 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
     );
 
     if let Ok(schema) = std::env::var(SCHEMA) {
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_ansi(false)
+            .init();
         let options: sqlx::postgres::PgConnectOptions =
             std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
         let pool = outbox::PgPoolOptions::new()
             .connect_with(options.options([("search_path", schema)]))
             .await?;
         let mut registry = configured(pool.clone()).await?;
+        let enabled = std::env::var(ENFORCEMENT_ENABLED).as_deref() == Ok("true");
+        assert_eq!(
+            registry.handlers.contains_key(ENFORCEMENT_EXPIRY_JOB),
+            enabled
+        );
+        assert_eq!(
+            registry.schedules.contains_key(ENFORCEMENT_EXPIRY_JOB),
+            enabled
+        );
+        assert_eq!(
+            registry
+                .disabled
+                .iter()
+                .any(|kind| kind == ENFORCEMENT_EXPIRY_JOB),
+            !enabled
+        );
         registry
             .schedules
             .retain(|kind, _| kind == ENFORCEMENT_EXPIRY_JOB);
         registry.schedule(&pool).await?;
-        assert_eq!(registry.batch(&pool).await?, 1);
-        let done: bool = query_scalar("SELECT state='done' FROM outbox WHERE kind=$1")
+        assert_eq!(registry.batch(&pool).await?, 1 + usize::from(enabled));
+        let done: Option<bool> = query_scalar("SELECT state='done' FROM outbox WHERE kind=$1")
             .bind(ENFORCEMENT_EXPIRY_JOB)
-            .fetch_one(&pool)
+            .fetch_optional(&pool)
             .await?;
-        assert!(done, "expiry job must complete");
+        assert_eq!(
+            done,
+            enabled.then_some(true),
+            "expiry job must complete when enabled"
+        );
         return Ok(());
     }
 
@@ -172,21 +199,38 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
             .await?;
     assert_eq!(armed, Some(expires));
 
-    for qualified in [false, true] {
+    // Each child starts a fresh worker against the same persisted decision.
+    for (phase, environment) in [
+        ("off", "testing"),
+        ("unbound", "testing"),
+        ("partial-tls", "testing"),
+        ("partial-tls", "preprod"),
+        ("qualified", "testing"),
+        ("replay", "testing"),
+    ] {
+        query("INSERT INTO account_email_tokens(token_hash,account_id,purpose,expires_at,created_at,updated_at)
+               VALUES (sha256('restore-worker'),$1,'verify_email',now()-interval '1 hour',
+                       now()-interval '2 hours',now()-interval '2 hours')")
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+        let token_job = db.enqueue(TOKEN_JOB, environment, 5).await?;
         let mut child = std::process::Command::new(std::env::current_exe()?);
         child
             .args(["--exact", TEST, "--nocapture"])
             .env_clear()
             .envs([
                 (SCHEMA, db.schema.as_str()),
-                ("OTERYN_ENV", "testing"),
-                ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+                ("OTERYN_ENV", environment),
                 ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
                 ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
                 ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
                 ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
                 ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
-                ("PORTAL_GAME_ENFORCEMENT_ENABLED", "true"),
+                (
+                    ENFORCEMENT_ENABLED,
+                    if phase == "off" { "false" } else { "true" },
+                ),
                 ("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#),
                 (enforcement::READER_IDENTITY, "reader.example.invalid"),
                 (enforcement::RESULTS_IDENTITY, "results.example.invalid"),
@@ -195,28 +239,42 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
                 "PORTAL_TEST_DATABASE_URL",
                 std::env::var("PORTAL_TEST_DATABASE_URL")?,
             );
-        if qualified {
+        if phase != "unbound" {
             child.env(RESTORE_IDENTITY, "restore.example.invalid");
+        }
+        if !matches!(phase, "off" | "partial-tls") {
+            child.env(TLS_BIND, "127.0.0.1:0");
         }
         let output = child.output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed;"),
-            "{stdout}{}",
+            "{phase}/{environment}: {stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!(
+            stdout.contains("missing internal TLS configuration: OTERYN_INTERNAL_TLS_BIND"),
+            phase == "partial-tls",
+            "{phase}/{environment}: {stdout}"
+        );
+        let unrelated_job_committed: bool = query_scalar(
+            "SELECT state='done' AND NOT EXISTS (
+                 SELECT 1 FROM account_email_tokens WHERE token_hash=sha256('restore-worker')
+             ) FROM outbox WHERE id=$1",
+        )
+        .bind(token_job)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(unrelated_job_committed, "{phase}/{environment}");
         let effects: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM support_enforcement_commands WHERE intent='EXPIRE'),
                     (SELECT count(*) FROM audit_log WHERE action='game.enforcement.expiry_requested')",
         ).fetch_one(&db.pool).await?;
-        let expected = i64::from(qualified);
-        assert_eq!(
-            effects,
-            (expected, expected),
-            "restore identity qualified: {qualified}"
-        );
-        query("DELETE FROM outbox WHERE kind=$1")
+        let expected = i64::from(matches!(phase, "qualified" | "replay"));
+        assert_eq!(effects, (expected, expected), "{phase}/{environment}");
+        query("DELETE FROM outbox WHERE kind=$1 OR id=$2")
             .bind(ENFORCEMENT_EXPIRY_JOB)
+            .bind(token_job)
             .execute(&db.pool)
             .await?;
     }
