@@ -428,11 +428,14 @@ impl Service {
     }
 
     pub(super) async fn recover_event(&self, merchant: &str) -> Result<(), Error> {
+        // Reviewed captures still supply verified evidence once the binding is available.
         let event: Option<String> = sqlx::query_scalar(
             "WITH due AS (
                 SELECT e.event_id FROM stripe_verified_events e
                 WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
-                  AND (outcome='pending' OR (
+                  AND (outcome='pending'
+                    OR (outcome='review' AND e.effect->'action' ? 'Capture')
+                    OR (
                        outcome IN ('review','rejected','illegal_transition','ignored') AND EXISTS (
                          SELECT FROM stripe_capture_evidence c
                          WHERE c.environment=e.environment AND c.merchant=e.merchant
@@ -1063,7 +1066,8 @@ impl Service {
     async fn recover_binding(&self, merchant: &str, event: &str) -> Result<(), Error> {
         let payment_intent: Option<String> = sqlx::query_scalar(
             "SELECT effect->>'payment_intent' FROM stripe_verified_events
-             WHERE environment=$1 AND merchant=$2 AND event_id=$3 AND outcome='pending'
+             WHERE environment=$1 AND merchant=$2 AND event_id=$3
+               AND (outcome='pending' OR (outcome='review' AND effect->'action' ? 'Capture'))
                AND NOT (effect->'action' ? 'Checkout')
                AND NOT EXISTS (
                  SELECT FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)

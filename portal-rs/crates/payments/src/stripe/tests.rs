@@ -1782,6 +1782,150 @@ async fn postgres_stripe_early_capture_recovers_without_redelivery_and_binds_the
 }
 
 #[tokio::test]
+async fn postgres_stripe_recovers_reviewed_capture_and_refund_after_binding_outage() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    let captured_at = webhook::now()? - 8 * 86_400;
+    let capture = charge_capture(&order, "aged_capture", captured_at, authenticated_card());
+    let refund = qualified_event(
+        event(
+            "aged_refund",
+            "charge.refunded",
+            json!({
+                "id": capture["data"]["object"]["id"], "payment_intent": pi(&order),
+                "amount": 499, "amount_refunded": 499, "currency": "pln",
+            }),
+        ),
+        captured_at + 1,
+    );
+    for evidence in [&capture, &refund] {
+        assert_eq!(
+            h.deliver(evidence, StatusCode::ACCEPTED).await?["outcome"],
+            "pending"
+        );
+    }
+    sqlx::query(
+        "UPDATE stripe_verified_events SET received_at=clock_timestamp()-interval '8 days'",
+    )
+    .execute(&h.pool)
+    .await?;
+
+    let mut unavailable = provider.clone();
+    unavailable.transport = Arc::new(QualifiedRemote {
+        merchant: Some("acct_other"),
+        ..QualifiedRemote::default()
+    });
+    h.run_recovery(&unavailable).await?;
+    h.run_recovery(&unavailable).await?;
+    assert_eq!(h.journal_status("evt_aged_capture").await?, "review");
+    assert_eq!(h.journal_status("evt_aged_refund").await?, "review");
+    h.assert_state(&order, OrderState::AwaitingPayment, 0)
+        .await?;
+    h.deliver(&capture, StatusCode::ACCEPTED).await?;
+    let mut conflicting = capture.clone();
+    conflicting["created"] = json!(captured_at - 1);
+    h.deliver(&conflicting, StatusCode::CONFLICT).await?;
+
+    // The replacement worker uses the same durable inbox with a new pool.
+    let mut restarted = provider.clone();
+    restarted.pool = PgPoolOptions::new()
+        .connect_with(
+            (*h.pool.connect_options())
+                .clone()
+                .options([("search_path", &h.schema)]),
+        )
+        .await?;
+    h.run_recovery(&restarted).await?;
+    assert_eq!(h.journal_status("evt_aged_capture").await?, "review");
+    sqlx::query("UPDATE stripe_verified_events SET retry_at=clock_timestamp()")
+        .execute(&h.pool)
+        .await?;
+    h.run_recovery(&restarted).await?;
+    assert_eq!(h.journal_status("evt_aged_capture").await?, "applied");
+    assert_eq!(h.journal_status("evt_aged_refund").await?, "review");
+    // The stored refund fences Wallet credit until it settles.
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    let evidence: (String, i64) = sqlx::query_as(
+        "SELECT capture_id,extract(epoch FROM captured_at)::bigint FROM stripe_capture_evidence
+         WHERE order_id=$1 AND merchant=$2 AND payment_intent=$3 AND minor_units=499 AND currency='PLN'",
+    )
+    .bind(order.order_id)
+    .bind(MERCHANT)
+    .bind(pi(&order))
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(
+        evidence,
+        (format!("ch_{}", order.order_id.simple()), captured_at)
+    );
+
+    h.run_recovery(&restarted).await?;
+    assert_eq!(h.journal_status("evt_aged_refund").await?, "applied");
+    assert_eq!(h.deliver(&capture, StatusCode::OK).await?["replay"], true);
+    assert_eq!(h.deliver(&refund, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    let reversal: (String, bool, String, String, i64) = sqlx::query_as(
+        "SELECT i.state, o.review_required, r.kind, r.outcome, r.debited
+         FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+         JOIN coin_purchase_reversals r ON r.order_id=o.id WHERE o.id=$1 AND o.receipt_id IS NULL",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(
+        reversal,
+        ("refunded".into(), true, "refund".into(), "fenced".into(), 0)
+    );
+    restarted.pool.close().await;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_stripe_refuses_reviewed_capture_with_wrong_amount_after_binding() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let mut capture = charge_capture(
+        &order,
+        "aged_wrong_amount",
+        webhook::now()?,
+        authenticated_card(),
+    );
+    capture["data"]["object"]["amount"] = json!(498);
+    capture["data"]["object"]["amount_captured"] = json!(498);
+    h.deliver(&capture, StatusCode::ACCEPTED).await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET received_at=clock_timestamp()-interval '8 days'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_aged_wrong_amount").await?, "review");
+
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    sqlx::query("UPDATE stripe_verified_events SET retry_at=clock_timestamp()")
+        .execute(&h.pool)
+        .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_aged_wrong_amount").await?, "rejected");
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT after->>'reason' FROM audit_log
+         WHERE action='stripe.payment_review' AND target='evt_aged_wrong_amount' ORDER BY id",
+    )
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(reasons, ["unresolved_event", "capture_amount_mismatch"]);
+    let captures: i64 = sqlx::query_scalar("SELECT count(*) FROM stripe_capture_evidence")
+        .fetch_one(&h.pool)
+        .await?;
+    assert_eq!(captures, 0);
+    h.assert_state(&order, OrderState::AwaitingPayment, 0)
+        .await?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_round_three_capture_waits_for_database_time() -> TestResult {
     let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
     let order = h.new_order().await?;
