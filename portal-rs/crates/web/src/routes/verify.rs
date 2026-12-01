@@ -2,7 +2,7 @@
 use crate::{
     AppState, Language,
     ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter},
-    session::{BrowserSession, SessionKey},
+    session::{self, BrowserSession},
 };
 use askama::Template;
 use axum::{
@@ -20,10 +20,6 @@ use oteryn_identity::{
     password, reset, verify,
 };
 use serde::Deserialize;
-const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
-/// Pending referral code set by the community referral link (anonymous browsers).
-const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
-const OAUTH_RETURN: SessionKey<serde_json::Value> = SessionKey::new(RETURN_KEY);
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -54,8 +50,16 @@ pub fn routes() -> Router<AppState> {
         )
 }
 #[derive(Clone, Deserialize)]
-struct Token {
+pub(crate) struct Token {
     token: Option<String>,
+}
+impl Token {
+    pub(crate) fn hash(&self) -> Option<Vec<u8>> {
+        self.token
+            .as_deref()
+            .filter(|token| verify::is_well_formed(token))
+            .map(verify::token_hash)
+    }
 }
 #[derive(Template)]
 #[template(path = "account/verify.html")]
@@ -125,9 +129,10 @@ async fn verification(
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    (Extension(query), Extension(oauth_return_policy)): (
+    (Extension(query), Extension(oauth_return_policy), retry): (
         Extension<Token>,
         Extension<crate::OAuthReturnPolicy>,
+        Option<Extension<session::verification::Retry>>,
     ),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
@@ -149,11 +154,71 @@ async fn verification(
         return Ok(error.response(language, false));
     }
     let token = query.token.as_deref().unwrap_or_default();
-    if method != axum::http::Method::POST {
-        if verify::available(&state.db, token)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    if method == axum::http::Method::POST {
+        // A retired cookie can only recover the committed response. A live
+        // session can attempt activation and may lose a race to the same POST.
+        let live_session = session.existing_csrf_token().await.is_some();
+        if live_session && verify::is_well_formed(token) {
+            let mut tx = state.db.begin().await.map_err(db_error)?;
+            if let Some(id) = verify::consume_in(&mut tx, token).await.map_err(db_error)? {
+                let guest = session.account_id().await.is_none();
+                let rotation = session::verification::replace(
+                    &session,
+                    &mut tx,
+                    id,
+                    &verify::token_hash(token),
+                    |data| {
+                        let mut retained = serde_json::json!({
+                            "identity.verification_flash": language.text("verify-success"),
+                        });
+                        if let Some(code) = data["referral.code"].as_str() {
+                            retained["referral.code"] = code.into();
+                        }
+                        if guest
+                            && let Some(target) = data[RETURN_KEY].as_str()
+                            && oauth_return_policy.allows(target)
+                        {
+                            retained[RETURN_KEY] = target.into();
+                        }
+                        retained
+                    },
+                )
+                .await
+                .map_err(db_error)?;
+                tx.commit().await.map_err(db_error)?;
+                if let Some(rotation) = rotation {
+                    session::apply_rotation(&session, rotation).await;
+                }
+                return message(language, &session, "verify-success", StatusCode::OK).await;
+            }
+            tx.rollback().await.map_err(db_error)?;
+        }
+        if let Some(Extension(retry)) = retry
+            && let Some((_, rotation)) = retry.find(&session).await.map_err(db_error)?
         {
+            session::apply_rotation(&session, rotation).await;
+            return message(language, &session, "verify-success", StatusCode::OK).await;
+        }
+        if !live_session {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    } else {
+        let csrf = if verify::available(&state.db, token)
+            .await
+            .map_err(db_error)?
+        {
+            Some(session.csrf_token().await.map_err(db_error)?)
+        } else if let Some(Extension(retry)) = retry {
+            retry
+                .find(&session)
+                .await
+                .map_err(db_error)?
+                .map(|(csrf, _)| csrf)
+        } else {
+            None
+        };
+        if let Some(csrf) = csrf {
             return Ok(crate::render(&Confirmation {
                 lang: language.code(),
                 language,
@@ -163,74 +228,19 @@ async fn verification(
                     Language::Pl => "Potwierdź adres e-mail",
                 },
                 token,
-                csrf: session
-                    .csrf_token()
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                csrf,
             }));
         }
-        return message(
-            language,
-            &session,
-            "verify-invalid",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
     }
-    let valid = verify::consume(&state.db, token)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(id) = valid {
-        let referral = session
-            .get(REFERRAL)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let oauth_return = if session.account_id().await.is_none() {
-            session
-                .get(OAUTH_RETURN)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .filter(|target| {
-                    target
-                        .as_str()
-                        .is_some_and(|target| oauth_return_policy.allows(target))
-                })
-        } else {
-            None
-        };
-        if !crate::session::logout_for_verification(&session, id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        {
-            return message(language, &session, "verify-success", StatusCode::OK).await;
-        }
-        if let Some(target) = oauth_return {
-            session
-                .set(OAUTH_RETURN, &target)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        }
-        if let Some(code) = referral {
-            session
-                .set(REFERRAL, &code)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        }
-        session
-            .set(FLASH, &language.text("verify-success"))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        message(language, &session, "verify-success", StatusCode::OK).await
-    } else {
-        message(
-            language,
-            &session,
-            "verify-invalid",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await
-    }
+    message(
+        language,
+        &session,
+        "verify-invalid",
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await
 }
+
 #[derive(Template)]
 #[template(
     ext = "html",

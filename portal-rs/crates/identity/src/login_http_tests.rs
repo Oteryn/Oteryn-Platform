@@ -975,8 +975,24 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
 
 #[tokio::test]
 async fn postgres_signup_verification_oauth_return_reaches_consent_or_local_home() -> TestResult {
+    signup_verification_oauth_return(
+        "login_http::tests::postgres_signup_verification_oauth_return_reaches_consent_or_local_home",
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_lost_verification_response_recovers_oauth_return() -> TestResult {
+    signup_verification_oauth_return(
+        "login_http::tests::postgres_lost_verification_response_recovers_oauth_return",
+        true,
+    )
+    .await
+}
+
+async fn signup_verification_oauth_return(test: &str, lose_response: bool) -> TestResult {
     let Ok(mode) = std::env::var(OAUTH_RETURN_TEST_CHILD) else {
-        let test = "login_http::tests::postgres_signup_verification_oauth_return_reaches_consent_or_local_home";
         for mode in ["enabled", "disabled", "malformed"] {
             run_oauth_return_test(test, mode)?;
         }
@@ -1000,7 +1016,7 @@ async fn postgres_signup_verification_oauth_return_reaches_consent_or_local_home
         _ => return Err("unexpected OAuth test mode".into()),
     };
     for locale in ["pl", "en"] {
-        signup_oauth_return(&db.pool, locale, target, status).await?;
+        signup_oauth_return(&db.pool, locale, target, status, lose_response).await?;
     }
     db.close().await
 }
@@ -1010,6 +1026,7 @@ async fn signup_oauth_return(
     locale: &'static str,
     target: &str,
     oauth_status: StatusCode,
+    lose_response: bool,
 ) -> TestResult {
     use sha2::{Digest, Sha256};
 
@@ -1134,6 +1151,37 @@ async fn signup_oauth_return(
     assert_eq!(response.status(), StatusCode::OK);
     let verified = cookie(&response)?;
     assert_ne!(verified, signed_up);
+    let second = if lose_response {
+        // Discard the response cookie and retry via a newly built router.
+        let restarted = app();
+        let response = send(&restarted, "GET", &verify, "", "").await?;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = send(&restarted, "POST", &verify, &signed_up, "_csrf=invalid").await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let original_csrf = verify_csrf.to_owned();
+        let retry_csrf = if locale == "pl" {
+            let confirmation = send(&restarted, "GET", &verify, &signed_up, "").await?;
+            assert_eq!(confirmation.status(), StatusCode::OK);
+            assert!(!confirmation.headers().contains_key(header::SET_COOKIE));
+            csrf(&body(confirmation).await?)?.to_owned()
+        } else {
+            original_csrf
+        };
+        let retry = send(
+            &restarted,
+            "POST",
+            &verify,
+            &signed_up,
+            &format!("_csrf={retry_csrf}"),
+        )
+        .await?;
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(cookie(&retry)?, verified);
+        restarted
+    } else {
+        second
+    };
     assert_eq!(
         sqlx::query_scalar::<_, Option<String>>(pending)
             .bind(hash(&verified))
@@ -1199,6 +1247,17 @@ async fn signup_oauth_return(
     .fetch_one(pool)
     .await?;
     assert_eq!((owner, remaining), (account, None));
+    if lose_response {
+        let replay = send(
+            &second,
+            "POST",
+            &verify,
+            &signed_up,
+            &format!("_csrf={verify_csrf}"),
+        )
+        .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
     let destination = send(&second, "GET", redirect, &authenticated, "").await?;
     assert_eq!(destination.status(), StatusCode::OK);
     let html = body(destination).await?;

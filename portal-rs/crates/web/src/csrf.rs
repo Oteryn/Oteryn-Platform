@@ -61,10 +61,21 @@ pub async fn verify(
             return Err(StatusCode::FORBIDDEN);
         }
     }
-    let expected = session
-        .existing_csrf_token()
-        .await
-        .ok_or(StatusCode::FORBIDDEN)?;
+    let expected = if let Some(csrf) = session.existing_csrf_token().await {
+        csrf
+    } else if let Some(retry) = request
+        .extensions()
+        .get::<crate::session::verification::Retry>()
+    {
+        retry
+            .find(session)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map(|(csrf, _)| csrf)
+            .ok_or(StatusCode::FORBIDDEN)?
+    } else {
+        return Err(StatusCode::FORBIDDEN);
+    };
     let headers = request.headers().get_all("x-csrf-token");
     if headers.iter().count() > 1 {
         return Err(StatusCode::FORBIDDEN);

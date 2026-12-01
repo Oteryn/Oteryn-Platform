@@ -695,3 +695,242 @@ async fn pending_signup_email_correction_shares_rate_limits_across_locales()
     }
     db.close().await
 }
+
+struct VerificationBrowser {
+    cookie: String,
+    csrf: String,
+    path: String,
+    account: AccountId,
+}
+
+impl VerificationBrowser {
+    async fn seed(pool: &sqlx::PgPool) -> Result<Self, Box<dyn std::error::Error>> {
+        let account = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale)
+             VALUES ('retry-verification@example.test','unused','en') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        let raw = "a".repeat(64);
+        let csrf = "b".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+             VALUES ($1,$2,'retry-test',now()+interval '5 minutes',now()+interval '1 hour',$3)",
+        )
+        .bind(Sha256::digest(raw.as_bytes()).to_vec())
+        .bind(&csrf)
+        .bind(serde_json::json!({"oauth_return": VALID_OAUTH_RETURN, "referral.code": "retry-invite"}))
+        .execute(pool)
+        .await?;
+        let token = "c".repeat(64);
+        sqlx::query(
+            "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+             VALUES ($1,$2,'verify_email',now()+interval '1 hour')",
+        )
+        .bind(account)
+        .bind(verify::token_hash(&token))
+        .execute(pool)
+        .await?;
+        Ok(Self {
+            cookie: format!("{}={raw}", crate::session::COOKIE_NAME),
+            csrf,
+            path: format!("/verify-email?token={token}"),
+            account,
+        })
+    }
+
+    fn post(&self) -> Result<Request<Body>, axum::http::Error> {
+        Request::post(&self.path)
+            .header("cookie", &self.cookie)
+            .header("x-csrf-token", &self.csrf)
+            .body(Body::empty())
+    }
+
+    async fn verified_times(
+        &self,
+        pool: &sqlx::PgPool,
+    ) -> Result<
+        (
+            Option<sqlx::types::time::OffsetDateTime>,
+            Option<sqlx::types::time::OffsetDateTime>,
+        ),
+        sqlx::Error,
+    > {
+        sqlx::query_as(
+            "SELECT a.email_verified_at,t.used_at
+             FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1",
+        )
+        .bind(self.account)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+fn retry_app(pool: &sqlx::PgPool, port: u16) -> Router {
+    crate::router_with_oauth(
+        AppState { db: pool.clone() },
+        "static",
+        false,
+        oauth_policy(true),
+    )
+    .layer(Extension(ConnectInfo(std::net::SocketAddr::from((
+        [192, 0, 2, 84],
+        port,
+    )))))
+}
+
+#[tokio::test]
+async fn verification_rolls_back_if_replacement_cannot_be_written()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let browser = VerificationBrowser::seed(&db.pool).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_guest_replacement() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'guest session insertion failed'; END $$;
+         CREATE TRIGGER fail_guest_replacement BEFORE INSERT ON web_sessions
+         FOR EACH ROW EXECUTE FUNCTION fail_guest_replacement()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let app = retry_app(&db.pool, 1000);
+    let failed = app.clone().oneshot(browser.post()?).await?;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!failed.headers().contains_key("set-cookie"));
+    assert_eq!(browser.verified_times(&db.pool).await?, (None, None));
+
+    sqlx::query("DROP TRIGGER fail_guest_replacement ON web_sessions")
+        .execute(&db.pool)
+        .await?;
+    let response = app.oneshot(browser.post()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().contains_key("set-cookie"));
+    let (verified, used) = browser.verified_times(&db.pool).await?;
+    assert!(verified.is_some() && used.is_some());
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_concurrent_posts_reissue_same_cookie_from_upgraded_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open_at(Some(20261203101000))
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let browser = VerificationBrowser::seed(&db.pool).await?;
+    oteryn_db::migrate(&db.pool).await?;
+
+    let other_pool = db
+        .pool
+        .options()
+        .clone()
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let first = retry_app(&db.pool, 1000);
+    let second = retry_app(&other_pool, 1001);
+    // Separate router instances and connection pools race on the same rows.
+    let (one, two) = tokio::join!(
+        first.clone().oneshot(browser.post()?),
+        second.clone().oneshot(browser.post()?),
+    );
+    let (one, two) = (one?, two?);
+    assert_eq!(one.status(), StatusCode::OK);
+    assert_eq!(two.status(), StatusCode::OK);
+    let cookie = &one.headers()["set-cookie"];
+    assert_eq!(&two.headers()["set-cookie"], cookie);
+
+    let (verified, used) = browser.verified_times(&db.pool).await?;
+    assert!(verified.is_some() && used.is_some());
+    let (sessions, receipts, data): (i64, i64, serde_json::Value) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM web_sessions),count(*),jsonb_agg(s.data)
+         FROM web_verification_session_retries r JOIN web_sessions s ON s.session_id=r.successor_id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((sessions, receipts), (1, 1));
+    assert_eq!(data[0]["oauth_return"], VALID_OAUTH_RETURN);
+    assert_eq!(data[0]["referral.code"], "retry-invite");
+
+    let cross_origin = Request::post(&browser.path)
+        .header("cookie", &browser.cookie)
+        .header("x-csrf-token", &browser.csrf)
+        .header("origin", "https://elsewhere.example.test")
+        .body(Body::empty())?;
+    let bad_token = Request::post(format!("/verify-email?token={}", "d".repeat(64)))
+        .header("cookie", &browser.cookie)
+        .header("x-csrf-token", &browser.csrf)
+        .body(Body::empty())?;
+    let unrelated_endpoint = Request::post("/verify-email/resend")
+        .header("cookie", &browser.cookie)
+        .header("x-csrf-token", &browser.csrf)
+        .body(Body::empty())?;
+    for request in [cross_origin, bad_token, unrelated_endpoint] {
+        let refused = second.clone().oneshot(request).await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(!refused.headers().contains_key("set-cookie"));
+    }
+    let retry = second.oneshot(browser.post()?).await?;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(&retry.headers()["set-cookie"], cookie);
+    assert_eq!(browser.verified_times(&db.pool).await?, (verified, used));
+    other_pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_retry_respects_receipt_token_and_session_expiry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let browser = VerificationBrowser::seed(&db.pool).await?;
+    let previous_absolute: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+interval '5 minutes'
+         RETURNING absolute_expires_at",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let app = retry_app(&db.pool, 1000);
+    let first = app.clone().oneshot(browser.post()?).await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    let (retry_expiry, successor_absolute): (
+        sqlx::types::time::OffsetDateTime,
+        sqlx::types::time::OffsetDateTime,
+    ) = sqlx::query_as(
+        "SELECT r.expires_at,s.absolute_expires_at FROM web_verification_session_retries r
+         JOIN web_sessions s ON s.session_id=r.successor_id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(retry_expiry, previous_absolute);
+    assert!(successor_absolute > previous_absolute);
+    let live = app.clone().oneshot(browser.post()?).await?;
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(live.headers()["set-cookie"], first.headers()["set-cookie"]);
+    for (table, column) in [
+        ("web_verification_session_retries", "expires_at"),
+        ("account_email_tokens", "expires_at"),
+        ("web_sessions", "idle_expires_at"),
+        ("web_sessions", "absolute_expires_at"),
+    ] {
+        let original: sqlx::types::time::OffsetDateTime =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {column} FROM {table}")))
+                .fetch_one(&db.pool)
+                .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET {column}=now()-interval '1 second'"
+        )))
+        .execute(&db.pool)
+        .await?;
+        let expired = app.clone().oneshot(browser.post()?).await?;
+        assert_eq!(expired.status(), StatusCode::FORBIDDEN);
+        assert!(!expired.headers().contains_key("set-cookie"));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET {column}=$1"
+        )))
+        .bind(original)
+        .execute(&db.pool)
+        .await?;
+    }
+    db.close().await
+}
