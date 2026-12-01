@@ -147,11 +147,18 @@ async fn browser_response(
 async fn poll(
     internal: &Router,
 ) -> Result<Vec<signer::RequestEnvelope>, Box<dyn std::error::Error>> {
+    poll_epoch(internal, 1).await
+}
+
+async fn poll_epoch(
+    internal: &Router,
+    epoch: i64,
+) -> Result<Vec<signer::RequestEnvelope>, Box<dyn std::error::Error>> {
     let response = internal
         .clone()
         .oneshot(agent_request(
             "channel",
-            json!({"agent_id":"agent-a","owner_epoch":1,"wait_seconds":0,"limit":32}),
+            json!({"agent_id":"agent-a","owner_epoch":epoch,"wait_seconds":0,"limit":32}),
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -534,15 +541,7 @@ async fn admission_reuses_reconciled_dossier(
     Ok(())
 }
 
-async fn exercise_reads(
-    internal: &Router,
-    channel: StoredChannel,
-    pool: PgPool,
-    actor: Uuid,
-    cookie: &str,
-    agent_key: &SigningKey,
-    check_correlation: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn reads_router(pool: &PgPool, actor: Uuid, channel: &StoredChannel) -> Router {
     let backend = super::super::access::StoredMetadata::new(
         pool.clone(),
         super::super::access::Flags { console: true },
@@ -550,7 +549,7 @@ async fn exercise_reads(
         control::Config { enabled: true },
     )
     .with_channel(channel.clone());
-    let reads = super::super::access::router(
+    super::super::access::router(
         pool.clone(),
         super::super::access::Flags { console: true },
         web::PanelConfig {
@@ -560,7 +559,19 @@ async fn exercise_reads(
         Browser(actor),
         web::PortalIdentity::configured(pool.clone()),
         backend,
-    );
+    )
+}
+
+async fn exercise_reads(
+    internal: &Router,
+    channel: StoredChannel,
+    pool: PgPool,
+    actor: Uuid,
+    cookie: &str,
+    agent_key: &SigningKey,
+    check_correlation: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reads = reads_router(&pool, actor, &channel);
     for path in ["/admin/console/audit", "/admin/console/access"] {
         reads
             .clone()
@@ -769,11 +780,21 @@ async fn exercise_reads(
     retry_refuses_a_second_live_agent(&reads, internal, &pool, cookie, agent_key).await?;
     Ok(())
 }
-async fn stored_console_browser_query_verified_result_and_ownership(
-    check_lifecycle: bool,
-    check_correlation: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+struct StoredConsoleFixture {
+    root: PgPool,
+    schema: String,
+    pool: PgPool,
+    actor: Uuid,
+    agent_key: SigningKey,
+    channel: StoredChannel,
+    internal: Router,
+    app: Router,
+    cookie: String,
+    csrf: String,
+    advertised: Vec<Value>,
+}
+
+async fn stored_console_fixture() -> Result<StoredConsoleFixture, Box<dyn std::error::Error>> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("a2_console_{}", Uuid::now_v7().simple());
@@ -883,12 +904,46 @@ async fn stored_console_browser_query_verified_result_and_ownership(
         .split("name=\"_csrf\" value=\"")
         .nth(1)
         .and_then(|s| s.split('"').next())
-        .ok_or_else(missing)?;
+        .ok_or_else(missing)?
+        .to_owned();
     let token_hash = Sha256::digest(b"test-mfa-grant").to_vec();
     sqlx::query("UPDATE web_sessions SET account_id=$1,data=jsonb_build_object('mfa_grant','test-mfa-grant')").bind(actor).execute(&pool).await?;
     sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
         .bind(token_hash).bind(actor).bind(Uuid::now_v7()).bind(vec![0_u8;32]).execute(&pool).await?;
     crate::test_staff::browser(&pool, actor, &cookie).await?;
+    Ok(StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        channel,
+        internal,
+        app,
+        cookie,
+        csrf,
+        advertised,
+    })
+}
+
+async fn stored_console_browser_query_verified_result_and_ownership(
+    check_lifecycle: bool,
+    check_correlation: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        channel,
+        internal,
+        app,
+        cookie,
+        csrf,
+        ..
+    } = stored_console_fixture().await?;
     let response = crate::test_staff::race_account_before_fence(
         &pool,
         actor,
@@ -1270,6 +1325,127 @@ async fn stored_console_browser_query_verified_result_and_ownership(
         .execute(&root)
         .await?;
     root.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        channel,
+        internal,
+        cookie,
+        csrf,
+        advertised,
+        ..
+    } = stored_console_fixture().await?;
+    let reads = reads_router(&pool, actor, &channel);
+    let path = "/admin/console/players?lang=en&character=epoch-target";
+    browser_get(&reads, &cookie, path).await?;
+    let mut requests = poll(&internal).await?;
+    assert_eq!(requests.len(), 1);
+    let old = requests.pop().ok_or_else(missing)?;
+    assert_eq!(old.operation, "player.character.get");
+
+    let post_retry = |fields: &str| {
+        Request::post("/admin/console/players/retry")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&lang=en&operation=player.character.get&character=epoch-target&request={}{fields}",
+                old.request_id,
+            )))
+    };
+    for status in [signer::Status::Accepted, signer::Status::InProgress] {
+        answer_with_status(&internal, &agent_key, old.clone(), Value::Null, status).await?;
+        let html = browser_get(&reads, &cookie, path).await?;
+        assert!(!html.contains("/admin/console/players/retry"));
+        assert_eq!(
+            reads.clone().oneshot(post_retry("")?).await?.status(),
+            StatusCode::CONFLICT
+        );
+        assert!(poll(&internal).await?.is_empty());
+    }
+
+    let response = internal.clone().oneshot(agent_request("hello", json!({
+        "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
+        "operations":advertised,"worlds":["world-a"],"nodes":[],"owner_epoch":2,
+        "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
+    }))?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let dossier = json!({
+        "character_id":"epoch-target","world_id":"world-a","name":"Fresh Epoch Knight",
+        "level":42,"vocation":"knight","skills":[],"position":{"x":1,"y":2,"z":3},
+        "online":true,"premium":true,"guild":null,"house":null,"bank_balance":"123",
+        "last_logins":[],"sanctions":[]
+    });
+    let stale = signed_result(&agent_key, &old, dossier.clone())?;
+    let response = internal
+        .clone()
+        .oneshot(agent_request("results", serde_json::to_value(stale)?)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["error"]["code"], "ADM_AGENT_SUPERSEDED");
+
+    let html = browser_get(&reads, &cookie, path).await?;
+    assert!(html.contains("Query delivery was superseded"));
+    assert!(html.contains(&format!("name=\"request\" value=\"{}\"", old.request_id)));
+    assert!(html.contains("name=\"world\" value=\"world-a\""));
+    assert!(poll_epoch(&internal, 2).await?.is_empty());
+
+    for fields in ["&world=", "&world=world-b"] {
+        assert_eq!(
+            reads.clone().oneshot(post_retry(fields)?).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (first, second) = tokio::join!(
+        reads.clone().oneshot(post_retry("&world=world-a")?),
+        reads.clone().oneshot(post_retry("&world=world-a")?),
+    );
+    let (mut first, mut second) = (first?, second?);
+    if first.status() == StatusCode::CONFLICT {
+        std::mem::swap(&mut first, &mut second);
+    }
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    let redirect = first.headers()["location"].to_str()?;
+    assert!(redirect.contains("world=world-a"));
+    assert!(redirect.contains("character=epoch-target"));
+    browser_get(&reads, &cookie, redirect).await?;
+    let mut requests = poll_epoch(&internal, 2).await?;
+    assert_eq!(requests.len(), 1);
+    let fresh = requests.pop().ok_or_else(missing)?;
+    assert_ne!(fresh.request_id, old.request_id);
+    assert_eq!(fresh.target.world_id.as_deref(), Some("world-a"));
+    assert_eq!(fresh.target.character_id.as_deref(), Some("epoch-target"));
+    answer(&internal, &agent_key, fresh, dossier).await?;
+    assert!(
+        browser_get(&reads, &cookie, redirect)
+            .await?
+            .contains("Fresh Epoch Knight")
+    );
+
+    let admissions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_control_requests
+         WHERE actor=$1 AND operation='player.character.get' AND target->>'character_id'='epoch-target'",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(admissions, 2);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
     Ok(())
 }
 
