@@ -476,7 +476,6 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
         )
         .route("/en/account/characters/{name}/profile", profile_routes)
         .route("/{lang}/account/characters/{character}/services", get(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { oteryn_characters::services::show(&state.db, session.account_id().await, &character, &lang, session.csrf_token().await.unwrap_or_default()).await }).post(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>, headers: axum::http::HeaderMap, axum::Form(fields): axum::Form<Vec<(String, String)>>| async move { let actor = session.account_id().await; let recent = oteryn_characters::services::recent(&state.db, actor, &headers).await; oteryn_characters::services::submit(&state.db, actor, &character, &lang, recent, fields).await }))
-        .route("/{lang}/admin/character-services", get(|State(state): State<AppState>, axum::extract::Path(lang): axum::extract::Path<String>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { let grant = session.get(session::SessionKey::<String>::new(oteryn_identity::mfa::SESSION_GRANT_KEY)).await.ok().flatten(); oteryn_characters::services::operator_status(&state.db, session.account_id().await, grant, &lang).await }))
         .route_layer(axum::middleware::from_fn_with_state(
             state.db.clone(),
             oteryn_identity::abuse::http::protect,
@@ -514,9 +513,10 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
             },
         ))
         .route_layer(axum::middleware::from_fn_with_state(
-            session_layer,
+            session_layer.clone(),
             session::middleware,
         ))
+        .merge(character_services_operator_routes(state.db.clone(), session_layer))
         .merge(surface::shop_fallback_routes())
         // Static page dependencies must not refresh a browser session.
         .nest_service("/static", ServeDir::new(static_dir))
@@ -536,6 +536,62 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
         .layer(axum::middleware::from_fn_with_state(
             shared_limiter,
             ratelimit::supply,
+        ))
+}
+
+fn character_services_operator_routes(
+    pool: PgPool,
+    sessions: session::SessionLayer,
+) -> Router<AppState> {
+    let Ok(panel) = oteryn_identity::staff_panel::PanelConfig::configured() else {
+        return Router::new();
+    };
+    if !panel.admin_panel {
+        return Router::new();
+    }
+    Router::new()
+        .route(
+            "/{lang}/admin/character-services",
+            get(
+                |State(state): State<AppState>,
+                 axum::extract::Path(lang): axum::extract::Path<String>,
+                 axum::Extension(session): axum::Extension<session::BrowserSession>| async move {
+                    let grant = session
+                        .get(session::SessionKey::<String>::new(
+                            oteryn_identity::mfa::SESSION_GRANT_KEY,
+                        ))
+                        .await
+                        .ok()
+                        .flatten();
+                    oteryn_characters::services::operator_status(
+                        &state.db,
+                        session.account_id().await,
+                        grant,
+                        &lang,
+                    )
+                    .await
+                },
+            ),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            pool,
+            oteryn_identity::abuse::http::protect,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            sessions,
+            session::middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let allowed = panel.matches_host(request.headers());
+                async move {
+                    if allowed {
+                        next.run(request).await
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }
+            },
         ))
 }
 

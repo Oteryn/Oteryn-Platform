@@ -14,10 +14,6 @@ struct Page<'a> {
 }
 
 impl Page<'_> {
-    fn overview_enabled(&self) -> bool {
-        oteryn_identity::navigation::overview_enabled()
-    }
-
     fn t(&self, key: &str) -> String {
         browser::text(self.lang, key)
     }
@@ -49,7 +45,12 @@ pub async fn operator_status(
         return browser::error("en", Error::BadInput);
     }
     let Some(actor) = actor else {
-        return browser::private(Redirect::to(&format!("/{lang}/login")).into_response());
+        return browser::private(
+            Redirect::to(&format!(
+                "/{lang}/login?next=%2F{lang}%2Fadmin%2Fcharacter-services"
+            ))
+            .into_response(),
+        );
     };
     let result = async {
         let mut tx = pool.begin().await?;

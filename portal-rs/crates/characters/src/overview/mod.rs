@@ -73,7 +73,7 @@ struct Page {
     main_label: String,
     state: String,
     characters: Vec<Character>,
-    operator_status: bool,
+    operator_url: Option<String>,
     operator_label: String,
     verified_through: Option<String>,
     verified_label: String,
@@ -311,12 +311,19 @@ async fn load(
         Some(now) => profiles.main_character(account, now).await,
         None => None,
     };
-    let operator_status = match pool.acquire().await {
-        Ok(mut db) => crate::services::operator::allowed(&mut db, account)
+    let mut operator_url = None;
+    if let Ok(panel) = oteryn_identity::staff_panel::PanelConfig::configured()
+        && panel.admin_panel
+        && let Ok(mut db) = pool.acquire().await
+        && crate::services::operator::allowed(&mut db, account)
             .await
-            .unwrap_or(false),
-        Err(_) => false,
-    };
+            .unwrap_or(false)
+    {
+        operator_url = Some(format!(
+            "{}/{lang}/admin/character-services",
+            panel.csrf_origin()
+        ));
+    }
     let verified_through = view
         .as_ref()
         .and_then(|view| view.verified_through_utc.clone());
@@ -474,7 +481,7 @@ async fn load(
             _ => "unavailable",
         }),
         characters,
-        operator_status,
+        operator_url,
         operator_label: t("character-service-operations"),
         verified_through,
         verified_label: t("verified-through"),

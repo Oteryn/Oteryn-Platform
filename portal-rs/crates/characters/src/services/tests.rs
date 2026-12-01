@@ -1507,46 +1507,54 @@ async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
 async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     const TEST: &str =
         "services::tests::postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt";
+    const STAFF: &str = "staff.example.test";
+    const PLAYER: &str = "portal.example.test";
     if std::env::var_os("PORTAL_TEST_PAID_RENAME_CHILD").is_none() {
         if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env("PORTAL_TEST_PAID_RENAME_CHILD", "1")
-            .env("OTERYN_ENV", "testing")
-            .env("OTERYN_MFA_KEY", "c".repeat(64))
-            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
-            .env("OTERYN_CHARACTER_SERVICES_ENABLED", "true")
-            .env("OTERYN_CHARACTER_SERVICES_RENAME_ENABLED", "true")
-            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
-            .env("OTERYN_ACCOUNT_OVERVIEW_ENABLED", "true")
-            .env("OTERYN_LCFA_ENABLED", "true")
-            .env("OTERYN_LCFA_SOURCE_AUTHORITY", "lcfa")
-            .env("OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED", "true")
-            .env("OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED", "true")
-            .env("OTERYN_WALLET_ENABLED", "true")
-            .env(
-                "OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY",
-                COMMAND_AUTHORITY,
-            )
-            .env(
-                "OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY",
-                PROJECTION_AUTHORITY,
-            )
-            .env("OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS", "0")
-            .env("OTERYN_CHARACTER_RENAME_PRODUCT_ID", "character.rename")
-            .env("OTERYN_CHARACTER_RENAME_PRODUCT_VERSION", "1")
-            .env("OTERYN_CHARACTER_RENAME_PRICE", "70")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for panel in ["true", "false"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("PORTAL_TEST_PAID_RENAME_CHILD", "1")
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_MFA_KEY", "c".repeat(64))
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_ADMIN_PANEL", panel)
+                .env("OTERYN_ADMIN_HOST", STAFF)
+                .env("OTERYN_CHARACTER_SERVICES_ENABLED", "true")
+                .env("OTERYN_CHARACTER_SERVICES_RENAME_ENABLED", "true")
+                .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+                .env("OTERYN_ACCOUNT_OVERVIEW_ENABLED", "true")
+                .env("OTERYN_LCFA_ENABLED", "true")
+                .env("OTERYN_LCFA_SOURCE_AUTHORITY", "lcfa")
+                .env("OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED", "true")
+                .env("OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED", "true")
+                .env("OTERYN_WALLET_ENABLED", "true")
+                .env(
+                    "OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY",
+                    COMMAND_AUTHORITY,
+                )
+                .env(
+                    "OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY",
+                    PROJECTION_AUTHORITY,
+                )
+                .env("OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS", "0")
+                .env("OTERYN_CHARACTER_RENAME_PRODUCT_ID", "character.rename")
+                .env("OTERYN_CHARACTER_RENAME_PRODUCT_VERSION", "1")
+                .env("OTERYN_CHARACTER_RENAME_PRICE", "70")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "panel={panel}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return;
     }
+    let panel_enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     use axum::{
         Extension, Form, Router, extract::State, http::HeaderMap, middleware, routing::get,
@@ -1685,7 +1693,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let public_app = oteryn_web::router(
+    let public_app = oteryn_web::router_with_portal_entry_points(
         oteryn_web::AppState {
             db: db.pool.clone(),
         },
@@ -1700,6 +1708,18 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     };
     let service_path = format!("/en/account/characters/{c}/services");
     let operator_path = "/en/admin/character-services";
+    let operator_get = |uri: &str, hosts: &[&str]| {
+        let mut request = public_get(uri);
+        for host in hosts {
+            request.headers_mut().append("host", host.parse().unwrap());
+        }
+        request
+    };
+    let staff_refusal = if panel_enabled {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::NOT_FOUND
+    };
     let overview = public_app
         .clone()
         .oneshot(public_get("/account"))
@@ -1711,11 +1731,11 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_get(operator_path))
+            .oneshot(operator_get(operator_path, &[STAFF]))
             .await
             .unwrap()
             .status(),
-        StatusCode::FORBIDDEN
+        staff_refusal
     );
     assert_eq!(
         public_app
@@ -1909,11 +1929,11 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_get(operator_path))
+            .oneshot(operator_get(operator_path, &[STAFF]))
             .await
             .unwrap()
             .status(),
-        StatusCode::FORBIDDEN
+        staff_refusal
     );
     let grant = "d".repeat(64);
     let generation: Uuid = sqlx::query_scalar(
@@ -1940,19 +1960,70 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let operator = public_app.oneshot(public_get(operator_path)).await.unwrap();
-    assert_eq!(operator.status(), StatusCode::OK);
-    assert!(
-        operator.headers()["cache-control"]
-            .to_str()
-            .unwrap()
-            .contains("no-store")
-    );
-    let html = to_bytes(operator.into_body(), 65536).await.unwrap();
-    let html = String::from_utf8_lossy(&html);
-    assert!(html.contains("Character service operations"));
-    assert!(html.contains("data-counter=\"operator-pending\">0</dd>"));
-    assert!(!html.contains("Aldric"));
+    for (lang, title) in [
+        ("en", "Character service operations"),
+        ("pl", "Operacje usług postaci"),
+    ] {
+        let path = format!("/{lang}/admin/character-services");
+        for hosts in [&[PLAYER][..], &[STAFF, PLAYER], &[]] {
+            let response = public_app
+                .clone()
+                .oneshot(operator_get(&path, hosts))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} {hosts:?}");
+        }
+        let operator = public_app
+            .clone()
+            .oneshot(operator_get(&path, &[STAFF]))
+            .await
+            .unwrap();
+        if panel_enabled {
+            assert_eq!(operator.status(), StatusCode::OK);
+            assert!(
+                operator.headers()["cache-control"]
+                    .to_str()
+                    .unwrap()
+                    .contains("no-store")
+            );
+            let html = to_bytes(operator.into_body(), 65536).await.unwrap();
+            let html = String::from_utf8_lossy(&html);
+            assert!(html.contains(title));
+            assert!(html.contains("href=\"/admin\""));
+            assert!(html.contains("data-counter=\"operator-pending\">0</dd>"));
+            assert!(!html.contains("Aldric"));
+            let mut anonymous = operator_get(&path, &[STAFF]);
+            anonymous.headers_mut().remove("cookie");
+            let sign_in = public_app.clone().oneshot(anonymous).await.unwrap();
+            assert_eq!(sign_in.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                sign_in.headers()["location"],
+                format!("/{lang}/login?next=%2F{lang}%2Fadmin%2Fcharacter-services")
+            );
+        } else {
+            assert_eq!(operator.status(), StatusCode::NOT_FOUND);
+        }
+        let mut request = operator_get("/account", &[PLAYER]);
+        request
+            .headers_mut()
+            .insert("accept-language", lang.parse().unwrap());
+        let overview = public_app.clone().oneshot(request).await.unwrap();
+        assert_eq!(overview.status(), StatusCode::OK);
+        let html = to_bytes(overview.into_body(), 65536).await.unwrap();
+        let html = String::from_utf8_lossy(&html);
+        assert!(html.contains(&format!("/{lang}/account/characters/{c}/services")));
+        assert_eq!(html.contains("admin/character-services"), panel_enabled);
+        if panel_enabled {
+            assert!(html.contains(&format!("href=\"https://{STAFF}{path}\"")));
+        }
+    }
+    if panel_enabled {
+        let invalid = public_app
+            .oneshot(operator_get("/de/admin/character-services", &[STAFF]))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
     db.close().await;
 }
 #[tokio::test]

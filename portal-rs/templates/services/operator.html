@@ -9,7 +9,7 @@
 </head>
 <body class="op-theme">
 <main class="op-stack op-panel">
-{% if self.overview_enabled() %}<a href="/account">{{ self.t("back-account") }}</a>{% endif %}
+<a href="/admin">{{ self.t("operator-back") }}</a>
 <h1>{{ self.t("operator-title") }}</h1>
 <dl>
 {% for (label, count) in counts %}

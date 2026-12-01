@@ -45,6 +45,7 @@ credit-claimed = Zarezerwowano uprawnienie do ponowienia usługi
 replacement = Ponowienie usługi bez dodatkowej opłaty
 confirm-replacement = Wnioskuję o tę nazwę w ramach uprawnienia do ponowienia usługi.
 operator-title = Operacje usług postaci
+operator-back = Wróć do panelu administracyjnego
 operator-pending = Oczekujące na potwierdzenie gry
 operator-overdue = Oczekujące co najmniej pięć minut
 operator-reopened = Wznowione zgłoszenia oczekujące na potwierdzenie

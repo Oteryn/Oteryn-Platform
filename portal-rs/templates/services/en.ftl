@@ -45,6 +45,7 @@ credit-claimed = Replacement credit claimed
 replacement = Replacement service with no new charge
 confirm-replacement = I request this name using my replacement credit.
 operator-title = Character service operations
+operator-back = Back to the admin panel
 operator-pending = Pending game confirmation
 operator-overdue = Pending for at least five minutes
 operator-reopened = Reopened orders awaiting a receipt

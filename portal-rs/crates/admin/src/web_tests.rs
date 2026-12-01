@@ -269,11 +269,16 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "/admin",
         "/admin/roles?view=active",
         "/admin/items/caf%C3%A9",
+        "/en/admin/character-services",
+        "/pl/admin/character-services",
     ] {
         assert_eq!(admin_return_path(target), Some(target));
     }
     for target in [
         "/en/",
+        "/de/admin/character-services",
+        "/en/admin/character-services/../../",
+        "/pl/admin/roles",
         "/administrator",
         "admin",
         "https://staff.example.test/admin",

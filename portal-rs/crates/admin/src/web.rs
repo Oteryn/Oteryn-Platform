@@ -17,6 +17,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+pub use oteryn_identity::staff_panel::PanelConfig;
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::Deserialize;
 use serde_json::json;
@@ -136,32 +137,6 @@ impl AccountStateReader for PortalIdentity {
         })
     }
 }
-#[derive(Debug, Clone, Default)]
-pub struct PanelConfig {
-    pub admin_panel: bool,
-    pub host: String,
-}
-impl PanelConfig {
-    pub fn configured() -> Result<Self, Box<dyn std::error::Error>> {
-        config_from_env()
-    }
-
-    pub fn matches_host(&self, headers: &axum::http::HeaderMap) -> bool {
-        let mut hosts = headers.get_all(header::HOST).iter();
-        self.admin_panel
-            && !self.host.is_empty()
-            && hosts
-                .next()
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case(&self.host))
-            && hosts.next().is_none()
-    }
-
-    pub fn csrf_origin(&self) -> String {
-        format!("https://{}", self.host.to_ascii_lowercase())
-    }
-}
-
 pub(crate) struct Panel<I, A> {
     config: PanelConfig,
     /// Set for feature routes wrapped by [`guarded`]; the panel itself picks per path.
@@ -173,21 +148,13 @@ pub(crate) struct Panel<I, A> {
 }
 
 pub(crate) fn config_from_env() -> Result<PanelConfig, Box<dyn std::error::Error>> {
-    config_from(&|key| std::env::var(key).ok())
+    Ok(PanelConfig::configured()?)
 }
 
 pub(crate) fn config_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PanelConfig, Box<dyn std::error::Error>> {
-    let enabled = lookup("OTERYN_ADMIN_PANEL").is_some_and(|v| v == "true");
-    let host = lookup("OTERYN_ADMIN_HOST").unwrap_or_default();
-    if enabled && (host.is_empty() || host.parse::<axum::http::uri::Authority>().is_err()) {
-        return Err("invalid admin host".into());
-    }
-    Ok(PanelConfig {
-        admin_panel: enabled,
-        host,
-    })
+    Ok(PanelConfig::from_lookup(lookup)?)
 }
 
 /// Links to other staff routes composed by the portal.
@@ -513,7 +480,7 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept only origin-relative admin paths that stay under /admin after URL normalization.
+/// Accept origin-relative panel paths and the two localized operator routes.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -526,7 +493,12 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     let path = uri.path();
     if uri.scheme().is_some()
         || uri.authority().is_some()
-        || !(path == "/admin" || path.starts_with("/admin/"))
+        || !(path == "/admin"
+            || path.starts_with("/admin/")
+            || matches!(
+                path,
+                "/en/admin/character-services" | "/pl/admin/character-services"
+            ))
     {
         return None;
     }

@@ -29,6 +29,7 @@ pub mod termination;
 pub mod privacy;
 pub mod sessions;
 pub mod staff_account;
+pub mod staff_panel;
 
 /// Shared portal navigation registration.
 pub mod navigation;

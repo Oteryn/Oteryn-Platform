@@ -70,7 +70,7 @@
 {% for link in links %}
 <li><a class="op-button op-button--secondary" href="{{ link.url }}">{{ link.label }}</a></li>
 {% endfor %}
-{% if operator_status %}<li><a class="op-button op-button--secondary" href="/{{ lang }}/admin/character-services">{{ operator_label }}</a></li>{% endif %}
+{% if let Some(url) = operator_url %}<li><a class="op-button op-button--secondary" href="{{ url }}">{{ operator_label }}</a></li>{% endif %}
 <li><a class="op-button op-button--secondary" href="#native-login">{{ native_login }}</a></li>
 </ul></nav>
 </main>
