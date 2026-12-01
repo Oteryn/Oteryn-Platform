@@ -3212,6 +3212,278 @@ async fn add_review_capture_reversal(h: &Harness, order: Uuid, minor_units: i64,
 }
 
 #[tokio::test]
+async fn postgres_commerce_refund_heartbeat_preserves_payment_review() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (_, payment) = queued_refund(&h).await;
+    let app = payment_review_app(&h);
+    review_across_refund_heartbeat(&h, &app, payment, "/admin/payment-review", "en").await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn postgres_coin_refund_heartbeat_preserves_legacy_payment_review() {
+    use oteryn_db::outbox;
+    use oteryn_payments::refund_policy::{JOB_KIND, Refund};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (payment, order) = seed_native_payment_review(&h, 25).await;
+    let mut tx = h.pool.begin().await.unwrap();
+    sqlx::query("UPDATE coin_purchase_orders SET code='COIN_ORDER_REFUND_QUEUED' WHERE id=$1")
+        .bind(order)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let payload = serde_json::to_string(&Refund {
+        request_id: Uuid::now_v7(),
+        intent: payment,
+        order,
+        coins: 10,
+        amount: oteryn_payments::Amount {
+            minor_units: 10,
+            currency: "PLN".into(),
+        },
+    })
+    .unwrap();
+    outbox::enqueue(
+        &mut tx,
+        JOB_KIND,
+        &payload,
+        &order.to_string(),
+        outbox::OffsetDateTime::now_utc(),
+        10,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let app = router(
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    );
+    review_across_refund_heartbeat(&h, &app, payment, "/admin/commerce/reconcile", "pl").await;
+    h.close().await;
+}
+
+async fn review_across_refund_heartbeat(
+    h: &Harness,
+    app: &axum::Router,
+    payment: Uuid,
+    path: &str,
+    lang: &str,
+) {
+    use oteryn_db::outbox;
+
+    let connect_worker = || {
+        PgPoolOptions::new().max_connections(1).connect_with(
+            h.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", &h.schema)]),
+        )
+    };
+    let worker = connect_worker().await.unwrap();
+    let mut jobs = outbox::claim(&worker, 10, 60).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let first = jobs.pop().unwrap();
+    let get = async |query: &str| {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("{path}?lang={lang}{query}"))
+                    .header("host", "staff.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers().get("set-cookie").map(|cookie| {
+            cookie
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        });
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 200_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        (html, cookie)
+    };
+    let field = |html: &str, name| {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let detail = format!("&id={payment}");
+    let (html, cookie) = get(&detail).await;
+    let cookie = cookie.unwrap();
+    let version = field(&html, "version");
+    let csrf = field(&html, "_csrf");
+    let request = field(&html, "request_id");
+    let post = async |request: &str, version: &str, csrf: &str| {
+        app.clone()
+            .oneshot(
+                HttpRequest::post(format!("{path}?lang={lang}"))
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&id={payment}&request_id={request}&version={version}&reason=evidence_reviewed"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    let lease_until = || {
+        sqlx::query_scalar::<_, outbox::OffsetDateTime>(
+            "SELECT leased_until FROM outbox WHERE id=$1",
+        )
+        .bind(first.id)
+        .fetch_one(&h.pool)
+    };
+    let old_lease = lease_until().await.unwrap();
+    assert!(outbox::renew(&worker, &first, 120).await.unwrap());
+    assert!(lease_until().await.unwrap() > old_lease);
+    assert!(outbox::claim(&h.pool, 1, 60).await.unwrap().is_empty());
+    assert_eq!(
+        post(&request, "bad-version", &csrf).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post(&request, &version, "bad-csrf").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&request, &version, &csrf).await,
+        StatusCode::SEE_OTHER,
+        "a heartbeat must preserve the review form"
+    );
+    assert_eq!(field(&get(&detail).await.0, "version"), version);
+    assert!(!get("&queue=true").await.0.contains(&payment.to_string()));
+
+    let (renewed, replay) = tokio::join!(
+        outbox::renew(&worker, &first, 120),
+        post(&request, &version, &csrf),
+    );
+    assert!(renewed.unwrap());
+    assert_eq!(replay, StatusCode::SEE_OTHER);
+    assert!(
+        get("")
+            .await
+            .0
+            .contains(&format!("?lang={lang}&amp;id={payment}"))
+    );
+
+    // Reclaim the same row after the worker disconnects and its lease expires.
+    worker.close().await;
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(first.id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(field(&get(&detail).await.0, "version"), version);
+    let worker = connect_worker().await.unwrap();
+    assert!(!outbox::renew(&worker, &first, 60).await.unwrap());
+    let next = outbox::claim(&worker, 1, 60).await.unwrap().pop().unwrap();
+    assert_eq!((next.id, next.attempts), (first.id, first.attempts + 1));
+    assert!(!outbox::renew(&worker, &first, 60).await.unwrap());
+    assert!(!outbox::finish(&worker, &first, None, false).await.unwrap());
+    let (html, _) = get(&detail).await;
+    let reclaimed = field(&html, "version");
+    let next_request = field(&html, "request_id");
+    assert_ne!(reclaimed, version);
+    assert_eq!(post(&request, &version, &csrf).await, StatusCode::CONFLICT);
+    assert!(
+        outbox::finish(&worker, &next, Some("test delivery outcome"), true)
+            .await
+            .unwrap()
+    );
+    let (html, _) = get(&detail).await;
+    let outcome = field(&html, "version");
+    let outcome_request = field(&html, "request_id");
+    assert_ne!(outcome, reclaimed);
+    assert_eq!(
+        post(&next_request, &reclaimed, &csrf).await,
+        StatusCode::CONFLICT
+    );
+    assert!(
+        get("&queue=true")
+            .await
+            .0
+            .contains(&format!("?lang={lang}&amp;id={payment}"))
+    );
+
+    let stored = || {
+        sqlx::query_as::<_, (Vec<String>, i64)>(
+            "SELECT ARRAY(SELECT result->>'review_version' FROM commerce_operations
+                          WHERE target_id=$1 AND command->>'kind'='reconcile' ORDER BY created_at),
+                    (SELECT count(*) FROM audit_log WHERE action='commerce.payment.reviewed')",
+        )
+        .bind(payment)
+        .fetch_one(&h.pool)
+    };
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT reject_review_audit
+         CHECK (action <> 'commerce.payment.reviewed') NOT VALID",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        post(&outcome_request, &outcome, &csrf).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(stored().await.unwrap(), (vec![version.clone()], 1));
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_review_audit")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post(&outcome_request, &outcome, &csrf).await,
+        StatusCode::SEE_OTHER
+    );
+    assert!(!get("&queue=true").await.0.contains(&payment.to_string()));
+
+    sqlx::query(
+        "UPDATE account_roles SET role_id=(SELECT id FROM roles WHERE key='support')
+         WHERE account_id=$1",
+    )
+    .bind(h.actor)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        post(&outcome_request, &outcome, &csrf).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(stored().await.unwrap(), (vec![version, outcome], 2));
+    worker.close().await;
+}
+
+#[tokio::test]
 async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PostgreSQL required");

@@ -146,12 +146,13 @@ pub async fn claim_excluding_with_deadline(
 }
 
 /// Extends a live lease only while its original claim still owns it.
+/// Payment review uses `updated_at` to track delivery changes. A heartbeat only extends the lease.
 pub async fn renew(pool: &PgPool, job: &Job, lease_seconds: i32) -> Result<bool, Error> {
     if !(1..=86400).contains(&lease_seconds) {
         return Err(Error::Protocol("invalid outbox lease duration".into()));
     }
     Ok(sqlx::query(
-        "UPDATE outbox SET leased_until = now() + make_interval(secs => $3), updated_at = now()
+        "UPDATE outbox SET leased_until = now() + make_interval(secs => $3)
          WHERE id = $1 AND attempts = $2 AND state = 'running' AND leased_until > now()",
     )
     .bind(job.id)
