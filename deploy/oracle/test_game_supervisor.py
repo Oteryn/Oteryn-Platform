@@ -1,6 +1,7 @@
 """Focused custody/registration-gap tests; never contact a Docker daemon."""
 import fcntl
 import importlib.util
+import json
 import os
 import runpy
 import shutil
@@ -166,6 +167,126 @@ class CustodyTests(unittest.TestCase):
     def result(self, text='', code=0):
         return subprocess.CompletedProcess([], code, text)
 
+    def gameplay_certificates(self):
+        cert = self.root / 'game.oteryn.com.crt'
+        cert.write_bytes(b'renewed certificate')
+        cert.with_suffix('.key').write_bytes(b'renewed key')
+        secrets = self.base / 'node/secrets'
+        secrets.mkdir()
+        (secrets / 'gameplay.crt').write_bytes(b'old certificate')
+        (secrets / 'gameplay.key').write_bytes(b'old key')
+        return cert, secrets
+
+    def refresh_entry_point(self, cert, invoke):
+        previous_umask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_umask)
+        self.enterContext(patch.object(SUP.os, 'geteuid', return_value=0))
+        self.enterContext(patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--refresh-certificate']))
+        self.enterContext(patch.object(Path, 'glob', return_value=[cert]))
+        self.enterContext(patch.object(SUP, 'invoke', side_effect=invoke))
+
+    def test_certificate_refresh_retries_an_interrupted_restart(self):
+        cert, secrets = self.gameplay_certificates()
+        restarts = []
+
+        def invoke(args):
+            if args[0] == 'systemctl':
+                self.assertEqual(args, ['systemctl', 'try-restart', 'oteryn-game.service'])
+                self.assertEqual((secrets / 'gameplay.crt').read_bytes(), cert.read_bytes())
+                self.assertEqual((secrets / 'gameplay.key').read_bytes(), cert.with_suffix('.key').read_bytes())
+                restarts.append(args)
+                if len(restarts) == 1:
+                    raise KeyboardInterrupt
+
+        self.refresh_entry_point(cert, invoke)
+        with self.assertRaises(KeyboardInterrupt):
+            SUP.main()
+        SUP.main()
+        self.assertEqual(len(restarts), 2)
+        # try-restart can return successfully before Game is ready, or do
+        # nothing when the service is stopped.
+        self.assertTrue(SUP.certificate_refresh_state()['pending'])
+
+    def test_certificate_refresh_recovers_a_partial_copy(self):
+        cert, secrets = self.gameplay_certificates()
+        commands = []
+        self.refresh_entry_point(cert, commands.append)
+        atomic = SUP.atomic
+        key = secrets / 'gameplay.key'
+
+        def interrupt_key_write(path, data, uid=0):
+            if path == key:
+                raise KeyboardInterrupt
+            atomic(path, data, uid)
+
+        with patch.object(SUP, 'atomic', side_effect=interrupt_key_write), self.assertRaises(KeyboardInterrupt):
+            SUP.main()
+        self.assertTrue(SUP.certificate_refresh_state()['pending'])
+        self.assertEqual((secrets / 'gameplay.crt').read_bytes(), cert.read_bytes())
+        self.assertEqual(key.read_bytes(), b'old key')
+        self.assertFalse(any(args[0] == 'systemctl' for args in commands))
+        SUP.main()
+        self.assertEqual(key.read_bytes(), cert.with_suffix('.key').read_bytes())
+        self.assertEqual(commands[-1], ['systemctl', 'try-restart', 'oteryn-game.service'])
+
+    def test_certificate_refresh_refuses_symlinked_key_before_install(self):
+        cert, secrets = self.gameplay_certificates()
+        key = cert.with_suffix('.key')
+        key.unlink()
+        key.symlink_to(secrets / 'gameplay.key')
+        commands = []
+        self.refresh_entry_point(cert, commands.append)
+        with self.assertRaisesRegex(RuntimeError, 'certificate symlink refused'):
+            SUP.main()
+        self.assertEqual((secrets / 'gameplay.crt').read_bytes(), b'old certificate')
+        self.assertEqual((secrets / 'gameplay.key').read_bytes(), b'old key')
+        self.assertIsNone(SUP.certificate_refresh_state())
+        self.assertTrue(all(args[0] == 'openssl' for args in commands))
+
+    def test_certificate_refresh_acknowledges_the_ready_launch_generation(self):
+        cert, secrets = self.gameplay_certificates()
+        # Legacy installs can already have matching files with no load receipt.
+        (secrets / 'gameplay.crt').write_bytes(cert.read_bytes())
+        (secrets / 'gameplay.key').write_bytes(cert.with_suffix('.key').read_bytes())
+        state = self.state('starting')
+        identity = state['previous']
+        (self.root / 'migration-baseline.json').write_text(
+            json.dumps(dict(previous=identity, world_id=identity, channel_id=identity, node_identity='test')))
+        self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n')
+        SUP.save(state)
+        current = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                   'State': {'Running': True}}
+        restarts = []
+
+        def invoke(args, **_):
+            if args[0] == 'systemctl':
+                restarts.append(args)
+            if 'up' in args:
+                self.assertTrue(SUP.certificate_refresh_state()['pending'])
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if args[:2] == ['docker', 'logs']:
+                self.assertTrue(SUP.certificate_refresh_state()['pending'])
+                return self.result(f'event=registered node_id={identity} registration_revision=1\nreadiness ready=true')
+            return self.result()
+
+        self.refresh_entry_point(cert, invoke)
+        SUP.main()
+        pending = SUP.certificate_refresh_state()
+        self.assertTrue(pending['pending'])
+        with SUP.certificate_lock():
+            SUP.acknowledge_certificate('stale-generation')
+        self.assertEqual(SUP.certificate_refresh_state(), pending)
+
+        with patch.object(SUP, 'inspect', side_effect=[None, None, current, current]), \
+             patch.object(SUP, 'ops', return_value=self.result()), patch.object(SUP.signal, 'signal'), \
+             patch.dict(SUP.os.environ), patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop):
+            SUP.supervise()
+
+        self.assertEqual(SUP.certificate_refresh_state(), dict(pending, pending=False))
+        SUP.main()
+        self.assertEqual(len(restarts), 1)
+
     def test_lock_contender_never_stops_the_running_game(self):
         lock = self.root / 'lock'
         with lock.open('w') as owner:
@@ -243,7 +364,7 @@ class CustodyTests(unittest.TestCase):
              patch.object(SUP, 'inspect', return_value=None), \
              patch.object(SUP, 'invoke', return_value=self.result()), \
              patch.object(SUP, 'wait_registration', return_value=False):
-            SUP.start(state, {})
+            SUP.start(state, {}, None)
         self.assertEqual(ops.call_args.args[1:3], ('authorization', 'reconcile'))
         self.assertEqual(state['phase'], 'starting')
 
@@ -253,7 +374,7 @@ class CustodyTests(unittest.TestCase):
         with patch.object(SUP, 'ops', return_value=self.result(code=7)), \
              patch.object(SUP, 'invoke') as invoke:
             with self.assertRaises(RuntimeError):
-                SUP.start(state, {})
+                SUP.start(state, {}, None)
         invoke.assert_not_called()
         self.assertTrue((self.root / 'reconciliation-required').exists())
 
@@ -275,7 +396,7 @@ class CustodyTests(unittest.TestCase):
         (self.base / 'state' / ('assign-oracle-' + state['cycle'] + '.json')).write_bytes(b'retained')
         with patch.object(SUP, 'ops', return_value=self.result('assignment=absent')) as ops:
             with self.assertRaises(RuntimeError):
-                SUP.start(state, {})
+                SUP.start(state, {}, None)
         self.assertEqual(ops.call_count, 1)
         self.assertEqual(ops.call_args.args[1:3], ('assignment', 'reconcile'))
 
@@ -317,7 +438,7 @@ class CustodyTests(unittest.TestCase):
              patch.object(SUP, 'inspect', return_value=None), \
              patch.object(SUP, 'invoke', side_effect=record), \
              patch.object(SUP, 'wait_registration', return_value=False):
-            SUP.start(self.state('starting'), {})
+            SUP.start(self.state('starting'), {}, None)
         return seen['value']
 
     def test_new_incarnation_exports_marker_state(self):
