@@ -26,6 +26,7 @@
   {% if row.can_submit %}
   <form method="post" action="/{{ lang }}/support/appeals/{{ row.id }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="sanction_version" value="{{ row.sanction_version }}">
     <input type="hidden" name="version" value="{{ row.version }}">
     <p><label>{{ self.label("message") }}<br>
       <textarea class="op-input" name="message" rows="5" cols="24" maxlength="4000" required></textarea>

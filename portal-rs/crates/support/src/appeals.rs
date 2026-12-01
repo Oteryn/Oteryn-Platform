@@ -394,6 +394,7 @@ struct Entry {
     status: String,
     message: Option<String>,
     outcome: Option<String>,
+    sanction_version: i64,
     version: i64,
     can_submit: bool,
 }
@@ -414,7 +415,7 @@ async fn player_entries(
     // A completed or pending appeal stays visible when the sanction ends.
     let query = concat!(
         "SELECT s.id, s.public_reason, coalesce(a.status, 'none') AS status,
-                a.message, a.outcome, coalesce(a.version, 1) AS version,
+                a.message, a.outcome, s.lock_version AS sanction_version, coalesce(a.version, 1) AS version,
                 (",
         active_sanction!(),
         " AND coalesce(a.status, 'none') = ANY($4)) AS can_submit
@@ -455,19 +456,24 @@ async fn browser_session_expiry<'e>(
     .await
 }
 
+struct AppealVersions {
+    sanction: i64,
+    workflow: i64,
+}
+
 async fn submit_player(
     pool: &sqlx::PgPool,
     actor: Uuid,
     session_hash: &[u8],
     id: Uuid,
-    version: i64,
+    expected: AppealVersions,
     message: &str,
     deadline: &oteryn_web::session::SessionMutationDeadline,
 ) -> Result<(), Error> {
     use oteryn_admin::audit::{self, AuditContext};
     use serde_json::json;
 
-    if id.is_nil() || version < 1 {
+    if id.is_nil() || expected.sanction < 1 || expected.workflow < 1 {
         return Err(Error::Invalid);
     }
     text(message, true)?;
@@ -494,14 +500,14 @@ async fn submit_player(
     oteryn_db::mutation_budget(&mut tx).await?;
     let query = concat!(
         "WITH locked AS MATERIALIZED (
-            SELECT status, effective_at, expires_at FROM sanctions
+            SELECT lock_version, status, effective_at, expires_at FROM sanctions
             WHERE id = $1 AND account_id = $2 FOR UPDATE
          )
-         SELECT (",
+         SELECT lock_version, (",
         active_sanction!(),
         ") FROM locked s"
     );
-    let active: bool = sqlx::query_scalar(query)
+    let (sanction_version, active): (i64, bool) = sqlx::query_as(query)
         .bind(id)
         .bind(actor)
         .fetch_optional(&mut *tx)
@@ -509,6 +515,9 @@ async fn submit_player(
         .ok_or(Error::NotFound)?;
     if !active {
         return Err(Error::SanctionInactive);
+    }
+    if sanction_version != expected.sanction {
+        return Err(Error::Conflict);
     }
     oteryn_db::mutation_budget(&mut tx).await?;
     let state: Option<String> = sqlx::query_scalar(
@@ -530,7 +539,13 @@ async fn submit_player(
     }
     oteryn_db::mutation_budget(&mut tx).await?;
     let history = appeals
-        .change(&mut tx, actor, id, version, Action::Submit(message))
+        .change(
+            &mut tx,
+            actor,
+            id,
+            expected.workflow,
+            Action::Submit(message),
+        )
         .await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     audit::append(
@@ -542,7 +557,7 @@ async fn submit_player(
             },
             action: "support.enforcement_appeal_submitted",
             target: &id.to_string(),
-            before: json!({"status": prior.wire(), "version": version}),
+            before: json!({"status": prior.wire(), "version": expected.workflow}),
             after: json!({"status": history.status.wire(), "version": history.version}),
         },
     )
