@@ -221,6 +221,29 @@ pub async fn pending_closure<'a>(
     .await
 }
 
+// Whole-row JSON also works before the staff proposal columns exist. Missing
+// keys do not match, so ordinary and older changes keep their blocker status.
+const UNAPPROVED_STAFF_EMAIL_PROPOSAL: &str =
+    r#"{"initiated_by_staff":true,"owner_approved_at":null}"#;
+
+/// Check for live email changes that block closure, under the account row lock.
+pub async fn has_blocking_email_change(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT FROM account_email_changes c WHERE c.account_id=$1
+                AND c.applied_at IS NULL AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                AND c.expires_at>clock_timestamp()
+                AND NOT (to_jsonb(c) @> $2::text::jsonb))",
+    )
+    .bind(account)
+    .bind(UNAPPROVED_STAFF_EMAIL_PROPOSAL)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 impl Terminations {
     pub fn new(pool: PgPool, config: Config, boundary: Arc<dyn Boundary>) -> Result<Self> {
         Ok(Self {
@@ -275,6 +298,17 @@ impl Terminations {
         let termination: Termination = sqlx::query_as("INSERT INTO account_terminations (account_id,scheduled_for) VALUES ($1,now()+make_interval(days=>$2)) RETURNING *")
             .bind(account).bind(self.config.grace_days).fetch_one(&mut *tx).await?;
         self.boundary.requested(&mut tx, &termination).await?;
+        // Cancel inherited proposals while the account lock still serializes
+        // confirmation and application with this intake.
+        sqlx::query(
+            "UPDATE account_email_changes c SET cancelled_at=now(),updated_at=now()
+             WHERE c.account_id=$1 AND c.applied_at IS NULL AND c.cancelled_at IS NULL
+                AND c.reverted_at IS NULL AND to_jsonb(c) @> $2::text::jsonb",
+        )
+        .bind(account)
+        .bind(UNAPPROVED_STAFF_EMAIL_PROPOSAL)
+        .execute(&mut *tx)
+        .await?;
         self.boundary.revoke(&mut tx, account, false).await?;
         sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
             .bind(account).execute(&mut *tx).await?;

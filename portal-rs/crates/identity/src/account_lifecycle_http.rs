@@ -99,15 +99,7 @@ impl termination::Boundary for TerminationBoundary {
             }
             // Game's CloseAccount detaches characters after intake. Its finalization
             // proof requires a committed receipt and an empty character projection.
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1
-                    AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL
-                    AND expires_at>clock_timestamp())",
-            )
-            .bind(account)
-            .fetch_one(&mut **tx)
-            .await?;
-            if blocked {
+            if termination::has_blocking_email_change(tx, account).await? {
                 Err(termination::Error::UnknownState)
             } else {
                 Ok(())
@@ -920,7 +912,10 @@ fn test_game_terminations(
 #[cfg(test)]
 mod deletion_tests {
     use super::*;
-    use axum::{body::Body, http::Request};
+    use axum::{
+        body::Body,
+        http::{Method, Request},
+    };
     use std::time::Duration;
     use tower::ServiceExt;
 
@@ -1029,6 +1024,311 @@ mod deletion_tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_closure_cancels_only_unapproved_staff_email_proposals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard()
+            .await?
+            .ok_or("PostgreSQL is required")?;
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = exercise_email_proposal_closure(&pool).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        result
+    }
+
+    async fn exercise_email_proposal_closure(
+        pool: &PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Ordinary changes still block closure even before the staff columns exist.
+        check_email_proposal_closure(pool, Language::En, None).await?;
+        // A database that ran integration-19 retains these columns after rollback.
+        sqlx::query(
+            "ALTER TABLE account_email_changes
+             ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+             ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff)",
+        )
+        .execute(pool)
+        .await?;
+        check_email_proposal_closure(pool, Language::En, Some(true)).await?;
+        for language in [Language::En, Language::Pl] {
+            check_email_proposal_closure(pool, language, Some(false)).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_email_proposal_closure(
+        pool: &PgPool,
+        language: Language,
+        staff_proposal_approved: Option<bool>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let locale = language.code();
+        let email = format!("closure-{}@example.test", Uuid::now_v7());
+        let proposed_email = format!("next-{email}");
+        let token = oteryn_identity::mfa::random_token()?;
+        let revert = oteryn_identity::mfa::random_token()?;
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,'!fixture','active',$2,now()) RETURNING id",
+        )
+        .bind(&email)
+        .bind(locale)
+        .fetch_one(pool)
+        .await?;
+        let change: Uuid = sqlx::query_scalar(
+            "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until)
+             VALUES($1,'primary',$2,$3,$4,$5,false,
+                now()+interval '7 days',now()+interval '8 days',now()+interval '30 days')
+             RETURNING id",
+        )
+        .bind(account)
+        .bind(&email)
+        .bind(&proposed_email)
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(Sha256::digest(revert.as_bytes()).to_vec())
+        .fetch_one(pool)
+        .await?;
+        if let Some(approved) = staff_proposal_approved {
+            sqlx::query(
+                "UPDATE account_email_changes SET initiated_by_staff=true,
+                    owner_approved_at=CASE WHEN $2 THEN now() END WHERE id=$1",
+            )
+            .bind(change)
+            .bind(approved)
+            .execute(pool)
+            .await?;
+        }
+        let cancelled = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT cancelled_at IS NOT NULL FROM account_email_changes WHERE id=$1",
+            )
+            .bind(change)
+            .fetch_one(pool)
+        };
+        let address_available = async || {
+            let mut conn = pool.acquire().await?;
+            oteryn_identity::accounts::address_available(&mut conn, None, &proposed_email).await
+        };
+        let password = "proposal closure fixture password";
+        let actor = test_termination_actor(pool, account, password).await?;
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(Sha256::digest(actor.0.as_bytes()).to_vec())
+                .fetch_one(pool)
+                .await?;
+        let peer: SocketAddr = "127.0.0.1:12345".parse()?;
+        let app = |game_enabled| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(
+                router(pool.clone(), test_game_terminations(pool)?, game_enabled)
+                    .layer(Extension(language))
+                    .layer(Extension(ConnectInfo(peer))),
+            )
+        };
+        let path = format!("/{locale}/account/privacy/delete");
+        let cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0);
+        let request = |method, csrf: &str, password: &str, confirmation: &str| {
+            Ok::<_, Box<dyn std::error::Error>>(
+                Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(serde_urlencoded::to_string([
+                        ("_csrf", csrf),
+                        ("current_password", password),
+                        ("confirmation", confirmation),
+                    ])?))?,
+            )
+        };
+        let submit = || request(Method::POST, &csrf, password, "TERMINATE");
+        let get = || request(Method::GET, "", "", "");
+        let service = test_game_terminations(pool)?;
+        let enabled = app(true)?;
+        if staff_proposal_approved != Some(false) {
+            assert_eq!(
+                enabled.oneshot(submit()?).await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!cancelled().await?);
+            assert!(!service.has_pending(account).await?);
+            return Ok(());
+        }
+
+        let disabled = app(false)?;
+        let closure_link = |pending| {
+            oteryn_identity::navigation::overview_actions(locale, false, pending)
+                .iter()
+                .any(|link| link.url == path)
+        };
+        assert_eq!(
+            closure_link(false),
+            oteryn_identity::navigation::closure_enabled()
+        );
+        assert_eq!(
+            disabled.clone().oneshot(get()?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            disabled.clone().oneshot(submit()?).await?.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        let notifications = disabled
+            .oneshot(
+                Request::get(format!("/{locale}/account/notifications"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(notifications.status(), StatusCode::OK);
+        let response = enabled.clone().oneshot(get()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        assert!(std::str::from_utf8(&html)?.contains(&format!("action=\"{path}\"")));
+        for (csrf, password, confirmation, status) in [
+            ("invalid", password, "TERMINATE", StatusCode::FORBIDDEN),
+            (&csrf, "wrong password", "TERMINATE", StatusCode::FORBIDDEN),
+            (
+                &csrf,
+                password,
+                "incorrect",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let response = enabled
+                .clone()
+                .oneshot(request(Method::POST, csrf, password, confirmation)?)
+                .await?;
+            assert_eq!(response.status(), status);
+        }
+        assert!(!cancelled().await?);
+        assert!(!service.has_pending(account).await?);
+        assert!(!address_available().await?);
+
+        sqlx::query(
+            "INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+             VALUES ($1,$2,'Email security',$3)",
+        )
+        .bind(change)
+        .bind(&email)
+        .bind(format!(
+            "Review the requested change.\n\nhttps://portal.example.test/{locale}/account/security/email"
+        ))
+        .execute(pool)
+        .await?;
+        let response = enabled.clone().oneshot(submit()?).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "locale {locale}");
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{locale}/login")
+        );
+        assert!(cancelled().await?);
+        assert!(address_available().await?);
+        assert_eq!(
+            enabled.oneshot(submit()?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        let work_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM account_terminations t
+             JOIN plat3_closure_work w ON w.termination_id=t.id AND w.account_id=t.account_id
+             JOIN account_termination_events e ON e.termination_id=t.id AND e.kind='requested'
+             WHERE t.account_id=$1 AND t.cancelled_at IS NULL AND t.finalized_at IS NULL
+                AND w.close_operation_id IS NULL AND w.resolution IS NULL AND NOT w.invalid",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(work_count, 1);
+        assert!(closure_link(true));
+
+        // Recreate the service and read the results with a newly authenticated session.
+        let service = test_game_terminations(pool)?;
+        let status = service
+            .latest_status(account)
+            .await?
+            .ok_or("closure missing")?;
+        assert_eq!(status.platform, PlatformState::Scheduled);
+        assert_eq!(
+            termination::status::operator_status(pool, &status.id.to_string())
+                .await?
+                .as_ref(),
+            Some(&status)
+        );
+        let fresh_actor = test_termination_actor(pool, account, password).await?;
+        let retry = service
+            .request(account, &fresh_actor, password, "TERMINATE")
+            .await?;
+        assert_eq!(retry.id, status.id);
+        assert_eq!(retry.scheduled_for, status.scheduled_for);
+        let fresh_cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, fresh_actor.0);
+        let response = app(false)?
+            .oneshot(
+                Request::get(&path)
+                    .header(header::COOKIE, &fresh_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        assert!(std::str::from_utf8(&html)?.contains(&format!("action=\"{path}/cancel\"")));
+        let export_csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(Sha256::digest(fresh_actor.0.as_bytes()).to_vec())
+                .fetch_one(pool)
+                .await?;
+        let export = crate::export_http::router_with_journal_flag(
+            pool.clone(),
+            oteryn_identity::export::ExportConfig { enabled: true },
+            false,
+        )
+        .layer(Extension(ConnectInfo(peer)));
+        let response = export
+            .oneshot(
+                Request::post(format!("/{locale}/account/privacy/export"))
+                    .header(header::COOKIE, &fresh_cookie)
+                    .header("x-csrf-token", export_csrf)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let exported: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            exported["account_terminations"][0]["id"],
+            status.id.to_string()
+        );
+        let proposal = &exported["account_email_changes"][0];
+        assert_eq!(proposal["id"], change.to_string());
+        assert!(proposal["cancelled_at"].is_string());
+
+        let email_changes = oteryn_identity::email_change::Service {
+            pool: pool.clone(),
+            enabled: true,
+            security: Arc::new(oteryn_identity::email_change::TransactionalSecurity(
+                oteryn_identity::mfa::Mfa::new(pool.clone(), [9; 32]),
+            )),
+            origin: "https://portal.example.test".into(),
+        };
+        use oteryn_identity::email_change::Outcome;
+        assert_eq!(email_changes.confirm(&token).await?, Outcome::Refused);
+        assert_eq!(email_changes.revert(&revert).await?, Outcome::Refused);
+        let sender = Arc::new(oteryn_notify::CaptureSender::default());
+        let worker = oteryn_identity::email_change::Worker {
+            service: email_changes,
+            sender: sender.clone(),
+        };
+        worker.tick().await?;
+        assert!(
+            sender
+                .emails
+                .lock()
+                .map_err(|_| "capture sender lock poisoned")?
+                .is_empty()
+        );
+        assert!(cancelled().await?);
+        Ok(())
     }
 
     #[tokio::test]
