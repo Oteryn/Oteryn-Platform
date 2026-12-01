@@ -1,5 +1,5 @@
 use super::*;
-use crate::seed::commerce::SEED_ACTOR;
+use crate::seed::commerce::{CATALOG_SEED_APPROVER, SEED_ACTOR};
 use std::{path::PathBuf, sync::Arc};
 
 /// Revision of `crates/store/tests/fixtures/game-runtime-catalogue.json`, the
@@ -55,7 +55,7 @@ async fn store_catalog_imports_and_activates_once_under_the_seed_actor() -> Test
     assert_eq!(
         audit,
         vec![
-            ("store.catalog.activated".to_owned(), SEED_ACTOR),
+            ("store.catalog.activated".to_owned(), CATALOG_SEED_APPROVER),
             ("store.catalog.imported".to_owned(), SEED_ACTOR),
         ]
     );
@@ -96,7 +96,7 @@ async fn store_catalog_imports_and_activates_once_under_the_seed_actor() -> Test
     assert_eq!(
         audit,
         vec![
-            ("store.catalog.activated".to_owned(), SEED_ACTOR),
+            ("store.catalog.activated".to_owned(), CATALOG_SEED_APPROVER),
             ("store.catalog.imported".to_owned(), SEED_ACTOR),
         ]
     );
@@ -467,14 +467,15 @@ async fn the_seed_actor_is_never_an_account() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    let actor = SEED_ACTOR.to_string();
-    assert!(is_bad(
-        db.seed(
-            "account",
-            json!({"email": "actor@example.invalid", "password": PASSWORD, "accountId": actor}),
-        )
-        .await
-    ));
+    for actor in [SEED_ACTOR, CATALOG_SEED_APPROVER] {
+        assert!(is_bad(
+            db.seed(
+                "account",
+                json!({"email": "actor@example.invalid", "password": PASSWORD, "accountId": actor}),
+            )
+            .await
+        ));
+    }
     assert_eq!(db.count("SELECT count(*) FROM accounts").await?, 0);
     // An account row that already holds the actor id stops every commerce seed.
     player(&db).await?;

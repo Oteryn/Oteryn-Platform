@@ -80,10 +80,11 @@ test('parallel Store purchases and delivery receipts commit one debit and grant 
   expect((await webhook(page, paymentEvent(payment))).status).toBe(204);
   await creditEvidence(payment.id, buyer.id);
 
-  await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'", [operator.id]);
+  const approver = seedAccount(lang);
+  await query("INSERT INTO account_roles(account_id,role_id) SELECT actor_id,id FROM unnest($1::uuid[]) AS actors(actor_id) CROSS JOIN roles WHERE key='platform_admin'", [[operator.id, approver.id]]);
   const revision = portalCommand(['catalog', 'import',
     path.join(contracts, 'store-price-list-v1/price-list.valid.json'), '--actor', operator.id]);
-  expect(portalCommand(['catalog', 'activate', revision, '--actor', operator.id])).toBe(revision);
+  expect(portalCommand(['catalog', 'activate', revision, '--actor', approver.id])).toBe(revision);
 
   const game = privateStoreClient();
   try {

@@ -224,7 +224,10 @@ impl Database {
             .import(PRICE_LIST.as_bytes(), actor, &Funding)
             .await
             .unwrap();
-        catalog.activate(&revision, actor, &Funding).await.unwrap();
+        catalog
+            .activate(&revision, Uuid::now_v7(), &Funding)
+            .await
+            .unwrap();
         Some(Self {
             pool,
             admin,
@@ -2538,7 +2541,7 @@ async fn db_mounted_store_v2_drains_committed_work_after_catalog_rollover() {
         .await
         .unwrap();
     catalog
-        .activate(&next_revision, actor, &Funding)
+        .activate(&next_revision, Uuid::now_v7(), &Funding)
         .await
         .unwrap();
     db.revision = next_revision;

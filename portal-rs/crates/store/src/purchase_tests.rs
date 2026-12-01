@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
 use std::sync::Arc;
 use tower::ServiceExt;
+const CATALOG_APPROVER: Uuid = Uuid::from_u128(0x0192b6a0_4c00_7000_8000_000000000102);
 const ACCOUNT: &str = "0192b6a0-4c00-7000-8000-000000000101";
 const PEER: &str = "store-test-peer";
 const SOURCE: &str = "oteryn-game/store-consumer";
@@ -404,7 +405,7 @@ impl Database {
             .await
             .unwrap();
         store
-            .activate(&db.revision, actor, &TestAccounts)
+            .activate(&db.revision, CATALOG_APPROVER, &TestAccounts)
             .await
             .unwrap();
         Some(db)
@@ -641,7 +642,7 @@ async fn db_purchase_accepts_active_game_catalogue_revision_and_rejects_mismatch
         db.revision
     );
     store
-        .activate(GAME_REVISION, actor, &TestAccounts)
+        .activate(GAME_REVISION, CATALOG_APPROVER, &TestAccounts)
         .await
         .unwrap();
     assert_eq!(
@@ -1054,7 +1055,7 @@ async fn db_catalog_activation_waits_for_purchase_decision() {
         tokio::task::yield_now().await;
     }
     assert!(seen);
-    let mut activation = Box::pin(catalog.activate(&next, actor, &TestAccounts));
+    let mut activation = Box::pin(catalog.activate(&next, CATALOG_APPROVER, &TestAccounts));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), &mut activation)
             .await
@@ -1496,7 +1497,7 @@ async fn db_offer_bounds_and_unit_flags_follow_first_refusal_order() {
             .await
             .unwrap();
         catalog
-            .activate(&revision, actor, &TestAccounts)
+            .activate(&revision, CATALOG_APPROVER, &TestAccounts)
             .await
             .unwrap();
         let mut raw = unique(&request(&revision));
@@ -1539,7 +1540,7 @@ async fn db_game_colon_offer_key_is_purchasable() {
         .await
         .unwrap();
     catalog
-        .activate(&revision, actor, &TestAccounts)
+        .activate(&revision, CATALOG_APPROVER, &TestAccounts)
         .await
         .unwrap();
     let raw = change(
@@ -2114,7 +2115,7 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
         .await
         .unwrap();
     catalog
-        .activate(&revision, actor, &TestAccounts)
+        .activate(&revision, CATALOG_APPROVER, &TestAccounts)
         .await
         .unwrap();
     let mut enabled = settings();
@@ -2385,7 +2386,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             .await
             .unwrap();
         catalog
-            .activate(&revision, account, &TestAccounts)
+            .activate(&revision, CATALOG_APPROVER, &TestAccounts)
             .await
             .unwrap();
         if expected == "ACCEPTED" {
@@ -2407,7 +2408,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     );
     assert_eq!(db.count("store_orders").await, 1);
     catalog
-        .activate(&db.revision, account, &TestAccounts)
+        .activate(&db.revision, CATALOG_APPROVER, &TestAccounts)
         .await
         .unwrap();
     let eligible_at: time::OffsetDateTime =
@@ -2479,7 +2480,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
 
     let revision = own_use_revision.unwrap();
     catalog
-        .activate(&revision, account, &TestAccounts)
+        .activate(&revision, CATALOG_APPROVER, &TestAccounts)
         .await
         .unwrap();
     let raw = unique(&request(&revision));

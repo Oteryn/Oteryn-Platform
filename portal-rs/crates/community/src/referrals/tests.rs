@@ -139,7 +139,10 @@ impl Database {
             .import(catalog.as_bytes(), actor, &Checks)
             .await
             .unwrap();
-        store.activate(&revision, actor, &Checks).await.unwrap();
+        store
+            .activate(&revision, Uuid::now_v7(), &Checks)
+            .await
+            .unwrap();
         let campaign = Campaign::new(
             pool.clone(),
             Flags { enabled: true },

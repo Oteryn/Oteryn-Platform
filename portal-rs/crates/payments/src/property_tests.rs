@@ -702,7 +702,7 @@ async fn payment_sequences_conserve_coins_across_reversals_and_holds() -> TestRe
     let actor = Uuid::now_v7();
     let revision = catalog.import(CATALOG, actor, &host).await?;
 
-    catalog.activate(&revision, actor, &host).await?;
+    catalog.activate(&revision, Uuid::now_v7(), &host).await?;
     let store = purchase::database(
         pool.clone(),
         purchase::Settings {

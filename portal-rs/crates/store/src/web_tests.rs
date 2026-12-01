@@ -445,7 +445,10 @@ async fn catalog(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let actor = Uuid::now_v7();
     let revision = domain.catalog.import(CATALOG, actor, &Policy).await?;
-    domain.catalog.activate(&revision, actor, &Policy).await?;
+    domain
+        .catalog
+        .activate(&revision, Uuid::now_v7(), &Policy)
+        .await?;
     Ok(revision)
 }
 
@@ -466,7 +469,10 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
     let domain = domain(db.pool.clone());
     let premium = br#"{"contract_version":1,"offers":[{"offer_key":"premium-time","currency":"COINS","unit_price":"25","max_quantity":1,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":5}]}]}"#;
     let revision = domain.catalog.import(premium, buyer, &Policy).await?;
-    domain.catalog.activate(&revision, buyer, &Policy).await?;
+    domain
+        .catalog
+        .activate(&revision, Uuid::now_v7(), &Policy)
+        .await?;
     domain
         .wallet
         .adjust(Uuid::now_v7(), buyer, 50, Uuid::now_v7(), "fixture")
@@ -1128,7 +1134,9 @@ async fn postgres_offer_filter_renders_matching_results_and_validation() -> Test
     let data = std::str::from_utf8(CATALOG)?.replace("ITEM", "PREMIUM_TIME");
     let actor = Uuid::now_v7();
     let revision = d.catalog.import(data.as_bytes(), actor, &Policy).await?;
-    d.catalog.activate(&revision, actor, &Policy).await?;
+    d.catalog
+        .activate(&revision, Uuid::now_v7(), &Policy)
+        .await?;
     let app = app(db.pool.clone(), Arc::new(d));
     let (cookie, _) = session(&db.pool, actor).await?;
     for lang in ["en", "pl"] {

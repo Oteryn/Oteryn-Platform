@@ -120,6 +120,24 @@ test('store orders and delivery are scoped to the signed-in buyer', async ({page
   }
 });
 
+test('staff catalogue flag controls links and routes', async ({page}, info) => {
+  const lang = info.project.metadata.locale;
+  const enabled = process.env.OTERYN_PANEL_STORE_CATALOG_ENABLED === 'true';
+  await actor(page.context(), lang, 'platform_admin');
+  const routes = ['/admin/store-catalog', '/admin/store-activation'];
+  await open(page, '/admin');
+  const navigation = page.locator('nav[data-panel=admin]');
+  await expect(navigation).toBeVisible();
+  for (const route of routes) {
+    const link = navigation.locator(`a[href^="${route}"]`);
+    await expect(link).toHaveCount(enabled ? 1 : 0);
+    if (enabled) await expect(link).toHaveAttribute('href', `${route}?lang=${lang}`);
+  }
+  for (const route of routes) {
+    await open(page, `${route}?lang=${lang}`, enabled ? 200 : 404);
+  }
+});
+
 test('staff stage proposals and activate verified Game revisions with replay fencing', async ({page, browser}, info) => {
   const lang = info.project.metadata.locale;
   const opts = {baseURL: origin, locale: lang, viewport: info.project.use.viewport};
@@ -143,7 +161,7 @@ test('staff stage proposals and activate verified Game revisions with replay fen
     const offer = `commerce.${unique()}`;
     const current = importGameCatalog(id, offer, 21);
     const verified = importGameCatalog(id, offer, 41);
-    catalogCommand(['activate', current], id);
+    catalogCommand(['activate', current], approverId);
     await open(page, offers, 403);
     await open(page, activation, 403);
     await open(admin, '/admin');

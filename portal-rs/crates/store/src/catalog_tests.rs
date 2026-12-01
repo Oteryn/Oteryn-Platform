@@ -369,7 +369,7 @@ async fn db_import_keeps_game_colon_offer_key_available() {
     let actor = actor();
     let document = game_key_premium();
     let revision = store
-        .import(document.as_bytes(), actor, &access())
+        .import(document.as_bytes(), Uuid::now_v7(), &access())
         .await
         .unwrap();
     store.activate(&revision, actor, &access()).await.unwrap();
@@ -482,6 +482,52 @@ async fn db_refusals_and_bad_input_leave_no_changes() {
     db.finish().await;
 }
 #[tokio::test]
+async fn db_game_activation_requires_a_different_importer_and_approver() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let store = db.store();
+    let importer = actor();
+    let approver = actor();
+    let document = include_bytes!("../tests/fixtures/game-runtime-catalogue.json");
+    let revision = store.import(document, importer, &access()).await.unwrap();
+    // Reimport by the approver cannot overwrite the original importer's identity.
+    assert_eq!(
+        store.import(document, approver, &access()).await.unwrap(),
+        revision
+    );
+
+    assert!(matches!(
+        store.activate(&revision, importer, &access()).await,
+        Err(Error::Denied)
+    ));
+    assert!(store.active().await.unwrap().is_none());
+    // A fresh store instance reads the persisted import and can activate it.
+    let store = db.store();
+    store
+        .activate(&revision, approver, &access())
+        .await
+        .unwrap();
+    store
+        .activate(&revision, approver, &access())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.activate(&revision, importer, &access()).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(store.active().await.unwrap().unwrap().revision(), revision);
+    let history: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT catalog_revision,actor_id FROM store_catalog_activations")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(history, [(revision, approver)]);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn db_concurrent_activation_has_serial_history() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::new().await else {
@@ -489,14 +535,17 @@ async fn db_concurrent_activation_has_serial_history() {
     };
     let store = db.store();
     let actor = actor();
-    let first = store.import(VALID, actor, &access()).await.unwrap();
+    let first = store
+        .import(VALID, Uuid::now_v7(), &access())
+        .await
+        .unwrap();
     let second = store
         .import(
             &std::str::from_utf8(VALID)
                 .unwrap()
                 .replace("\"25\"", "\"26\"")
                 .into_bytes(),
-            actor,
+            Uuid::now_v7(),
             &access(),
         )
         .await
@@ -540,7 +589,10 @@ async fn db_activation_history_failure_rolls_back_pointer() {
     };
     let store = db.store();
     let actor = actor();
-    let first = store.import(VALID, actor, &access()).await.unwrap();
+    let first = store
+        .import(VALID, Uuid::now_v7(), &access())
+        .await
+        .unwrap();
     store.activate(&first, actor, &access()).await.unwrap();
     let second = store
         .import(
@@ -548,7 +600,7 @@ async fn db_activation_history_failure_rolls_back_pointer() {
                 .unwrap()
                 .replace("\"25\"", "\"27\"")
                 .into_bytes(),
-            actor,
+            Uuid::now_v7(),
             &access(),
         )
         .await
@@ -584,7 +636,11 @@ async fn lk_catalog_account_before_pointer() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let revision = db.store().import(VALID, actor, &access()).await.unwrap();
+    let revision = db
+        .store()
+        .import(VALID, Uuid::now_v7(), &access())
+        .await
+        .unwrap();
     struct LockedAccess(tokio::sync::Notify);
     impl CatalogAccess for LockedAccess {
         async fn account_state(
@@ -727,7 +783,11 @@ async fn postgres_activate_held_account_lock_sheds_within_mutation_budget() {
         return;
     };
     let actor = Uuid::now_v7();
-    let revision = db.store().import(VALID, actor, &access()).await.unwrap();
+    let revision = db
+        .store()
+        .import(VALID, Uuid::now_v7(), &access())
+        .await
+        .unwrap();
     let blocker = held_account(&db, actor).await;
     let store = db.store();
     let started = Instant::now();

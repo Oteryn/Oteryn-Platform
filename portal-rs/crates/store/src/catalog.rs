@@ -368,14 +368,16 @@ impl CatalogStore {
         )
         .fetch_one(&mut *tx)
         .await?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM store_price_list_imports WHERE catalog_revision=$1)",
+        // The immutable import records the original importer even after a reimport.
+        let imported_by: Uuid = sqlx::query_scalar(
+            "SELECT imported_by FROM store_price_list_imports WHERE catalog_revision=$1",
         )
         .bind(revision)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !exists {
-            return Err(Error::NotImported);
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotImported)?;
+        if imported_by == actor {
+            return Err(Error::Denied);
         }
         // The catalog pointer may have waited after the initial authority check.
         self.authorize(actor, Action::Activate, access, &mut tx)

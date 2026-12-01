@@ -1,8 +1,7 @@
 //! Test-only commerce seeds for Game's node-boot E2E (Store, coin transfer
-//! quote, loyalty). Each goes through the owning crate's domain API under the
-//! fixed [`SEED_ACTOR`], which is recorded in the audit rows those APIs write;
-//! the actor is not an account and holds no RBAC role: the `account` seed
-//! refuses its id, and every commerce seed refuses while an account holds it.
+//! quote, loyalty). The owning crate's domain API audits these changes under
+//! [`SEED_ACTOR`] and uses [`CATALOG_SEED_APPROVER`] for catalogue activation.
+//! The account seed reserves both identifiers for these system actors.
 //! The `seed` role refuses all of them unless `OTERYN_ENV=testing`, and each
 //! one also requires the store's [`TestingSeed`] read from that variable.
 //!
@@ -23,15 +22,23 @@ use std::{io::Read, path::PathBuf, sync::Arc};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-/// The audited actor of every commerce seed; never an account.
+/// The audited actor for catalogue imports and other commerce seeds.
 pub const SEED_ACTOR: Uuid = Uuid::from_u128(0x019a0000_0000_7000_8000_000000005eed);
+/// A separate system actor for catalogue activation in testing.
+pub(super) const CATALOG_SEED_APPROVER: Uuid =
+    Uuid::from_u128(0x019a0000_0000_7000_8000_000000005eee);
+
+pub(super) fn is_reserved_actor(actor: Uuid) -> bool {
+    matches!(actor, SEED_ACTOR | CATALOG_SEED_APPROVER)
+}
+
 /// Largest catalogue file read, the same bound as the catalogue parser.
 const MAX_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CREDIT: i64 = 1_000_000_000;
 const LOYALTY_REASON: &str = "testing seed: consumed premium days";
 
-/// Catalogue authority that admits only [`SEED_ACTOR`]. It takes the same RBAC
-/// writer fence as the operator command before the store's shared fence.
+/// Testing catalogue authority. It takes the RBAC writer fence before the
+/// store's shared fence.
 #[derive(Debug)]
 struct SeedCatalogAccess;
 impl CatalogAccess for SeedCatalogAccess {
@@ -41,7 +48,7 @@ impl CatalogAccess for SeedCatalogAccess {
         connection: &mut PgConnection,
     ) -> Result<AccountState, catalog::Error> {
         oteryn_admin::rbac::lock_mutation(connection).await?;
-        Ok(if actor == SEED_ACTOR {
+        Ok(if is_reserved_actor(actor) {
             AccountState::Active
         } else {
             AccountState::Denied
@@ -50,10 +57,13 @@ impl CatalogAccess for SeedCatalogAccess {
     async fn permitted(
         &self,
         actor: Uuid,
-        _: Action,
+        action: Action,
         _: &mut PgConnection,
     ) -> Result<bool, catalog::Error> {
-        Ok(actor == SEED_ACTOR)
+        Ok(match action {
+            Action::Import => actor == SEED_ACTOR,
+            Action::Activate => actor == CATALOG_SEED_APPROVER,
+        })
     }
 }
 
@@ -64,10 +74,10 @@ fn testing(settings: &Settings) -> Result<TestingSeed, SeedError> {
     ))
 }
 
-/// Audit rows under [`SEED_ACTOR`] must never be attributable to an account.
-async fn actor_is_not_an_account(pool: &PgPool) -> Result<(), SeedError> {
+/// Seed audit rows must never be attributable to an account.
+async fn actor_is_not_an_account(pool: &PgPool, actor: Uuid) -> Result<(), SeedError> {
     let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1)")
-        .bind(SEED_ACTOR)
+        .bind(actor)
         .fetch_one(pool)
         .await?;
     if taken {
@@ -89,14 +99,15 @@ pub(super) async fn store_catalog(
     let raw = tokio::task::spawn_blocking(move || read_catalog(&path))
         .await
         .map_err(|_| SeedError::Unavailable("catalogue file read"))??;
-    actor_is_not_an_account(pool).await?;
+    actor_is_not_an_account(pool, SEED_ACTOR).await?;
+    actor_is_not_an_account(pool, CATALOG_SEED_APPROVER).await?;
     let store = CatalogStore::new(pool.clone(), CatalogFlags { enabled: true }).with_audit_log();
     let revision = store
         .import(&raw, SEED_ACTOR, &SeedCatalogAccess)
         .await
         .map_err(catalog_error)?;
     store
-        .activate(&revision, SEED_ACTOR, &SeedCatalogAccess)
+        .activate(&revision, CATALOG_SEED_APPROVER, &SeedCatalogAccess)
         .await
         .map_err(catalog_error)?;
     let offers = catalog::Catalog::parse(&raw)
@@ -218,7 +229,7 @@ pub(super) async fn coin_credit(
         .ok_or_else(|| bad("operationId is required"))?;
     let amount = integer(args, "amount", 1, MAX_CREDIT)?;
     let account = account_ref(pool, args).await?;
-    actor_is_not_an_account(pool).await?;
+    actor_is_not_an_account(pool, SEED_ACTOR).await?;
     let ledger = wallet::Ledger::new(
         pool.clone(),
         wallet::WalletFlags { enabled: true },
@@ -270,7 +281,7 @@ pub(super) async fn loyalty(
     let days = integer(args, "premiumDays", 1, 366)?;
     let days = u16::try_from(days).map_err(|_| bad("premiumDays must be 1..=366"))?;
     let account = account_ref(pool, args).await?;
-    actor_is_not_an_account(pool).await?;
+    actor_is_not_an_account(pool, SEED_ACTOR).await?;
     let ledger = premium::repository::Ledger::new(
         pool.clone(),
         Arc::new(oteryn_store::loyalty::stream::http::DatabaseAccounts),

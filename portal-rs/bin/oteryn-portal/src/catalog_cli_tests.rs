@@ -8,6 +8,7 @@ struct Database {
     admin: PgPool,
     schema: String,
     actor: Uuid,
+    approver: Uuid,
 }
 impl Database {
     async fn new() -> Result<Self, Box<dyn std::error::Error>> {
@@ -37,7 +38,9 @@ impl Database {
             .await?;
         oteryn_db::migrate(&pool).await?;
         let actor = Uuid::now_v7();
+        let approver = Uuid::now_v7();
         account(&pool, actor, "active").await?;
+        account(&pool, approver, "active").await?;
         let role = Uuid::now_v7();
         sqlx::query("INSERT INTO roles (id,key,built_in) VALUES ($1,'catalog_operator',false)")
             .bind(role)
@@ -53,8 +56,9 @@ impl Database {
                 .execute(&pool)
                 .await?;
         }
-        sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$2)")
+        sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$3),($2,$3)")
             .bind(actor)
+            .bind(approver)
             .bind(role)
             .execute(&pool)
             .await?;
@@ -63,6 +67,7 @@ impl Database {
             admin,
             schema,
             actor,
+            approver,
         })
     }
     async fn counts(&self) -> Result<(i64, i64, i64, i64), sqlx::Error> {
@@ -107,7 +112,7 @@ async fn import(db: &Database) -> Result<String, Box<dyn std::error::Error>> {
 }
 async fn activate(db: &Database, revision: &str) -> TestResult {
     assert_eq!(
-        execute(&db.pool, &command("activate", revision, db.actor)?).await?,
+        execute(&db.pool, &command("activate", revision, db.approver)?).await?,
         revision
     );
     Ok(())
@@ -147,8 +152,9 @@ async fn catalog_cli_imports_activates_and_reads_active() -> TestResult {
         entries[1].3,
         json!({"catalog_revision":revision,"offers":offers})
     );
-    for (_, actor, target, _) in entries {
-        assert_eq!(actor, db.actor);
+    assert_eq!(entries[0].1, db.approver);
+    assert_eq!(entries[1].1, db.actor);
+    for (_, _, target, _) in entries {
         assert_eq!(target, revision);
     }
     db.close().await
@@ -233,11 +239,15 @@ async fn catalog_cli_is_idempotent() -> TestResult {
     assert_eq!(right?, revision);
     assert_eq!(db.counts().await?, (1, 1, 1, 2));
     assert_eq!(
-        execute(&db.pool, &command("activate", "invalid", db.actor)?).await,
+        execute(&db.pool, &command("activate", "invalid", db.approver)?).await,
         Err("InvalidRevision")
     );
     assert_eq!(
-        execute(&db.pool, &command("activate", &"0".repeat(64), db.actor)?).await,
+        execute(
+            &db.pool,
+            &command("activate", &"0".repeat(64), db.approver)?
+        )
+        .await,
         Err("NotImported")
     );
     assert_eq!(db.counts().await?, (1, 1, 1, 2));
@@ -251,7 +261,7 @@ async fn catalog_cli_does_not_audit_unchanged_library_history() -> TestResult {
     let store = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
     let raw = std::fs::read(fixtures().join("price-list.valid.json"))?;
     let revision = store.import(&raw, db.actor, &Access).await?;
-    store.activate(&revision, db.actor, &Access).await?;
+    store.activate(&revision, db.approver, &Access).await?;
     assert_eq!(db.counts().await?, (1, 1, 1, 0));
     assert_eq!(import(&db).await?, revision);
     activate(&db, &revision).await?;
@@ -379,7 +389,7 @@ async fn delta_catalog_activation_serializes_permission_revocation() -> TestResu
         .execute(&mut *blocker)
         .await?;
     let pool = db.pool.clone();
-    let activation_command = command("activate", &revision, db.actor)?;
+    let activation_command = command("activate", &revision, db.approver)?;
     let activation = tokio::spawn(async move { execute(&pool, &activation_command).await });
     let activation_pid = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -443,7 +453,7 @@ async fn delta_catalog_activation_serializes_permission_revocation() -> TestResu
     activation.await??;
     revocation.await??;
     assert_eq!(
-        execute(&db.pool, &command("activate", &revision, db.actor)?).await,
+        execute(&db.pool, &command("activate", &revision, db.approver)?).await,
         Err("Denied")
     );
     db.close().await?;
@@ -536,7 +546,7 @@ async fn sw3_06_catalog_activation_fences_set_permissions() -> TestResult {
         .execute(&mut *pointer)
         .await?;
     let store = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
-    let actor = db.actor;
+    let actor = db.approver;
     let observed = access.clone();
     let activation =
         tokio::spawn(async move { store.activate(&revision, actor, &*observed).await });
@@ -622,7 +632,7 @@ async fn failed_audit_rolls_back_activation() -> TestResult {
         .execute(&db.pool)
         .await?;
     assert_eq!(
-        execute(&db.pool, &command("activate", &revision, db.actor)?).await,
+        execute(&db.pool, &command("activate", &revision, db.approver)?).await,
         Err("Database")
     );
     let counts = db.counts().await?;

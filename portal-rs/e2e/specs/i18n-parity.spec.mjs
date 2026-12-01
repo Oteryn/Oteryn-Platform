@@ -5,7 +5,7 @@ import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, pool, register, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
 import { catalogCommand, importGameCatalog, uuid7 } from '../staff-commerce-helpers.mjs';
-import { action, isolatedAdmin, loginWithRecoveryCode, player, query, unique } from '../staff-rbac-helpers.mjs';
+import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seededAccount, unique } from '../staff-rbac-helpers.mjs';
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
 const inventory = JSON.parse(read('../inventory.json'));
@@ -1093,8 +1093,10 @@ test('panel detail forms return localized server validation', async ({ page, bro
     const [{ id: staffId }] = await query('SELECT id FROM accounts WHERE email=$1', [staff.account.email]);
     await test.step('catalog price staging and activation', async () => {
       const offer = `parity.${unique()}`;
-      const current = importGameCatalog(staffId, offer, 21);
-      const candidate = importGameCatalog(staffId, offer, 41);
+      const importer = await seededAccount(locale);
+      await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'", [importer.id]);
+      const current = importGameCatalog(importer.id, offer, 21);
+      const candidate = importGameCatalog(importer.id, offer, 41);
       const [previous] = await query('SELECT catalog_revision, activated_by, updated_at::text FROM store_active_catalog WHERE id=1');
       catalogCommand(['activate', current], staffId);
       try {

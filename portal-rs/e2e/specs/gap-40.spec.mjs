@@ -45,8 +45,9 @@ test('Premium expiry and receipts after a settled Store purchase', async ({ page
       seededAccount(lang),
     ]);
     expect(invoice).toBeDefined();
+    const approver = await seededAccount(lang);
     await db.query(`INSERT INTO account_roles(account_id,role_id)
-      SELECT $1,id FROM roles WHERE key='platform_admin' AND built_in`, [operator.id]);
+      SELECT actor_id,id FROM unnest($1::uuid[]) AS actors(actor_id) CROSS JOIN roles WHERE key='platform_admin' AND built_in`, [[operator.id, approver.id]]);
     const fixture = new URL('../../../docs/contracts/fixtures/store-price-list-v1/price-list.valid.json', import.meta.url);
     const catalog = JSON.parse(await fs.readFile(fixture, 'utf8'));
     const item = catalog.offers[0];
@@ -62,7 +63,7 @@ test('Premium expiry and receipts after a settled Store purchase', async ({ page
       const file = path.join(directory, 'catalog.json');
       await fs.writeFile(file, JSON.stringify(catalog));
       revision = await portalCommand(['catalog', 'import', file, '--actor', operator.id]);
-      expect(await portalCommand(['catalog', 'activate', revision, '--actor', operator.id])).toBe(revision);
+      expect(await portalCommand(['catalog', 'activate', revision, '--actor', approver.id])).toBe(revision);
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }

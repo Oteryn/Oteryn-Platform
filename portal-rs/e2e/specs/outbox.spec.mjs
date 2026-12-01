@@ -336,10 +336,10 @@ test('Store delivery receipts reconcile an item and premium entitlement without 
   const account = await seededPlayer(page, lang);
   await fundThroughWorker(page, lang, account.id, true);
   const operator = await seededAccount(lang);
-  // Provision the first catalog operator as in admin.spec.mjs. Catalog and
-  // delivery state are created through the operator CLI and Game exchange.
+  const approver = await seededAccount(lang);
+  // Create catalogue and delivery state through the operator CLI and Game exchange.
   await query(`INSERT INTO account_roles(account_id,role_id)
-    SELECT $1,id FROM roles WHERE key='platform_admin' AND built_in`, [operator.id]);
+    SELECT actor_id,id FROM unnest($1::uuid[]) AS actors(actor_id) CROSS JOIN roles WHERE key='platform_admin' AND built_in`, [[operator.id, approver.id]]);
   const fixtureFile = new URL('../../../docs/contracts/fixtures/store-price-list-v1/price-list.valid.json', import.meta.url);
   const catalog = JSON.parse(await fs.readFile(fixtureFile, 'utf8'));
   const item = catalog.offers[0];
@@ -356,7 +356,7 @@ test('Store delivery receipts reconcile an item and premium entitlement without 
     await fs.writeFile(file, JSON.stringify(catalog));
     catalogRevision = await portalCommand(['catalog', 'import', file, '--actor', operator.id]);
     expect(catalogRevision).toMatch(/^[a-f0-9]{64}$/);
-    expect(await portalCommand(['catalog', 'activate', catalogRevision, '--actor', operator.id])).toBe(catalogRevision);
+    expect(await portalCommand(['catalog', 'activate', catalogRevision, '--actor', approver.id])).toBe(catalogRevision);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

@@ -2549,7 +2549,9 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         h.payer,
         &CatalogAdmin,
     ).await?;
-    catalog.activate(&revision, h.payer, &CatalogAdmin).await?;
+    catalog
+        .activate(&revision, Uuid::now_v7(), &CatalogAdmin)
+        .await?;
     let store = purchase::database(
         h.pool.clone(),
         purchase::Settings {

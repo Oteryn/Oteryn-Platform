@@ -323,10 +323,11 @@ is `{"steps":[{"name","entity","args"}]}`;
 | `coin-credit` | exactly one of `accountId` / `email` (any value-eligible account in the testing database; `email` at most 254 characters, trimmed), `amount` (integer 1..=1000000000), `operationId` (UUIDv7, the ledger operation key) | `accountId`, `operationId`, `amount`; one `staff_grant` wallet operation audited as `seed.wallet.credited`; the same `operationId` with other input is a `conflict` |
 | `loyalty` | exactly one of `accountId` / `email` (any account in the testing database; `email` as for `coin-credit`), `premiumDays` (1..=366) | `accountId`, `premiumDays`, `entitlementId`, `effectiveFrom`, `effectiveUntil`; one Premium GRANT that ended now, so its `premiumDays` consumed days count at once; the loyalty stream publishes them on a later tail poll (each tail poll covers the next batch of 64 accounts, a continuation reads only its frozen window), so a consumer keeps polling until the account appears; an account with other Premium history is a `conflict` |
 
-The three commerce entities write their audit rows under the fixed seed actor
-`019a0000-0000-7000-8000-000000005eed`, which is not an account and holds no
-role: the `account` entity refuses that id, and each commerce entity is a
-`conflict` while an account holds it. Game's node-boot commerce rows (Store purchase, coin transfer quote,
+The commerce seeds audit changes under the fixed system actor
+`019a0000-0000-7000-8000-000000005eed`. Catalogue activation uses the separate
+system actor `019a0000-0000-7000-8000-000000005eee`. The `account` seed reserves both
+IDs. A commerce seed reports a `conflict` if one of the system actors it uses
+belongs to an account. Game's node-boot commerce rows (Store purchase, coin transfer quote,
 loyalty) also need the Game-facing routes on: start the harness with
 `--game-commerce`, which adds `PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED`,
 `PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS` (`["ITEM","PREMIUM_TIME"]`),

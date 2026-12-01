@@ -399,7 +399,7 @@ async fn store_sequences_bind_debits_orders_and_delivery_intents() -> TestResult
     let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
     let actor = Uuid::now_v7();
     let revision = catalog.import(CATALOG, actor, &Policy).await?;
-    catalog.activate(&revision, actor, &Policy).await?;
+    catalog.activate(&revision, Uuid::now_v7(), &Policy).await?;
     let fixture = StoreFixture {
         pool: db.pool.clone(),
         buy: purchase::http::router(

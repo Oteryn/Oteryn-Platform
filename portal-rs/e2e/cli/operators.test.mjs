@@ -293,12 +293,13 @@ test('bootstrap-intent issue binds the decision to Postgres and audits it once',
   }]);
 });
 
-test('catalog import and activate require their own permissions and audit each transition once', async () => {
+test('catalog import and activate require separate actors and audit each transition once', async () => {
   const actor = (await account()).accountId;
+  const approver = (await account()).accountId;
   const outsider = (await account()).accountId;
   const unknown = await id();
   await grant(actor, ['store.catalog.import']);
-  const fixture = path.join(repository, 'docs/contracts/fixtures/store-price-list-v1/price-list.valid.json');
+  const fixture = path.join(portal, 'crates/store/tests/fixtures/game-runtime-catalogue.json');
   const importArgs = ['catalog', 'import', fixture];
   const activateArgs = revision => ['catalog', 'activate', revision];
   for (const args of [importArgs, activateArgs('a'.repeat(64))]) {
@@ -322,24 +323,33 @@ test('catalog import and activate require their own permissions and audit each t
   refused([...activateArgs('broken'), '--actor', actor], 2, 'InvalidRevision');
   assert.deepEqual(await query('SELECT catalog_revision FROM store_active_catalog'), [{ catalog_revision: null }]);
 
-  const activate = [...activateArgs(revision), '--actor', actor];
+  const selfActivate = [...activateArgs(revision), '--actor', actor];
+  const activate = [...activateArgs(revision), '--actor', approver];
+  await grant(approver, ['store.catalog.activate']);
+  refused([...importArgs, '--actor', approver], 2, 'Denied');
   const preActivationAudit = await audit(revision);
-  await whileSuspended(actor, () => refused(activate, 2, 'Denied'));
+  await whileSuspended(approver, () => refused(activate, 2, 'Denied'));
+  for (const enabled of ['false', 'true']) {
+    refused(selfActivate, 2, 'Denied', undefined, { env: { OTERYN_PANEL_STORE_CATALOG_ENABLED: enabled } });
+  }
   assert.deepEqual(await query('SELECT catalog_revision FROM store_active_catalog'), [{ catalog_revision: null }]);
   assert.deepEqual(await query('SELECT catalog_revision FROM store_catalog_activations'), []);
   assert.deepEqual(await audit(revision), preActivationAudit);
-  assert.equal(success(activate), stdout);
-  assert.equal(success(activate), stdout);
+  for (const enabled of ['false', 'true']) {
+    const options = { env: { OTERYN_PANEL_STORE_CATALOG_ENABLED: enabled } };
+    assert.equal(success(activate, options), stdout);
+    refused(selfActivate, 2, 'Denied', undefined, options);
+  }
   assert.deepEqual(await query('SELECT catalog_revision,activated_by FROM store_active_catalog'),
-    [{ catalog_revision: revision, activated_by: actor }]);
+    [{ catalog_revision: revision, activated_by: approver }]);
   assert.deepEqual(await query('SELECT catalog_revision,imported_by FROM store_price_list_imports'),
     [{ catalog_revision: revision, imported_by: actor }]);
   assert.deepEqual(await query('SELECT catalog_revision,actor_id FROM store_catalog_activations'),
-    [{ catalog_revision: revision, actor_id: actor }]);
+    [{ catalog_revision: revision, actor_id: approver }]);
   const entries = await audit(revision);
   assert.deepEqual(entries.map(({ action, actor, after }) => ({ action, actor, after })), [
-    { action: 'store.catalog.activated', actor, after: { catalog_revision: revision, previous_revision: null } },
-    { action: 'store.catalog.imported', actor, after: { catalog_revision: revision, offers: 1 } },
+    { action: 'store.catalog.activated', actor: approver, after: { catalog_revision: revision, previous_revision: null } },
+    { action: 'store.catalog.imported', actor, after: { catalog_revision: revision, offers: 24 } },
   ]);
   assert.ok(entries.every(entry => entry.request_id));
 });

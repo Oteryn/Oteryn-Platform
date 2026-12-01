@@ -464,7 +464,7 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         return Err(bad("roles require a verified @staging.invalid account"));
     }
     let requested = args.uuid("accountId", true)?;
-    if requested == Some(commerce::SEED_ACTOR) {
+    if requested.is_some_and(commerce::is_reserved_actor) {
         return Err(bad("accountId is reserved for the commerce seed actor"));
     }
     let mut tx = pool.begin().await?;
@@ -476,7 +476,7 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     let already_exists = existing.is_some();
     let id: Uuid = if let Some(row) = existing {
         let id: Uuid = row.try_get("id")?;
-        if id == commerce::SEED_ACTOR {
+        if commerce::is_reserved_actor(id) {
             return Err(SeedError::Conflict(
                 "email belongs to the commerce seed actor id".into(),
             ));
