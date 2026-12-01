@@ -30,7 +30,7 @@ pub struct Spawn {
     pub x: i64,
     pub y: i64,
     pub floor: i64,
-    pub respawn_ms: u64,
+    pub respawn_ms: Option<u64>,
     /// Only authoritative labels are accepted; no nearest-city guesses.
     pub city: Option<String>,
 }
@@ -370,17 +370,15 @@ impl Snapshot {
                 let Some(cell) = point.get("cell") else {
                     continue;
                 };
-                let (Some(x), Some(y), Some(floor), Some(respawn_ms)) = (
+                let (Some(x), Some(y), Some(floor)) = (
                     cell.get("x").and_then(Value::as_i64),
                     cell.get("y").and_then(Value::as_i64),
                     cell.get("floor").and_then(Value::as_i64),
-                    point.get("respawn_ms").and_then(Value::as_u64),
                 ) else {
                     continue;
                 };
                 let city = spawn.get("city").and_then(Value::as_str).map(str::to_owned);
-                if respawn_ms == 0
-                    || u32::try_from(x).is_err()
+                if u32::try_from(x).is_err()
                     || u32::try_from(y).is_err()
                     || u8::try_from(floor).is_err()
                     || filters.floor.is_some_and(|n| n != floor)
@@ -391,6 +389,15 @@ impl Snapshot {
                 {
                     continue;
                 }
+                let respawn_ms = match point.get("respawn_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let Some(ms) = value.as_u64().filter(|&ms| ms > 0) else {
+                            continue;
+                        };
+                        Some(ms)
+                    }
+                };
                 spawns.push(Spawn {
                     x,
                     y,
