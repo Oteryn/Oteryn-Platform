@@ -13,14 +13,20 @@ pub struct Delivery {
     pub pool: PgPool,
     pub payments_enabled: bool,
     pub wallet_enabled: bool,
+    pub capacity_refunds_enabled: bool,
 }
-pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), String> {
+pub fn register(
+    registry: &mut Registry,
+    pool: PgPool,
+    capacity_refunds_enabled: bool,
+) -> Result<(), String> {
     registry.register(
         "wallet.top_up",
         Arc::new(Delivery {
             pool,
             payments_enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
             wallet_enabled: std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true"),
+            capacity_refunds_enabled,
         }),
     )
 }
@@ -228,6 +234,11 @@ impl Delivery {
             &credit,
             Err(wallet::Error::Refused(wallet::Refusal::Overflow))
         ) {
+            if !self.capacity_refunds_enabled {
+                // An approval would fence the payment out of staff top-up recovery.
+                // Leave it unfenced so the normal retry and dead-letter path can recover it.
+                return Err("top-up capacity refund consumer unavailable");
+            }
             oteryn_admin::commerce::queue_topup_capacity_refund_in(&mut tx, payload.intent_id)
                 .await
                 .map_err(|_| "top-up capacity refund unavailable")?;
@@ -322,7 +333,13 @@ mod tests {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
-        let pool = PgPoolOptions::new()
+        let pool = schema_pool(&url, &schema).await?;
+        Ok((pool, admin, schema))
+    }
+
+    async fn schema_pool(url: &str, schema: &str) -> Result<PgPool, sqlx::Error> {
+        let schema = schema.to_owned();
+        PgPoolOptions::new()
             .after_connect({
                 let schema = schema.clone();
                 move |db, _| {
@@ -336,9 +353,373 @@ mod tests {
                     })
                 }
             })
-            .connect(&url)
+            .connect(url)
+            .await
+    }
+
+    #[tokio::test]
+    async fn postgres_overflow_requires_configured_refund_consumer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "OTERYN_TEST_TOPUP_CAPACITY_SCHEMA";
+        if let Ok(schema) = std::env::var(CHILD) {
+            let pool = schema_pool(&std::env::var("PORTAL_TEST_DATABASE_URL")?, &schema).await?;
+            crate::worker::configured(pool.clone())
+                .await?
+                .batch(&pool)
+                .await?;
+            return Ok(());
+        }
+
+        let (pool, admin, schema) = isolated_pool().await?;
+        oteryn_db::migrate(&pool).await?;
+        let key = tempfile::NamedTempFile::new()?;
+        std::fs::write(key.path(), [42; 32])?;
+        let worker = |commerce: bool, refunds: bool, custody: bool, wallet: bool| {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "wallet_topup::tests::postgres_overflow_requires_configured_refund_consumer",
+                ])
+                .env(CHILD, &schema)
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_PAYMENTS_ENABLED", "true")
+                .env("OTERYN_WALLET_ENABLED", wallet.to_string())
+                .env("OTERYN_ADMIN_COMMERCE", commerce.to_string())
+                .env("OTERYN_REFUNDS_ENABLED", refunds.to_string())
+                .env_remove("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE");
+            if custody {
+                command.env("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE", key.path());
+            }
+            let output = command.output()?;
+            assert!(
+                output.status.success(),
+                "worker failed: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            Ok::<(), std::io::Error>(())
+        };
+        let provider = TestProvider::new(&[42; 32])?;
+        let payments = Payments::new(
+            pool.clone(),
+            provider.clone(),
+            Active,
+            PaymentFlags { enabled: true },
+        );
+        for (commerce, refunds, custody) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let payer: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,now(),'unused','active','en') RETURNING id",
+            )
+            .bind(format!("{}@example.invalid", Uuid::now_v7()))
+            .fetch_one(&pool)
             .await?;
-        Ok((pool, admin, schema))
+            let balance = wallet::MAX_BALANCE - 49;
+            let opening_key = Uuid::now_v7();
+            let mut opening = pool.begin().await?;
+            sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+                .bind(payer)
+                .execute(&mut *opening)
+                .await?;
+            sqlx::query("INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'adjustment',$2,$3)")
+                .bind(opening_key).bind(payer).bind(balance).execute(&mut *opening).await?;
+            wallet::credit_in(&mut opening, opening_key, payer, balance).await?;
+            opening.commit().await?;
+
+            let intent = payments
+                .create_intent(
+                    payer,
+                    Amount {
+                        minor_units: 149,
+                        currency: "EUR".into(),
+                    },
+                )
+                .await?;
+            let id = intent.id;
+            let checkout: Uuid = sqlx::query_scalar(
+                "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id)
+                 VALUES(uuidv7(),$1,'legacy',25,149,'EUR',$2) RETURNING operation_id",
+            ).bind(payer).bind(id).fetch_one(&pool).await?;
+            let mut event = PaymentEvent {
+                event_id: Uuid::now_v7().to_string(),
+                intent_id: id,
+                provider_reference: intent.provider_reference,
+                amount: intent.amount,
+                state: IntentState::Succeeded,
+            };
+            let paid = serde_json::to_vec(&event)?;
+            let signature = provider.sign(&paid)?;
+            assert_eq!(
+                payments.webhook(&paid, &signature).await?,
+                WebhookOutcome::Applied
+            );
+            // Model a payout promised by the old capacity policy. The current
+            // reservation API sees the paid checkout and would refuse it.
+            let payout = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO wallet_incoming_capacity(id,account_id,amount) VALUES($1,$2,25)",
+            )
+            .bind(payout)
+            .bind(payer)
+            .execute(&pool)
+            .await?;
+
+            let job: Uuid = sqlx::query_scalar(
+                "UPDATE outbox SET max_attempts=2 WHERE kind='wallet.top_up' AND idempotency_key=$1 RETURNING id",
+            ).bind(id.to_string()).fetch_one(&pool).await?;
+            let state = || async {
+                sqlx::query_as::<_, (String, i32, Option<String>)>(
+                    "SELECT state,attempts,last_error FROM outbox WHERE id=$1",
+                )
+                .bind(job)
+                .fetch_one(&pool)
+                .await
+            };
+            // A deployment with Wallet off leaves the paid job untouched.
+            worker(commerce, refunds, custody, false)?;
+            assert_eq!(state().await?, ("pending".into(), 0, None));
+
+            worker(commerce, refunds, custody, true)?;
+            let recovered = commerce && !refunds;
+            if commerce && refunds && custody {
+                assert_eq!(state().await?, ("done".into(), 1, None));
+                let refund_state = || async {
+                    sqlx::query_as::<_, (String, i32)>(
+                        "SELECT state,attempts FROM outbox WHERE kind='commerce.refund' AND idempotency_key=$1",
+                    ).bind(id.to_string()).fetch_one(&pool).await
+                };
+                // A handoff from an earlier process survives a rollback of the
+                // refund configuration, then a separate refund-only process resumes it.
+                worker(true, false, true, true)?;
+                assert_eq!(refund_state().await?, ("pending".into(), 0));
+                worker(true, true, true, false)?;
+                worker(true, true, true, false)?;
+                assert_eq!(refund_state().await?, ("done".into(), 1));
+                assert_eq!(payments.intent(id).await?.state, IntentState::Succeeded);
+                let reference: String = sqlx::query_scalar(
+                    "SELECT provider_reference FROM commerce_refunds WHERE intent_id=$1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(reference, format!("refund:{id}"));
+                event.event_id = Uuid::now_v7().to_string();
+                event.state = IntentState::Refunded;
+                let refund = serde_json::to_vec(&event)?;
+                let signature = provider.sign(&refund)?;
+                assert_eq!(
+                    payments.webhook(&refund, &signature).await?,
+                    WebhookOutcome::Applied
+                );
+                assert_eq!(
+                    payments.webhook(&refund, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+            } else {
+                let error = Some("top-up capacity refund consumer unavailable".into());
+                assert_eq!(state().await?, ("pending".into(), 1, error.clone()));
+                // Make the retry due, then restart with the same incomplete configuration.
+                sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+                    .bind(job)
+                    .execute(&pool)
+                    .await?;
+                worker(commerce, refunds, custody, true)?;
+                assert_eq!(state().await?, ("dead".into(), 2, error));
+                let (link, fenced): (Option<Uuid>, bool) = sqlx::query_as(
+                    "SELECT t.payment_intent_id,
+                        EXISTS(SELECT FROM commerce_refunds WHERE intent_id=$1)
+                        OR EXISTS(SELECT FROM outbox WHERE kind='commerce.refund' AND idempotency_key=$1::text)
+                     FROM store_web_topups t WHERE t.operation_id=$2",
+                ).bind(id).bind(checkout).fetch_one(&pool).await?;
+                assert_eq!((link, fenced), (None, false));
+                assert_eq!(payments.intent(id).await?.state, IntentState::Succeeded);
+                assert_eq!(
+                    payments.webhook(&paid, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                assert_eq!(state().await?.0, "dead");
+                if recovered {
+                    recover_overflow_in_staff_panel(&pool, id, checkout, job).await?;
+                    assert_eq!(state().await?.0, "pending");
+                    sqlx::query("DELETE FROM wallet_incoming_capacity WHERE id=$1")
+                        .bind(payout)
+                        .execute(&pool)
+                        .await?;
+                    worker(true, false, true, true)?;
+                    worker(true, false, true, true)?;
+                    assert_eq!(state().await?, ("done".into(), 3, None));
+                    let audit: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM audit_log WHERE target=$1 AND action='wallet.top_up.requeued'",
+                    ).bind(id.to_string()).fetch_one(&pool).await?;
+                    assert_eq!(audit, 1);
+                }
+            }
+
+            let actual: i64 = sqlx::query_scalar(
+                "SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
+            )
+            .bind(payer)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(actual, balance + if recovered { 25 } else { 0 });
+        }
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
+
+    async fn recover_overflow_in_staff_panel(
+        pool: &PgPool,
+        intent: Uuid,
+        checkout: Uuid,
+        job: Uuid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use oteryn_admin::{
+            commerce,
+            web::{PanelConfig, PortalIdentity},
+        };
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        const REVIEW: &str = "/admin/commerce/reconciliation";
+        const CSRF: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let action = format!("{REVIEW}/{intent}/retry-top-up");
+        let make_app = |wallet| {
+            let flags = commerce::Flags {
+                enabled: true,
+                payments: true,
+                wallet,
+                ..Default::default()
+            };
+            let identity = PortalIdentity::configured_from(pool.clone(), &|key| {
+                (key == "OTERYN_MFA_KEY").then(|| "07".repeat(32))
+            });
+            commerce::router(
+                pool.clone(),
+                PanelConfig {
+                    admin_panel: true,
+                    host: "staff.test".into(),
+                },
+                identity.clone(),
+                identity,
+                commerce::domain_effects(pool.clone(), flags, None),
+                flags,
+            )
+        };
+        let app = make_app(true);
+        let seed_staff = |role: &'static str, bearer: &'static str| async move {
+            let actor: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,now(),'unused','active','en') RETURNING id",
+            )
+            .bind(format!("{role}@example.invalid"))
+            .fetch_one(pool)
+            .await?;
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2")
+                .bind(actor).bind(role).execute(pool).await?;
+            sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,sudo_until)
+                         VALUES($1,$2,'top-up recovery',$3,now()+interval '1 hour',now()+interval '1 day',now()+interval '1 hour')")
+                .bind(&Sha256::digest(bearer)[..]).bind(actor).bind(CSRF).execute(pool).await?;
+            let cookie = format!("__Host-oteryn_session={bearer}");
+            crate::test_staff::browser(pool, actor, &cookie).await?;
+            Ok::<_, sqlx::Error>(cookie)
+        };
+        let staff = seed_staff(
+            "platform_admin",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .await?;
+        let moderator = seed_staff(
+            "moderator",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        )
+        .await?;
+        let get = |path: &str, lang: &str| {
+            Request::get(path)
+                .header("host", "staff.test")
+                .header("accept-language", lang)
+                .header("cookie", &staff)
+                .body(Body::empty())
+        };
+        for (lang, retry, stopped) in [
+            ("en", "Retry wallet delivery", "Stopped after retries"),
+            (
+                "pl",
+                "Ponów dostarczenie do portfela",
+                "Zatrzymano po ponowieniach",
+            ),
+        ] {
+            let response = app.clone().oneshot(get(REVIEW, lang)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains(&action) && html.contains(retry));
+            let panel = format!("/admin/commerce?intent={intent}");
+            let response = app.clone().oneshot(get(&panel, lang)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains(REVIEW) && html.contains(stopped));
+            let response = make_app(false).oneshot(get(REVIEW, lang)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert!(!html.contains(&action));
+        }
+        let post = |cookie: &str, csrf: &str, job: Uuid| {
+            Request::post(&action).header("host", "staff.test")
+                .header("origin", "https://staff.test").header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&checkout={checkout}&job={job}&attempts=2&note=Verified+paid+checkout")))
+        };
+        assert_eq!(
+            make_app(false)
+                .oneshot(post(&staff, CSRF, job)?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&moderator, CSRF, job)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&staff, "invalid", job)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&staff, CSRF, Uuid::now_v7())?)
+                .await?
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&staff, CSRF, job)?)
+                .await?
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            app.oneshot(post(&staff, CSRF, job)?).await?.status(),
+            StatusCode::CONFLICT
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -354,6 +735,7 @@ mod tests {
             pool: pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: true,
         };
 
         let mut promised = Vec::new();
@@ -535,6 +917,7 @@ mod tests {
             pool: pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         };
 
         for credit_first in [false, true] {

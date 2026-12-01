@@ -213,6 +213,7 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
                 pool: pool.clone(),
                 payments_enabled: true,
                 wallet_enabled: true,
+                capacity_refunds_enabled: false,
             };
             delivery.run(&job).await?;
             delivery.run(&job).await?;
@@ -547,6 +548,7 @@ async fn postgres_dummy_checkout_browser_360px() -> TestResult {
             pool: worker_pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         };
         loop {
             let jobs = match oteryn_db::outbox::claim(&worker_pool, 10, 30).await {

@@ -540,6 +540,7 @@ fn register_security_notifications(
     }
     Ok(())
 }
+const COMMERCE_REFUND_JOB: &str = "commerce.refund";
 const STATS_WATCHES_JOB: &str = "stats.watches";
 
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
@@ -594,7 +595,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     if std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
     {
-        crate::wallet_topup::register(&mut registry, pool.clone())?;
+        let capacity_refunds_enabled = registry.handlers.contains_key(COMMERCE_REFUND_JOB);
+        crate::wallet_topup::register(&mut registry, pool.clone(), capacity_refunds_enabled)?;
     }
     if let Some(runtime) = oteryn_bazaar::game::runtime::Runtime::configured(pool.clone()).await? {
         registry.cleanup(
@@ -788,7 +790,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     // Known consumers without an enabled handler must keep their queued work.
     // Unknown kinds still reach execute() and are permanently refused.
     for kind in [
-        "commerce.refund",
+        COMMERCE_REFUND_JOB,
         oteryn_payments::order_expiry::JOB_KIND,
         oteryn_payments::refund_policy::JOB_KIND,
         oteryn_payments::refund_policy::RECOVERY_JOB,
@@ -869,7 +871,7 @@ impl Registry {
         &mut self,
         delivery: oteryn_admin::commerce::RefundDelivery,
     ) -> Result<(), String> {
-        self.register("commerce.refund", Arc::new(delivery))
+        self.register(COMMERCE_REFUND_JOB, Arc::new(delivery))
     }
 }
 

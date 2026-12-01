@@ -484,6 +484,7 @@ async fn paid_topup_and_refund_scenario() -> TestResult {
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     registry.batch(&db.pool).await?;
@@ -522,6 +523,7 @@ async fn paid_topup_and_refund_scenario() -> TestResult {
         pool: db.pool.clone(),
         payments_enabled: true,
         wallet_enabled: true,
+        capacity_refunds_enabled: false,
     };
     let replay = Job {
         id: Uuid::now_v7(),
@@ -658,6 +660,7 @@ async fn paid_topup_survives_ten_deferrals_and_credits_once_after_unlock() -> Te
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
 
@@ -863,6 +866,7 @@ async fn topup_refusals_are_audited_and_dead_lettered_without_credit() -> TestRe
                 pool: db.pool.clone(),
                 payments_enabled: case != "payments_off",
                 wallet_enabled: case != "wallet_off",
+                capacity_refunds_enabled: false,
             }),
         )?;
         registry.batch(&db.pool).await?;
@@ -928,6 +932,7 @@ fn topup_registry(db: &Database) -> Result<Registry, String> {
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     Ok(registry)
@@ -1075,6 +1080,7 @@ async fn sixteen_locked_topups_finish_after_heartbeat_with_exhausted_handler_poo
             pool: handlers.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     let unlock = async {
@@ -1583,6 +1589,7 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
                     pool,
                     payments_enabled: true,
                     wallet_enabled: true,
+                    capacity_refunds_enabled: false,
                 }
                 .run(&Job {
                     id: Uuid::now_v7(),
