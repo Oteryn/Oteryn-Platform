@@ -335,16 +335,17 @@ impl<P: Policy> Campaign<P> {
         let id = if let Some((id, _)) = old {
             id
         } else {
-            sqlx::query_scalar("INSERT INTO referral_email_invitations(inviter_id,recipient,kind) VALUES($1,$2,$3) RETURNING id")
-                .bind(actor).bind(recipient).bind(kind.name()).fetch_one(&mut *conn).await?
+            sqlx::query_scalar("INSERT INTO referral_email_invitations(inviter_id,recipient,kind,recipient_account_id) VALUES($1,$2,$3,$4) RETURNING id")
+                .bind(actor).bind(recipient).bind(kind.name()).bind(target).fetch_one(&mut *conn).await?
         };
         sqlx::query(
-            "INSERT INTO referral_email_attempts(invitation_id,inviter_id,created_at,updated_at)
-             VALUES($1,$2,$3,$3)",
+            "INSERT INTO referral_email_attempts(invitation_id,inviter_id,created_at,updated_at,recipient_account_id)
+             VALUES($1,$2,$3,$3,$4)",
         )
         .bind(id)
         .bind(actor)
         .bind(submitted_at)
+        .bind(target)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -424,11 +425,18 @@ impl<P: Policy> Campaign<P> {
             };
         }
         let eligible: bool=sqlx::query_scalar("SELECT created_at>=$2 AND created_at>clock_timestamp()-interval '7 days' AND ($3::text IS NULL OR lower(email)=$3) AND NOT EXISTS(SELECT 1 FROM store_orders WHERE account_id=$1) FROM accounts WHERE id=$1")
-            .bind(actor).bind(created).bind(recipient).fetch_one(&mut *tx).await?;
+            .bind(actor).bind(created).bind(recipient.as_deref()).fetch_one(&mut *tx).await?;
         if !eligible {
             return Err(Error::Denied.into());
         }
         self.bind(&mut tx, owner, actor, Kind::New).await?;
+        if recipient.is_some() {
+            sqlx::query("SELECT referral_email_record_recipient($1,$2)")
+                .bind(code)
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("SELECT referral_campaign_reward('starter:'||i.id,invitee_id,'starter',3,NULL,a.created_at+interval '7 days') FROM referral_campaign_invitations i JOIN accounts a ON a.id=i.invitee_id WHERE i.invitee_id=$1")
             .bind(actor).execute(&mut *tx).await?;
         live_session(&mut tx, session).await?;

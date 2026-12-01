@@ -434,3 +434,153 @@ fn i18n_parity_includes_each_invitation_message() {
         }
     }
 }
+
+#[tokio::test]
+async fn staff_disposal_and_legacy_erasure_follow_the_accepting_account() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let pool = &db.pool;
+    let issuer = account(pool, "disposal-issuer@example.invalid", "active", true).await;
+    let mailbox = "reassigned-staff@example.invalid";
+    let previous = account(pool, mailbox, "active", true).await;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(issuer)
+        .bind(db.role("platform_admin").await)
+        .execute(pool)
+        .await
+        .unwrap();
+    let auth = MutationAuthorization::new(Arc::new(crate::rbac::Authorizer::new(
+        pool.clone(),
+        PortalIdentity::configured(pool.clone()),
+    )));
+    let mut actor = verified(issuer);
+    actor.session_proof = Some(crate::test_staff::proof(pool, issuer).await.unwrap());
+    let key = InvitationKey::from_secret(&"12".repeat(32)).unwrap();
+    let support = db.role("support").await;
+    let issue = |locale, role| {
+        staff::create(
+            pool,
+            &auth,
+            actor,
+            &key,
+            NewInvitation {
+                email: mailbox,
+                role,
+                days: 1,
+                locale,
+            },
+        )
+    };
+    let old = issue("pl", support).await.unwrap();
+    let previous_proof = crate::test_staff::proof(pool, previous).await.unwrap();
+    staff::accept(
+        pool,
+        previous,
+        &previous_proof.session_hash,
+        &key.token(old),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        staff::accept(
+            pool,
+            previous,
+            &previous_proof.session_hash,
+            &key.token(old)
+        )
+        .await,
+        Err(InviteError::Unavailable)
+    ));
+    let shared = issue("en", support).await.unwrap();
+    sqlx::query("UPDATE accounts SET email='previous-staff@example.invalid' WHERE id=$1")
+        .bind(previous)
+        .execute(pool)
+        .await
+        .unwrap();
+    let current = account(pool, mailbox, "active", true).await;
+    let current_proof = crate::test_staff::proof(pool, current).await.unwrap();
+    assert!(matches!(
+        staff::accept(pool, current, &current_proof.session_hash, &key.token(old)).await,
+        Err(InviteError::Unavailable)
+    ));
+    staff::accept(
+        pool,
+        current,
+        &current_proof.session_hash,
+        &key.token(shared),
+    )
+    .await
+    .unwrap();
+    let current_proof = crate::test_staff::proof(pool, current).await.unwrap();
+    let bound = issue("en", support).await.unwrap();
+    staff::accept(
+        pool,
+        current,
+        &current_proof.session_hash,
+        &key.token(bound),
+    )
+    .await
+    .unwrap();
+    let pending = issue("pl", db.role("content_editor").await).await.unwrap();
+
+    sqlx::query("UPDATE staff_invitations SET created_at=now()-interval '32 days',expires_at=now()-interval '31 days' WHERE id=ANY($1)")
+        .bind(vec![old, shared, bound, pending]).execute(pool).await.unwrap();
+    let close = |account| {
+        sqlx::query_scalar::<_, Uuid>(
+            "WITH closed AS (
+                 UPDATE accounts SET status='closed',password_hash='!closed',
+                     email='terminated+' || id::text,email_verified_at=NULL
+                 WHERE id=$1 RETURNING id
+             )
+             INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at,disposal_addresses)
+             SELECT id,now()-interval '60 days',now()-interval '31 days',now()-interval '31 days',
+                    ARRAY[sha256(convert_to($2,'UTF8'))] FROM closed RETURNING id",
+        )
+        .bind(account)
+        .bind(mailbox)
+    };
+    let closure = close(current).fetch_one(pool).await.unwrap();
+    use oteryn_db::outbox::Cleanup;
+    oteryn_identity::termination::retention::Retention(pool.clone())
+        .clean()
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT platform_erase_legacy_invitations($1,$2,$3)")
+        .bind(closure)
+        .bind(Vec::<Uuid>::new())
+        .bind(vec![old, shared])
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let rows: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM staff_invitations ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, [old, shared]);
+    let closure = close(previous).fetch_one(pool).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)")
+            .bind(closure)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)")
+            .bind(closure)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS(SELECT FROM staff_invitations)
+           AND (SELECT count(*) FROM audit_log WHERE action='rbac.invitation.accepted') = 3",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    db.close().await;
+}

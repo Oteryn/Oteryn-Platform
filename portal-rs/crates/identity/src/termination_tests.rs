@@ -836,6 +836,12 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     .bind(other)
     .fetch_one(&db.pool)
     .await?;
+    // The invitation fixture represents an email code redeemed by this account.
+    sqlx::query("SELECT referral_email_record_recipient($1,$2)")
+        .bind(invitation)
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
     let ticket: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,uuidv7(),'account','Fixture ticket') RETURNING id")
         .bind(account).fetch_one(&db.pool).await?;
     sqlx::query("INSERT INTO ticket_messages(ticket_id,author_account_id,author_kind,body) VALUES($1,$2,'user','Fixture message')")
@@ -1142,6 +1148,83 @@ async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
             .bind(job)
             .fetch_one(&db.pool)
             .await?
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_disposal_preserves_unattributed_legacy_referral_mail() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let previous = db.account().await?;
+    let inviter = db.account().await?;
+    let (mail, attempt): (Uuid, Uuid) = sqlx::query_as(
+        "WITH mail AS (
+             INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
+             SELECT $1,email,'returning',now()-interval '60 days' FROM accounts WHERE id=$2
+             RETURNING id,inviter_id
+         ) INSERT INTO referral_email_attempts(invitation_id,inviter_id,delivered_at)
+           SELECT id,inviter_id,now()-interval '60 days' FROM mail RETURNING invitation_id,id",
+    )
+    .bind(inviter)
+    .bind(previous)
+    .fetch_one(&db.pool)
+    .await?;
+    let mailbox: String =
+        sqlx::query_scalar("SELECT recipient FROM referral_email_invitations WHERE id=$1")
+            .bind(mail)
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::query("UPDATE accounts SET email='previous@example.test' WHERE id=$1")
+        .bind(previous)
+        .execute(&db.pool)
+        .await?;
+    let current = db.account().await?;
+    sqlx::query("UPDATE accounts SET email=$2,locale='pl' WHERE id=$1")
+        .bind(current)
+        .bind(mailbox)
+        .execute(&db.pool)
+        .await?;
+
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    assert!(matches!(
+        service
+            .request(
+                current,
+                &ActorProof(previous.to_string()),
+                "termination test password",
+                "TERMINATE"
+            )
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    let closure = request(&service, current).await?;
+    db.due(closure.id).await?;
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=now()-interval '31 days' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&db.pool)
+    .await?;
+
+    for _ in 0..2 {
+        let worker = retention::Retention(db.pool.clone());
+        oteryn_db::outbox::Cleanup::clean(&worker).await?;
+    }
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM referral_email_invitations WHERE id=$1)
+            AND EXISTS(SELECT FROM referral_email_attempts WHERE id=$2 AND invitation_id=$1)
+            AND EXISTS(SELECT FROM accounts WHERE id=$3 AND status='active')
+            AND EXISTS(SELECT FROM account_terminations WHERE id=$4 AND disposed_at IS NOT NULL
+                       AND disposal_audit_id IS NOT NULL)",
+        )
+        .bind(mail)
+        .bind(attempt)
+        .bind(previous)
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+        .await?
     );
     db.close().await
 }

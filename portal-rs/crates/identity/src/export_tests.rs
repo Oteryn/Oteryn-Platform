@@ -343,7 +343,7 @@ async fn postgres_export_requires_account_attribution_for_invitations() -> TestR
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
     let (previous, _) = journal_owner(&pool, "reused", 'b').await?;
-    let (inviter, _) = journal_owner(&pool, "inviter", 'd').await?;
+    let (inviter, inviter_token) = journal_owner(&pool, "inviter", 'd').await?;
     let historical: Uuid = sqlx::query_scalar(
         "INSERT INTO referral_email_invitations(inviter_id,recipient,kind)
          VALUES($1,'reused@example.invalid','new') RETURNING id",
@@ -372,6 +372,7 @@ async fn postgres_export_requires_account_attribution_for_invitations() -> TestR
     .await?;
     sqlx::query("UPDATE accounts SET email='former-owner@example.invalid',email_verified_at=clock_timestamp() WHERE id=$1")
         .bind(previous).execute(&pool).await?;
+    let previous_token = journal_session(&pool, previous, 'e').await?;
     let (current, token) = journal_owner(&pool, "reused", 'a').await?;
     let own: Uuid = sqlx::query_scalar(
         "INSERT INTO referral_email_invitations(inviter_id,recipient,kind)
@@ -432,6 +433,45 @@ async fn postgres_export_requires_account_attribution_for_invitations() -> TestR
         ),
     );
     assert!(!document.to_string().contains("third-party@example.invalid"));
+    sqlx::query(
+        "WITH closed AS (
+             UPDATE accounts SET status='closed',password_hash='!closed',
+                 email='terminated+' || id::text,email_verified_at=NULL
+             WHERE id=$1 RETURNING id
+         )
+         INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at,disposal_addresses)
+         SELECT id,now()-interval '60 days',now()-interval '31 days',now()-interval '31 days',
+                ARRAY[sha256(convert_to('reused@example.invalid','UTF8'))] FROM closed",
+    )
+    .bind(current)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE referral_email_invitations SET created_at=now()-interval '32 days' WHERE id=$1",
+    )
+    .bind(historical)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE staff_invitations SET created_at=now()-interval '32 days',expires_at=now()-interval '31 days' WHERE id=$1")
+        .bind(old_staff).execute(&pool).await?;
+    crate::termination::retention::Retention(pool.clone())
+        .run(10)
+        .await?;
+
+    let previous_staff = ordinary_browser_export(&pool, &previous_token).await?;
+    assert_eq!(
+        previous_staff["staff_invitations"][0]["id"],
+        old_staff.to_string()
+    );
+    let inviter_mail = ordinary_browser_export(&pool, &inviter_token).await?;
+    assert_eq!(
+        inviter_mail["referral_email_invitations"][0]["id"],
+        historical.to_string()
+    );
+    assert_eq!(
+        inviter_mail["referral_email_attempts"][0]["invitation_id"],
+        historical.to_string()
+    );
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }
@@ -474,17 +514,25 @@ async fn journal_owner(
     .bind(format!("{name}@example.invalid"))
     .fetch_one(pool)
     .await?;
+    Ok((id, journal_session(pool, id, cookie).await?))
+}
+
+async fn journal_session(
+    pool: &PgPool,
+    account: Uuid,
+    cookie: char,
+) -> Result<String, sqlx::Error> {
     let token = cookie.to_string().repeat(64);
     sqlx::query(
         "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
          VALUES($1,$2,$3,'journal export test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
     )
     .bind(Sha256::digest(token.as_bytes()).to_vec())
-    .bind(id)
+    .bind(account)
     .bind("c".repeat(64))
     .execute(pool)
     .await?;
-    Ok((id, token))
+    Ok(token)
 }
 
 fn journal_post(
