@@ -372,8 +372,9 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
             generation,
             command.decided_at_ms,
         );
-        let value = canonical::decode(body.as_bytes(), 1024, 4).expect("valid receipt bytes");
-        let receipt = Receipt::decode(&value).expect("valid receipt");
+        let value = canonical::decode(body.as_bytes(), 1024, 4)
+            .map_err(|_| enforcement::Error::Encoding)?;
+        let receipt = Receipt::decode(&value)?;
         enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await
     };
     let missing_stored = db.record(&missing).await?;
