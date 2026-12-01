@@ -475,6 +475,255 @@ async fn payment_review_html(response: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn postgres_payment_review_matches_staff_refund_for_native_and_legacy_credits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let (intent, order) = paid_coin_purchase(&h).await?;
+    let legacy = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES($1,$2,'test',$1::uuid::text,499,'PLN','succeeded')",
+    )
+    .bind(legacy)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,100)",
+    )
+    .bind(legacy)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+         VALUES(uuidv7(),$1,$2,100,0)",
+    )
+    .bind(legacy)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+
+    let panel_config = || crate::web::PanelConfig {
+        admin_panel: true,
+        host: "staff.test".into(),
+    };
+    let app_for = |actor, refunds| {
+        let mut effects = domain_effects(h.pool.clone(), flags(), Some(h.effects().payments));
+        effects.payments.coin_refunds = native_refund_dispatch(&h).filter(|_| refunds);
+        let commerce = router(
+            h.pool.clone(),
+            panel_config(),
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            effects,
+            Flags { refunds, ..flags() },
+        );
+        let options = panels::payments::RefundOptions::configured(&h.pool, |key| {
+            let value = match key {
+                "OTERYN_REFUNDS_ENABLED" if refunds => "true",
+                "OTERYN_ADMIN_COMMERCE"
+                | "OTERYN_PAYMENTS_ENABLED"
+                | "PORTAL_COIN_PURCHASES_ENABLED" => "true",
+                "OTERYN_ENV" => "testing",
+                "OTERYN_PUBLIC_ORIGIN" => "https://staff.test",
+                _ => return None,
+            };
+            Some(value.into())
+        });
+        let panel = panels::payments::routes(panels::payments::PANEL, h.pool.clone(), options);
+        commerce.merge(crate::web::guarded(
+            panel,
+            h.pool.clone(),
+            panel_config(),
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::ReconcilePayments,
+        ))
+    };
+    let app = app_for(h.actor, true);
+    let disabled = app_for(h.actor, false);
+    let get = |app: &axum::Router, path: String| {
+        app.clone().oneshot(
+            HttpRequest::get(path)
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for (lang, eligible, credited, unavailable) in [
+        (
+            "en",
+            "Eligible for review by two staff members",
+            "Unavailable because coins were credited",
+            "Staff refunds unavailable",
+        ),
+        (
+            "pl",
+            "Zwrot wymaga weryfikacji przez dwie osoby",
+            "Zwrot niedostępny, ponieważ przyznano monety",
+            "Zwroty są niedostępne",
+        ),
+    ] {
+        let list = payment_review_html(
+            get(
+                &app,
+                format!("/admin/payment-review?lang={lang}&account={}", h.target),
+            )
+            .await?,
+        )
+        .await;
+        assert!(list.contains(&format!("href=\"?lang={lang}&amp;id={intent}\"")));
+        assert!(!list.contains(eligible));
+        let detail = format!("/admin/payment-review?lang={lang}&id={intent}");
+        let on = payment_review_html(get(&app, detail.clone()).await?).await;
+        assert!(
+            on.contains(eligible),
+            "expected native refund eligibility in {lang}: {on}"
+        );
+        assert!(!on.contains(credited));
+        assert!(on.contains("href=\"/admin/commerce\""));
+        let off = payment_review_html(get(&disabled, detail).await?).await;
+        assert!(off.contains(unavailable));
+        assert!(!off.contains(eligible));
+        assert!(!off.contains("href=\"/admin/commerce\""));
+        assert!(off.contains("name=\"version\""));
+        let old = payment_review_html(
+            get(
+                &app,
+                format!("/admin/payment-review?lang={lang}&id={legacy}"),
+            )
+            .await?,
+        )
+        .await;
+        assert!(old.contains(credited));
+        assert!(!old.contains(eligible));
+    }
+    assert_eq!(
+        get(&app, "/admin/payment-review?id=invalid".into())
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let (cookie, csrf) = login(app.clone()).await;
+    let post = |app: &axum::Router, path: String, cookie: &str, form: String| {
+        app.clone().oneshot(
+            HttpRequest::post(path)
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+    };
+    let operation = Uuid::now_v7();
+    let submit = |app: &axum::Router, token: &str, target| {
+        post(
+            app,
+            "/admin/commerce/refund".into(),
+            &cookie,
+            format!("_csrf={token}&request_id={operation}&target={target}&reason=refund_requested"),
+        )
+    };
+    assert_eq!(
+        submit(&disabled, &csrf, intent).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        submit(&app, "invalid", intent).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        submit(&app, &csrf, legacy).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.count("commerce_operations").await, 0);
+    assert_eq!(h.count("outbox").await, 0);
+    for _ in 0..2 {
+        assert_eq!(
+            submit(&app, &csrf, intent).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(h.count("commerce_operations").await, 1);
+    assert_eq!(h.count("outbox").await, 0);
+
+    let approval = format!("/admin/commerce/approvals/{operation}");
+    let verification = |token: &str| format!("_csrf={token}&reason=refund_verified");
+    assert_eq!(
+        post(&app, approval.clone(), &cookie, verification(&csrf))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let approver = app_for(h.second, true);
+    let (second_cookie, second_csrf) = login(approver.clone()).await;
+    assert_eq!(
+        post(
+            &approver,
+            approval,
+            &second_cookie,
+            verification(&second_csrf)
+        )
+        .await?
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let jobs = oteryn_db::outbox::claim(&h.pool, 10, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected exactly one refund job".into());
+    };
+    let worker = native_refund_dispatch(&h).ok_or("refund worker must be enabled")?;
+    worker.deliver(job).await?;
+    // Simulate a restart after settlement committed and before the worker ack.
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&h.pool)
+        .await?;
+    let retries = oteryn_db::outbox::claim(&h.pool, 10, 60).await?;
+    let [retry] = retries.as_slice() else {
+        return Err("expected the unacknowledged refund to be redelivered".into());
+    };
+    assert_eq!(retry.id, job.id);
+    let restarted_worker = native_refund_dispatch(&h).ok_or("refund worker must be enabled")?;
+    restarted_worker.deliver(retry).await?;
+    assert!(oteryn_db::outbox::finish(&h.pool, retry, None, false).await?);
+    let (remaining, state, paid, audits): (i64, String, i64, i64) = sqlx::query_as(
+        "SELECT lot.remaining,i.state,(a.after->'amount'->>'minor_units')::bigint,
+                count(*) OVER ()
+         FROM wallet_purchase_lots lot JOIN payment_intents i ON i.id=lot.credit_operation_id
+         JOIN audit_log a ON a.target=lot.purchase_id::text AND a.request_id=$2
+                         AND a.action='coin_purchase.refund_dispatched'
+         WHERE lot.purchase_id=$1",
+    )
+    .bind(order)
+    .bind(operation)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(
+        (remaining, state.as_str(), paid, audits),
+        (0, "refunded", 499, 1)
+    );
+    assert_eq!(h.effects().wallet.balance(h.target).await?.available, 100);
+    let restarted_panel = app_for(h.actor, true);
+    let settled = payment_review_html(
+        get(
+            &restarted_panel,
+            format!("/admin/payment-review?lang=en&id={intent}"),
+        )
+        .await?,
+    )
+    .await;
+    assert!(settled.contains("Refund settlement verified"));
+    assert!(settled.contains("4.99 PLN"));
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
 -> Result<(), Box<dyn std::error::Error>> {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

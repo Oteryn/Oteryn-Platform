@@ -19,24 +19,21 @@ pub fn configured(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
             Permission::ActivateStoreCatalog,
             catalog::activation(pool.clone()),
         ),
-        (
-            enabled("OTERYN_PANEL_PAYMENTS_ENABLED"),
-            Permission::ReconcilePayments,
-            payments::routes(pool.clone()),
-        ),
     ] {
         if enabled {
             routes = routes.merge(web::configured_guard(router, pool.clone(), permission)?);
         }
     }
+    if enabled("OTERYN_PANEL_PAYMENTS_ENABLED") {
+        let refunds = payments::RefundOptions::configured(&pool, |key| std::env::var_os(key));
+        let panel = payments::routes(payments::PANEL, pool.clone(), refunds);
+        routes = routes.merge(web::configured_guard(
+            panel,
+            pool,
+            Permission::ReconcilePayments,
+        )?);
+    }
     Ok(routes)
-}
-
-fn payment_actions_enabled() -> bool {
-    enabled("OTERYN_ADMIN_COMMERCE")
-        && enabled("OTERYN_PAYMENTS_ENABLED")
-        && std::env::var("OTERYN_ENV").as_deref() != Ok("production")
-        && std::env::var_os("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE").is_some()
 }
 
 fn enabled(flag: &str) -> bool {

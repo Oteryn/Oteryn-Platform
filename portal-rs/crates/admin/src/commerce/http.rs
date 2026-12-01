@@ -67,12 +67,12 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     service: Arc<Commerce<A, E>>,
 ) -> Router {
     let legacy_review = if service.flags.payments {
-        Router::new()
-            .route(
-                "/admin/commerce/reconcile",
-                get(panels::payments::review).post(panels::payments::record_review),
-            )
-            .with_state(service.pool.clone())
+        let refunds = if service.flags.refunds {
+            panels::payments::RefundOptions::configured(&service.pool, |key| std::env::var_os(key))
+        } else {
+            Default::default()
+        };
+        panels::payments::routes(panels::payments::LEGACY, service.pool.clone(), refunds)
             .route_layer(middleware::from_fn_with_state(
                 service.clone(),
                 require_review::<A, E>,

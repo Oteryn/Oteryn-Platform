@@ -1,4 +1,4 @@
-use super::{Language, enabled, localized, payment_actions_enabled, render};
+use super::{Language, localized, render};
 use crate::{
     commerce::{
         audit_change::CommerceAudit,
@@ -18,17 +18,55 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_payments::IntentState;
+use oteryn_payments::{
+    IntentState,
+    refund_policy::{Dispatch, Refusal},
+};
 use oteryn_ui::Chrome;
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::ffi::{OsStr, OsString};
 use uuid::Uuid;
 
-pub fn routes(pool: PgPool) -> Router {
+#[derive(Clone, Default)]
+pub(in crate::commerce) struct RefundOptions {
+    legacy: bool,
+    native: Option<Dispatch>,
+}
+
+impl RefundOptions {
+    pub(in crate::commerce) fn configured(
+        pool: &PgPool,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        if [
+            "OTERYN_ADMIN_COMMERCE",
+            "OTERYN_PAYMENTS_ENABLED",
+            "OTERYN_REFUNDS_ENABLED",
+        ]
+        .iter()
+        .any(|flag| lookup(flag).as_deref() != Some(OsStr::new("true")))
+        {
+            return Self::default();
+        }
+        Self {
+            legacy: lookup("OTERYN_ENV").as_deref() != Some(OsStr::new("production"))
+                && lookup("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE").is_some(),
+            native: Dispatch::configured(pool.clone(), |key| lookup(key)?.into_string().ok()),
+        }
+    }
+}
+
+pub(in crate::commerce) fn routes(
+    path: &'static str,
+    pool: PgPool,
+    refunds: RefundOptions,
+) -> Router {
     Router::new()
-        .route("/admin/payment-review", get(review).post(record_review))
+        .route(path, get(review).post(record_review))
+        .layer(Extension(refunds))
         .with_state(pool)
 }
 
@@ -73,6 +111,7 @@ struct Payment {
     refund_attempts: Option<i32>,
     refund_requested: bool,
     credited: bool,
+    native_purchase: bool,
     reversal_kind: Option<String>,
     reversal_outcome: Option<String>,
     purchase_hold: bool,
@@ -115,7 +154,7 @@ impl Payment {
         }
     }
 
-    fn refund_key(&self) -> &'static str {
+    async fn refund_key(&self, pool: &PgPool, options: &RefundOptions) -> &'static str {
         match self.refund_state.as_deref() {
             _ if self.refund_settled => "commerce-refund-done",
             _ if self.refund_refused => "commerce-refund-refused",
@@ -125,8 +164,16 @@ impl Payment {
             Some("pending") => "commerce-refund-queued",
             _ if self.refund_requested => "commerce-refund-approval",
             _ if self.state != "succeeded" => "commerce-refund-ineligible-state",
+            _ if self.credited && self.native_purchase => match &options.native {
+                Some(dispatch) => match preview_native_refund(pool, dispatch, self.id).await {
+                    Ok(()) => "commerce-refund-eligible",
+                    Err(Refusal::Unavailable | Refusal::Disabled) => "commerce-refund-disabled",
+                    Err(_) => "commerce-refund-ineligible-state",
+                },
+                None => "commerce-refund-disabled",
+            },
             _ if self.credited => "commerce-refund-ineligible-credited",
-            _ if self.provider != "test" => "commerce-refund-disabled",
+            _ if !options.legacy || self.provider != "test" => "commerce-refund-disabled",
             _ => "commerce-refund-eligible",
         }
     }
@@ -149,8 +196,27 @@ impl Payment {
     }
 }
 
-const PANEL: &str = "/admin/payment-review";
-const LEGACY: &str = "/admin/commerce/reconcile";
+async fn preview_native_refund(
+    pool: &PgPool,
+    dispatch: &Dispatch,
+    intent: Uuid,
+) -> Result<(), Refusal> {
+    // Reuse the staff request's exact-lot checks. This display preview takes
+    // the policy's locks briefly and rolls back before rendering the page.
+    let mut tx = pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
+    let preview = match dispatch.preview_in(&mut tx, intent, None).await {
+        Err(Refusal::ExceedsUnspent { available }) if available > 0 => {
+            dispatch.preview_in(&mut tx, intent, Some(available)).await
+        }
+        full => full,
+    };
+    tx.rollback().await?;
+    preview.map(|_| ())
+}
+
+pub(in crate::commerce) const PANEL: &str = "/admin/payment-review";
+pub(in crate::commerce) const LEGACY: &str = "/admin/commerce/reconcile";
 const REVIEWED: &str = "evidence_reviewed";
 
 fn review_path(uri: &OriginalUri) -> &'static str {
@@ -162,7 +228,8 @@ fn review_path(uri: &OriginalUri) -> &'static str {
 }
 
 // The list, detail and locked write all use the same evidence projection. The
-// digest covers the displayed facts and the generations of mutable records.
+// digest covers the reconciliation evidence and the generations of its mutable
+// records. The live refund preview is advisory and is checked again at submission.
 // Native delivery can lose its lease after committing the wallet-linked payout.
 pub(in crate::commerce) const PAYMENTS: &str = "
     WITH candidates AS MATERIALIZED (
@@ -193,7 +260,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
         (native.exhausted OR job.state IS NOT DISTINCT FROM 'dead') AS refund_exhausted,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
-        evidence.refund_requested,evidence.credited,
+        evidence.refund_requested,evidence.credited,o.id IS NOT NULL AS native_purchase,
         r.kind AS reversal_kind, r.outcome AS reversal_outcome, h.account_id IS NOT NULL AS purchase_hold,
         COALESCE(d.owed,0) AS outstanding_debt,
         needs_review.pending AS requires_review,
@@ -341,15 +408,17 @@ struct Page {
     csrf: String,
     request_id: Uuid,
     refund_label: String,
+    refund_status: Option<&'static str>,
     refunds: bool,
 }
 
-pub(in crate::commerce) async fn review(
+async fn review(
     State(pool): State<PgPool>,
     uri: OriginalUri,
     chrome: Option<Extension<Chrome>>,
     headers: HeaderMap,
     Extension(session): Extension<BrowserSession>,
+    Extension(refunds): Extension<RefundOptions>,
     filter: Result<Query<Filter>, QueryRejection>,
 ) -> Response {
     let chrome = review_chrome(chrome, &headers);
@@ -389,6 +458,11 @@ pub(in crate::commerce) async fn review(
     };
     let refund_label =
         Locale(if chrome.lang == "en" { "en" } else { "pl" }).text("qualification-refund");
+    let refund_status = if let (true, Some(payment)) = (detail, rows.first()) {
+        Some(payment.refund_key(&pool, &refunds).await)
+    } else {
+        None
+    };
     render(&Page {
         chrome,
         rows,
@@ -400,7 +474,8 @@ pub(in crate::commerce) async fn review(
         csrf,
         request_id: Uuid::now_v7(),
         refund_label,
-        refunds: payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED"),
+        refund_status,
+        refunds: refunds.legacy || refunds.native.is_some(),
     })
 }
 
@@ -412,7 +487,7 @@ pub(in crate::commerce) struct ReviewForm {
     reason: String,
 }
 
-pub(in crate::commerce) async fn record_review(
+async fn record_review(
     State(pool): State<PgPool>,
     uri: OriginalUri,
     chrome: Option<Extension<Chrome>>,

@@ -20,8 +20,10 @@
 <dl>
 <dt>{{ chrome.text("commerce-account-id") }}</dt><dd>{{ p.account_id }}</dd>
 <dt>{{ chrome.text("commerce-provider") }}</dt><dd>{{ p.provider }}</dd>
+{% if let Some(status) = refund_status %}
 <dt>{{ refund_label }}</dt>
-<dd>{% if !refunds && p.refund_key() == "commerce-refund-eligible" %}{{ chrome.text("commerce-refund-disabled") }}{% else %}{{ chrome.text(p.refund_key()) }}{% endif %}{% if let Some(amount) = p.paid_refund_amount() %} · {{ amount }}{% endif %}</dd>
+<dd>{{ chrome.text(status) }}{% if let Some(amount) = p.paid_refund_amount() %} · {{ amount }}{% endif %}</dd>
+{% endif %}
 {% if let Some(attempts) = p.refund_attempts %}<dt>{{ chrome.text("commerce-attempts") }}</dt><dd>{{ attempts }}</dd>{% endif %}
 {% if let Some(kind) = p.reversal_kind_key() %}
 <dt>{{ chrome.text(kind) }}</dt><dd>{{ chrome.text(p.reversal_key()) }}</dd>
