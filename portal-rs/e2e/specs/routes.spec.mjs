@@ -30,8 +30,9 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
  if (row.route==='/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}') {
    target=`/atlas/tiles/${'0'.repeat(40)}/7/1/0/0.webp`;
  }
- if (row.route.endsWith('/account/characters/{name}/profile')) {
-   // Keep the ownership feed current with a portfolio on a separate fixture account.
+ if (row.route.endsWith('/account/characters/{name}/profile') || row.route.includes('/collection/{character}')) {
+   // Keep the ownership feed current with a portfolio on a separate fixture account;
+   // a shard may run this file before any other spec publishes one.
    const owner = await seededAccount(lang);
    const [portfolio] = await query(
      "SELECT uuidv7() AS character_id, id AS world_id FROM world_status WHERE name='Local Bazaar World'",
