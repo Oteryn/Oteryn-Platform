@@ -452,23 +452,20 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
             let app = mfa_http::configured(app, db.clone())?;
+            let world_search_enabled =
+                std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref() == Ok("true");
             let app = app.merge(oteryn_web::search::routes(
                 oteryn_web::search::SearchState {
                     pool: db.clone(),
                     characters: oteryn_community::profiles::configured_search(db.clone()),
-                    world: Some(std::sync::Arc::new({
+                    world: world_search_enabled.then(|| -> oteryn_web::search::Provider {
                         let pool = db.clone();
                         let catalog = oteryn_world::catalog::publication_enabled().then(||
                             oteryn_world::catalog::CatalogStore::configured(pool.clone(), catalog_ready.clone()));
-                        move |lang, query, page| {
+                        std::sync::Arc::new(move |lang, query, page| {
                             let pool = pool.clone();
                             let catalog = catalog.clone();
                             Box::pin(async move {
-                                if std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref()
-                                    != Ok("true")
-                                {
-                                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-                                }
                                 let world = oteryn_world::WorldStore::new(
                                     pool.clone(),
                                     oteryn_world::WorldOptions { enabled: true },
@@ -517,8 +514,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                                 )
                                 .await
                             })
-                        }
-                    })),
+                        })
+                    }),
                 },
             ));
             let app = app.merge(oteryn_bazaar::moderation::web::configured_router(
