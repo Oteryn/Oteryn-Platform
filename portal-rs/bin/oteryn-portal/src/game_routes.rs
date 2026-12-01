@@ -354,7 +354,10 @@ impl Routes {
                 .unwrap_or_default(),
             // Reopened intents are answerable only where the command routes may run.
             exchange_available: qualified,
-            ..restore::Settings::default()
+            requests_per_minute: get("PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE").map_or_else(
+                || restore::Settings::default().requests_per_minute,
+                |value| value.parse().unwrap_or(0),
+            ),
         };
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;

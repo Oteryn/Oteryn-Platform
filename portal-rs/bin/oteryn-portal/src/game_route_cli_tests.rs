@@ -258,6 +258,19 @@ async fn refuses_actors_without_the_permission_and_bad_input() -> TestResult {
     for (key, value) in [
         ("worldId", json!("not-a-uuid")),
         ("name", json!("")),
+        ("name", json!("é".repeat(49))),
+        ("name", json!("Control\u{0085}Name")),
+        ("channelKey", json!("Invalid-Key")),
+        ("channelKey", json!("-invalid")),
+        ("directory", json!({"name":"Only a name"})),
+        (
+            "directory",
+            json!({"name":"Main","pvpType":"UNKNOWN","region":"EU"}),
+        ),
+        (
+            "directory",
+            json!({"name":"Main","pvpType":"OPEN_PVP","region":"é".repeat(17)}),
+        ),
         ("host", json!("bad host")),
         ("tlsServerName", json!("127.0.0.1")),
         ("port", json!(0)),
@@ -276,6 +289,51 @@ async fn refuses_actors_without_the_permission_and_bad_input() -> TestResult {
     assert_eq!(db.count("SELECT count(*) FROM world_status").await?, 0);
     assert_eq!(db.count("SELECT count(*) FROM game_channels").await?, 0);
     assert_eq!(db.audits().await?, 0);
+    db.close().await
+}
+
+#[tokio::test]
+async fn publishes_and_withdraws_channel_metadata_on_existing_route() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let first = execute(&db.pool, db.actor, &input()).await?;
+    let mut decorated = input();
+    decorated["channelKey"] = json!("antica");
+    decorated["directory"] = json!({
+        "name": "Antica", "pvpType": "OPEN_PVP", "region": "EU",
+    });
+    let stranger = Uuid::now_v7();
+    account(&db.pool, stranger, "active").await?;
+    assert_eq!(
+        execute(&db.pool, stranger, &decorated).await,
+        Err(PublishError::Denied)
+    );
+
+    let after = execute(&db.pool, db.actor, &decorated).await?;
+    assert_eq!(after["routeRevision"], first["routeRevision"]);
+    assert_eq!(after["channelKey"], "antica");
+    assert_eq!(after["directory"], decorated["directory"]);
+    assert_eq!(execute(&db.pool, db.actor, &input()).await?, after);
+    assert_eq!(db.audits().await?, 2);
+    assert_eq!(db.count("SELECT count(*) FROM game_channels WHERE channel_key='antica' AND directory_name='Antica' AND directory_pvp_type='OPEN_PVP' AND directory_region='EU'").await?, 1);
+    assert_eq!(db.count("SELECT count(*) FROM audit_log WHERE before->'channelKey'='null' AND after->>'channelKey'='antica' AND after->'directory'->>'name'='Antica'").await?, 1);
+
+    let mut duplicate = decorated.clone();
+    duplicate["channelId"] = json!(Uuid::now_v7());
+    assert!(matches!(
+        execute(&db.pool, db.actor, &duplicate).await,
+        Err(PublishError::Seed(SeedError::Conflict(_)))
+    ));
+    assert_eq!(db.count("SELECT count(*) FROM game_channels").await?, 1);
+    assert_eq!(db.audits().await?, 2);
+
+    decorated["channelKey"] = Value::Null;
+    decorated["directory"] = Value::Null;
+    let withdrawn = execute(&db.pool, db.actor, &decorated).await?;
+    assert_eq!(withdrawn, first);
+    assert_eq!(db.count("SELECT count(*) FROM game_channels WHERE channel_key IS NULL AND directory_name IS NULL AND directory_pvp_type IS NULL AND directory_region IS NULL").await?, 1);
+    assert_eq!(db.audits().await?, 3);
     db.close().await
 }
 
