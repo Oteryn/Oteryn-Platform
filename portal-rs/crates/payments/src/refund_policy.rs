@@ -1210,8 +1210,8 @@ impl Dispatch {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
+        // Claim one bounded recovery attempt. Never reset the POST budget
+        // or use a new provider key after an exhausted delivery.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
@@ -1278,7 +1278,12 @@ impl Dispatch {
                 Some(tagged) => tagged,
                 None => booking_uses_tag(&mut tx, &refund).await?,
             };
-            if allow_initial_post && refund.coins > 0 && attempt.is_none() && !dispute_open {
+            if allow_initial_post
+                && attempt.is_none()
+                && !dispute_open
+                && (refund.coins > 0
+                    || verified_pre_credit(&mut tx, refund.order, merchant).await?)
+            {
                 tx.commit().await?;
                 self.deliver_refund(&refund, StripePosting::FirstAttempt)
                     .await?;
