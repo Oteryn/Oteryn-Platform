@@ -83,14 +83,14 @@ pub struct Dispatch {
 }
 
 enum StripePosting {
-    Retry,
-    FirstAttempt,
+    Delivery,
+    Recovery { allow_post: bool },
 }
 
 #[derive(Debug)]
 struct Recovery {
     dispatch: Dispatch,
-    allow_initial_post: bool,
+    allow_post: bool,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -182,19 +182,19 @@ impl Dispatch {
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<impl outbox::Cleanup> {
-        let allow_initial_post = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
+        let allow_post = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
         let sandbox = CoinSettings::from_lookup(&lookup);
         if sandbox.enabled {
-            return allow_initial_post
+            return allow_post
                 .then(|| Self::for_checkout(pool, sandbox.environment, None).recovery(false));
         }
-        Self::configured_stripe(pool, lookup).map(|dispatch| dispatch.recovery(allow_initial_post))
+        Self::configured_stripe(pool, lookup).map(|dispatch| dispatch.recovery(allow_post))
     }
 
-    pub(crate) fn recovery(self, allow_initial_post: bool) -> impl outbox::Cleanup {
+    pub(crate) fn recovery(self, allow_post: bool) -> impl outbox::Cleanup {
         Recovery {
             dispatch: self,
-            allow_initial_post,
+            allow_post,
         }
     }
 
@@ -433,12 +433,12 @@ impl Dispatch {
             return Err(Error::InvalidInput);
         }
         let refund = Refund::from_payload(&job.payload)?;
-        self.deliver_refund(&refund, StripePosting::Retry).await
+        self.deliver_refund(&refund, StripePosting::Delivery).await
     }
 
     async fn deliver_refund(&self, refund: &Refund, posting: StripePosting) -> Result<(), Error> {
         let mut history_checked = false;
-        let (send, may_post, tagged) = loop {
+        let (send, may_post, tagged, closed_dispute) = loop {
             let mut tx = self.pool.begin().await?;
             oteryn_db::mutation_budget(&mut tx).await?;
             let purchase = lock_delivery_in(
@@ -484,7 +484,9 @@ impl Dispatch {
                     purchase.state == "paid" && !purchase.review_required
                 };
             let mut tagged = true;
-            let mut may_post = send;
+            let mut may_post =
+                send && !matches!(posting, StripePosting::Recovery { allow_post: false });
+            let mut closed_dispute = None;
             if let Some(stripe) = &self.stripe {
                 // Preserve the exact POST for attempts created before tagging was
                 // introduced. An expired key authorizes only provider reads.
@@ -496,30 +498,37 @@ impl Dispatch {
                 .bind(refund.request_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-                match attempted {
-                    Some((within_window, recorded_tag)) => {
-                        may_post &= within_window && matches!(posting, StripePosting::Retry);
-                        tagged = recorded_tag;
-                    }
-                    None if may_post => {
-                        // The booking can outlive a restored database's attempt marker.
-                        // Read all provider refunds before starting a fresh POST clock.
-                        if let Some(capture) = capture.filter(|_| !history_checked) {
-                            let booking_tagged = booking_uses_tag(&mut tx, refund).await?;
-                            tx.commit().await?;
-                            let (refunded, outcome) = stripe
-                                .read_refund(&capture, refund, booking_tagged, None)
-                                .await?;
-                            if let Some(outcome) = outcome {
-                                return self
-                                    .settle_stripe_readback(
-                                        stripe, capture, refund, refunded, outcome,
-                                    )
-                                    .await;
-                            }
-                            history_checked = true;
-                            continue;
+                if let Some((within_window, recorded_tag)) = attempted {
+                    may_post &= within_window;
+                    tagged = recorded_tag;
+                }
+                let recovering = matches!(posting, StripePosting::Recovery { .. });
+                if may_post {
+                    // Read before starting a new attempt, including after a restore
+                    // that lost the marker. Recovery also settles known tagged
+                    // payouts before retrying. Legacy untagged attempts need their
+                    // original POST to distinguish a payout from an unrelated one.
+                    if let Some(capture) = capture.filter(|_| {
+                        !history_checked && (attempted.is_none() || (recovering && tagged))
+                    }) {
+                        let read_tag = match attempted {
+                            Some((_, recorded_tag)) => recorded_tag,
+                            None => booking_uses_tag(&mut tx, refund).await?,
+                        };
+                        tx.commit().await?;
+                        let (refunded, outcome) =
+                            stripe.read_refund(&capture, refund, read_tag, None).await?;
+                        if let Some(outcome) = outcome {
+                            return self
+                                .settle_stripe_readback(stripe, capture, refund, refunded, outcome)
+                                .await;
                         }
+                        // Recheck the booking, dispute fence and original window
+                        // under the payment locks after provider I/O.
+                        history_checked = true;
+                        continue;
+                    }
+                    if attempted.is_none() {
                         audit_order(
                             &mut tx,
                             None,
@@ -531,12 +540,23 @@ impl Dispatch {
                         )
                         .await?;
                     }
-                    None => tagged = booking_uses_tag(&mut tx, refund).await?,
+                } else {
+                    if attempted.is_none() {
+                        tagged = booking_uses_tag(&mut tx, refund).await?;
+                    }
+                    if recovering
+                        && !dispute_open
+                        && let (Some(merchant), Some(capture)) = (merchant, capture.as_ref())
+                    {
+                        closed_dispute = self
+                            .closed_dispute_for_dead_refund(&mut tx, refund, merchant, capture)
+                            .await?;
+                    }
                 }
             }
             tx.commit().await?;
 
-            break (send, may_post, tagged);
+            break (send, may_post, tagged, closed_dispute);
         };
 
         let outcome = match &self.stripe {
@@ -551,10 +571,14 @@ impl Dispatch {
                     .await
                 {
                     Ok(outcome) => outcome,
-                    Err(_) => return self.recover_stripe(stripe, refund, tagged).await,
+                    Err(_) => return self.recover_stripe(stripe, refund, tagged, None).await,
                 }
             }
-            Some(stripe) => return self.recover_stripe(stripe, refund, tagged).await,
+            Some(stripe) => {
+                return self
+                    .recover_stripe(stripe, refund, tagged, closed_dispute)
+                    .await;
+            }
             None if send => RefundOutcome::Paid(crate::TestProvider::refund_reference(
                 refund.intent,
                 &refund.amount,
@@ -569,11 +593,14 @@ impl Dispatch {
         stripe: &StripeProvider,
         refund: &Refund,
         tagged: bool,
+        closed_dispute: Option<String>,
     ) -> Result<(), Error> {
         let mut db = self.pool.acquire().await?;
         let capture = self.bound_capture(&mut db, stripe, refund).await?;
         drop(db);
-        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged, None).await?;
+        let (refunded, outcome) = stripe
+            .read_refund(&capture, refund, tagged, closed_dispute)
+            .await?;
         let outcome = outcome.ok_or(Error::Unavailable)?;
         self.settle_stripe_readback(stripe, capture, refund, refunded, outcome)
             .await
@@ -873,29 +900,47 @@ async fn settle_pre_credit_in(
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if updated != 1 {
-            return Err(Error::IllegalTransition);
+        if updated == 1 {
+            sqlx::query(
+                "UPDATE payment_intents SET state='refunded',updated_at=now()
+                 WHERE id=$1 AND state='succeeded'",
+            )
+            .bind(refund.intent)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,
+                     provider_event_id,coins,debited,outcome)
+                 VALUES ($1,$2,$3,'refund','stripe',$4,$5,0,'fenced')
+                 ON CONFLICT (order_id) DO NOTHING",
+            )
+            .bind(refund.request_id)
+            .bind(refund.order)
+            .bind(purchase.payer_account_id)
+            .bind(format!("refund-policy:{}", refund.request_id))
+            .bind(purchase.coins)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            // The authenticated readback can already have made the order
+            // terminal through the cumulative reversal journal. Record the
+            // booking disposition without rewriting that projection.
+            let reversed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT FROM coin_purchase_orders o
+                     JOIN coin_capture_reversals r ON r.order_id=o.id
+                     WHERE o.id=$1 AND o.receipt_id IS NULL
+                       AND o.state IN ('refunded','chargeback')
+                       AND r.phase='refund' AND r.minor_units=o.minor_units
+                 )",
+            )
+            .bind(refund.order)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !reversed {
+                return Err(Error::IllegalTransition);
+            }
         }
-        sqlx::query(
-            "UPDATE payment_intents SET state='refunded',updated_at=now()
-             WHERE id=$1 AND state='succeeded'",
-        )
-        .bind(refund.intent)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,
-                 provider_event_id,coins,debited,outcome)
-             VALUES ($1,$2,$3,'refund','stripe',$4,$5,0,'fenced')
-             ON CONFLICT (order_id) DO NOTHING",
-        )
-        .bind(refund.request_id)
-        .bind(refund.order)
-        .bind(purchase.payer_account_id)
-        .bind(format!("refund-policy:{}", refund.request_id))
-        .bind(purchase.coins)
-        .execute(&mut *tx)
-        .await?;
     } else {
         sqlx::query(
             "UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now()
@@ -1156,7 +1201,7 @@ impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
             self.dispatch
-                .recover_dead(self.allow_initial_post)
+                .recover_dead(self.allow_post)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1237,22 +1282,26 @@ impl Dispatch {
         }
         // Sandbox references are deterministic and settlement is guarded by
         // the original booking and payout audit under the payment locks.
-        self.deliver_refund(&refund, StripePosting::Retry).await?;
+        self.deliver_refund(&refund, StripePosting::Delivery)
+            .await?;
         self.complete_recovery(job).await
     }
 
-    async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
+    async fn recover_dead(&self, allow_post: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return self.recover_dead_sandbox().await;
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
+        // Reserve this row without resetting its delivery count or original
+        // Stripe idempotency window. The normal worker skips lease expiry for
+        // disabled delivery, so also reap an expired final lease here.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
+                   AND (j.state='dead' OR (j.state='running' AND j.attempts>=j.max_attempts
+                       AND j.leased_until<=clock_timestamp()))
                    AND j.payload->>'order'=j.idempotency_key
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
@@ -1267,7 +1316,10 @@ impl Dispatch {
                                    WHERE p.order_id=o.id AND p.outcome IS NULL))
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
+             UPDATE outbox j SET state='dead',leased_until=NULL,
+                 last_error=CASE WHEN j.state='running' THEN 'lease expired on final attempt' ELSE j.last_error END,
+                 updated_at=CASE WHEN j.state='running' THEN clock_timestamp() ELSE j.updated_at END,
+                 run_after=clock_timestamp()+interval '5 minutes'
              FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
         )
         .bind(JOB_KIND)
@@ -1282,59 +1334,8 @@ impl Dispatch {
         if order_key != refund.order.to_string() {
             return Err(Error::InvalidInput);
         }
-        let mut tx = self.pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(
-            &mut tx,
-            &refund,
-            &self.environment,
-            Some(self.provider_name()),
-        )
-        .await?;
-        let capture = self.bound_capture(&mut tx, stripe, &refund).await?;
-        let settled = payout_in(&mut tx, refund.order, refund.request_id)
-            .await?
-            .is_some();
-        if !settled {
-            let merchant = stripe.merchant().ok_or(Error::Unavailable)?;
-            sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
-                .bind(purchase.payer_account_id)
-                .execute(&mut *tx)
-                .await?;
-            let dispute_open = capture_dispute_open(&mut tx, refund.order, merchant).await?;
-            let attempt: Option<bool> = sqlx::query_scalar(
-                "SELECT COALESCE((after->>'tagged')::bool,false)
-                 FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
-            )
-            .bind(refund.request_id)
-            .fetch_optional(&mut *tx)
+        self.deliver_refund(&refund, StripePosting::Recovery { allow_post })
             .await?;
-            let tagged = match attempt {
-                Some(tagged) => tagged,
-                None => booking_uses_tag(&mut tx, &refund).await?,
-            };
-            if allow_initial_post && refund.coins > 0 && attempt.is_none() && !dispute_open {
-                tx.commit().await?;
-                self.deliver_refund(&refund, StripePosting::FirstAttempt)
-                    .await?;
-            } else {
-                let closed_dispute = if dispute_open {
-                    None
-                } else {
-                    self.closed_dispute_for_dead_refund(&mut tx, &refund, merchant, &capture)
-                        .await?
-                };
-                tx.commit().await?;
-                let (refunded, outcome) = stripe
-                    .read_refund(&capture, &refund, tagged, closed_dispute)
-                    .await?;
-                let outcome = outcome.ok_or(Error::Unavailable)?;
-                self.settle_stripe_readback(stripe, capture, &refund, refunded, outcome)
-                    .await?;
-            }
-        } else {
-            tx.commit().await?;
-        }
         self.complete_recovery(job).await
     }
 

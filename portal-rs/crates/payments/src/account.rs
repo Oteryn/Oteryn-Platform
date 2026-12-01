@@ -41,7 +41,7 @@ pub fn router(pool: PgPool, flags: Flags) -> Router {
 
 type RefundSurface = Option<(String, &'static str)>;
 
-fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
+pub(crate) fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
