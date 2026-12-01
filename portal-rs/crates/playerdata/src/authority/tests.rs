@@ -352,22 +352,124 @@ async fn postgres_owner_is_admitted_replay_is_idempotent_and_conflict_is_409() {
     let accepted = progress("response-accepted.valid.json");
     for _ in 0..2 {
         assert_eq!(
-            record(&app, &stamina).await,
+            across_restore(&db.pool, id(SELLER), record(&app, &stamina)).await,
             (StatusCode::OK, accepted.clone())
         );
     }
     let changed = stamina.replace("\"stamina_minutes\":2400", "\"stamina_minutes\":2401");
     assert_eq!(record(&app, &changed).await.0, StatusCode::CONFLICT);
     let watermark = progress("watermark-baseline.valid.json");
-    let ok = post(
-        &app,
-        PROGRESS_SAN,
-        http::PROGRESS_WATERMARK_PATH,
-        &watermark,
+    let ok = across_restore(
+        &db.pool,
+        id(SELLER),
+        post(
+            &app,
+            PROGRESS_SAN,
+            http::PROGRESS_WATERMARK_PATH,
+            &watermark,
+        ),
     )
     .await;
     assert_eq!(ok.0, StatusCode::OK, "{}", ok.1);
     assert_eq!(db.count("SELECT count(*) FROM pd_records").await, 1);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_journal_cursor_and_owner_read_wait_for_restore() {
+    use crate::store::{Actor, Flags};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL must be set");
+    seller(&db).await;
+    let progress_app = app(&db, Arc::new(FixedClock(PROGRESS_NOW)), true);
+    let body = progress("record-stamina.valid.json");
+    assert_eq!(record(&progress_app, &body).await.0, StatusCode::OK);
+    assert_eq!(
+        post(
+            &progress_app,
+            PROGRESS_SAN,
+            http::PROGRESS_WATERMARK_PATH,
+            &progress("watermark-baseline.valid.json")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let scope = oteryn_internal_api::playerdata::progress(body.as_bytes())
+        .unwrap()
+        .scope;
+    let store = Store::new(
+        db.pool.clone(),
+        Arc::new(DbAuthority),
+        Flags {
+            progress_ingest: true,
+            progress_read: true,
+            families: ["stamina".into()].into(),
+            ..Flags::default()
+        },
+    );
+    let bank = items("record-bank-entry.valid.json");
+    let cursor = items("cursor-request.valid.json");
+    let bank_account = "019a0000-0000-7000-8000-000000000001";
+    db.account(bank_account, "1", "1").await;
+    let bank_app = app(&db, Arc::new(FixedClock(ITEMS_NOW)), true);
+    assert_eq!(
+        post(&bank_app, ITEMS_SAN, http::RECORDS_PATH, &bank)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) = across_restore(
+        &db.pool,
+        id(bank_account),
+        post(&bank_app, ITEMS_SAN, http::CURSOR_PATH, &cursor),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(r#""after_source_revision":"1""#));
+    assert_eq!(
+        post(&bank_app, PROGRESS_SAN, http::CURSOR_PATH, &cursor)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(&bank_app, ITEMS_SAN, http::CURSOR_PATH, "{}").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let time = TrustedTime {
+        unix_ms: PROGRESS_NOW,
+        uncertainty_ms: 0,
+    };
+    let view = across_restore(
+        &db.pool,
+        id(SELLER),
+        store.read(&Actor::Owner(SELLER.into()), &scope, time),
+    )
+    .await
+    .unwrap();
+    assert_eq!(view.through, 1);
+    assert_eq!(view.records.len(), 1);
+    for actor in [Actor::Owner(BUYER.into()), Actor::Anonymous, Actor::Staff] {
+        assert!(matches!(
+            store.read(&actor, &scope, time).await,
+            Err(Error::Denied)
+        ));
+    }
+    let disabled = Store::new(db.pool.clone(), Arc::new(DbAuthority), Flags::default());
+    assert!(matches!(
+        disabled.cursor(&scope).await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        disabled
+            .read(&Actor::Owner(SELLER.into()), &scope, time)
+            .await,
+        Err(Error::Unavailable)
+    ));
     db.close().await;
 }
 
@@ -1014,6 +1116,54 @@ async fn restore_test_waiter(pool: &PgPool, blocker: i32) -> i32 {
     })
     .await
     .expect("expected a PostgreSQL lock waiter")
+}
+
+/// Hold the disposition's first lock, then verify it can still acquire issuance
+/// and the journal account lock before the actual caller resumes.
+pub(crate) async fn across_restore<T>(
+    pool: &PgPool,
+    account: Uuid,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    use std::time::Duration;
+
+    let mut restore = pool.begin().await.unwrap();
+    let blocker = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM character_restore_locks WHERE id=1 FOR UPDATE",
+    )
+    .fetch_one(&mut *restore)
+    .await
+    .unwrap();
+    let (result, (issuance_free, account_free)) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(call, async {
+                restore_test_waiter(pool, blocker).await;
+                let issuance_free: bool =
+                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+                        .fetch_one(&mut *restore)
+                        .await
+                        .unwrap();
+                let account_free: bool =
+                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,73))")
+                        .bind(account.to_string())
+                        .fetch_one(&mut *restore)
+                        .await
+                        .unwrap();
+                restore.commit().await.unwrap();
+                (issuance_free, account_free)
+            })
+        })
+        .await
+        .expect("journal caller did not finish after restore released its locks");
+    assert!(
+        issuance_free,
+        "journal caller held issuance while waiting for restore"
+    );
+    assert!(
+        account_free,
+        "journal caller held the account fence while waiting for restore"
+    );
+    result
 }
 
 #[tokio::test]
@@ -2552,7 +2702,11 @@ async fn postgres_g9_gap_replay_intent_is_immutable_and_bounded() {
     let third =
         next_segment(&first).replace(r#""source_revision":"2""#, r#""source_revision":"3""#);
 
-    assert_eq!(publish_segment(&app, &first).await, StatusCode::OK);
+    assert_eq!(
+        across_restore(&db.pool, id(SELLER), publish_segment(&app, &first)).await,
+        StatusCode::OK
+    );
+    assert_eq!(publish_segment(&app, "{}").await, StatusCode::BAD_REQUEST);
     assert_eq!(
         post(&app, san, COMMANDS[0], pending).await,
         (StatusCode::OK, empty.into())
@@ -2601,6 +2755,10 @@ async fn postgres_g9_gap_replay_intent_is_immutable_and_bounded() {
     assert_eq!(intent["stream_generation"], generation);
     assert_eq!(raw, expected);
 
+    assert_eq!(
+        across_restore(&db.pool, id(SELLER), publish_segment(&app, &third)).await,
+        StatusCode::OK
+    );
     let (retry_a, retry_b) =
         tokio::join!(publish_segment(&app, &third), publish_segment(&app, &third),);
     assert_eq!((retry_a, retry_b), (StatusCode::OK, StatusCode::OK));
@@ -3547,6 +3705,7 @@ async fn fx_expired_remove_allows_next_login() {
 
 #[tokio::test]
 async fn collection_evidence_requires_current_ownership_and_valid_character_id() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::open().await else {
         return;
     };
@@ -3572,9 +3731,13 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
     };
 
     assert_eq!(
-        CollectionEvidence::characters(db.pool.begin().await.unwrap(), owner)
-            .await
-            .unwrap(),
+        across_restore(
+            &db.pool,
+            owner,
+            CollectionEvidence::characters(db.pool.begin().await.unwrap(), owner),
+        )
+        .await
+        .unwrap(),
         vec![(character, "Hero".into())]
     );
     assert!(
@@ -3583,7 +3746,9 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
             .unwrap()
             .is_empty()
     );
-    let evidence = read(owner, character).await.unwrap();
+    let evidence = across_restore(&db.pool, owner, read(owner, character))
+        .await
+        .unwrap();
     assert_eq!(evidence.inventory_updated_ms, None);
     assert_eq!(evidence.bestiary_feed_updated_ms, None);
     assert!(matches!(read(other, character).await, Err(Error::Denied)));
@@ -3611,11 +3776,264 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
 }
 
 #[tokio::test]
+async fn postgres_collection_bestiary_waits_for_restore() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL must be set");
+    seller(&db).await;
+    db.exec("UPDATE accounts SET email_verified_at=now()", &[])
+        .await;
+    let scope = Scope {
+        authority: PROGRESS_AUTHORITY.into(),
+        account: SELLER.into(),
+        world: Some(WORLD.into()),
+        character: Some(CHARACTER.into()),
+        character_revision: None,
+        projection_revision: Some("12".into()),
+        from_projection_revision: None,
+        epoch: Some("1".into()),
+        recovery: "3".into(),
+        family: "bestiary".into(),
+    };
+    let key = crate::store::stream_key(&scope);
+    db.exec(
+        "INSERT INTO pd_streams(stream_key,authority,account_id,family,progress,baseline_complete,watermark_recovery,observed_ms)
+         VALUES($1,$2,$3,'bestiary',true,true,3,floor(extract(epoch FROM clock_timestamp())*1000)::bigint)",
+        &[&key, PROGRESS_AUTHORITY, SELLER],
+    ).await;
+    let read = async |actor, character| {
+        let mut tx = db.pool.begin().await.unwrap();
+        let result =
+            CollectionEvidence::bestiary(&mut tx, actor, character, PROGRESS_AUTHORITY).await;
+        tx.commit().await.unwrap();
+        result
+    };
+    assert!(
+        across_restore(&db.pool, id(SELLER), read(id(SELLER), id(CHARACTER)))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        read(id(BUYER), id(CHARACTER)).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        read(id(SELLER), Uuid::nil()).await,
+        Err(Error::Invalid)
+    ));
+    db.close().await;
+}
+
+async fn browser_session(db: &Db, account: &str, token: &str) {
+    use sha2::{Digest, Sha256};
+    db.exec(
+        "UPDATE accounts SET email_verified_at=now() WHERE id=$1::uuid",
+        &[account],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(Sha256::digest(token.repeat(64).as_bytes()).to_vec())
+    .bind(id(account))
+    .bind("c".repeat(64))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+async fn browser_get(app: &Router, url: &str, token: &str) -> (StatusCode, String) {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let mut request = Request::get(url)
+        .header(
+            header::COOKIE,
+            format!("__Host-oteryn_session={}", token.repeat(64)),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let peer = std::net::Ipv6Addr::from(Uuid::now_v7().as_u128());
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((peer, 30900))));
+    let response = app.clone().oneshot(request).await.unwrap();
+    (
+        response.status(),
+        String::from_utf8(
+            to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn postgres_item_roster_and_panels_wait_for_restore() {
+    use crate::items::{
+        store::{Flags, Projection},
+        web,
+    };
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL must be set");
+    seller(&db).await;
+    browser_session(&db, SELLER, "a").await;
+    browser_session(&db, BUYER, "b").await;
+    let app = |enabled| {
+        web::router(Projection {
+            pool: db.pool.clone(),
+            flags: Flags {
+                items: enabled,
+                history: enabled,
+                ..Flags::default()
+            },
+            evidence: Arc::new(JournalEvidence {
+                source: ITEMS_AUTHORITY.into(),
+            }),
+        })
+    };
+    let enabled = app(true);
+    let disabled = app(false);
+    for lang in ["en", "pl"] {
+        let index = format!("/{lang}/account/journal/items");
+        let items = format!("/{lang}/panel/items/{WORLD}/{CHARACTER}");
+        let (status, body) =
+            across_restore(&db.pool, id(SELLER), browser_get(&enabled, &index, "a")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&items));
+        assert!(!browser_get(&disabled, &index, "a").await.1.contains(&items));
+        assert!(!browser_get(&enabled, &index, "b").await.1.contains(&items));
+        for path in [
+            items,
+            format!("/{lang}/panel/history/{WORLD}/bank"),
+            format!("/{lang}/panel/history/{WORLD}/market/{CHARACTER}"),
+            format!("/{lang}/panel/history/{WORLD}/trades/{CHARACTER}"),
+        ] {
+            assert_eq!(
+                browser_get(&disabled, &path, "a").await.0,
+                StatusCode::NOT_FOUND
+            );
+            // The ownership proof must serialize. The current production adapter
+            // still requires an accepted G-10 baseline before exposing content.
+            assert_eq!(
+                across_restore(&db.pool, id(SELLER), browser_get(&enabled, &path, "a"))
+                    .await
+                    .0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+    let path = format!("/en/panel/items/{WORLD}/{CHARACTER}");
+    assert_eq!(
+        browser_get(&enabled, &path, "b").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        browser_get(&enabled, &format!("{path}?page=0"), "a")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_progress_journal_character_page_waits_for_restore() {
+    use crate::progress::web::router_from;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL must be set");
+    seller(&db).await;
+    browser_session(&db, SELLER, "a").await;
+    browser_session(&db, BUYER, "b").await;
+    let now = db_now(&db).await;
+    db.create(
+        SELLER,
+        CHARACTER,
+        WORLD,
+        ["9", "12", &(now / 1000 - 2).to_string()],
+    )
+    .await;
+    let produce = app(&db, Arc::new(FixedClock(now as u64)), true);
+    let fresh = |file| progress(file).replace(&PROGRESS_NOW.to_string(), &now.to_string());
+    assert_eq!(
+        record(&produce, &fresh("record-stamina.valid.json"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(
+            &produce,
+            PROGRESS_SAN,
+            http::PROGRESS_WATERMARK_PATH,
+            &fresh("watermark-baseline.valid.json")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let browser = |enabled| {
+        router_from(db.pool.clone(), |key| match key {
+            "OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED" if enabled => Some("true".into()),
+            PROGRESS_SOURCE => Some(PROGRESS_AUTHORITY.into()),
+            FAMILIES => Some("stamina".into()),
+            _ => None,
+        })
+    };
+    let enabled = browser(true);
+    let disabled = browser(false);
+    for lang in ["en", "pl"] {
+        let index = format!("/{lang}/account/journal");
+        let character = format!("{index}?character={CHARACTER}");
+        let (status, body) =
+            across_restore(&db.pool, id(SELLER), browser_get(&enabled, &character, "a")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Hero"));
+        assert!(body.contains("<dd>2400</dd>"), "{body}");
+        assert!(
+            !browser_get(&disabled, &index, "a")
+                .await
+                .1
+                .contains(CHARACTER)
+        );
+        assert_eq!(
+            browser_get(&disabled, &character, "a").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            browser_get(&enabled, &character, "b").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            browser_get(&enabled, &format!("{index}?character=wrong"), "a")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn hunt_journal_reads_only_the_complete_owner_prefix() {
     use crate::hunts::{Error as HuntError, Filter, journal::Journal};
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::open().await else { return };
     seller(&db).await;
+    browser_session(&db, SELLER, "a").await;
+    browser_session(&db, BUYER, "b").await;
     let (app, segment) = session_fixture(&db, 9).await;
     let party = r#"{"party_id":"019a5000-0000-7000-8000-000000000010","members":[{"member_slot":0,"is_subject":true,"active_seconds":"60"},{"member_slot":1,"is_subject":false,"active_seconds":"60"}],"loot":[{"member_slot":0,"item_key":"item:ruby","quantity":"1"},{"member_slot":1,"item_key":"item:ruby","quantity":"3"}]}"#;
     let segment = segment.replace(r#""party":null"#, &format!(r#""party":{party}"#));
@@ -3678,7 +4096,9 @@ async fn hunt_journal_reads_only_the_complete_owner_prefix() {
         .replace("1793836830", &(end - 30).to_string());
     assert_eq!(publish_segment(&app, &drop).await, StatusCode::OK);
     assert_eq!(publish_segment(&app, &segment).await, StatusCode::OK);
-    let hunts = read(account).await.unwrap();
+    let hunts = across_restore(&db.pool, account, read(account))
+        .await
+        .unwrap();
     let [hunt] = hunts.as_slice() else {
         panic!("one completed hunt expected")
     };
@@ -3689,6 +4109,71 @@ async fn hunt_journal_reads_only_the_complete_owner_prefix() {
     let drops = hunt.drops.as_deref().unwrap();
     assert_eq!(drops[0].item_key, "item:ruby");
     assert_eq!(drops.len(), 1);
+
+    let second =
+        next_segment(&segment).replace(r#""source_revision":"2""#, r#""source_revision":"3""#);
+    assert_eq!(publish_segment(&app, &second).await, StatusCode::OK);
+    let second_id =
+        serde_json::from_str::<serde_json::Value>(&second).unwrap()["record"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let router = |enabled| {
+        crate::hunts::web::configured_router_from(
+            db.pool.clone(),
+            |key| match key {
+                "OTERYN_PLAYERDATA_HUNTS_READ" if enabled => Some("true".into()),
+                "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+                _ => None,
+            },
+            true,
+        )
+    };
+    let enabled = router(true);
+    let disabled = router(false);
+    for lang in ["en", "pl"] {
+        let index = format!("/{lang}/account/hunts");
+        let detail = format!("{index}/{session_id}");
+        let drops = format!("{index}/journal/{CHARACTER}");
+        let compare = format!("{index}/compare?first={session_id}&second={second_id}");
+        let link = format!("{detail}/share");
+        assert_eq!(
+            across_restore(&db.pool, account, browser_get(&enabled, &link, "a"))
+                .await
+                .0,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            browser_get(&disabled, &link, "a").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_ne!(
+            browser_get(&enabled, &link, "b").await.0,
+            StatusCode::SEE_OTHER
+        );
+        for (path, marker) in [
+            (&index, session_id.to_string()),
+            (&detail, session_id.to_string()),
+            (&drops, "item:ruby".into()),
+            (&compare, second_id.clone()),
+        ] {
+            let (status, body) =
+                across_restore(&db.pool, account, browser_get(&enabled, path, "a")).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body.contains(&marker), "{path} did not contain {marker}");
+            assert_eq!(
+                browser_get(&disabled, path, "a").await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!browser_get(&enabled, path, "b").await.1.contains(&marker));
+        }
+    }
+    assert_eq!(
+        browser_get(&enabled, "/en/account/hunts?page=bad", "a")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
 
     let changed = segment.replace(
         r#""experience_gained":"100""#,
@@ -3753,7 +4238,9 @@ async fn journal_reads_only_a_current_published_owner_observation() {
         .0,
         StatusCode::OK
     );
-    let (state, rows) = read(owner, PROGRESS_NOW).await.unwrap();
+    let (state, rows) = across_restore(&db.pool, owner, read(owner, PROGRESS_NOW))
+        .await
+        .unwrap();
     assert!(matches!(state, Freshness::Fresh));
     assert_eq!(rows.len(), 1);
     let value = serde_json::to_value(&rows[0].payload).unwrap();

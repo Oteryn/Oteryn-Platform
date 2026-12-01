@@ -366,6 +366,9 @@ impl Journal {
         tx: &mut Transaction<'_, Postgres>,
         account: Uuid,
     ) -> Result<(Uuid, u64), Error> {
+        authority::shared_restore_fence(tx)
+            .await
+            .map_err(unavailable)?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,73))")
             .bind(account.to_string())
             .execute(&mut **tx)

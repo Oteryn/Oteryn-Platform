@@ -755,6 +755,9 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
 
 #[tokio::test]
 async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
+    use crate::authority::tests::across_restore;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -821,13 +824,18 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         ("csv&dataset=drops", Some("item:ruby")),
         ("json", Some("\"experience_gained\":\"100\"")),
     ] {
-        let (status, body) =
-            journal_request(&app, &format!("{report}&format={format}"), "a", None).await?;
-        assert_eq!(status, StatusCode::OK, "qualified owner: {format}");
-        if let Some(expected) = expected {
-            assert!(body.contains(expected));
+        for locale in ["en", "pl"] {
+            let path =
+                format!("{report}&format={format}").replacen("/en/", &format!("/{locale}/"), 1);
+            let (status, body) =
+                across_restore(&db.pool, id(1), journal_request(&app, &path, "a", None)).await?;
+            assert_eq!(status, StatusCode::OK, "qualified owner: {format}");
+            if let Some(expected) = expected {
+                assert!(body.contains(expected));
+            }
         }
     }
+    weekly_delivery_across_restore(&db, week).await?;
     let (status, foreign) =
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
@@ -836,11 +844,23 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let form = format!("_csrf={}&body=journal-note", "c".repeat(64));
     for note in [&session_note, &character_note] {
         assert_eq!(
-            journal_request(&app, note, "a", Some(&form)).await?.0,
+            journal_request(&app, note, "a", Some("_csrf=invalid&body=refused"))
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            across_restore(
+                &db.pool,
+                id(1),
+                journal_request(&app, note, "a", Some(&form))
+            )
+            .await?
+            .0,
             StatusCode::NO_CONTENT
         );
         assert!(
-            journal_request(&app, note, "a", None)
+            across_restore(&db.pool, id(1), journal_request(&app, note, "a", None))
                 .await?
                 .1
                 .contains("journal-note")
@@ -853,7 +873,8 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         }
     }
 
-    let (status, notes) = journal_request(&app, export, "a", None).await?;
+    let (status, notes) =
+        across_restore(&db.pool, id(1), journal_request(&app, export, "a", None)).await?;
     assert_eq!(status, StatusCode::OK);
     let notes: Vec<serde_json::Value> = serde_json::from_str(&notes)?;
     assert_eq!(notes.len(), 2);
@@ -991,6 +1012,105 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         .await?;
     refuse().await?;
     db.close().await
+}
+
+async fn weekly_delivery_across_restore(db: &Database, week: i64) -> TestResult {
+    use crate::authority::tests::across_restore;
+    use crate::reports::weekly::{DELIVERY_JOB, WeeklyEmail};
+    use oteryn_db::outbox::{self, Cleanup, PgPool};
+    use oteryn_notify::{CaptureSender, Unsubscribe};
+
+    let source =
+        |key: &str| (key == "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY").then(|| "game.test".into());
+    let flags = Flags {
+        enabled: true,
+        weekly_email: true,
+    };
+    let reports = Reports::with_session_source(db.pool.clone(), flags, source);
+    let sender = Arc::new(CaptureSender::default());
+    let worker = |reports| -> std::result::Result<WeeklyEmail, Box<dyn std::error::Error>> {
+        let unsubscribe = Unsubscribe::new(
+            vec![7; 32],
+            "https://portal.example.invalid/unsubscribe".into(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(WeeklyEmail::new(
+            reports,
+            sender.clone(),
+            unsubscribe,
+            "https://portal.example.invalid".into(),
+        )?)
+    };
+
+    reports.email_preference(id(1), true).await?;
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'news',true,false)")
+        .bind(id(1)).execute(&db.pool).await?;
+    let scheduler = worker(reports)?;
+    across_restore(&db.pool, id(1), scheduler.clean())
+        .await
+        .map_err(|e| e.to_string())?;
+    scheduler.clean().await?;
+    drop(scheduler);
+
+    let pool = PgPool::connect_with(
+        db.pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", db.schema.as_str())]),
+    )
+    .await?;
+    let first = outbox::claim(&pool, 2, 120).await?;
+    let [job] = first.as_slice() else {
+        return Err("expected one weekly delivery".into());
+    };
+    assert_eq!(job.kind, DELIVERY_JOB);
+    let disabled = worker(Reports::with_session_source(
+        pool.clone(),
+        Flags {
+            weekly_email: false,
+            ..flags
+        },
+        source,
+    ))?;
+    disabled.deliver(job).await?;
+    assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
+
+    // A worker that restarts after its lease expires claims the same durable job.
+    sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+        .bind(job.id)
+        .execute(&pool)
+        .await?;
+    assert!(!outbox::finish(&pool, job, None, false).await?);
+    let next = outbox::claim(&pool, 2, 120).await?;
+    let [retry] = next.as_slice() else {
+        return Err("expected the expired job to be reclaimed".into());
+    };
+    assert_eq!(retry.id, job.id);
+    assert_eq!(retry.attempts, job.attempts + 1);
+    sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
+        .bind(id(1))
+        .execute(&pool)
+        .await?;
+
+    let delivery = worker(Reports::with_session_source(pool.clone(), flags, source))?;
+    across_restore(&db.pool, id(1), delivery.deliver(retry)).await?;
+    {
+        let emails = sender.emails.lock().map_err(|e| e.to_string())?;
+        let [email] = emails.as_slice() else {
+            return Err("expected the weekly email to be sent".into());
+        };
+        assert_eq!(email.id, retry.id);
+        assert!(
+            email
+                .text
+                .contains(&format!("/pl/account/journal/reports?week={week}"))
+        );
+    }
+    assert!(outbox::finish(&pool, retry, None, false).await?);
+    assert!(outbox::claim(&pool, 2, 120).await?.is_empty());
+    pool.close().await;
+    Ok(())
 }
 
 async fn journal_request(

@@ -268,6 +268,9 @@ pub(crate) async fn erased(
 
 async fn ingest(db: &PgPool, r: &SessionRecord, replay_enabled: bool) -> Result<(), StatusCode> {
     let mut tx = db.begin().await.map_err(unavailable)?;
+    crate::authority::shared_restore_fence(&mut tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,73))")
         .bind(&r.account)
         .execute(&mut *tx)

@@ -165,7 +165,10 @@ async fn exercise(db: &PgPool) -> TestResult {
         "PORTAL_PLAYERDATA_JOURNAL_FAMILIES" => Some("pvp,game_login".into()),
         _ => None,
     });
-    let export = serde_json::to_value(assemble_with(db, owner, &settings).await?)?;
+    let export = serde_json::to_value(
+        crate::authority::tests::across_restore(db, owner, assemble_with(db, owner, &settings))
+            .await?,
+    )?;
     assert_eq!(export["g9"]["hunts"]["availability"], "gap");
     let hunts = export["g9"]["hunts"]["records"]
         .as_array()

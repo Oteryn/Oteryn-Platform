@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use oteryn_characters::ownership::{
-    LiveFeed, account_epoch_with_feed, live_feed, ownership_with_feed, shared_fences,
+    LiveFeed, account_epoch_with_feed, live_feed, ownership_with_feed,
 };
 pub use oteryn_characters::ownership::{Ownership, OwnershipCut};
 
@@ -120,8 +120,9 @@ fn opt_uuid(s: Option<&str>) -> Result<Uuid> {
 pub async fn admit(tx: &mut PgConnection, scope: &Scope) -> Result<Admission> {
     let account_id = uuid(&scope.account).map_err(|_| Error::Conflict)?;
     let items = ITEM_FAMILIES.contains(&scope.family.as_str());
+    shared_restore_fence(tx).await?;
     account(tx, account_id).await?;
-    shared_fences(tx).await?;
+    shared_issuance_fence(tx).await?;
     let restored = restore_generation(tx).await?;
     let recovery = counter(&scope.recovery).map_err(|_| Error::Conflict)?;
     // Zero denotes no restore notice. Once acknowledged, the generation
@@ -357,13 +358,15 @@ mod reads;
 pub use reads::{CollectionEvidence, JournalEvidence, JournalLoginAuthority, LoginPromoter};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// G-9 uses the same issuance, closure and restore fence as the other private
 /// journals; UUID stream admission alone cannot prove a reconciled restore.
+/// Callers must take the shared restore fence before locking the journal account
+/// and stream, so they can also serialize with T72 readers and writers.
 pub(crate) async fn session_fence(tx: &mut PgConnection, subject: Uuid) -> Result<u64> {
     account(tx, subject).await?;
-    shared_fences(tx).await?;
+    shared_issuance_fence(tx).await?;
     restore_generation(tx).await
 }
 
