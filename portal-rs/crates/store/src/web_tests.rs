@@ -1170,14 +1170,15 @@ async fn postgres_maturity_shop_displays_balance_and_gift_refusals() -> TestResu
         ..Flags::default()
     };
     let origins = vec!["https://portal.test".into()];
-    let app = router_with_maturity(
+    let app = router_with_options(
         db.pool.clone(),
         flags,
         backend.clone(),
         origins.clone(),
         true,
+        true,
     );
-    let off = router_with_maturity(db.pool.clone(), flags, backend, origins, false);
+    let off = router_with_options(db.pool.clone(), flags, backend, origins, false, true);
     let response = off
         .oneshot(
             HttpRequest::get("/en/shop/transfer")
@@ -1245,6 +1246,17 @@ async fn postgres_maturity_shop_displays_balance_and_gift_refusals() -> TestResu
 
 struct QuotedCheckout(CheckoutTransferability);
 
+impl QuotedCheckout {
+    fn package() -> Package {
+        Package {
+            key: "test".into(),
+            coins: 100,
+            minor_units: 250,
+            currency: "PLN".into(),
+        }
+    }
+}
+
 impl TopUps for QuotedCheckout {
     fn test_checkout(&self) -> bool {
         true
@@ -1252,12 +1264,7 @@ impl TopUps for QuotedCheckout {
     fn checkout(&self, _: Uuid, _: Uuid, _: Option<String>) -> FutureResult<'_, Option<Checkout>> {
         Box::pin(async move {
             Ok(Some(Checkout {
-                package: Package {
-                    key: "test".into(),
-                    coins: 100,
-                    minor_units: 250,
-                    currency: "PLN".into(),
-                },
+                package: Self::package(),
                 pending: true,
                 status: "checkout-pending".into(),
                 transferability: self.0,
@@ -1265,11 +1272,53 @@ impl TopUps for QuotedCheckout {
         })
     }
     fn packages(&self) -> Vec<Package> {
-        Vec::new()
+        vec![Self::package()]
     }
     fn create(&self, _: Uuid, _: Uuid, _: String) -> FutureResult<'_, Uuid> {
         Box::pin(async { Err(Error::Unavailable) })
     }
+}
+
+#[tokio::test]
+async fn configured_checkout_route_requires_shop_top_up_flag() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unused")?;
+    for top_ups in [false, true] {
+        let app = configured_router_from_lookup(
+            pool.clone(),
+            Some(Arc::new(QuotedCheckout(CheckoutTransferability::Immediate))),
+            |key| match key {
+                "OTERYN_SHOP_ENABLED" | "OTERYN_PAYMENTS_ENABLED" | "OTERYN_WALLET_ENABLED" => {
+                    Some("true".into())
+                }
+                "OTERYN_SHOP_TOP_UPS_ENABLED" => Some(top_ups.to_string()),
+                _ => None,
+            },
+        );
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/shop/test-checkout/invalid");
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::get(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(
+                response.status(),
+                if top_ups {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NOT_FOUND
+                },
+                "GET {path} with OTERYN_SHOP_TOP_UPS_ENABLED={top_ups}"
+            );
+            if !top_ups {
+                let response = app
+                    .clone()
+                    .oneshot(HttpRequest::post(&path).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "POST {path}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1287,22 +1336,31 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
     .await?;
     let (cookie, csrf) = session(&db.pool, account).await?;
     let intent = Uuid::now_v7();
-    let checkout = format!("/en/shop/test-checkout/{intent}");
-    let status = format!("/en/shop/coins?checkout={intent}");
 
-    for (payments, wallet) in [(true, false), (false, true), (true, true)] {
+    for (lang, top_ups, payments, wallet) in [
+        ("en", true, false, true),
+        ("en", true, true, false),
+        ("en", true, true, true),
+        ("en", false, true, true),
+        ("pl", true, true, true),
+        ("pl", false, true, true),
+    ] {
         let app = configured_router_from_lookup(
             db.pool.clone(),
             Some(Arc::new(QuotedCheckout(CheckoutTransferability::Immediate))),
             |key| match key {
-                "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED" => Some("true".into()),
+                "OTERYN_SHOP_ENABLED" => Some("true".into()),
+                "OTERYN_SHOP_TOP_UPS_ENABLED" => Some(top_ups.to_string()),
                 "OTERYN_PAYMENTS_ENABLED" if payments => Some("true".into()),
                 "OTERYN_WALLET_ENABLED" if wallet => Some("true".into()),
                 "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
                 _ => None,
             },
         );
-        let enabled = payments && wallet;
+        let enabled = top_ups && payments && wallet;
+        let checkout = format!("/{lang}/shop/test-checkout/{intent}");
+        let coins = format!("/{lang}/shop/coins");
+        let status = format!("{coins}?checkout={intent}");
         let pay = app
             .clone()
             .oneshot(post_request(
@@ -1314,6 +1372,15 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
         if enabled {
             assert_eq!(pay.status(), StatusCode::SEE_OTHER);
             assert_eq!(pay.headers()[header::LOCATION], status.as_str());
+            let bad_csrf = app
+                .clone()
+                .oneshot(post_request(
+                    &checkout,
+                    &cookie,
+                    "_csrf=invalid&action=pay".into(),
+                )?)
+                .await?;
+            assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
             let invalid = app
                 .clone()
                 .oneshot(post_request(
@@ -1327,7 +1394,7 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
             assert_eq!(
                 pay.status(),
                 StatusCode::NOT_FOUND,
-                "payments={payments}, wallet={wallet}"
+                "top_ups={top_ups}, payments={payments}, wallet={wallet}"
             );
         }
 
@@ -1339,27 +1406,41 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
                     .body(Body::empty())?,
             )
             .await?;
-        assert_eq!(checkout_page.status(), StatusCode::OK);
-        let html = body(checkout_page).await?;
-        let status_text = if enabled {
-            assert!(html.contains("value=\"pay\""));
-            "Choose a test payment result."
-        } else {
-            assert!(!html.contains("method=\"post\""));
-            "Test payment pending."
+        let status_text = match (lang, enabled) {
+            ("pl", true) => "Wybierz wynik płatności testowej.",
+            ("pl", false) => "Oczekiwanie na wynik płatności testowej.",
+            (_, true) => "Choose a test payment result.",
+            (_, false) => "Test payment pending.",
         };
-        assert!(html.contains(status_text));
-        let status_page = app
-            .oneshot(
-                HttpRequest::get(&status)
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(status_page.status(), StatusCode::OK);
-        let html = body(status_page).await?;
-        assert!(html.contains(status_text));
-        assert!(!html.contains("/shop/test-checkout/"));
+        if top_ups {
+            assert_eq!(checkout_page.status(), StatusCode::OK);
+            let html = body(checkout_page).await?;
+            if enabled {
+                assert!(html.contains("value=\"pay\""));
+            } else {
+                assert!(!html.contains("method=\"post\""));
+            }
+            assert!(html.contains(status_text));
+        } else {
+            assert_eq!(checkout_page.status(), StatusCode::NOT_FOUND);
+        }
+        for path in [&coins, &status] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(path)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await?;
+            if path == &status {
+                assert!(html.contains(status_text));
+            }
+            assert!(!html.contains("/shop/test-checkout/"));
+            assert_eq!(html.contains("name=\"package\""), enabled);
+        }
     }
     db.close().await
 }
@@ -1396,7 +1477,7 @@ async fn postgres_maturity_quote_precedes_checkout_confirmation() -> TestResult 
     ] {
         let mut domain = domain(db.pool.clone());
         domain.top_ups = Some(Arc::new(QuotedCheckout(transferability)));
-        let app = router_with_maturity(
+        let app = router_with_options(
             db.pool.clone(),
             Flags {
                 shop: true,
@@ -1406,6 +1487,7 @@ async fn postgres_maturity_quote_precedes_checkout_confirmation() -> TestResult 
             Arc::new(domain),
             Vec::new(),
             flag,
+            true,
         );
         let response = app
             .oneshot(

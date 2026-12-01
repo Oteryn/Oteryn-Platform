@@ -91,8 +91,13 @@ Foreign intents return 404. Finished intents show their persisted status and
 never submit another event. Repeated decisions have stable event IDs; competing
 terminal transitions are serialized by the payment intent lock. A success message
 promises eventual credit, never immediate balance delivery. Receipts, invoice and the outbox use the normal payment path.
-The checkout route is absent outside the testing gate. Transfers also require
-that gate and `OTERYN_SHOP_TRANSFERS_ENABLED=true`; all defaults remain off.
+The checkout route requires the testing gate and `OTERYN_SHOP_TOP_UPS_ENABLED=true`.
+With the top-up switch on, pausing payments or the wallet leaves existing checkout
+pages read-only and removes checkout POST. With the switch off, the owner can
+still read payment status at `/{lang}/shop/coins?checkout={intent_id}` when the
+sandbox provider is configured and Shop is on.
+Transfers also require the testing gate and `OTERYN_SHOP_TRANSFERS_ENABLED=true`;
+all defaults remain off.
 
 The configured transfer policy now reads both accounts' active/verified state
 and D14 `email_change_blocked_until` through identity's `trade_allowed` using the

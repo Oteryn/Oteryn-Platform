@@ -188,21 +188,23 @@ pub fn router(
     backend: Arc<dyn Backend>,
     origins: Vec<String>,
 ) -> Router {
-    router_with_maturity(
+    router_with_options(
         pool,
         flags,
         backend,
         origins,
         oteryn_wallet::coin_maturity_enabled(),
+        true,
     )
 }
 
-fn router_with_maturity(
+fn router_with_options(
     pool: PgPool,
     flags: Flags,
     backend: Arc<dyn Backend>,
     origins: Vec<String>,
     coin_maturity: bool,
+    test_checkout_enabled: bool,
 ) -> Router {
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = origins;
@@ -211,7 +213,7 @@ fn router_with_maturity(
         "/{lang}/shop/authorize-auction/{listing}",
         axum::routing::post(authorize_auction),
     );
-    if (flags.shop || op_auth::enabled()) && backend.test_checkout() {
+    if test_checkout_enabled && (flags.shop || op_auth::enabled()) && backend.test_checkout() {
         let checkout = get(checkout_page);
         let checkout = if flags.top_ups {
             checkout.post(checkout_post)
@@ -258,10 +260,12 @@ fn configured_router_from_lookup(
     let settings = crate::purchase::Settings::from_lookup(&get);
     let roster_authority = get("OTERYN_LCFA_SOURCE_AUTHORITY")
         .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
+    // Payment and wallet pauses restrict checkout to reads while the Shop top-up switch is on.
+    let shop_top_ups_enabled = enabled("OTERYN_SHOP_TOP_UPS_ENABLED");
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
         top_ups: topups.is_some()
-            && enabled("OTERYN_SHOP_TOP_UPS_ENABLED")
+            && shop_top_ups_enabled
             && enabled("OTERYN_PAYMENTS_ENABLED")
             && enabled("OTERYN_WALLET_ENABLED"),
         purchases: settings.purchase_enabled,
@@ -275,11 +279,13 @@ fn configured_router_from_lookup(
             enabled("OTERYN_PREMIUM_ENABLED"),
         )) as Arc<dyn Buy>
     });
-    let routes = router(
+    let routes = router_with_options(
         pool.clone(),
         flags,
         backend::configured_with_purchases(pool, topups, roster_authority, purchases),
         origins,
+        oteryn_wallet::coin_maturity_enabled(),
+        shop_top_ups_enabled,
     );
     if enabled("OTERYN_STORE_CODES_ENABLED") {
         routes.layer(Extension(GiftCodeLink))
