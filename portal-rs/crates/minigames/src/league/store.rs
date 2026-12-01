@@ -8,11 +8,24 @@ use sqlx::{PgPool, Row};
 
 /// Bound pool admission and each transaction's database waits.
 pub(super) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
+    begin_with_lock_timeout(pool, "100ms").await
+}
+
+pub(super) async fn begin_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
+    // Serving reads can wait briefly for the publisher to commit its projection.
+    begin_with_lock_timeout(pool, "300ms").await
+}
+
+async fn begin_with_lock_timeout(
+    pool: &PgPool,
+    lock_timeout: &str,
+) -> Result<Transaction<'static, Postgres>> {
     let mut tx = tokio::time::timeout(std::time::Duration::from_millis(250), pool.begin())
         .await
         .map_err(|_| Error::Unavailable)??;
     tokio::time::timeout(std::time::Duration::from_millis(250), async {
-        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(lock_timeout)
             .execute(&mut *tx)
             .await?;
         sqlx::query("SET LOCAL statement_timeout = '2s'")
@@ -230,7 +243,7 @@ impl<A: Authority> League<A> {
         if !self.flags.ready() || !self.flags.public {
             return Err(Error::Unavailable);
         }
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin_read(&self.pool).await?;
         let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
         let snapshots = self.read_decisions(&mut tx, fence, watermarks, now).await?;
         tx.commit().await?;
