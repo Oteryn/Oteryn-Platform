@@ -553,7 +553,7 @@ impl PublicRepository {
         Self { pool }
     }
     pub async fn article(&self, locale: &str, slug: &str) -> Result<Translation, Error> {
-        self.article_with_alternate(locale, slug)
+        self.article_with_alternate(locale, slug, false)
             .await
             .map(|(article, _)| article)
     }
@@ -561,6 +561,7 @@ impl PublicRepository {
         &self,
         locale: &str,
         slug: &str,
+        allow_other_locale: bool,
     ) -> Result<(Translation, Option<String>), Error> {
         if !matches!(locale, "pl" | "en") || !domain::slug(slug) {
             return Err(Error::NotFound);
@@ -571,16 +572,30 @@ impl PublicRepository {
             article: Translation,
             alternate_slug: Option<String>,
         }
+        // A slug is reserved per locale. Keep the preferred-locale match when
+        // two guides use the same slug, then load editions from that guide's
+        // current published snapshot in the same statement.
         let edition: Edition = sqlx::query_as(
-            "SELECT r.locale,r.title,r.slug,r.summary,r.markdown,a.slug AS alternate_slug
-             FROM wiki_revisions r
-             JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version
+            "WITH matched AS (
+                 SELECT s.guide_id,s.version
+                 FROM wiki_revisions s
+                 JOIN wiki_guides g ON g.id=s.guide_id AND g.revision_version=s.version
+                 WHERE g.status='published' AND g.published_at<=now() AND s.slug=$2
+                   AND (s.locale=$1 OR ($3 AND s.locale=CASE $1 WHEN 'en' THEN 'pl' ELSE 'en' END))
+                 ORDER BY (s.locale=$1) DESC
+                 LIMIT 1
+             )
+             SELECT r.locale,r.title,r.slug,r.summary,r.markdown,a.slug AS alternate_slug
+             FROM matched m
+             JOIN wiki_revisions r ON r.guide_id=m.guide_id AND r.version=m.version
              LEFT JOIN wiki_revisions a ON a.guide_id=r.guide_id AND a.version=r.version
                AND a.locale=CASE r.locale WHEN 'en' THEN 'pl' ELSE 'en' END
-             WHERE g.status='published' AND g.published_at<=now() AND r.locale=$1 AND r.slug=$2",
+             ORDER BY (r.locale=$1) DESC
+             LIMIT 1",
         )
         .bind(locale)
         .bind(slug)
+        .bind(allow_other_locale)
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::NotFound)?;

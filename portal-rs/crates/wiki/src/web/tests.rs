@@ -1502,3 +1502,194 @@ async fn wiki_article_footer_follows_published_translation_slug() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_wiki_article_alias_selects_published_preferred_edition() {
+    use crate::entities::{EntityState, mount};
+    use oteryn_web::chrome::{Shell, middleware};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let repo = db.repo();
+    let actor = db.context();
+    let mut articles = input();
+    articles[0].slug = "pierwsze-kroki".into();
+    articles[1].slug = "getting-started".into();
+    let id = repo.create(actor, &articles, None, "Guide").await.unwrap();
+    repo.transition(actor, id, 1, Action::Submit).await.unwrap();
+    repo.transition(actor, id, 2, Action::Publish)
+        .await
+        .unwrap();
+
+    let mut drafts = input();
+    drafts[0].slug = "getting-started".into();
+    drafts[0].title = "Other guide pl".into();
+    drafts[1].slug = "draft-en".into();
+    let other_id = repo.create(actor, &drafts, None, "Draft").await.unwrap();
+
+    for enabled in [false, true] {
+        let app = mount(
+            public_router(db.pool.clone()),
+            EntityState::new(db.pool.clone(), enabled),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+            },
+            middleware,
+        ));
+        for (lang, canonical_slug, other, slug) in [
+            ("pl", "pierwsze-kroki", "en", "getting-started"),
+            ("en", "getting-started", "pl", "pierwsze-kroki"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(article_alias_request(slug, lang, other))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{lang}, entities={enabled}"
+            );
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            assert_eq!(response.headers()[header::VARY], "Accept-Language, Cookie");
+            let html = body(response).await;
+            assert!(html.contains(&format!("<h1>Guide {lang}</h1>")));
+            let alternate_link = format!(
+                r#"href="/{other}/wiki/articles/{slug}" lang="{other}" hreflang="{other}""#
+            );
+            let article_header = html.split_once(r#"<header class="op-card">"#).unwrap().1;
+            assert!(
+                article_header
+                    .split_once("</header>")
+                    .unwrap()
+                    .0
+                    .contains(&alternate_link)
+            );
+            let footer = html.split_once(r#"<footer class="foot"#).unwrap().1;
+            assert!(
+                footer
+                    .split_once("</footer>")
+                    .unwrap()
+                    .0
+                    .contains(&alternate_link)
+            );
+            for path in ["wiki", "wiki/search?q=dragon"] {
+                let response = get(app.clone(), &format!("/{lang}/{path}")).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html = body(response).await;
+                let canonical = format!("/{lang}/wiki/articles/{canonical_slug}");
+                assert!(html.contains(&format!(r#"href="{canonical}""#)));
+                assert!(!html.contains("draft-"));
+                let response = get(app.clone(), &canonical).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(
+                    body(response)
+                        .await
+                        .contains(&format!("<h1>Guide {lang}</h1>"))
+                );
+            }
+        }
+        for slug in ["draft-en", "missing", "bad%2Fslug"] {
+            let response = app
+                .clone()
+                .oneshot(article_alias_request(slug, "pl", "en"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{slug}");
+        }
+    }
+
+    repo.transition(actor, id, 3, Action::Unpublish)
+        .await
+        .unwrap();
+    repo.restore(actor, id, 4, 1).await.unwrap();
+    let app = public_router(db.pool.clone());
+    let request = || article_alias_request("getting-started", "pl", "en");
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    repo.transition(actor, id, 5, Action::Submit).await.unwrap();
+    repo.transition(actor, id, 6, Action::Publish)
+        .await
+        .unwrap();
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body(response).await.contains("<h1>Guide pl</h1>"));
+
+    repo.transition(actor, other_id, 1, Action::Submit)
+        .await
+        .unwrap();
+    repo.transition(actor, other_id, 2, Action::Publish)
+        .await
+        .unwrap();
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body(response).await.contains("<h1>Other guide pl</h1>"));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_wiki_article_alias_falls_back_to_legacy_source() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    // The current publisher requires both editions, but the schema permits older single-edition rows.
+    sqlx::raw_sql(
+        "WITH guide AS (
+            INSERT INTO wiki_guides (id, status, published_at)
+            VALUES (uuidv7(), 'published', now() - interval '1 year')
+            RETURNING id
+         )
+         INSERT INTO wiki_revisions (id, guide_id, version, locale, title, slug, summary,
+                                     markdown, editor, change_note)
+         SELECT uuidv7(), id, 1, 'en', 'Legacy source', 'legacy-source', 'Summary',
+                'Source text', uuidv7(), '' FROM guide",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let response = public_router(db.pool.clone())
+        .oneshot(article_alias_request("legacy-source", "pl", "en"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(html.contains(r#"<html lang="en">"#));
+    assert!(html.contains("<h1>Legacy source</h1>"));
+    assert!(html.contains("Source text"));
+    assert!(html.contains(r#"href="/pl/wiki" lang="pl" hreflang="pl""#));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn wiki_article_alias_preserves_cookie_vary_after_entity_mount()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    for enabled in [false, true] {
+        let app = crate::entities::mount(
+            public_router(pool.clone()),
+            crate::entities::EntityState::new(pool.clone(), enabled),
+        );
+        for method in [Method::GET, Method::HEAD] {
+            let mut request = article_alias_request("bad%2Fslug", "pl", "en");
+            *request.method_mut() = method;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.headers()[header::VARY], "Accept-Language, Cookie");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+    }
+    Ok(())
+}
+
+fn article_alias_request(slug: &str, preference: &str, accept: &str) -> Request<Body> {
+    Request::get(format!("/wiki/articles/{slug}"))
+        .header(header::COOKIE, format!("portal_language={preference}"))
+        .header(header::ACCEPT_LANGUAGE, accept)
+        .body(Body::empty())
+        .unwrap()
+}

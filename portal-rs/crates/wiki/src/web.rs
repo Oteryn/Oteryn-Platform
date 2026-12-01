@@ -318,9 +318,11 @@ async fn article(
         Err(e) => return failure(e, "en"),
     };
     let slug = uri.path().rsplit('/').next().unwrap_or_default();
-    match repo.article_with_alternate(lang, slug).await {
+    let alias = uri.path().starts_with("/wiki/articles/");
+    match repo.article_with_alternate(lang, slug, alias).await {
         Ok((value, alternate_slug)) => {
             let rendered = domain::render(&value.markdown);
+            let lang = if value.locale == "pl" { "pl" } else { "en" };
             let other = if lang == "en" { "pl" } else { "en" };
             let alternate = match alternate_slug.filter(|slug| domain::slug(slug)) {
                 Some(slug) => format!("/{other}/wiki/articles/{slug}"),

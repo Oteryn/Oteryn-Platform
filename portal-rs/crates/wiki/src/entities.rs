@@ -579,9 +579,12 @@ async fn policy(request: Request, next: Next) -> Response {
     let head = request.method() == axum::http::Method::HEAD;
     let mut response = next.run(request).await;
     if wiki {
+        response
+            .headers_mut()
+            .entry(header::VARY)
+            .or_insert(header::HeaderValue::from_static("Accept-Language"));
         for (name, value) in [
             ("cache-control", "no-store"),
-            ("vary", "Accept-Language"),
             (
                 "content-security-policy",
                 "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
