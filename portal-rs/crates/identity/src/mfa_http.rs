@@ -218,7 +218,8 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     {
         // The MFA password entry is an alias of the protected browser login.
         let mut login = path.replace("/mfa/login", "/login");
-        if request.extensions().get::<StaffHost>().is_some()
+        if (request.extensions().get::<StaffHost>().is_some()
+            || request.extensions().get::<SharedStaffReturn>().is_some())
             && let Some(query) = request.uri().query()
         {
             login.push('?');
@@ -278,6 +279,7 @@ struct Page {
     lang: &'static str,
     language: Language,
     staff: bool,
+    login_action: String,
     csrf: String,
     mode: &'static str,
     failed: bool,
@@ -298,6 +300,7 @@ impl Page {
             lang: language.code(),
             language,
             staff,
+            login_action: String::new(),
             csrf: String::new(),
             mode,
             failed: false,
@@ -388,17 +391,20 @@ async fn show_login(
     (staff, shared): StaffLogin,
 ) -> Result<Response, StatusCode> {
     let rejected = rejection.is_some();
-    if !rejected && let Some(Extension(shared)) = shared {
-        shared.remember(&session).await.map_err(unavailable)?;
+    if !rejected
+        && let Some(staff) = staff.as_deref()
+        && session.account_id().await.is_some()
+    {
+        return Ok(staff_host::return_after_login(staff.destination()));
     }
-    if !rejected && let Some(staff) = &staff {
-        staff.remember_return(&session).await?;
-        if session.account_id().await.is_some() {
-            return staff_host::return_after_login(&session).await;
-        }
-    }
+    let destination = login_destination(staff.as_deref(), shared.as_deref());
     render_page(
         Page {
+            login_action: format!(
+                "/{}{}",
+                language.code(),
+                staff_host::login_suffix(destination)
+            ),
             recovery_notice: if rejected {
                 String::new()
             } else {
@@ -419,6 +425,15 @@ async fn show_login(
     )
     .await
 }
+fn login_destination<'a>(
+    staff: Option<&'a StaffHost>,
+    shared: Option<&'a SharedStaffReturn>,
+) -> Option<&'a str> {
+    staff
+        .and_then(StaffHost::destination)
+        .or_else(|| shared.and_then(SharedStaffReturn::destination))
+}
+
 async fn refusal(
     language: Language,
     session: &BrowserSession,
@@ -513,17 +528,40 @@ async fn pending(
         .map_err(unavailable)?
         .map(|_| token))
 }
+async fn restart_login(
+    language: Language,
+    session: &BrowserSession,
+    staff_login: bool,
+) -> Result<Response, StatusCode> {
+    // Only an issued challenge can carry a staff return into a fresh login.
+    let destination = if staff_login
+        && session
+            .get(PENDING)
+            .await
+            .map_err(unavailable)?
+            .is_some_and(|token| !token.is_empty())
+    {
+        staff_host::pending_return(session).await?
+    } else {
+        None
+    };
+    Ok(redirect(
+        language,
+        &staff_host::login_suffix(destination.as_deref()),
+    ))
+}
+
 async fn show_challenge(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    staff: Option<Extension<StaffHost>>,
+    (staff, shared): StaffLogin,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/"));
     }
     if pending(&context, &session).await?.is_none() {
-        return Ok(redirect(language, "/login"));
+        return restart_login(language, &session, staff.is_some() || shared.is_some()).await;
     }
     render_page(Page::new(language, "challenge", staff.is_some()), &session).await
 }
@@ -581,9 +619,7 @@ async fn home_or_return(
         .await
         .map_err(unavailable)?;
     let target = if shared {
-        staff_host::take_shared_return(session)
-            .await?
-            .or(public_target)
+        staff_host::take_return(session).await?.or(public_target)
     } else {
         public_target
     };
@@ -647,7 +683,7 @@ async fn establish(
     validate_rotated_session(context, session, &authorization).await?;
     crate::sessions_http::complete_login(&context.mfa.pool(), session, auth.account).await?;
     let mut response = if staff {
-        staff_host::return_after_login(session).await?
+        staff_host::return_after_login(staff_host::take_return(session).await?.as_deref())
     } else {
         home_or_return(language, session, shared).await?
     };
@@ -707,14 +743,15 @@ async fn login(
     }
     if session.account_id().await.is_some() {
         record_password_submission(&pool, source, None).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = staff.as_deref() {
+            return Ok(staff_host::return_after_login(staff.destination()));
         }
         return Ok(redirect(language, "/"));
     }
+    let destination = login_destination(staff.as_deref(), shared.as_deref());
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refusal(language, &session, "/login").await;
+        return refusal(language, &session, &staff_host::login_suffix(destination)).await;
     };
     let email = oteryn_identity::accounts::normalize_email(&input.email);
     keys.email = Some(email.clone());
@@ -727,15 +764,6 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
     }
     if let Some(challenge) = challenge.map_err(unavailable)? {
-        // The logout rotation drops the session; the challenge session keeps
-        // a valid post-login target so `establish` can return to it.
-        let staff_target = if staff.is_some() || shared.is_some() {
-            staff_host::pending_return(&session)
-                .await
-                .map_err(unavailable)?
-        } else {
-            None
-        };
         let public_target = if staff.is_none() {
             crate::login_http::pending_return(&session)
                 .await
@@ -754,7 +782,7 @@ async fn login(
         if let Some(code) = referral {
             session.set(REFERRAL, &code).await.map_err(unavailable)?;
         }
-        staff_host::keep_return(&session, staff_target)
+        staff_host::keep_return(&session, destination)
             .await
             .map_err(unavailable)?;
         crate::login_http::keep_return(&session, public_target)
@@ -811,12 +839,12 @@ async fn login(
         .map_err(unavailable)?;
         validate_rotated_session(&context, &session, &authorization).await?;
         crate::sessions_http::complete_login(&context.mfa.pool(), &session, account).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = staff.as_deref() {
+            return Ok(staff_host::return_after_login(staff.destination()));
         }
         return home_or_return(language, &session, false).await;
     }
-    refusal(language, &session, "/login").await
+    refusal(language, &session, &staff_host::login_suffix(destination)).await
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -854,7 +882,7 @@ async fn challenge(
         return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+        return restart_login(language, &session, staff.is_some() || shared.is_some()).await;
     };
     let id = context
         .mfa
@@ -906,7 +934,7 @@ async fn email(
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ((staff, shared), peer): (StaffLogin, Option<Extension<ConnectInfo<SocketAddr>>>),
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
@@ -928,7 +956,7 @@ async fn email(
         return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+        return restart_login(language, &session, staff.is_some() || shared.is_some()).await;
     };
     let id = context
         .mfa
@@ -955,7 +983,7 @@ async fn email(
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
-        return Ok(redirect(language, "/login"));
+        return restart_login(language, &session, staff.is_some() || shared.is_some()).await;
     };
     let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");

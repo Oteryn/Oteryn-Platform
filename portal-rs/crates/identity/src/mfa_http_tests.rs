@@ -8,22 +8,8 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
         (Language::Pl, "Nie udało się potwierdzić kodu."),
     ] {
         let mut page = Page {
-            lang: language.code(),
-            language,
-            staff: false,
-            csrf: String::new(),
-            mode: "challenge",
             failed: true,
-            recovery_notice: String::new(),
-            passkeys_enabled: false,
-            recovery_enabled: false,
-            secret: String::new(),
-            codes: vec![],
-            devices: vec![],
-            remaining_codes: 0,
-            native_enabled: false,
-            native_devices: vec![],
-            turnstile: Widget::default(),
+            ..Page::new(language, "challenge", false)
         };
         let rendered = page.render()?;
         assert!(rendered.contains(&format!(

@@ -47,20 +47,33 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
         .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
 }
 
-/// The shared host keeps public login and carries only role confirmation returns.
+/// Validated destination from this login request on the shared host.
 #[derive(Clone)]
 pub(crate) struct SharedStaffReturn(Option<String>);
 
 impl SharedStaffReturn {
-    pub(crate) async fn remember(self, session: &BrowserSession) -> Result<(), sqlx::Error> {
-        keep_return(session, self.0).await
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.0.as_deref()
     }
 }
 
-fn shared_return_path(target: &str) -> Option<&str> {
-    let target = oteryn_admin::web::admin_return_path(target)?;
-    let path = target.split_once('?').map_or(target, |(path, _)| path);
-    matches!(path, "/en/admin/roles/confirm" | "/pl/admin/roles/confirm").then_some(target)
+fn login_destination(request: &Request) -> Option<String> {
+    if !login_path(request.uri().path())
+        || !matches!(*request.method(), Method::GET | Method::HEAD | Method::POST)
+    {
+        return None;
+    }
+    let input: LoginQuery = serde_urlencoded::from_str(request.uri().query()?).ok()?;
+    oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
+}
+
+pub(crate) fn login_suffix(destination: Option<&str>) -> String {
+    if let Some(destination) = destination
+        && let Ok(query) = serde_urlencoded::to_string([("next", destination)])
+    {
+        return format!("/login?{query}");
+    }
+    "/login".to_owned()
 }
 
 async fn shared_boundary(
@@ -69,17 +82,10 @@ async fn shared_boundary(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    let login = login_path(path);
-    if (login || unlocalized(path) == "/mfa/challenge") && config.matches_host(request.headers()) {
-        let target = if login && request.method() == Method::GET {
-            request
-                .uri()
-                .query()
-                .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
-                .and_then(|input| shared_return_path(&input.next).map(str::to_owned))
-        } else {
-            None
-        };
+    if (login_path(path) || matches!(unlocalized(path), "/mfa/challenge" | "/mfa/email"))
+        && config.matches_host(request.headers())
+    {
+        let target = login_destination(&request);
         request.extensions_mut().insert(SharedStaffReturn(target));
     }
     next.run(request).await
@@ -103,18 +109,7 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path) {
-        let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
-            })
-        } else {
-            None
-        };
+        let destination = login_destination(&request);
         request.extensions_mut().insert(StaffHost {
             origin: config.csrf_origin(),
             destination,
@@ -186,38 +181,34 @@ pub(crate) async fn shell(
 }
 
 impl StaffHost {
-    pub(crate) async fn remember_return(&self, session: &BrowserSession) -> Result<(), StatusCode> {
-        if self.destination.is_some() {
-            session
-                .set(RETURN, &self.destination)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        }
-        Ok(())
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
     }
 }
 
-/// Carry the staff-only target across the rotation that starts an MFA challenge.
-pub(crate) async fn pending_return(
-    session: &BrowserSession,
-) -> Result<Option<String>, sqlx::Error> {
-    Ok(session.get(RETURN).await?.flatten())
-}
-
+// Written only to the freshly rotated session, before publishing the challenge
+// token. Login GETs and retries never write a destination into an existing challenge.
 pub(crate) async fn keep_return(
     session: &BrowserSession,
-    target: Option<String>,
+    target: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    if target.is_some() {
-        session.set(RETURN, &target).await?;
+    if let Some(target) = target {
+        session.set(RETURN, &Some(target.to_owned())).await?;
     }
     Ok(())
 }
 
-async fn take_return(session: &BrowserSession) -> Result<Option<String>, StatusCode> {
-    let target = pending_return(session)
+pub(crate) async fn pending_return(session: &BrowserSession) -> Result<Option<String>, StatusCode> {
+    let target = session
+        .get(RETURN)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .flatten();
+    Ok(target.filter(|path| oteryn_admin::web::admin_return_path(path).is_some()))
+}
+
+pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, StatusCode> {
+    let target = pending_return(session).await?;
     if target.is_some() {
         session
             .set(RETURN, &None)
@@ -227,23 +218,8 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, StatusC
     Ok(target)
 }
 
-pub(crate) async fn take_shared_return(
-    session: &BrowserSession,
-) -> Result<Option<String>, StatusCode> {
-    Ok(take_return(session)
-        .await?
-        .filter(|target| shared_return_path(target).is_some()))
-}
-
-pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
-    let target = take_return(session).await?;
-    Ok(Redirect::to(
-        target
-            .as_deref()
-            .and_then(oteryn_admin::web::admin_return_path)
-            .unwrap_or("/admin"),
-    )
-    .into_response())
+pub(crate) fn return_after_login(target: Option<&str>) -> Response {
+    Redirect::to(target.unwrap_or("/admin")).into_response()
 }
 
 pub(crate) fn title(language: Language) -> String {
