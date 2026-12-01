@@ -782,6 +782,67 @@ fn enforcement_on(restore_notice: bool) -> Values {
     values
 }
 
+#[test]
+fn enforcement_expiry_requires_a_qualified_exchange() -> TestResult {
+    let mut values = enforcement_on(true);
+    values.insert(
+        "PORTAL_GAME_ENFORCEMENT_PROFILES".into(),
+        r#"["MUTE"]"#.into(),
+    );
+    values.extend(
+        [
+            ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+            ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
+            ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
+            ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    );
+    let wanted = enforcement::Profiles::parse(Some(r#"["MUTE"]"#))?;
+    let config = Configuration::new(values.clone())?;
+    assert_eq!(config.enforcement_expiry_profiles()?, wanted);
+    assert!(!config.enforcement_browser_available());
+
+    let mut without_restore = values.clone();
+    without_restore.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
+    let config = Configuration::new(without_restore)?;
+    assert_eq!(config.enforcement_expiry_profiles()?, wanted);
+    assert!(config.enforcement_browser_available());
+
+    for (key, value) in [
+        ("OTERYN_ENV", "production"),
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED", "false"),
+        ("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["BAN"]"#),
+        ("PORTAL_GAME_ENFORCEMENT_REQUESTS_PER_MINUTE", "0"),
+        ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "?"),
+        (RESTORE_IDENTITY, ENFORCEMENT_RESULTS),
+        (enforcement::READER_IDENTITY, ""),
+        (enforcement::RESULTS_IDENTITY, ""),
+    ] {
+        let mut invalid = values.clone();
+        invalid.insert(key.into(), value.into());
+        assert_eq!(
+            Configuration::new(invalid)?.enforcement_expiry_profiles()?,
+            enforcement::Profiles::default(),
+            "{key}"
+        );
+    }
+
+    let mut no_tls = values.clone();
+    no_tls.retain(|key, _| !key.starts_with("OTERYN_INTERNAL_TLS_"));
+    assert_eq!(
+        Configuration::new(no_tls)?.enforcement_expiry_profiles()?,
+        enforcement::Profiles::default()
+    );
+    values.remove("OTERYN_INTERNAL_TLS_BIND");
+    assert!(
+        Configuration::new(values)?
+            .enforcement_expiry_profiles()
+            .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> TestResult {
     let app = app_without_lcfa(&enforcement_on(false)).await?;
