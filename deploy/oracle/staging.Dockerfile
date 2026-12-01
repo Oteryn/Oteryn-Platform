@@ -24,6 +24,7 @@ FROM sources AS builder
 COPY static ./static
 COPY test-support ./test-support
 COPY docs ./docs
+COPY --from=e2e support/admin-control-results.json /src/e2e/support/admin-control-results.json
 COPY --from=contracts . /docs/contracts
 COPY --from=oracle prepare-platform.sh /deploy/oracle/prepare-platform.sh
 COPY --from=oracle Caddyfile /deploy/oracle/Caddyfile

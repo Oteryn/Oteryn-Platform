@@ -260,6 +260,19 @@ class StagingDeploy(unittest.TestCase):
                 self.assertTrue((HERE / name).is_file())
                 self.assertIn(f'COPY --from=oracle {name} /deploy/oracle/{name}', builder)
 
+    def test_builder_image_supplies_admin_control_fixture(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
+            staging.build(checkout, SHA, 'builder')
+        self.assertIn(f'e2e={checkout / "portal-rs/e2e"}', run.call_args.args[0])
+
+        fixture = 'support/admin-control-results.json'
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
+        self.assertIn(f'COPY --from=e2e {fixture} /src/e2e/{fixture}\n', builder)
+        self.assertTrue((HERE.parents[1] / 'portal-rs/e2e' / fixture).is_file())
+
     def test_daemon_queues_before_parent_returns_and_preserves_pending_status(self):
         staging = self.staging
         with patch.object(staging, 'production_idle'), patch.object(staging.os, 'fork', return_value=123), \
