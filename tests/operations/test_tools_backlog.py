@@ -136,6 +136,42 @@ class CloudflareToolTests(unittest.TestCase):
             self.assertIs(redirect, validation.browser_observation(url))
             probe.assert_called_once()
 
+    def test_browser_follows_localized_portal_routes(self):
+        validation = load("oteryn-public-edge-validation")
+        origin = f"https://{validation.WWW}"
+        terminal = {"http_code": 200, "returncode": 0, "redirect_url": None}
+        for path, localized in (
+            ("/", "/pl"),
+            ("/login?locale=en", "/en/login"),
+            ("/register", "/pl/register"),
+            ("/forgot-password", "/en/forgot-password"),
+            ("/news", "/pl/news"),
+            ("/highscores", "/pl/rankings/level"),
+        ):
+            with self.subTest(path=path, localized=localized):
+                redirect = {"http_code": 301, "returncode": 0, "redirect_url": origin + localized}
+                with mock.patch.object(validation, "http_observation", side_effect=[redirect, terminal]) as probe:
+                    self.assertIs(terminal, validation.browser_observation(origin + path))
+                    self.assertEqual([origin + path, origin + localized], [call.args[0] for call in probe.call_args_list])
+
+    def test_browser_rejects_redirects_outside_the_probe_route_or_origin(self):
+        validation = load("oteryn-public-edge-validation")
+        origin = f"https://{validation.WWW}"
+        for target in (
+            f"{origin}/pl/news",
+            f"{origin}/pl/highscores",
+            f"{origin}/de/rankings/level",
+            f"https://{validation.GATEWAY}/pl/rankings/level",
+            f"http://{validation.WWW}/pl/rankings/level",
+            f"{origin}:444/pl/rankings/level",
+            f"https://viewer@{validation.WWW}/pl/rankings/level",
+        ):
+            with self.subTest(target=target):
+                redirect = {"http_code": 301, "returncode": 0, "redirect_url": target}
+                with mock.patch.object(validation, "http_observation", return_value=redirect) as probe:
+                    self.assertIs(redirect, validation.browser_observation(origin + "/highscores"))
+                    probe.assert_called_once()
+
 
 class NativeProtocolFixtureTests(unittest.TestCase):
     def test_native_selection_rejects_inconsistent_transport(self):
