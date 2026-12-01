@@ -3161,6 +3161,7 @@ dependencies = [
  "fluent-bundle",
  "futures-util",
  "getrandom 0.4.3",
+ "hmac 0.12.1",
  "html5ever",
  "http-body-util",
  "hyper",

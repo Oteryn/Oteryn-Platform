@@ -33,8 +33,8 @@ impl Credentials {
 }
 /// None is the same refusal for absent, disabled, unverified and MFA-protected accounts.
 /// This password-only path never signs in an MFA-protected account; those go through
-/// [`crate::mfa::Mfa::begin_login`] and then [`crate::mfa::Mfa::complete`] (or a trusted
-/// device), which the web login adapter calls when MFA is configured.
+/// [`crate::mfa::Mfa::begin_login`] and then [`crate::mfa::Mfa::complete_browser`]
+/// when browser MFA is configured.
 pub async fn authenticate(
     pool: &PgPool,
     input: Credentials,

@@ -7,6 +7,7 @@
 {% if mode == "login" %}
 <form class="op-stack" method="post" action="/{{ lang }}/login">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="mfa_attempt" value="{{ attempt }}">
 <div class="op-field"><label for="email">{{ self.text("register-email") }}</label><input class="op-input" id="email" name="email" type="email" autocomplete="username" maxlength="254" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 <div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary">{{ self.text("shell-login") }}</button></form>
@@ -24,6 +25,7 @@
 {% else if mode == "challenge" %}
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/challenge">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="mfa_attempt" value="{{ attempt }}">
 <div class="op-field"><label for="code">{{ self.text("mfa-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" maxlength="64" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 <label><input type="checkbox" name="remember" value="yes"> {{ self.text("mfa-remember") }}</label>
 <button class="op-button op-button--primary">{{ self.text("mfa-verify") }}</button></form>

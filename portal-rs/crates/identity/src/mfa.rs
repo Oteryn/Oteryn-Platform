@@ -11,6 +11,9 @@ use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
 
+#[path = "mfa_browser.rs"]
+pub mod browser;
+
 type Tx<'a> = Transaction<'a, Postgres>;
 const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1J0cWNnLg$5wDTmQ1PJJorXDWlZfJnbjZkEATuPz4DMxaPpZ9azV0";
 static RECOVERY_HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -580,8 +583,19 @@ impl Mfa {
         remember: bool,
     ) -> Result<Option<Authenticated>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let Some((id, state, hash)) = Self::valid(&mut tx, challenge, "challenge").await? else {
-            Self::refuse(tx, None).await?;
+        let auth = self.complete_in(&mut tx, challenge, code, remember).await?;
+        tx.commit().await?;
+        Ok(auth)
+    }
+    async fn complete_in(
+        &self,
+        tx: &mut Tx<'_>,
+        challenge: &str,
+        code: &str,
+        remember: bool,
+    ) -> Result<Option<Authenticated>, sqlx::Error> {
+        let Some((id, state, hash)) = Self::valid(tx, challenge, "challenge").await? else {
+            Self::audit(tx, None, "mfa.refused").await?;
             return Ok(None);
         };
         let code = code.trim();
@@ -592,7 +606,7 @@ impl Mfa {
             )
             .bind(id)
             .bind(step)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             true
         } else if valid_token(code) {
@@ -601,7 +615,7 @@ impl Mfa {
             )
             .bind(id)
             .bind(digest(&code.to_ascii_lowercase()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
             if used == 1 {
@@ -609,27 +623,26 @@ impl Mfa {
                 true
             } else {
                 factor = "email";
-                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut *tx).await?.rows_affected()==1
+                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut **tx).await?.rows_affected()==1
             }
         } else {
             false
         };
         if !accepted {
-            Self::refuse(tx, Some(id)).await?;
+            Self::audit(tx, Some(id), "mfa.refused").await?;
             return Ok(None);
         }
         sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 OR (purpose='email' AND parent_hash=$1)")
             .bind(digest(challenge))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        let grant = Self::token(&mut tx, id, &state, &hash, "grant", None, 86400).await?;
+        let grant = Self::token(tx, id, &state, &hash, "grant", None, 86400).await?;
         let trusted = if remember {
-            Some(Self::token(&mut tx, id, &state, &hash, "trusted", None, 30 * 86400).await?)
+            Some(Self::token(tx, id, &state, &hash, "trusted", None, 30 * 86400).await?)
         } else {
             None
         };
-        Self::audit(&mut tx, Some(id), &format!("mfa.login.{factor}")).await?;
-        tx.commit().await?;
+        Self::audit(tx, Some(id), &format!("mfa.login.{factor}")).await?;
         Ok(Some(Authenticated {
             account: id,
             grant,
@@ -643,6 +656,19 @@ impl Mfa {
         device: &str,
     ) -> Result<Option<Authenticated>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        let auth = self.trust_in(&mut tx, challenge, device).await?;
+        tx.commit().await?;
+        Ok(auth)
+    }
+    async fn trust_in(
+        &self,
+        tx: &mut Tx<'_>,
+        challenge: &str,
+        device: &str,
+    ) -> Result<Option<Authenticated>, sqlx::Error> {
+        // Roll back the rotation alone if the challenge or device expires
+        // while waiting for the token row.
+        let mut tx = sqlx::Acquire::begin(tx).await?;
         let Some((id, state, hash)) = Self::valid(&mut tx, challenge, "challenge").await? else {
             Self::refuse(tx, None).await?;
             return Ok(None);
@@ -826,7 +852,10 @@ redacted_debug!(
     Enrollment,
     Challenge,
     Authenticated,
-    SessionAuthorization
+    SessionAuthorization,
+    browser::BrowserProof<'_>,
+    browser::Factor<'_>,
+    browser::LoginResponse
 );
 
 /// Bounded expiry cleanup, safe to schedule while account features are disabled.

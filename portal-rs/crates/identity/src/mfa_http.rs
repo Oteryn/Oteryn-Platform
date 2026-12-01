@@ -7,7 +7,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{ConnectInfo, OriginalUri, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -16,7 +16,10 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, Mfa},
+    mfa::{
+        Mfa,
+        browser::{BrowserProof, Factor, LoginResponse},
+    },
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
@@ -105,7 +108,7 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
             audit_account_refusal,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
-            (sessions, admin_host),
+            (sessions, admin_host, context.mfa.clone()),
             mfa_session,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
@@ -122,7 +125,7 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
         .layer(axum::middleware::from_fn(rewrite_login))
 }
 async fn mfa_session(
-    State((layer, admin_host)): State<(SessionLayer, Option<String>)>,
+    State((layer, admin_host, mfa)): State<(SessionLayer, Option<String>, Mfa)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -139,8 +142,82 @@ async fn mfa_session(
         let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
         csrf.trusted_origins = vec![format!("https://{}", host.to_ascii_lowercase())];
     }
+    if let Err(status) = bind_browser(&mfa, &mut request).await {
+        return status.into_response();
+    }
     session::middleware(State(layer), request, next).await
 }
+#[derive(Clone)]
+struct BrowserBinding {
+    retry_token: String,
+    retry_account: Option<uuid::Uuid>,
+}
+
+async fn bind_browser(mfa: &Mfa, request: &mut Request) -> Result<(), StatusCode> {
+    if request.method() != Method::POST
+        || !matches!(
+            request.uri().path(),
+            "/mfa/login"
+                | "/en/mfa/login"
+                | "/pl/mfa/login"
+                | "/mfa/challenge"
+                | "/en/mfa/challenge"
+                | "/pl/mfa/challenge"
+        )
+    {
+        return Ok(());
+    }
+    let Some(token) = unique_cookie(request.headers(), session::COOKIE_NAME).filter(|token| {
+        token.len() == 64
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) else {
+        return Ok(());
+    };
+    let retry_token = mfa.browser_retry_token(token).map_err(unavailable)?;
+    let retry_account = mfa
+        .browser_retry_account(&retry_token)
+        .await
+        .map_err(unavailable)?;
+    if retry_account.is_some() {
+        // A stale cookie can resolve the anonymous receipt only on these POSTs.
+        // Session middleware still verifies the original CSRF token and origin.
+        let mut cookies: Vec<_> = cookie_pairs(request.headers())
+            .filter(|(name, _)| *name != session::COOKIE_NAME)
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        cookies.push(format!("{}={retry_token}", session::COOKIE_NAME));
+        let value =
+            HeaderValue::from_str(&cookies.join("; ")).map_err(|_| StatusCode::BAD_REQUEST)?;
+        request.headers_mut().insert(header::COOKIE, value);
+    }
+    request.extensions_mut().insert(BrowserBinding {
+        retry_token,
+        retry_account,
+    });
+    Ok(())
+}
+
+impl BrowserBinding {
+    async fn proof<'a>(
+        &self,
+        session: &BrowserSession,
+        staff: bool,
+        attempt: &'a str,
+    ) -> Result<BrowserProof<'a>, StatusCode> {
+        Ok(BrowserProof {
+            previous_hash: session
+                .identity_hash()
+                .await
+                .ok_or(StatusCode::UNAUTHORIZED)?,
+            retry_token: self.retry_token.clone(),
+            staff,
+            attempt,
+        })
+    }
+}
+
 async fn audit_account_refusal(
     State(mfa): State<Mfa>,
     Extension(session): Extension<BrowserSession>,
@@ -244,6 +321,7 @@ struct Page {
     language: Language,
     staff: bool,
     csrf: String,
+    attempt: String,
     mode: &'static str,
     failed: bool,
     recovery_notice: String,
@@ -261,6 +339,7 @@ impl Page {
             language,
             staff,
             csrf: String::new(),
+            attempt: String::new(),
             mode,
             failed: false,
             recovery_notice: String::new(),
@@ -330,6 +409,9 @@ async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Respons
     if page.mode != "codes" {
         page.csrf = session.csrf_token().await.map_err(unavailable)?;
     }
+    if matches!(page.mode, "login" | "challenge") && page.attempt.is_empty() {
+        page.attempt = oteryn_identity::mfa::random_token().map_err(unavailable)?;
+    }
     let mut response = oteryn_web::render(&page);
     TurnstileCsp::mark(&mut response, &page.turnstile);
     if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
@@ -341,7 +423,10 @@ async fn show_login(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
-    flags: Option<Extension<FeatureFlags>>,
+    (flags, attempt): (
+        Option<Extension<FeatureFlags>>,
+        Option<Extension<RetryAttempt>>,
+    ),
     headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
     staff: Option<Extension<StaffHost>>,
@@ -355,6 +440,9 @@ async fn show_login(
     }
     render_page(
         Page {
+            attempt: attempt
+                .map(|Extension(attempt)| attempt.0)
+                .unwrap_or_default(),
             recovery_notice: if rejected {
                 String::new()
             } else {
@@ -511,21 +599,20 @@ async fn charge(
     }
     Ok(())
 }
-fn device_cookie(headers: &HeaderMap) -> Option<String> {
-    let mut values = headers
+fn cookie_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
-        .filter(|(k, _)| *k == TRUSTED)
-        .map(|(_, v)| v.to_owned());
+}
+fn unique_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = cookie_pairs(headers)
+        .filter(|(key, _)| *key == name)
+        .map(|(_, value)| value);
     let first = values.next()?;
-    if values.next().is_some() {
-        None
-    } else {
-        Some(first)
-    }
+    values.next().is_none().then_some(first)
 }
 async fn validate_rotated_session(
     context: &Context,
@@ -545,51 +632,61 @@ async fn validate_rotated_session(
         StatusCode::UNAUTHORIZED
     })
 }
-async fn establish(
-    context: &Context,
+async fn login_location(
     language: Language,
     session: &BrowserSession,
-    auth: Authenticated,
     staff: bool,
-) -> Result<Response, StatusCode> {
-    let authorization = context
-        .mfa
-        .authorize_session(&auth)
-        .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    session
-        .set(PENDING, &String::new())
-        .await
-        .map_err(unavailable)?;
-    session::rotate(
-        session,
-        PrivilegeChange::AuthorizedLogin(auth.account, authorization.generation()),
-    )
-    .await
-    .map_err(unavailable)?;
-    if let Err(error) = session.set(GRANT, &auth.grant).await {
-        session::rotate(session, PrivilegeChange::Logout)
+) -> Result<String, StatusCode> {
+    if staff {
+        let target = staff_host::pending_return(session)
             .await
             .map_err(unavailable)?;
-        return Err(unavailable(error));
+        return Ok(target
+            .as_deref()
+            .and_then(oteryn_admin::web::admin_return_path)
+            .unwrap_or("/admin")
+            .to_owned());
     }
-    validate_rotated_session(context, session, &authorization).await?;
-    crate::sessions_http::complete_login(&context.mfa.pool(), session, auth.account).await?;
-    let mut response = if staff {
-        staff_host::return_after_login(session).await?
-    } else {
-        home_or_return(language, session).await?
-    };
-    if let Some(device) = auth.trusted {
+    Ok(crate::login_http::pending_return(session)
+        .await
+        .map_err(unavailable)?
+        .unwrap_or_else(|| format!("/{}/", language.code())))
+}
+
+fn completed(login: LoginResponse) -> Result<Response, StatusCode> {
+    let mut response = Redirect::to(&login.location).into_response();
+    if !login.staff {
+        *response.status_mut() = StatusCode::FOUND;
+    }
+    let headers = response.headers_mut();
+    if let Some(device) = login.trusted {
         let value = HeaderValue::from_str(&format!(
             "{TRUSTED}={device}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
         ))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        response.headers_mut().append(header::SET_COOKIE, value);
+        headers.append(header::SET_COOKIE, value);
     }
+    let cookie = HeaderValue::from_str(&format!(
+        "{}={}; Secure; HttpOnly; SameSite=Lax; Path=/",
+        session::COOKIE_NAME,
+        login.session,
+    ))
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    headers.append(header::SET_COOKIE, cookie);
     Ok(response)
 }
+
+#[derive(Clone)]
+struct RetryAttempt(String);
+
+#[derive(Deserialize)]
+struct LoginInput {
+    #[serde(flatten)]
+    credentials: Credentials,
+    #[serde(default)]
+    mfa_attempt: String,
+}
+
 async fn login(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
@@ -598,20 +695,28 @@ async fn login(
         Option<Extension<RateLimiter>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
+    (headers, uri, flags, browser): (
+        HeaderMap,
+        OriginalUri,
+        Option<Extension<FeatureFlags>>,
+        Option<Extension<BrowserBinding>>,
+    ),
     (turnstile, admitted, staff): (
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
         Option<Extension<StaffHost>>,
     ),
-    form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
+    form: Result<Form<LoginInput>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
+        let attempt = form
+            .ok()
+            .map(|Form(input)| Extension(RetryAttempt(input.mfa_attempt)));
         return show_login(
             Extension(language),
             Extension(session),
             uri,
-            flags,
+            (flags, attempt),
             headers,
             turnstile,
             staff,
@@ -642,21 +747,72 @@ async fn login(
         }
         return Ok(redirect(language, "/"));
     }
-    let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
+    let Some(Form(input)) = form.ok().filter(|Form(input)| input.credentials.valid()) else {
         record_password_submission(&pool, source, None).await?;
         return refusal(language, &session, "/login").await;
     };
+    let LoginInput {
+        credentials: input,
+        mfa_attempt,
+    } = input;
     let email = oteryn_identity::accounts::normalize_email(&input.email);
     keys.email = Some(email.clone());
     if let Err(error) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
         record_password_submission(&pool, source, None).await?;
         return Ok(error.response(language, false));
     }
+    let browser = browser.ok_or(StatusCode::UNAUTHORIZED)?.0;
+    let device = unique_cookie(&headers, TRUSTED);
+    if let Some(account) = browser.retry_account {
+        let proof = browser
+            .proof(&session, staff.is_some(), &mfa_attempt)
+            .await?;
+        let response = context
+            .mfa
+            .retry_browser(
+                &proof,
+                account,
+                Factor::Device {
+                    token: device.unwrap_or_default(),
+                    credentials: &input,
+                },
+            )
+            .await
+            .map_err(unavailable)?;
+        record_password_submission(&pool, source, response.is_none().then_some(email.as_str()))
+            .await?;
+        return match response {
+            Some(login) => completed(login),
+            None => Err(StatusCode::FORBIDDEN),
+        };
+    }
     let challenge = context.mfa.begin_login(&input).await;
     if !matches!(challenge, Ok(None)) {
         record_password_submission(&pool, source, None).await?;
     }
     if let Some(challenge) = challenge.map_err(unavailable)? {
+        if let Some(device) = device {
+            let proof = browser
+                .proof(&session, staff.is_some(), &mfa_attempt)
+                .await?;
+            let location = login_location(language, &session, staff.is_some()).await?;
+            if let Some(login) = context
+                .mfa
+                .complete_browser(
+                    &proof,
+                    &challenge.token,
+                    Factor::Device {
+                        token: device,
+                        credentials: &input,
+                    },
+                    location,
+                )
+                .await
+                .map_err(unavailable)?
+            {
+                return completed(login);
+            }
+        }
         // Carry the selected post-login target across the anonymous reset.
         let target = if staff.is_some() {
             staff_host::pending_return(&session).await
@@ -689,15 +845,6 @@ async fn login(
             .set(PENDING, &challenge.token)
             .await
             .map_err(unavailable)?;
-        if let Some(device) = device_cookie(&headers)
-            && let Some(auth) = context
-                .mfa
-                .trust(&challenge.token, &device)
-                .await
-                .map_err(unavailable)?
-        {
-            return establish(&context, language, &session, auth, staff.is_some()).await;
-        }
         return Ok(redirect(language, CHALLENGE_PATH));
     }
     let authorization = context.mfa.password_session(input).await;
@@ -737,6 +884,7 @@ struct Input {
     password: String,
     code: String,
     remember: Option<String>,
+    mfa_attempt: String,
     device: String,
 }
 async fn challenge(
@@ -748,7 +896,7 @@ async fn challenge(
         Option<Extension<StaffHost>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    headers: HeaderMap,
+    (headers, browser): (HeaderMap, Option<Extension<BrowserBinding>>),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
@@ -769,15 +917,21 @@ async fn challenge(
     {
         return Ok(*r);
     }
-    let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+    let browser = browser.ok_or(StatusCode::UNAUTHORIZED)?.0;
+    let (token, id) = if let Some(account) = browser.retry_account {
+        (None, account)
+    } else {
+        let Some(token) = pending(&context, &session).await? else {
+            return Ok(redirect(language, "/login"));
+        };
+        let id = context
+            .mfa
+            .pending_account(&token)
+            .await
+            .map_err(unavailable)?
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        (Some(token), id)
     };
-    let id = context
-        .mfa
-        .pending_account(&token)
-        .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
     if let Err(r) = charge(
         &limiter,
         peer,
@@ -794,21 +948,33 @@ async fn challenge(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
-    if let Some(auth) = context
-        .mfa
-        .complete(
-            &token,
-            &input.code,
-            input.remember.as_deref() == Some("yes"),
-        )
-        .await
-        .map_err(unavailable)?
-    {
-        return establish(&context, language, &session, auth, staff.is_some()).await;
+    let proof = browser
+        .proof(&session, staff.is_some(), &input.mfa_attempt)
+        .await?;
+    let factor = Factor::Answer {
+        code: &input.code,
+        remember: input.remember.as_deref() == Some("yes"),
+    };
+    let response = if let Some(token) = &token {
+        let location = login_location(language, &session, staff.is_some()).await?;
+        context
+            .mfa
+            .complete_browser(&proof, token, factor, location)
+            .await
+    } else {
+        context.mfa.retry_browser(&proof, id, factor).await
+    }
+    .map_err(unavailable)?;
+    if let Some(login) = response {
+        return completed(login);
     }
     crate::login_http::record_failure(&context.mfa.pool()).await;
+    if token.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     refusal(language, &session, CHALLENGE_PATH).await
 }
+
 async fn email(
     State(context): State<Context>,
     supplied: Option<Extension<RateLimiter>>,
