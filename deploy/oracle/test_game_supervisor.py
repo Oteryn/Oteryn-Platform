@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import runpy
+import shlex
 import shutil
 import signal
 from pathlib import Path
@@ -141,6 +142,203 @@ class DatabaseCertificateTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory(dir=root) as work, patch.object(DB.os, 'fchown'):
                     leaf = DB.issue_server_certificate(ca.parent, root / 'server/server.key', Path(work))
                     DB.run('openssl', 'verify', '-CAfile', str(old_client), str(leaf))
+
+
+class GameplayCertificateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.root = root / 'controller'
+        self.base = root / 'game'
+        self.node = self.base / 'node/node.toml'
+        caddy = root / 'caddy'
+        source = caddy / 'acme/game.oteryn.com'
+        secrets = self.node.parent / 'secrets'
+        source.mkdir(parents=True)
+        secrets.mkdir(parents=True)
+        self.cert = source / 'game.oteryn.com.crt'
+        self.key = source / 'game.oteryn.com.key'
+        self.installed_cert = secrets / 'gameplay.crt'
+        self.installed_key = secrets / 'gameplay.key'
+        self.installed_cert.write_bytes(b'old cert')
+        self.installed_key.write_bytes(b'old key')
+        self.cert.write_bytes(b'new cert')
+        self.key.write_bytes(b'new key')
+        self.pending = self.root / 'certificate-restart-pending'
+        self.running = 'old-container'
+        self.restart_attempts = 0
+        self.restart = self.replace_container
+
+        for context in (
+            patch.multiple(SUP, ROOT=self.root, BASE=self.base, NODE=self.node, CADDY_CERTIFICATES=caddy,
+                           STOP=False),
+            patch.object(SUP.os, 'geteuid', return_value=0),
+            patch.object(SUP.os, 'fchown'),
+            patch.object(SUP.subprocess, 'run', side_effect=self.run_command),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        self.addCleanup(os.umask, os.umask(0o077))
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+
+    def replace_container(self):
+        self.running = 'replacement-container'
+        return 0
+
+    def run_command(self, args, **kwargs):
+        if args[0] == 'openssl':
+            self.assertIn(args[-2:], [['-checkhost', 'game.oteryn.com'], ['-checkend', '0']])
+            return subprocess.CompletedProcess(args, 0, '')
+        if args == ['systemctl', 'try-restart', 'oteryn-game.service']:
+            self.restart_attempts += 1
+            return subprocess.CompletedProcess(args, self.restart(), '')
+        if args == ['docker', 'inspect', 'oteryn-oracle-game-postgres-1']:
+            value = [{'State': {'Health': {'Status': 'healthy'}}}]
+            return subprocess.CompletedProcess(args, 0, json.dumps(value))
+        if args == ['docker', 'inspect', SUP.CONTAINER]:
+            value = [{'Config': {'Labels': {'io.oteryn.launch-cycle': 'retained'}},
+                      'State': {'Running': bool(self.running)}}]
+            return subprocess.CompletedProcess(args, 0, json.dumps(value))
+        if args == ['docker', 'stop', '-t', '60', SUP.CONTAINER]:
+            self.running = ''
+            return subprocess.CompletedProcess(args, 0)
+        self.assertEqual(args, ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{SUP.CONTAINER}$'])
+        value = self.running + '\n' if self.running else ''
+        return subprocess.CompletedProcess(args, 0, value)
+
+    def run_unit(self, unit):
+        path = Path(__file__).with_name(unit)
+        command = next(line.removeprefix('ExecStart=') for line in path.read_text().splitlines()
+                       if line.startswith('ExecStart='))
+        executable, script, *args = shlex.split(command)
+        self.assertEqual(executable, '/usr/bin/python3')
+        self.assertEqual(Path(script).name, Path(SPEC.origin).name)
+        with patch.object(SUP.sys, 'argv', [script, *args]):
+            return SUP.exit_status()
+
+    def refresh(self):
+        return self.run_unit('oteryn-game-certificate.service')
+
+    def test_interrupted_refresh_retries_restart_after_both_files_match(self):
+        atomic = SUP.atomic
+
+        def interrupted_write(path, data, uid=0):
+            atomic(path, data, uid)
+            if path == self.installed_key:
+                raise KeyboardInterrupt
+
+        with patch.object(SUP, 'atomic', side_effect=interrupted_write), self.assertRaises(KeyboardInterrupt):
+            self.refresh()
+        self.assertEqual(self.installed_cert.read_bytes(), self.cert.read_bytes())
+        self.assertEqual(self.installed_key.read_bytes(), self.key.read_bytes())
+        self.assertEqual(self.restart_attempts, 0)
+
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.running, 'replacement-container')
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.restart_attempts, 1)
+
+    def test_restart_refusal_retains_installed_certificate_for_retry(self):
+        self.restart = lambda: 1
+        self.assertEqual(self.refresh(), 78)
+        self.assertEqual(self.running, 'old-container')
+        self.restart = self.replace_container
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.running, 'replacement-container')
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.restart_attempts, 2)
+
+    def test_restart_no_op_while_old_game_is_running_retains_pending(self):
+        self.restart = lambda: 0
+        self.assertEqual(self.refresh(), 78)
+        self.assertTrue(self.pending.exists())
+        self.restart = self.replace_container
+        self.assertEqual(self.refresh(), 0)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.restart_attempts, 2)
+
+    def test_partial_copy_and_source_rollback_replay_pending_restart(self):
+        atomic = SUP.atomic
+
+        def failed_key_write(path, data, uid=0):
+            if path == self.installed_key:
+                raise OSError('interrupted key publication')
+            atomic(path, data, uid)
+
+        with patch.object(SUP, 'atomic', side_effect=failed_key_write):
+            self.assertEqual(self.refresh(), 78)
+        self.assertEqual(self.installed_key.read_bytes(), b'old key')
+        self.assertEqual(self.restart_attempts, 0)
+        self.assertTrue(self.pending.exists())
+        self.cert.write_bytes(b'old cert')
+        self.key.write_bytes(b'old key')
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.installed_cert.read_bytes(), b'old cert')
+        self.assertEqual(self.running, 'replacement-container')
+        self.assertFalse(self.pending.exists())
+
+    def run_retained_controller(self):
+        identity = '01a13fcf-b7f0-793a-af1c-8b8061a587d4'
+        self.root.mkdir(exist_ok=True)
+        (self.root / 'current.json').write_text(json.dumps(dict(cycle='retained', phase='ready')))
+        (self.root / 'migration-baseline.json').write_text(json.dumps(
+            dict(previous=identity, world_id=identity, channel_id=identity)))
+        self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n')
+        # Simulate the controller being interrupted after resuming its retained Game.
+        with patch.object(SUP.time, 'sleep', side_effect=KeyboardInterrupt), \
+             patch.object(SUP, 'stop_game'), self.assertRaises(KeyboardInterrupt):
+            self.run_unit('oteryn-game.service')
+
+    def test_startup_copy_for_retained_game_records_restart_for_refresh(self):
+        self.run_retained_controller()
+        self.assertEqual(self.installed_cert.read_bytes(), self.cert.read_bytes())
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.running, 'replacement-container')
+        self.assertFalse(self.pending.exists())
+
+    def test_confirming_restart_preserves_concurrent_startup_update(self):
+        def restart_during_startup():
+            self.cert.write_bytes(b'newer cert')
+            self.key.write_bytes(b'newer key')
+            self.run_retained_controller()
+            self.running = ''
+            return 0
+
+        self.restart = restart_during_startup
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.installed_cert.read_bytes(), b'newer cert')
+        self.assertTrue(self.pending.exists())
+        # try-restart succeeds without starting an inactive unit.
+        self.restart = lambda: 0
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.running, '')
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.restart_attempts, 2)
+
+    def test_symlink_key_refuses_entire_update_without_restart(self):
+        self.installed_key.unlink()
+        self.installed_key.symlink_to(self.key)
+        self.assertEqual(self.refresh(), 78)
+        self.assertEqual(self.installed_cert.read_bytes(), b'old cert')
+        self.assertEqual(self.key.read_bytes(), b'new key')
+        self.assertEqual(self.restart_attempts, 0)
+        self.assertFalse(self.pending.exists())
+
+    def test_refresh_installs_only_the_validated_certificate_snapshot(self):
+        def rotate_after_validation(args, **kwargs):
+            result = self.run_command(args, **kwargs)
+            if args[-2:] == ['-checkend', '0']:
+                self.cert.write_bytes(b'a different, unvalidated certificate')
+            return result
+
+        with patch.object(SUP.subprocess, 'run', side_effect=rotate_after_validation):
+            self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.installed_cert.read_bytes(), b'new cert')
+        self.assertEqual(self.running, 'replacement-container')
 
 
 class CustodyTests(unittest.TestCase):

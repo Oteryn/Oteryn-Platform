@@ -4,6 +4,7 @@
 An uncertain registration without its receipt stops for explicit reconciliation.
 No spent launch authorization is replayed by Docker or systemd.
 """
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -19,6 +20,7 @@ import uuid
 
 ROOT = Path('/opt/oteryn-oracle/state/game-controller')
 BASE = Path('/opt/oteryn-game')
+CADDY_CERTIFICATES = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
 NODE = BASE / 'node/node.toml'
 COMPOSE = ['docker', 'compose', '-f', '/opt/oteryn-oracle/game-runtime.compose.yml']
 CONTAINER = 'oteryn-oracle-runtime-game-1'
@@ -47,9 +49,9 @@ def atomic(path, data, uid=0):
         os.close(parent)
 
 
-def invoke(args, *, check=True, timeout=180):
+def invoke(args, *, check=True, timeout=180, input_text=None):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=timeout, text=True)
+                            timeout=timeout, text=True, input=input_text)
     if check and result.returncode:
         raise RuntimeError('command failed: ' + args[0])
     return result
@@ -81,24 +83,66 @@ def fail(reason):
     raise RuntimeError(reason)
 
 
-def copy_certificate():
-    directory = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
-    certificates = list(directory.glob('*/game.oteryn.com/game.oteryn.com.crt'))
+@contextmanager
+def certificate_lock(name):
+    fd = os.open(ROOT / name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def copy_certificate(*, startup=False):
+    """Publish the pair under the certificate lock, recording any restart owed."""
+    certificates = list(CADDY_CERTIFICATES.glob('*/game.oteryn.com/game.oteryn.com.crt'))
     if len(certificates) != 1:
         raise RuntimeError('expected one managed game.oteryn.com certificate')
     cert = certificates[0]
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkhost', 'game.oteryn.com'])
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkend', '0'])
-    changed = False
+    updates = []
     for source, target in [(cert, BASE / 'node/secrets/gameplay.crt'),
                            (cert.with_suffix('.key'), BASE / 'node/secrets/gameplay.key')]:
         if source.is_symlink() or target.is_symlink():
             raise RuntimeError('certificate symlink refused')
         data = source.read_bytes()
+        if source == cert:
+            # Validate the same bytes we will publish if Caddy rotates the file meanwhile.
+            pem = data.decode('ascii')
+            invoke(['openssl', 'x509', '-noout', '-checkhost', 'game.oteryn.com'], timeout=3, input_text=pem)
+            invoke(['openssl', 'x509', '-noout', '-checkend', '0'], timeout=3, input_text=pem)
         if not target.exists() or target.read_bytes() != data:
-            atomic(target, data, 1001)
-            changed = True
-    return changed
+            updates.append((target, data))
+
+    # A fresh launch reads the files on disk. A resuming supervisor can adopt
+    # a running container, so it must journal any changes before publishing.
+    if updates and (not startup or running_game()):
+        atomic(ROOT / 'certificate-restart-pending', uuid.uuid4().hex.encode())
+    for target, data in updates:
+        atomic(target, data, 1001)
+
+
+def refresh_certificate():
+    pending = ROOT / 'certificate-restart-pending'
+    # Keep refresh attempts serialized, but let the new controller acquire the
+    # certificate lock while systemd is processing the restart.
+    with certificate_lock('certificate-refresh.lock'):
+        with certificate_lock('certificate.lock'):
+            copy_certificate()
+            if not pending.exists():
+                return
+            generation = pending.read_bytes()
+            previous = running_game()
+
+        invoke(['systemctl', 'try-restart', 'oteryn-game.service'])
+        if previous and running_game() == previous:
+            raise RuntimeError('certificate restart did not stop the previous Game container')
+
+        with certificate_lock('certificate.lock'):
+            if pending.read_bytes() == generation:
+                pending.unlink()
+                parent = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
 
 
 def step_wait_receipts():
@@ -134,6 +178,13 @@ class RetryableStopError(RuntimeError):
     pass
 
 
+def running_game():
+    return subprocess.run(
+        ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True,
+    ).stdout.strip()
+
+
 def stop_game():
     try:
         subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
@@ -142,13 +193,10 @@ def stop_game():
         # The stop can time out after Docker has already stopped the container.
         pass
     try:
-        running = subprocess.run(
-            ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True,
-        )
+        running = running_game()
     except (OSError, subprocess.SubprocessError):
         raise RetryableStopError('could not verify the Game container stopped') from None
-    if running.stdout.strip():
+    if running:
         raise RetryableStopError('Game container is still running after stop')
 
 
@@ -260,9 +308,10 @@ def supervise():
     else:
         if not STOP:
             raise RuntimeError('Game database startup deadline exceeded')
-    if STOP:
-        return
-    copy_certificate()
+    with certificate_lock('certificate.lock'):
+        if STOP:
+            return
+        copy_certificate(startup=True)
     state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
     while not STOP:
         current = inspect()
@@ -285,8 +334,7 @@ def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     if len(sys.argv) == 2 and sys.argv[1] == '--refresh-certificate':
-        if copy_certificate():
-            invoke(['systemctl', 'try-restart', 'oteryn-game.service'])
+        refresh_certificate()
         return
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
