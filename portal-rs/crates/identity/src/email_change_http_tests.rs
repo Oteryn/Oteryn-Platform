@@ -34,16 +34,345 @@ async fn disabled_routes_are_absent() -> TestResult {
         security: Arc::new(DenySecurity),
     };
     let app = router(service, SessionLayer::new(pool), false);
-    for path in ["/en/account/security/email", "/en/email-change/recover"] {
-        assert_eq!(
-            app.clone()
-                .oneshot(req("GET", path, "", "")?)
-                .await?
-                .status(),
-            StatusCode::NOT_FOUND
-        );
+    for lang in ["en", "pl"] {
+        if std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() != Ok("true") {
+            let mut registry = oteryn_ui::Registry::default();
+            oteryn_identity::navigation::register(&mut registry);
+            let entries = registry
+                .chrome(
+                    lang,
+                    "/account",
+                    oteryn_ui::Account::SignedIn {
+                        csrf: String::new(),
+                        passkeys_eligible: false,
+                    },
+                )
+                .entries;
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.url.ends_with("/account/notifications"))
+            );
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.url.ends_with("/account/security/email"))
+            );
+            assert!(
+                !oteryn_identity::navigation::overview_actions(lang, false, false)
+                    .iter()
+                    .any(|entry| entry.url.ends_with("/account/security/email"))
+            );
+        }
+        for route in ["account/security/email", "email-change/recover"] {
+            for method in ["GET", "POST"] {
+                assert_eq!(
+                    app.clone()
+                        .oneshot(req(method, &format!("/{lang}/{route}"), "", "")?)
+                        .await?
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_rollback_staff_notice_retains_owner_approval_and_seven_day_wait() -> TestResult {
+    use oteryn_identity::{export, mfa::Mfa, password, recovery_key};
+
+    type Delivery = (Uuid, String, String);
+    #[derive(Debug, Default)]
+    struct Mailbox(std::sync::Mutex<Vec<Delivery>>);
+    impl Mailbox {
+        fn deliveries(&self) -> Result<std::sync::MutexGuard<'_, Vec<Delivery>>, &'static str> {
+            self.0.lock().map_err(|_| "mailbox lock poisoned")
+        }
+
+        fn link(&self, recipient: &str, origin: &str, path: &str) -> Result<String, &'static str> {
+            self.deliveries()?
+                .iter()
+                .rev()
+                .filter(|(_, to, _)| to == recipient)
+                .filter_map(|(_, _, body)| body.rsplit_once("\n\n")?.1.strip_prefix(origin))
+                .find(|link| link.starts_with(path))
+                .map(str::to_owned)
+                .ok_or("missing delivered link")
+        }
+    }
+    impl oteryn_notify::EmailSender for Mailbox {
+        fn send<'a>(
+            &'a self,
+            email: &'a oteryn_notify::Email,
+        ) -> oteryn_notify::NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                let mut sent = self.deliveries()?;
+                sent.push((email.id, email.recipient.clone(), email.text.clone()));
+                if sent.len() == 1 {
+                    return Err("temporary mail failure".into());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    // The panels producer is absent on rollback. Restore its persisted row and
+    // mail layout into the rollback schema, as left by the panels migration.
+    sqlx::query(
+        "ALTER TABLE account_email_changes
+         ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+         ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff)",
+    )
+    .execute(&db.pool)
+    .await?;
+    let origin = "https://portal.example.invalid";
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: origin.into(),
+        security: Arc::new(TransactionalSecurity(Mfa::new(db.pool.clone(), [7; 32]))),
+    };
+    let app = || router(service.clone(), SessionLayer::new(db.pool.clone()), true);
+    let mailbox = Arc::new(Mailbox::default());
+    let worker = || Worker {
+        service: service.clone(),
+        sender: mailbox.clone(),
+    };
+    let password_hash = password::hash("test-password")?;
+    let proof = "abcdef123456";
+    let key_hash = password::hash(&recovery_key::normalize(proof))?;
+    for (locale, session_byte) in [("en", "a"), ("pl", "b")] {
+        let old = format!("{locale}-old@example.invalid");
+        let new = format!("{locale}-new@example.invalid");
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'active',$3,now()) RETURNING id",
+        )
+        .bind(&old)
+        .bind(&password_hash)
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
+        ).bind(account).bind(&key_hash).execute(&db.pool).await?;
+        let proposal: Uuid = sqlx::query_scalar(
+            "WITH proposal AS (
+                INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                    confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,initiated_by_staff)
+                VALUES($1,'primary',$2,$3,sha256(uuidv7()::text::bytea),sha256(uuidv7()::text::bytea),
+                       false,now()+interval '6 days',now()+interval '7 days',now()+interval '29 days',true)
+                RETURNING id
+             )
+             INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+             SELECT id,$2,'Staff notice',$4 FROM proposal RETURNING change_id",
+        ).bind(account).bind(&old).bind(&new)
+            .bind(format!("Staff notice\n\n{new}\n\n{origin}/{locale}/account/security/email"))
+            .fetch_one(&db.pool).await?;
+        let account_email = || {
+            sqlx::query_scalar::<_, String>("SELECT email FROM accounts WHERE id=$1")
+                .bind(account)
+                .fetch_one(&db.pool)
+        };
+        let raw = session_byte.repeat(64);
+        let csrf = "c".repeat(64);
+        let cookie = format!("{}={raw}", session::COOKIE_NAME);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')",
+        ).bind(raw.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
+
+        if locale == "en" {
+            let off = Worker {
+                service: Service {
+                    enabled: false,
+                    ..service.clone()
+                },
+                sender: mailbox.clone(),
+            };
+            assert!(off.tick().await.is_err());
+            assert!(mailbox.deliveries()?.is_empty());
+            worker().tick().await?;
+            let backed_off: bool = sqlx::query_scalar(
+                "SELECT delivered_at IS NULL AND delivery_attempts=1 AND next_attempt_at>clock_timestamp()
+                 FROM account_email_change_mail WHERE change_id=$1",
+            ).bind(proposal).fetch_one(&db.pool).await?;
+            assert!(backed_off);
+            sqlx::query(
+                "UPDATE account_email_change_mail SET next_attempt_at=now() WHERE change_id=$1",
+            )
+            .bind(proposal)
+            .execute(&db.pool)
+            .await?;
+        }
+        worker().tick().await?;
+        if locale == "en" {
+            let sent = mailbox.deliveries()?;
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0], sent[1]);
+        }
+        let path = mailbox.link(&old, origin, &format!("/{locale}/account/security/email"))?;
+        let path = path.as_str();
+        let browser = app();
+        let page = browser
+            .clone()
+            .oneshot(req("GET", path, &cookie, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{locale}\">")));
+        let form = |password: &str, key: &str| {
+            format!(
+                "email={new}&email_confirmation={new}&current_password={password}&proof={key}&recovery=true"
+            )
+        };
+        let no_csrf = browser
+            .clone()
+            .oneshot(req("POST", path, &cookie, &form("test-password", proof))?)
+            .await?;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        for (password, key) in [("bad-password", proof), ("test-password", "bad-key")] {
+            let denied = browser
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    path,
+                    &cookie,
+                    &format!("_csrf={csrf}&{}", form(password, key)),
+                )?)
+                .await?;
+            assert_eq!(denied.headers()[header::LOCATION], path);
+        }
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.cancelled_at IS NULL AND c.owner_approved_at IS NULL AND k.used_at IS NULL
+             FROM account_email_changes c JOIN account_recovery_keys k USING(account_id) WHERE c.id=$1",
+        ).bind(proposal).fetch_one(&db.pool).await?;
+        assert!(untouched);
+
+        let approve = browser
+            .oneshot(req(
+                "POST",
+                path,
+                &cookie,
+                &format!("_csrf={csrf}&{}", form("test-password", proof)),
+            )?)
+            .await?;
+        assert_eq!(
+            approve.headers()[header::LOCATION],
+            format!("/{locale}/email-change/recover")
+        );
+        worker().tick().await?;
+        let confirm = mailbox.link(&new, origin, "/email-change/confirm/")?;
+        let revert = mailbox.link(&old, origin, "/email-change/revert/")?;
+        let browser = app();
+        let confirmation = browser
+            .clone()
+            .oneshot(req("GET", &confirm, "", "")?)
+            .await?;
+        let guest_cookie = confirmation.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing guest cookie")?
+            .to_owned();
+        let html = String::from_utf8(to_bytes(confirmation.into_body(), 100_000).await?.to_vec())?;
+        let token = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+            .ok_or("missing confirmation CSRF")?;
+        let token_form = format!("_csrf={token}");
+        let confirmed = browser
+            .clone()
+            .oneshot(req("POST", &confirm, &guest_cookie, &token_form)?)
+            .await?;
+        assert_eq!(confirmed.status(), StatusCode::FOUND);
+        assert_eq!(
+            account_email().await?,
+            old,
+            "{locale}: confirmation must not install the address early"
+        );
+        let change: Uuid = sqlx::query_scalar(
+            "SELECT c.id FROM account_email_changes c JOIN account_recovery_keys k USING(account_id)
+             WHERE account_id=$1 AND c.initiated_by_staff AND c.owner_approved_at=c.created_at
+               AND NOT c.immediate AND c.apply_after=c.owner_approved_at+interval '7 days'
+               AND c.confirmed_at IS NOT NULL AND c.applied_at IS NULL AND c.cancelled_at IS NULL
+               AND k.used_at IS NOT NULL AND EXISTS (
+                   SELECT FROM account_email_changes proposal WHERE proposal.id=$2 AND proposal.cancelled_at IS NOT NULL
+               ) AND NOT EXISTS (SELECT FROM web_sessions WHERE account_id=$1)",
+        ).bind(account).bind(proposal).fetch_one(&db.pool).await?;
+
+        // A fresh owner session with sudo can export both records during the wait.
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+             VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours',now()+interval '5 min')",
+        ).bind(raw.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
+        let download =
+            export::stream_download(&db.pool, &export::ExportConfig { enabled: true }, &raw)
+                .await
+                .map_err(|status| status.to_string())?;
+        let records: serde_json::Value =
+            serde_json::from_slice(&to_bytes(download, 1024 * 1024).await?)?;
+        let changes = records["account_email_changes"]
+            .as_array()
+            .ok_or("missing exported email changes")?;
+        assert_eq!(changes.len(), 2);
+        let approved = changes
+            .iter()
+            .find(|row| row["id"] == change.to_string())
+            .ok_or("missing approved change in export")?;
+        assert_eq!(approved["immediate"], false);
+        assert!(approved["applied_at"].is_null());
+
+        let replay = browser
+            .clone()
+            .oneshot(req("POST", &confirm, &guest_cookie, &token_form)?)
+            .await?;
+        assert!(
+            replay.headers()[header::LOCATION]
+                .to_str()?
+                .ends_with(&confirm)
+        );
+        worker().tick().await?;
+        assert_eq!(account_email().await?, old);
+        sqlx::query("UPDATE account_email_changes SET apply_after=clock_timestamp() WHERE id=$1")
+            .bind(change)
+            .execute(&db.pool)
+            .await?;
+        worker().tick().await?;
+        assert_eq!(account_email().await?, new);
+        let applied = sqlx::query_scalar::<_, sqlx::types::time::OffsetDateTime>(
+            "SELECT applied_at FROM account_email_changes WHERE id=$1",
+        )
+        .bind(change)
+        .fetch_one(&db.pool)
+        .await?;
+        worker().tick().await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, sqlx::types::time::OffsetDateTime>(
+                "SELECT applied_at FROM account_email_changes WHERE id=$1",
+            )
+            .bind(change)
+            .fetch_one(&db.pool)
+            .await?,
+            applied
+        );
+        let restored = browser
+            .oneshot(req("POST", &revert, &guest_cookie, &token_form)?)
+            .await?;
+        assert!(
+            restored.headers()[header::LOCATION]
+                .to_str()?
+                .ends_with("/login")
+        );
+        assert_eq!(account_email().await?, old);
+    }
+    db.close().await
 }
 #[tokio::test]
 async fn postgres_browser_token_form_csrf_refusal_and_bad_input() -> TestResult {

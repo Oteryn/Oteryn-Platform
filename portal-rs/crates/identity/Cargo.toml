@@ -9,6 +9,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+# Exercise the portal's real adapter without building the portal binary.
+[[test]]
+name = "email_change_http"
+path = "src/email_change_http.rs"
+
 [dependencies]
 ammonia = "4"
 html5ever = "0.40"
@@ -45,6 +50,7 @@ oteryn-db = { workspace = true, features = ["test-support"] }
 oteryn-web.workspace = true
 axum = "0.8.9"
 tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["limit"] }
 serde_urlencoded = "0.7"
 tracing-subscriber = "0.3.23"
 

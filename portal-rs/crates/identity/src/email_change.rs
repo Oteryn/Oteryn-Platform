@@ -277,6 +277,7 @@ impl Service {
             }
             return Ok(Outcome::Refused);
         };
+        let signed_in = matches!(requester, Requester::SignedIn(_));
         if let Requester::SignedIn(actor) = requester {
             if !actor.live(&mut tx).await? {
                 return Ok(Outcome::Refused);
@@ -302,6 +303,21 @@ impl Service {
             return Ok(Outcome::Refused);
         }
         let kind = if input.backup { "backup" } else { "primary" };
+        // Recognize the matching staff proposal before cancellation, under the
+        // account lock. The markers may be absent on a pre-panels schema.
+        let assisted = signed_in
+            && !input.backup
+            && sqlx::query_scalar::<_, bool>(
+                r#"SELECT EXISTS(SELECT FROM account_email_changes c
+                   WHERE c.account_id=$1 AND c.kind='primary' AND c.old_email=$2 AND c.new_email=$3
+                     AND c.applied_at IS NULL AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                     AND c.expires_at>clock_timestamp() AND to_jsonb(c) @> '{"initiated_by_staff":true}')"#,
+            )
+            .bind(account)
+            .bind(&old)
+            .bind(&new)
+            .fetch_one(&mut *tx)
+            .await?;
         if input.recovery {
             if !self.revoke_sessions(&mut tx, account).await? {
                 return Ok(Outcome::Refused);
@@ -336,9 +352,18 @@ impl Service {
         .bind(&new)
         .bind(token_hash(&confirmation))
         .bind(token_hash(&revert))
-        .bind(input.recovery || input.backup)
+        .bind(!assisted && (input.recovery || input.backup))
         .execute(&mut *tx)
         .await?;
+        if assisted {
+            sqlx::query(
+                "UPDATE account_email_changes SET initiated_by_staff=true,owner_approved_at=created_at
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
         mail::enqueue(
             &mut tx,
             id,
