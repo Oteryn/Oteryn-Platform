@@ -279,32 +279,42 @@ async fn statistics(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let rows = bounded(&pool, |connection| {
         Box::pin(
-            sqlx::query_as::<_, (String, i64, i64, String)>(
-                "SELECT to_char(day, 'YYYY-MM-DD'), registrations, logins,
+            sqlx::query_as::<_, (String, Option<i64>, Option<i64>, Option<String>)>(
+                "WITH dates AS (
+                     SELECT (statement_timestamp() AT TIME ZONE 'UTC')::date - n AS day
+                     FROM generate_series(0, $1::int - 1) AS n
+                 )
+                 SELECT to_char(dates.day, 'YYYY-MM-DD'), registrations, logins,
                         to_char(refreshed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
-                 FROM operations_daily_statistics
-                 WHERE day >= (statement_timestamp() AT TIME ZONE 'UTC')::date - ($1::int - 1)
-                 ORDER BY day DESC",
+                 FROM dates LEFT JOIN operations_daily_statistics USING (day)
+                 ORDER BY dates.day DESC",
             )
             .bind(i32::from(days))
             .fetch_all(connection),
         )
     })
     .await?;
-    let refreshed_at = rows.first().map(|(_, _, _, updated)| updated.clone());
+    let refreshed_at = rows.iter().find_map(|(_, _, _, updated)| updated.clone());
+    let lang = web::page_language(&headers, chrome.as_deref());
+    let unavailable = oteryn_ui::text(lang, "ops-unavailable");
     let mut page = Page::new(
-        web::page_language(&headers, chrome.as_deref()),
+        lang,
         "ops-statistics",
         &["ops-date", "ops-registrations", "ops-logins"],
         rows.into_iter()
-            .map(|(day, registrations, logins, _)| {
-                vec![day, registrations.to_string(), logins.to_string()]
-            })
+            .map(
+                |(day, registrations, logins, _)| match (registrations, logins) {
+                    (Some(registrations), Some(logins)) => {
+                        vec![day, registrations.to_string(), logins.to_string()]
+                    }
+                    _ => vec![day, unavailable.clone(), unavailable.clone()],
+                },
+            )
             .collect(),
     );
     page.days = Some(days);
     page.refreshed_at = refreshed_at;
-    if page.rows.is_empty() {
+    if page.refreshed_at.is_none() {
         page.note = "ops-statistics-unavailable";
     }
     page.response()
