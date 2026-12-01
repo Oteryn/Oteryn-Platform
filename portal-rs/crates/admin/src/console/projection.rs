@@ -214,6 +214,8 @@ pub(super) fn snapshot(
         inventory: None,
         stash_balances: vec![],
         sanctions: None,
+        has_next_page: matches!(operation, "player.inventory.get" | "sanction.list")
+            && v.get("next_cursor").is_some_and(Value::is_string),
     };
     match operation {
         "player.search" => {

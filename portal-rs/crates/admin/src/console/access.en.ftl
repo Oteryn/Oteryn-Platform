@@ -42,6 +42,7 @@ empty = No matching records.
 
 game-read-invalid-target = The selected target or filters are incompatible with this Game read.
 game-read-character-online = The character must be offline. Sign out of the character and try again.
+next-page = Next page
 stash = Stash
 language = Language
 skip = Skip to content
