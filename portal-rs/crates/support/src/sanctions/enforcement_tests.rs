@@ -610,10 +610,22 @@ impl Database {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
+        let db = Self::isolated(&url).await?;
+        sqlx::raw_sql(concat!(
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ))
+        .execute(&db.pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+        Ok(Some(db))
+    }
+    async fn isolated(url: &str) -> TestResult<Self> {
+        let admin = PgPoolOptions::new().max_connections(1).connect(url).await?;
         let schema = format!("enforcement_wire_{}", Uuid::now_v7().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
@@ -631,24 +643,13 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(&url)
+            .connect(url)
             .await?;
-        sqlx::raw_sql(concat!(
-            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        ))
-        .execute(&pool)
-        .await?;
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
-        ))
-        .execute(&pool)
-        .await?;
-        Ok(Some(Self {
+        Ok(Self {
             pool,
             admin,
             schema,
-        }))
+        })
     }
     async fn seed_legacy_commands(&self) -> TestResult {
         // These two fixtures predate the active-results view. Preserve the
@@ -732,6 +733,167 @@ fn result_with(from: &str, to: &str) -> String {
     let applied = String::from_utf8_lossy(RESULT_APPLIED);
     assert!(applied.contains(from), "{from}");
     applied.replacen(from, to, 1)
+}
+
+#[tokio::test]
+async fn refused_expiry_blocks_replacement_in_dossier_on_postgres() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    let result = refused_expiry_dossier(&db).await;
+    db.cleanup().await?;
+    result
+}
+
+async fn refused_expiry_dossier(db: &Database) -> TestResult {
+    oteryn_db::migrate(&db.pool).await?;
+    let apply = apply();
+    let target = Target {
+        account: apply.account_id,
+        character: apply.character_id,
+        name: "Fixture".into(),
+    };
+    let actor = id(1);
+    for account in [actor, target.account] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+                     VALUES($1,$2,'fixture','active','en')",
+        )
+        .bind(account)
+        .bind(format!("{account}@example.invalid"))
+        .execute(&db.pool)
+        .await?;
+    }
+    let mut tx = db.pool.begin().await?;
+    persist_platform_sanction(&mut tx, &apply, actor, None)
+        .await
+        .map_err(|error| format!("persist APPLY: {error:?}"))?;
+    persist_typed_decision(&mut tx, &apply).await?;
+    record(&mut tx, &mute(), &apply)
+        .await?
+        .ok_or("APPLY missing")?;
+    tx.commit().await?;
+
+    let browser = BrowserJournal {
+        profiles: mute(),
+        exchange_available: true,
+        authority: None,
+    };
+    let dossier = async |browser: &BrowserJournal| -> TestResult<Restriction> {
+        let mut tx = db.pool.begin().await?;
+        let row = browser
+            .restrictions(&mut tx, &target)
+            .await
+            .map_err(|error| format!("load dossier: {error:?}"))?
+            .into_iter()
+            .find(|row| matches!(row.profile, BrowserProfile::Mute))
+            .ok_or("MUTE row missing")?;
+        tx.commit().await?;
+        Ok(row)
+    };
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    let post = async |body: Vec<u8>| status(&app, request(RESULTS_PATH, body, Some(RESULTS))).await;
+    assert_eq!(post(RESULT_APPLIED.to_vec()).await?, StatusCode::OK);
+    assert_eq!(
+        dossier(&browser).await?.actions,
+        &[Action::Replace, Action::Revoke]
+    );
+
+    let worker = Expiry::new(db.pool.clone(), mute());
+    worker.reconcile().await?;
+    let (operation, command_digest, decided_at): (Uuid, String, i64) = sqlx::query_as(
+        "SELECT operation_id,command_digest,
+                (convert_from(command,'UTF8')::jsonb->>'decided_at_ms')::bigint
+         FROM support_enforcement_commands
+         WHERE sanction_stream_id=$1 AND intent='EXPIRE' AND decision_revision=1",
+    )
+    .bind(apply.sanction_stream_id)
+    .fetch_one(&db.pool)
+    .await?;
+    let pending = dossier(&browser).await?;
+    assert!(pending.expiry_pending);
+    assert!(!pending.expiry_blocked);
+    assert!(pending.actions.is_empty());
+
+    let expiry_receipt = std::str::from_utf8(RESULT_APPLIED)?
+        .replace(&apply.operation_id.to_string(), &operation.to_string())
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":2")
+        .replace("1700000000500", &decided_at.to_string())
+        .replace(
+            "\"runtime_effect\":\"ONLINE_APPLIED\"",
+            "\"runtime_effect\":\"NONE\"",
+        );
+    let refused = expiry_receipt.replace(
+        "APPLIED\",\"result_code\":\"OK",
+        "REJECTED\",\"result_code\":\"LIFECYCLE_CONFLICT",
+    );
+    // An unbound receipt cannot change the pending dossier.
+    assert_eq!(
+        post(refused.as_bytes().to_vec()).await?,
+        StatusCode::CONFLICT
+    );
+    assert!(dossier(&browser).await?.expiry_pending);
+    let refused = refused.replace(&digest(COMMAND_APPLY), &command_digest);
+    assert_eq!(post(refused.into_bytes()).await?, StatusCode::OK);
+    let blocked = dossier(&browser).await?;
+    assert!(matches!(blocked.state, StateLabel::Refused));
+    assert!(matches!(blocked.current, StateLabel::Applied));
+    assert_eq!(blocked.operation, Some(operation));
+    assert!(!blocked.expiry_pending);
+    assert!(
+        blocked.expiry_blocked,
+        "the refused EXPIRE still leaves the timed revision active"
+    );
+    assert_eq!(blocked.actions, &[Action::Revoke]);
+
+    let mut tx = db.pool.begin().await?;
+    let replace = Decision {
+        actor,
+        profile: BrowserProfile::Mute,
+        action: Action::Replace,
+        operation: Uuid::now_v7(),
+        version: blocked.version,
+        minutes: Some(60),
+        reason: oteryn_admin::console::enforcement::Reason::DisruptiveBehavior,
+    };
+    assert!(matches!(
+        browser.submit(&mut tx, &target, replace).await,
+        Err(BrowserError::Conflict)
+    ));
+    tx.rollback().await?;
+    let disabled = BrowserJournal {
+        exchange_available: false,
+        profiles: mute(),
+        authority: None,
+    };
+    assert!(dossier(&disabled).await?.actions.is_empty());
+
+    let mut tx = db.pool.begin().await?;
+    let event = Uuid::now_v7();
+    insert_restore_notice(&mut tx, event, 2, 3).await?;
+    assert_eq!(restore::reopen_in_tx(&mut tx, event, 2, 3).await?, 1);
+    tx.commit().await?;
+    let reopened = dossier(&browser).await?;
+    assert!(reopened.expiry_pending);
+    assert!(!reopened.expiry_blocked);
+    assert!(reopened.actions.is_empty());
+    let expired = expiry_receipt
+        .replace(&digest(COMMAND_APPLY), &command_digest)
+        .replace("\"state\":\"APPLIED\"", "\"state\":\"EXPIRED\"")
+        .replace(
+            "\"stream_state\":\"ACTIVE\"",
+            "\"stream_state\":\"EXPIRED\"",
+        )
+        .replace(
+            "\"effective_until_ms\":1700003600000",
+            "\"effective_until_ms\":null",
+        )
+        .replace("\"recovery_generation\":2", "\"recovery_generation\":3");
+    assert_eq!(post(expired.into_bytes()).await?, StatusCode::OK);
+    let expired = dossier(&browser).await?;
+    assert!(matches!(expired.current, StateLabel::Expired));
+    assert!(!expired.expiry_blocked);
+    assert_eq!(expired.actions, &[Action::Apply]);
+    Ok(())
 }
 
 #[tokio::test]

@@ -1357,11 +1357,23 @@ struct Latest {
 
 // Both staff views use the same receipt projection. The dossier selects the
 // latest stream for a target, while an appeal remains tied to its own stream.
+// EXPIRE has its own operation ID and shares the timed decision's revision.
+// Use current receipts so a restore can supersede the refusal.
 macro_rules! latest_projection {
     () => {
         "SELECT c.position,c.operation_id,c.sanction_stream_id,c.decision_revision,c.intent,r.state,
             r.receipt_revision,decode(r.result_digest,'hex') AS result_digest,
-            d.expiry_blocked_by IS NOT NULL AS expiry_blocked,
+            (d.expiry_blocked_by IS NOT NULL OR EXISTS (
+                SELECT 1 FROM support_enforcement_commands expiry
+                JOIN support_enforcement_current_results refused
+                  ON refused.operation_id=expiry.operation_id AND refused.terminal AND refused.state='REJECTED'
+                WHERE h.state IN ('APPLIED','REPLACED') AND d.expires_at_ms IS NOT NULL
+                  AND expiry.sanction_stream_id=d.sanction_id
+                  AND expiry.decision_revision=d.decision_revision AND expiry.intent='EXPIRE'
+                  AND convert_from(refused.result,'UTF8')::jsonb @> jsonb_build_object(
+                      'stream_state','ACTIVE','accepted_decision_revision',d.decision_revision
+                  )
+            )) AS expiry_blocked,
             r.body->>'stream_state' AS stream_state,r.body->>'result_code' AS result_code,
             (r.body->>'accepted_decision_revision')::bigint AS accepted_revision,
             to_char(r.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS received_at,
