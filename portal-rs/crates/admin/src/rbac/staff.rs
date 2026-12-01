@@ -66,7 +66,7 @@ impl InvitationKey {
         Self::from_secret(&secret)
     }
 
-    pub(super) fn from_secret(secret: &str) -> Option<Self> {
+    pub(crate) fn from_secret(secret: &str) -> Option<Self> {
         if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }

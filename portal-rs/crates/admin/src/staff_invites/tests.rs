@@ -925,6 +925,14 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
     let mut detached = before;
     for row in &mut detached {
         row.1 = None;
+        if previous_version.is_some() {
+            // The next migration adds issuance attribution to the pending invite.
+            row.2["recipient_account_id"] = if row.0 == pending {
+                json!(pending_recipient.account)
+            } else {
+                serde_json::Value::Null
+            };
+        }
     }
     let actual = read_invites().await?;
     assert!(
@@ -1037,3 +1045,6 @@ async fn check_approval_views(
     }
     Ok(())
 }
+
+#[path = "recipient_disposal_tests.rs"]
+mod recipient_disposal;
