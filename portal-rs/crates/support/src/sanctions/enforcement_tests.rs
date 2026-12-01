@@ -631,7 +631,7 @@ impl Database {
         }
         Ok(db)
     }
-    async fn legacy() -> TestResult<Option<Self>> {
+    async fn empty() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -659,22 +659,28 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        sqlx::raw_sql(concat!(
-            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        ))
-        .execute(&pool)
-        .await?;
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
-        ))
-        .execute(&pool)
-        .await?;
         Ok(Some(Self {
             pool,
             admin,
             schema,
         }))
+    }
+    async fn legacy() -> TestResult<Option<Self>> {
+        let Some(db) = Self::empty().await? else {
+            return Ok(None);
+        };
+        sqlx::raw_sql(concat!(
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ))
+        .execute(&db.pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+        Ok(Some(db))
     }
     async fn seed_legacy_commands(&self) -> TestResult {
         // These two fixtures predate the active-results view. Preserve the
@@ -1141,6 +1147,135 @@ async fn insert_restore_notice(
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn typed_expiry_reuses_confirmed_policy_after_restore_and_restart() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty().await?.ok_or("PostgreSQL required")?;
+    let result = async {
+        oteryn_db::migrate(&db.pool).await?;
+        let app = router(db.pool.clone(), on(6000), identities()?);
+        let applied = Command { policy_revision: 9, ..apply() };
+        let replaced = Command {
+            operation_id: id(0x103),
+            sanction_stream_id: id(0x203),
+            profile: Profile::Jail,
+            ..apply()
+        };
+        let replacement = Command {
+            operation_id: id(0x104),
+            intent: Intent::Replace,
+            decision_revision: 2,
+            prior_decision_revision: Some(1),
+            policy_revision: 17,
+            ..replaced.clone()
+        };
+        let profiles = Profiles::parse(Some(r#"["MUTE","JAIL"]"#))?;
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale)
+                     VALUES($1,'expiry@example.invalid','fixture','active','en')")
+            .bind(applied.account_id).execute(&mut *tx).await?;
+        for item in [&applied, &replaced] {
+            sqlx::query(
+                "INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,expires_at,
+                                       created_by,enforcement_profile,enforcement_character_id)
+                 VALUES($1,$2,'restriction','active','Rule violation',to_timestamp($3::float8/1000),
+                        to_timestamp($4::float8/1000),$2,$5,$6)",
+            )
+            .bind(item.sanction_stream_id).bind(item.account_id).bind(item.effective_at_ms)
+            .bind(item.expires_at_ms).bind(item.profile.as_str()).bind(item.character_id)
+            .execute(&mut *tx).await?;
+        }
+        for item in [&applied, &replaced, &replacement] {
+            persist_typed_decision(&mut tx, item).await?;
+            record(&mut tx, &profiles, item).await?.ok_or("unpublished decision")?;
+        }
+        tx.commit().await?;
+
+        let receipt = |item: &Command, generation| -> TestResult<String> {
+            let state = if item.intent == Intent::Replace { "REPLACED" } else { "APPLIED" };
+            Ok(format!(concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":1,"state":"{}","result_code":"OK","#,
+                r#""accepted_decision_revision":{},"stream_state":"ACTIVE","effective_until_ms":{},"#,
+                r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"enforcement.1","#,
+                r#""recovery_generation":{},"decided_at_ms":{}}}"#,
+            ), item.operation_id, item.sanction_stream_id, digest(&item.encode()?), state,
+                item.decision_revision, item.expires_at_ms.ok_or("missing expiry")?, generation, item.decided_at_ms))
+        };
+        let confirm = async |item: &Command, generation, expected| -> TestResult {
+            assert_eq!(
+                status(&app, request(RESULTS_PATH, receipt(item, generation)?, Some(RESULTS))).await?,
+                expected
+            );
+            Ok(())
+        };
+        for item in [&applied, &replaced, &replacement] {
+            confirm(item, 1, StatusCode::OK).await?;
+        }
+        let count = async || -> TestResult<i64> {
+            Ok(sqlx::query_scalar("SELECT count(*) FROM support_enforcement_commands WHERE intent='EXPIRE'")
+                .fetch_one(&db.pool).await?)
+        };
+        Expiry::new(db.pool.clone(), Profiles::default()).clean().await?;
+        assert_eq!(count().await?, 0);
+
+        let mut tx = db.pool.begin().await?;
+        let event = id(0x601);
+        insert_restore_notice(&mut tx, event, 1, 2).await?;
+        assert_eq!(reopen_in_tx(&mut tx, event, 1, 2).await?, 3);
+        tx.commit().await?;
+        Expiry::new(db.pool.clone(), profiles).clean().await?;
+        assert_eq!(count().await?, 0);
+        for item in [&applied, &replacement] {
+            confirm(item, 1, StatusCode::CONFLICT).await?;
+            confirm(item, 2, StatusCode::OK).await?;
+            confirm(item, 2, StatusCode::OK).await?;
+        }
+
+        let mut fence = db.pool.begin().await?;
+        lock_publication(&mut fence).await?;
+        Expiry::new(db.pool.clone(), profiles).clean().await?;
+        assert_eq!(count().await?, 0);
+        fence.rollback().await?;
+
+        sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT test_expiry_reject CHECK (intent<>'EXPIRE')")
+            .execute(&db.pool).await?;
+        assert!(Expiry::new(db.pool.clone(), profiles).reconcile().await.is_err());
+        assert_eq!(count().await?, 0);
+        sqlx::query("ALTER TABLE support_enforcement_commands DROP CONSTRAINT test_expiry_reject")
+            .execute(&db.pool).await?;
+
+        let first = Expiry::new(db.pool.clone(), profiles);
+        let second = Expiry::new(db.pool.clone(), profiles);
+        tokio::try_join!(first.clean(), second.clean())?;
+        Expiry::new(db.pool.clone(), profiles).clean().await?;
+        assert_eq!(count().await?, 2);
+
+        let (_, bytes, _) = send(&app, request(STREAM_PATH, STREAM_REQUEST, Some(READER))).await?;
+        let page: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let items = page["items"].as_array().ok_or("missing stream items")?;
+        for item in [&applied, &replacement] {
+            let expiry = items.iter().find(|entry| entry["intent"] == "EXPIRE"
+                && entry["sanction_stream_id"] == item.sanction_stream_id.to_string())
+                .ok_or("missing expiry")?;
+            assert_eq!(expiry["decision_revision"], item.decision_revision);
+            assert_eq!(expiry["policy_revision"], item.policy_revision);
+            let request_body = format!(
+                r#"{{"schema":"oteryn.enforcement_command_read_request.v1","operation_id":{}}}"#,
+                expiry["operation_id"]
+            );
+            let (status, bytes, _) = send(&app, request(COMMAND_PATH, request_body, Some(READER))).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(&serde_json::from_slice::<serde_json::Value>(&bytes)?, expiry);
+        }
+        Ok(())
+    }.await;
+    db.cleanup().await?;
+    result
 }
 
 #[tokio::test]

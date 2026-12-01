@@ -371,7 +371,7 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
     expect((await postFresh(page, first.target, { ...first.fields, ...valid })).status()).toBe(303);
     await refused(await postFresh(page, first.target, { ...first.fields, ...valid, minutes: '16' }), 409, text.conflict);
     await refused(await postFresh(page, early.target, { ...early.fields, ...valid }), 409, text.conflict);
-    const common = { account_id: target.id, character_id: character, profile };
+    const common = { account_id: target.id, character_id: character, profile, policy_revision: 9 };
     const initial = await readGame(first.fields.operation, {
       ...common, intent: 'APPLY', decision_revision: 1, prior_decision_revision: null, reason_code: 7,
     });

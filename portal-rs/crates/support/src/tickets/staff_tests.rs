@@ -38,6 +38,15 @@ async fn postgres_staff_game_sanction_requires_configured_policy_revision() -> T
     .await
 }
 
+#[tokio::test]
+async fn postgres_gm_decisions_use_configured_policy_revision() -> TestResult {
+    configured_staff_fixture(
+        "postgres_gm_decisions_use_configured_policy_revision",
+        Some("gm_enforcement"),
+    )
+    .await
+}
+
 async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> TestResult {
     // Exercise the configured production composition with an isolated, explicit
     // fixture environment; never mutate process-global environment in the suite.
@@ -54,6 +63,17 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .env("OTERYN_SUPPORT_TICKETS", "true")
             .env("OTERYN_REPORTS_ENABLED", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .envs(
+                (scenario == Some("gm_enforcement"))
+                    .then_some([
+                        ("OTERYN_ADMIN_CONSOLE", "true"),
+                        ("OTERYN_LCFA_ENABLED", "true"),
+                        ("OTERYN_LCFA_SOURCE_AUTHORITY", "fixture"),
+                        ("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9"),
+                    ])
+                    .into_iter()
+                    .flatten(),
+            )
             .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "07".repeat(32))
             .env(
                 "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
@@ -98,7 +118,8 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
     }
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('support','moderator')").bind(staff).execute(&pool).await?;
-    if scenario == Some("game_sanction") {
+    let game_sanction = matches!(scenario, Some("game_sanction" | "gm_enforcement"));
+    if game_sanction {
         sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
             .bind(staff).execute(&pool).await?;
     }
@@ -128,7 +149,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".to_owned()),
         _ => None,
     };
-    if scenario == Some("game_sanction") {
+    if game_sanction {
         let result = async {
             sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1")
                 .bind(staff).execute(&pool).await?;
@@ -152,9 +173,10 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 "lock_version=1&action=issue_game_sanction&target={owner}&character={character}&profile=MUTE&reason_code=42&public_reason=Repeated+disruption&moderator_notes=&effective_at={now}&expires_at={}",
                 now + 3600,
             );
+            let configured_revision = if scenario == Some("gm_enforcement") { "7" } else { "9" };
             for (revision, status) in [
                 (None, StatusCode::NOT_FOUND),
-                (Some("9"), StatusCode::SEE_OTHER),
+                (Some(configured_revision), StatusCode::SEE_OTHER),
             ] {
                 let app = staff::compose_support_router(
                     pool.clone(),
@@ -188,7 +210,10 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                     let command: serde_json::Value =
                         serde_json::from_slice(&bytes.ok_or("missing Apply command")?)?;
                     assert_eq!(command["intent"], "APPLY");
-                    assert_eq!(command["policy_revision"], 9);
+                    assert_eq!(command["policy_revision"], configured_revision.parse::<i64>()?);
+                    if scenario == Some("gm_enforcement") {
+                        gm_policy_revision(&pool, &host, &cookie, staff, character, command).await?;
+                    }
                 } else {
                     assert!(bytes.is_none());
                 }
@@ -901,6 +926,172 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
 }
+async fn gm_policy_revision(
+    pool: &PgPool,
+    host: &str,
+    cookie: &str,
+    staff: Uuid,
+    character: Uuid,
+    staff_apply: serde_json::Value,
+) -> TestResult {
+    use crate::sanctions::enforcement::{self, Profiles, Receipt};
+    use oteryn_internal_api::canonical;
+
+    sqlx::query(
+        "UPDATE web_sessions SET data=jsonb_set(data,'{admin_control_step_up}',
+            jsonb_build_object('account',account_id,'step_up_at',
+                floor(extract(epoch FROM clock_timestamp()))::bigint))
+         WHERE account_id=$1",
+    )
+    .bind(staff)
+    .execute(pool)
+    .await?;
+    let load = |path: &str| {
+        Request::get(path)
+            .header("host", host)
+            .header("cookie", cookie)
+            .body(Body::empty())
+    };
+    let profiles = Profiles::parse(Some(r#"["MUTE","JAIL"]"#))?;
+    let app = enforcement::configured_browser(pool.clone(), profiles)
+        .map_err(|error| error.to_string())?;
+
+    let confirm = async |command: &serde_json::Value, state, stream_state| -> TestResult {
+        let operation = serde_json::from_value(command["operation_id"].clone())?;
+        let bytes = enforcement::read_command(pool, operation)
+            .await?
+            .ok_or("missing command")?;
+        let result = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":{},"#,
+                r#""command_digest":"{}","receipt_revision":1,"state":"{}","result_code":"OK","#,
+                r#""accepted_decision_revision":{},"stream_state":"{}","effective_until_ms":{},"#,
+                r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"enforcement.1","#,
+                r#""recovery_generation":1,"decided_at_ms":{}}}"#,
+            ),
+            operation,
+            command["sanction_stream_id"],
+            enforcement::digest(&bytes),
+            state,
+            command["decision_revision"],
+            stream_state,
+            command["expires_at_ms"],
+            command["decided_at_ms"]
+        );
+        let result = result.as_bytes();
+        enforcement::ingest(
+            pool,
+            &Receipt::decode(&canonical::decode(result, 1024, 4)?)?,
+            result,
+        )
+        .await?;
+        Ok(())
+    };
+    confirm(&staff_apply, "APPLIED", "ACTIVE").await?;
+
+    let mute_stream = &staff_apply["sanction_stream_id"];
+    for (lang, profile, intent, minutes, revision, state, stream_state) in [
+        ("en", "JAIL", "apply", "&minutes=15", 1, "APPLIED", "ACTIVE"),
+        (
+            "pl",
+            "MUTE",
+            "replace",
+            "&minutes=30",
+            2,
+            "REPLACED",
+            "ACTIVE",
+        ),
+        ("en", "MUTE", "revoke", "", 3, "REVOKED", "REVOKED"),
+    ] {
+        let path = format!("/admin/console/enforcement?lang={lang}&character={character}");
+        let page = app.clone().oneshot(load(&path)?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        let (_, panel) = html
+            .split_once(&format!(r#"data-profile="{profile}""#))
+            .ok_or("missing panel")?;
+        let (panel, _) = panel.split_once("</section>").ok_or("missing panel end")?;
+        let (_, form) = panel
+            .split_once(&format!(r#"data-action="{intent}""#))
+            .ok_or("missing form")?;
+        let (form, _) = form.split_once("</form>").ok_or("missing form end")?;
+        let field = |name| {
+            let marker = format!(r#"name="{name}" value=""#);
+            form.split_once(&marker)
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map(|(value, _)| value)
+                .ok_or("missing field")
+        };
+        let operation = field("operation")?.parse()?;
+        let version = field("version")?;
+        let proof = field("proof")?;
+        let csrf = field("_csrf")?;
+        let post = async |csrf, reason, expected| -> TestResult {
+            let response = app.clone().oneshot(Request::post(&path)
+                .header("host", host)
+                .header("cookie", cookie)
+                .header("origin", format!("https://{host}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&operation={operation}&version={version}&proof={proof}&profile={profile}&intent={intent}&reason={reason}{minutes}")))?).await?;
+            assert_eq!(response.status(), expected, "{profile} {intent}");
+            Ok(())
+        };
+        post("bad", "disruptive_behavior", StatusCode::FORBIDDEN).await?;
+        assert!(enforcement::read_command(pool, operation).await?.is_none());
+        post(csrf, "disruptive_behavior", StatusCode::SEE_OTHER).await?;
+        let bytes = enforcement::read_command(pool, operation)
+            .await?
+            .ok_or("missing GM decision")?;
+        let command: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(command["policy_revision"], 9, "{profile} {intent}");
+        assert_eq!(command["decision_revision"], revision);
+        assert_eq!(command["intent"], intent.to_ascii_uppercase());
+        if profile == "MUTE" {
+            assert_eq!(&command["sanction_stream_id"], mute_stream);
+        }
+        confirm(&command, state, stream_state).await?;
+        post(csrf, "disruptive_behavior", StatusCode::SEE_OTHER).await?;
+        post(csrf, "rule_violation", StatusCode::CONFLICT).await?;
+        assert_eq!(
+            enforcement::read_command(pool, operation).await?,
+            Some(bytes)
+        );
+    }
+    let disabled = enforcement::configured_browser(pool.clone(), Profiles::default())
+        .map_err(|error| error.to_string())?;
+    assert!(!disabled.has_routes());
+    let players = oteryn_admin::console::access::configured_router(pool.clone())
+        .map_err(|error| error.to_string())?;
+    for (browser, enabled) in [(disabled.clone(), false), (app.clone(), true)] {
+        let portal = if browser.has_routes() {
+            players.clone().merge(browser).layer(axum::Extension(
+                oteryn_admin::console::enforcement::BrowserEnabled,
+            ))
+        } else {
+            players.clone()
+        };
+        for lang in ["en", "pl"] {
+            let page = portal
+                .clone()
+                .oneshot(load(&format!("/admin/console/players?lang={lang}"))?)
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("/admin/console/enforcement?lang={lang}")),
+                enabled
+            );
+        }
+    }
+    let path = format!("/admin/console/enforcement?lang=en&character={character}");
+    assert_eq!(
+        disabled.oneshot(load(&path)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
 async fn staff_post(
     app: Router,
     host: &str,
