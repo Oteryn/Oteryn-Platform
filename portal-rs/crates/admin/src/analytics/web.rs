@@ -83,13 +83,17 @@ pub fn configured_router(
     pool: PgPool,
     config: Config,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    Ok(router(
-        pool.clone(),
-        config,
-        crate::web::config_from_env()?,
-        PortalIdentity::configured(pool.clone()),
-        PortalIdentity::configured(pool),
-    ))
+    router_from_lookup(pool, config, &|key| std::env::var(key).ok())
+}
+
+pub(super) fn router_from_lookup(
+    pool: PgPool,
+    config: Config,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let panel = crate::web::config_from(lookup)?;
+    let identity = PortalIdentity::configured_from(pool.clone(), lookup);
+    Ok(router(pool, config, panel, identity.clone(), identity))
 }
 pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     pool: PgPool,

@@ -36,29 +36,30 @@ impl Config {
             return Ok(Self::default());
         }
 
-        let rate = lookup("OTERYN_ADMIN_ANALYTICS_RATE")
-            .unwrap_or_else(|| "1200".into())
-            .parse()
-            .map_err(|_| guard::ConfigError)?;
-        if !(1..=6000).contains(&rate) {
-            return Err(guard::ConfigError);
-        }
-        let config = Self {
+        let mut config = Self {
             ingest,
             present,
             authority: lookup("OTERYN_ADMIN_ANALYTICS_AUTHORITY").unwrap_or_default(),
             privacy: lookup("OTERYN_ADMIN_ANALYTICS_PRIVACY").unwrap_or_default(),
-            requests_per_minute: rate,
-            max_staging_bytes: lookup("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES")
-                .unwrap_or_else(|| "268435456".into())
-                .parse()
-                .map_err(|_| guard::ConfigError)?,
+            ..Self::default()
         };
-        if config.max_staging_bytes < 8388608 {
-            return Err(guard::ConfigError);
-        }
         if config.authority.is_empty() || config.privacy.is_empty() {
             return Err(guard::ConfigError);
+        }
+        if ingest {
+            config.requests_per_minute = lookup("OTERYN_ADMIN_ANALYTICS_RATE")
+                .unwrap_or_else(|| "1200".into())
+                .parse()
+                .map_err(|_| guard::ConfigError)?;
+            config.max_staging_bytes = lookup("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES")
+                .unwrap_or_else(|| "268435456".into())
+                .parse()
+                .map_err(|_| guard::ConfigError)?;
+            if !(1..=6000).contains(&config.requests_per_minute)
+                || config.max_staging_bytes < 8 * 1024 * 1024
+            {
+                return Err(guard::ConfigError);
+            }
         }
         Ok(config)
     }
@@ -206,7 +207,7 @@ fn router_from_lookup(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let config = Config::from_lookup(lookup)?;
-    let peer_san = if config.ingest || config.present {
+    let peer_san = if config.ingest {
         lookup("OTERYN_ADMIN_ANALYTICS_PEER_SAN")
     } else {
         None
@@ -224,7 +225,7 @@ fn router_from_lookup(
         config.clone(),
         Arc::new(IdentityMap::new(bindings)?),
     );
-    let presentation = web::configured_router(pool.clone(), config)?;
+    let presentation = web::router_from_lookup(pool.clone(), config, lookup)?;
     let maintenance = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));

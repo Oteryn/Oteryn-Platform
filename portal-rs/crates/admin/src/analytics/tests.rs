@@ -58,10 +58,11 @@ fn uint64_and_activity_arithmetic_boundaries() {
     }
 }
 #[tokio::test]
-async fn analytics_startup_ignores_stale_settings_only_when_disabled() {
+async fn analytics_startup_ignores_stale_ingest_settings_only_when_ingest_is_disabled() {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1:1/unused")
         .unwrap();
+    let mut startup_errors = Vec::new();
     for (setting, stale) in [
         ("OTERYN_ADMIN_ANALYTICS_RATE", "not-a-rate"),
         ("OTERYN_ADMIN_ANALYTICS_RATE", "0"),
@@ -83,24 +84,66 @@ async fn analytics_startup_ignores_stale_settings_only_when_disabled() {
                 }
                 .map(str::to_owned)
             });
-            if ingest || present {
+            if ingest {
                 assert!(result.is_err(), "accepted {setting}={stale} while enabled");
                 continue;
             }
-            let app =
-                result.unwrap_or_else(|error| panic!("disabled with {setting}={stale}: {error}"));
-            let request = Request::post("/internal/v1/admin-analytics/page")
-                .body(Body::empty())
-                .unwrap();
-            assert_eq!(
-                app.clone().oneshot(request).await.unwrap().status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
-            assert_eq!(
-                get(app, "/admin/analytics").await.status(),
-                StatusCode::NOT_FOUND
-            );
+            let app = match result {
+                Ok(app) => app,
+                Err(error) => {
+                    startup_errors.push(format!("{setting}={stale} (present={present}): {error}"));
+                    continue;
+                }
+            };
+            for operation in ["page", "commit", "watermark"] {
+                let mut request =
+                    Request::post(format!("/internal/v1/admin-analytics/{operation}"))
+                        .body(Body::empty())
+                        .unwrap();
+                request
+                    .extensions_mut()
+                    .insert(guard::VerifiedClient::from_verified_tls13_http11(
+                        guard::Identity::san("game-admin-analytics").unwrap(),
+                    ));
+                assert_eq!(
+                    app.clone().oneshot(request).await.unwrap().status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            if !present {
+                assert_eq!(
+                    get(app, "/admin/analytics").await.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
         }
+    }
+    assert!(
+        startup_errors.is_empty(),
+        "startup refused with ingest disabled: {startup_errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn analytics_presentation_only_requires_authority_and_privacy() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    for missing in [
+        "OTERYN_ADMIN_ANALYTICS_AUTHORITY",
+        "OTERYN_ADMIN_ANALYTICS_PRIVACY",
+    ] {
+        let result = router_from_lookup(pool.clone(), &|key| {
+            match key {
+                key if key == missing => None,
+                "OTERYN_ADMIN_ANALYTICS_PRESENT" => Some("true"),
+                "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game"),
+                "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        });
+        assert!(result.is_err(), "presentation started without {missing}");
     }
 }
 
@@ -459,6 +502,230 @@ async fn staff(pool: &PgPool, role: &str) -> crate::web::StaffIdentity {
         mfa_satisfied: true,
     }
 }
+
+async fn browser_staff(pool: &PgPool, role: &str) -> (Uuid, String) {
+    use sha2::{Digest, Sha256};
+
+    let actor = staff(pool, role).await.account;
+    let session = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    let grant = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'unused','active','en',now())")
+        .bind(actor).bind(format!("{actor}@local.test")).execute(pool).await.unwrap();
+    sqlx::query("WITH totp AS (
+        INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true) RETURNING generation
+    ) INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+      SELECT $3,$1,generation,$4,'grant',now()+interval '1 hour' FROM totp")
+        .bind(actor).bind([1_u8; 32].as_slice()).bind(Sha256::digest(&grant).to_vec())
+        .bind(Sha256::digest(b"unused").to_vec()).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,data,csrf_token,authorization_generation)
+       SELECT $1,id,'staff-test',now()+interval '1 hour',now()+interval '1 day',jsonb_build_object('mfa_grant',$2::text),$3,native_security_generation FROM accounts WHERE id=$4")
+        .bind(Sha256::digest(&session).to_vec()).bind(grant)
+        .bind(format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()))).bind(actor)
+        .execute(pool).await.unwrap();
+    (actor, format!("__Host-oteryn_session={session}"))
+}
+
+#[tokio::test]
+async fn postgres_presentation_only_reads_existing_analytics_with_stale_ingest_settings() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some((pool, root, name)) = database().await else {
+        eprintln!("PORTAL_TEST_DATABASE_URL unset");
+        return;
+    };
+    let store = store(pool.clone()).await;
+    let current = now();
+    let end = (current / 86400 - 2) * 86400;
+    let mut p = page();
+    p.bucket_start = (end - 86400).to_string();
+    p.bucket_end = end.to_string();
+    p.source_observed_at = (end + 86400).to_string();
+    let raw = serde_json::to_vec(&p).unwrap();
+    store
+        .ingest(wire::parse("page", &raw, current).unwrap(), &raw, current)
+        .await
+        .unwrap();
+    let raw = serde_json::to_vec(&commit(&p)).unwrap();
+    store
+        .ingest(wire::parse("commit", &raw, current).unwrap(), &raw, current)
+        .await
+        .unwrap();
+    accept_test_baseline(&pool).await;
+    let mut w: wire::Watermark =
+        serde_json::from_slice(&std::fs::read(format!("{FIXTURE}/valid/watermark.json")).unwrap())
+            .unwrap();
+    w.observed_at = current.to_string();
+    w.complete_through = current.to_string();
+    let raw = serde_json::to_vec(&w).unwrap();
+    store
+        .ingest(
+            wire::parse("watermark", &raw, current).unwrap(),
+            &raw,
+            current,
+        )
+        .await
+        .unwrap();
+    let query = format!(
+        "?world={}&start={}&end={}",
+        p.world_id, p.bucket_start, p.bucket_end
+    );
+
+    // Model data left by the previous process and wait for the new router's
+    // first maintenance run before requesting reads that share its lock.
+    p.snapshot_revision = "2".into();
+    let raw = serde_json::to_vec(&p).unwrap();
+    store
+        .ingest(wire::parse("page", &raw, current).unwrap(), &raw, current)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query(
+            "UPDATE admin_analytics.pages SET staged_at=now()-interval '25 hours' WHERE revision=2"
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+
+    let (admin, admin_cookie) = browser_staff(&pool, "platform_admin").await;
+    let (support, support_cookie) = browser_staff(&pool, "support").await;
+    let configured = |present| {
+        router_from_lookup(pool.clone(), &|key| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+            "OTERYN_ADMIN_ANALYTICS_PRESENT" if present => Some("true".into()),
+            "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game".into()),
+            "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1".into()),
+            "OTERYN_ADMIN_ANALYTICS_RATE" => Some("0".into()),
+            "OTERYN_ADMIN_ANALYTICS_STAGING_BYTES" => Some("8388607".into()),
+            "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some("retired-peer".into()),
+            _ => None,
+        })
+    };
+    let result = configured(true);
+    let app = match result {
+        Ok(app) => app,
+        Err(error) => {
+            clean(pool, root, name).await;
+            panic!("presentation-only startup failed: {error}");
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM admin_analytics.pages WHERE revision=2)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup maintenance purges staged pages with ingest off");
+
+    let request = |path: &str, lang: &str, cookie: &str| {
+        Request::get(path)
+            .header("host", "staff.test")
+            .header("accept-language", lang)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let views = [
+        ("", ""),
+        ("/creatures", query.as_str()),
+        ("/activity", ""),
+        ("/levels", ""),
+        ("/health", ""),
+        ("/economy", ""),
+    ];
+    for lang in ["pl", "en"] {
+        for (suffix, filter) in views {
+            for extension in ["", "/data"] {
+                let target = format!("/admin/analytics{suffix}{extension}");
+                let url = format!("{target}{filter}");
+                let response = app
+                    .clone()
+                    .oneshot(request(&url, lang, &admin_cookie))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{url} ({lang})");
+                let request_id: Uuid = response.headers()["x-request-id"]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let body = to_bytes(response.into_body(), 200000).await.unwrap();
+                if extension.is_empty() {
+                    let html = std::str::from_utf8(&body).unwrap();
+                    assert!(html.contains(&format!("lang=\"{lang}\"")));
+                    if suffix == "/economy" {
+                        assert!(html.contains("href=\"/admin/analytics\""));
+                    } else {
+                        for (linked, _) in views {
+                            assert!(html.contains(&format!("href=\"/admin/analytics{linked}\"")));
+                        }
+                    }
+                    if suffix == "/creatures" {
+                        assert!(html.contains("fixture/creature"));
+                    }
+                } else {
+                    let data: Value = serde_json::from_slice(&body).unwrap();
+                    if suffix == "/creatures" {
+                        assert_eq!(data["state"], "available");
+                        assert_eq!(data["cells"][0]["key"], "fixture/creature");
+                    }
+                }
+                let audit: (Uuid, String, String) =
+                    sqlx::query_as("SELECT actor,action,target FROM audit_log WHERE request_id=$1")
+                        .bind(request_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(audit, (admin, "admin.analytics.read".into(), target));
+            }
+        }
+    }
+    let denied = app
+        .oneshot(request(
+            "/admin/analytics/creatures/data",
+            "en",
+            &support_cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='admin.analytics.denied'"
+        )
+        .bind(support)
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+    let disabled = configured(false).unwrap();
+    for lang in ["pl", "en"] {
+        for (suffix, filter) in views {
+            for extension in ["", "/data"] {
+                let url = format!("/admin/analytics{suffix}{extension}{filter}");
+                let response = disabled
+                    .clone()
+                    .oneshot(request(&url, lang, &admin_cookie))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{url} ({lang})");
+                assert!(!response.headers().contains_key("x-request-id"));
+            }
+        }
+    }
+    clean(pool, root, name).await;
+}
+
 #[tokio::test]
 async fn postgres_audit_before_read_outage_and_rbac_denials() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
