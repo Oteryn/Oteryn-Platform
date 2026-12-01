@@ -509,6 +509,21 @@ pub fn wiki_map_links_enabled() -> bool {
     let flags = crate::config::Flags::configured();
     flags.delivery && flags.world
 }
+
+/// A legacy Wiki entity may link to delivery only while its version is ready
+/// and selected. The destination checks the same version when the link is used.
+pub async fn published_wiki_map_link(
+    world: &WorldStore,
+    version: Uuid,
+    locale: &str,
+    kind: &str,
+    key: &str,
+) -> Option<String> {
+    let link = wiki_map_link(locale, kind, key).ok()?;
+    let (active, _) = crate::web::active_world(world).await.ok()?;
+    (active == version).then(|| format!("{link}&version={version}"))
+}
+
 /// Wiki T14b can mount this stable item/creature link without depending on private internals.
 pub fn wiki_map_link(locale: &str, kind: &str, key: &str) -> Result<String, Error> {
     if !["pl", "en"].contains(&locale)

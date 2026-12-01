@@ -60,10 +60,9 @@
       ctx.fillStyle = '#ffdc78'; ctx.beginPath();
       ctx.arc((marker.x-m.bounds.min_x)/scale-left,(marker.y-m.bounds.min_y)/scale-top,6,0,2*Math.PI); ctx.fill();
       if (updateMarkerList) {
-        const li = document.createElement('li'), link = document.createElement('a');
-        link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
-        link.textContent = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        li.append(link); list.append(li);
+        const li = document.createElement('li');
+        li.append(atlasEntityLabel(marker.wiki_href, `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`));
+        list.append(li);
       }
     }
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
@@ -117,6 +116,14 @@
 
 function announce(node, value) {
   if (node.textContent !== value) node.textContent = value;
+}
+
+function atlasEntityLabel(href, text) {
+  if (!href) return document.createTextNode(text);
+  const link = document.createElement('a');
+  link.href = href;
+  link.textContent = text;
+  return link;
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
@@ -195,7 +202,7 @@ async function atlasSpawns(publication, redraw, install) {
   }
   function requestSpawns() {
     const b=state.m.bounds, clamp=n=>Math.max(0,Math.min(65535,Math.floor(n)));
-    const params=new URLSearchParams({version:state.m.world_version,publication,floor:state.z,
+    const params=new URLSearchParams({version:state.m.world_version,publication,lang,floor:state.z,
       min_x:clamp(Math.max(b.min_x,b.min_x+state.left*state.scale)),
       min_y:clamp(Math.max(b.min_y,b.min_y+state.top*state.scale)),
       max_x:clamp(Math.min(b.max_x-1,b.min_x+(state.left+state.canvas.width)*state.scale)),
@@ -249,8 +256,7 @@ async function atlasSpawns(publication, redraw, install) {
       item.append(link(cell,`${text.monsters}: ${group.length}; ${text.sites}: ${new Set(group.map(p=>p.spawn)).size} (${cell.x}, ${cell.y}, ${cell.floor})`));
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
-        const row=element('p'), wiki=element('a',point.creature);
-        wiki.href=`/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
+        const row=element('p'), wiki=atlasEntityLabel(point.wiki_href,point.creature);
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;

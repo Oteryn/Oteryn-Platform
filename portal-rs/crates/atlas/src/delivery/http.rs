@@ -1,6 +1,7 @@
 use super::*;
+use crate::WikiLinks;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -24,7 +25,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     with_static(
         pool,
         Options {
-            enabled: flags.delivery,
+            enabled: flags.delivery && flags.world,
         },
         WorldOptions {
             enabled: flags.world,
@@ -34,6 +35,7 @@ pub fn configured_router(pool: PgPool) -> Router {
             .filter(|directory| flags.viewer && !directory.is_empty())
             .map(PathBuf::from),
     )
+    .layer(Extension(WikiLinks::configured()))
 }
 pub fn router(pool: PgPool, options: Options, world: WorldOptions) -> Router {
     with_static(pool, options, world, "static".into(), None)
@@ -103,6 +105,7 @@ async fn page(
     State(service): State<Service>,
     Path(lang): Path<String>,
     query: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
+    wiki: Option<Extension<WikiLinks>>,
 ) -> Response {
     if !["pl", "en"].contains(&lang.as_str()) {
         return StatusCode::NOT_FOUND.into_response();
@@ -383,11 +386,22 @@ async fn page(
         if data.sources.is_empty() {
             body += &format!("<p>{}</p>", t.text("unavailable"));
         }
+        let wiki = wiki.map(|Extension(links)| links).unwrap_or_default();
+        // The calculation uses a detached snapshot. Avoid offering links if
+        // the legacy pointer moved while it was running.
+        let wiki = if service.store.active_version_id().await.ok().flatten() == Some(data.version) {
+            wiki
+        } else {
+            WikiLinks::default()
+        };
         for s in data.sources {
+            let name = escape(&s.creature);
+            let heading = match wiki.href(&lang, "creatures", &s.creature, data.version) {
+                Some(href) => format!("<a href=\"{href}\">{name}</a>"),
+                None => name,
+            };
             body += &format!(
-                "<article><h2><a href=\"/{lang}/wiki/creatures/{}\">{}</a></h2><p>{}: {} / 1000000; {}: {}–{}; {}: {}</p>",
-                encode(&s.creature),
-                escape(&s.creature),
+                "<article><h2>{heading}</h2><p>{}: {} / 1000000; {}: {}–{}; {}: {}</p>",
                 t.text("chance"),
                 s.probability_ppm,
                 t.text("quantity"),

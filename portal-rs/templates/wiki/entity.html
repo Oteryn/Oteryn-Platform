@@ -6,5 +6,5 @@
 {% if !classification.is_empty() %}<p>{{ self.t("classification") }}: {{ classification }}</p>{% endif %}
 <h2>{{ self.t("facts") }}</h2><dl>{% for (label, value) in facts %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
 {% if facts.is_empty() %}<p>{{ self.t("unknown") }}</p>{% endif %}
-<h2>{{ self.t("editorial") }}</h2>{% if editorial.is_empty() %}<p>{{ self.t("no-editorial") }}</p>{% else %}<div class="op-prose">{{ editorial|safe }}</div>{% endif %}
+<h2>{{ self.t("editorial") }}</h2>{% if editorial.is_empty() %}<p>{{ self.t("no-editorial") }}</p>{% else %}{% for guide in editorial %}<div class="op-prose">{{ guide|safe }}</div>{% endfor %}{% endif %}
 {% endblock %}

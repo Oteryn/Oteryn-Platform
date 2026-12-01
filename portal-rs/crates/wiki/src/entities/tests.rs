@@ -980,11 +980,15 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
         let link = oteryn_atlas::delivery::wiki_map_link("en", kind, key).unwrap();
         assert_eq!(link, format!("/en/atlas/delivery?{selector}={encoded_key}"));
         assert!(
-            html.contains(&format!("href=\"{link}\"")),
+            html.contains(&format!("href=\"{link}&#38;version={}\"", db.version)),
             "missing map action"
         );
         let response = app
-            .oneshot(Request::get(link).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(format!("{link}&version={}", db.version))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1008,14 +1012,204 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
     );
 }
 
+async fn request_atlas_wiki(app: Router, uri: &str) -> (StatusCode, String) {
+    let response = app
+        .oneshot(
+            Request::get(uri)
+                .extension(ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    (status, html)
+}
+
+#[tokio::test]
+async fn postgres_wiki_delivery_links_require_a_ready_shared_publication() {
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    let key = "oteryn:item.training_sword";
+    db.entity("items", key, json!({"name":"Legacy sword"}), true, true)
+        .await;
+    let fixture = catalog_fixture::supported();
+    let source = oteryn_world::catalog::Source::local(
+        std::path::PathBuf::from("test-only.json"),
+        oteryn_world::catalog::Fence {
+            source_revision: fixture.text("source_revision"),
+            authority_epoch: fixture.text("authority_epoch"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+            snapshot_id: fixture.text("snapshot_id"),
+        },
+        fixture.sha256(),
+    );
+    let native =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence).unwrap();
+    native.persist_inactive(&db.pool).await.unwrap();
+    native.publish(&db.pool).await.unwrap();
+    db.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+    assert_ne!(
+        db.catalog
+            .as_ref()
+            .unwrap()
+            .active_version_id()
+            .await
+            .unwrap(),
+        Some(db.version)
+    );
+
+    for (enabled, delivery, native, expected) in [
+        (false, true, false, StatusCode::NOT_FOUND),
+        (true, false, false, StatusCode::OK),
+        (true, true, true, StatusCode::OK),
+        (true, true, false, StatusCode::OK),
+    ] {
+        let mut state = EntityState::new(db.pool.clone(), enabled);
+        state.catalog = db.catalog.clone().filter(|_| native);
+        state.delivery = delivery;
+        let app = mount(crate::web::public_router(db.pool.clone()), state).merge(
+            oteryn_atlas::delivery::router(
+                db.pool.clone(),
+                oteryn_atlas::delivery::Options { enabled: delivery },
+                WorldOptions { enabled: true },
+            ),
+        );
+        for lang in ["pl", "en"] {
+            let uri = format!("/{lang}/wiki/items/{}", segment(key));
+            let (status, html) = request_atlas_wiki(app.clone(), &uri).await;
+            assert_eq!(status, expected);
+            let link = format!(
+                "/{lang}/atlas/delivery?item={}&version={}",
+                segment(key),
+                db.version
+            );
+            if enabled && delivery && !native {
+                assert!(html.contains(&link.replace('&', "&#38;")));
+                assert_eq!(
+                    request_atlas_wiki(app.clone(), &link).await.0,
+                    StatusCode::OK
+                );
+            } else {
+                assert!(!html.contains("/atlas/delivery?"));
+            }
+            if native {
+                assert!(html.contains("Training Sword"));
+                assert_eq!(
+                    request_atlas_wiki(app.clone(), &format!("{uri}?publication={}", db.version))
+                        .await
+                        .0,
+                    StatusCode::NOT_FOUND
+                );
+            }
+            if !delivery {
+                assert_eq!(
+                    request_atlas_wiki(app.clone(), &link).await.0,
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
+
+    let mut state = EntityState::new(db.pool.clone(), true);
+    state.delivery = true;
+    let app = mount(crate::web::public_router(db.pool.clone()), state).merge(
+        oteryn_atlas::delivery::router(
+            db.pool.clone(),
+            oteryn_atlas::delivery::Options { enabled: true },
+            WorldOptions { enabled: true },
+        ),
+    );
+    let uri = format!("/en/wiki/items/{}", segment(key));
+    let link = format!(
+        "/en/atlas/delivery?item={}&version={}",
+        segment(key),
+        db.version
+    );
+    let next = switch_legacy_publication(&db, &"a".repeat(40)).await;
+    assert_eq!(
+        request_atlas_wiki(app.clone(), &link).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        request_atlas_wiki(app.clone(), &uri)
+            .await
+            .1
+            .contains(&format!("&#38;version={next}"))
+    );
+    assert_eq!(db.world().rollback().await.unwrap(), db.version);
+    assert_eq!(
+        request_atlas_wiki(app.clone(), &link).await.0,
+        StatusCode::OK
+    );
+
+    sqlx::query("UPDATE world_versions SET status='failed' WHERE id=$1")
+        .bind(db.version)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (status, html) = request_atlas_wiki(app, &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("/atlas/delivery?"));
+    db.close().await;
+}
+
 #[tokio::test]
 async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
     let started = std::time::Instant::now();
     let Some(db) = Database::open().await else {
         return;
     };
-    db.entity("creatures", "rat", json!({"name":"Rat"}), true, true)
-        .await;
+    let (atlas, directory, version) = atlas_with_public_entities(&db).await;
+    let app = db.app(true).merge(atlas);
+    for (uri, marker) in [
+        (
+            format!(
+                "/atlas/spawns?version={version}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201"
+            ),
+            "rat",
+        ),
+        ("/en/atlas?x=100&y=200&z=7&zoom=0".into(), "guide"),
+    ] {
+        let (status, html) = request_atlas_wiki(app.clone(), &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(marker),
+            "missing canonical marker {marker}: {html}"
+        );
+    }
+    for uri in ["/en/wiki/creatures/rat", "/en/wiki/npcs/guide"] {
+        assert_eq!(request_atlas_wiki(app.clone(), uri).await.0, StatusCode::OK);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+    db.close().await;
+    eprintln!(
+        "canonical_atlas_markers_follow_wiki_through_merged_router: {:?}",
+        started.elapsed()
+    );
+}
+
+async fn atlas_with_public_entities(db: &Database) -> (Router, std::path::PathBuf, String) {
+    db.entity(
+        "creatures",
+        "rat",
+        json!({"name":"Rat","loot":"loot:rat"}),
+        true,
+        true,
+    )
+    .await;
     db.entity("npcs", "guide", json!({"name":"Guide"}), true, true)
         .await;
     sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Spawn.Source','spawn',$2,true),($1,'npc-placements','placement',$3,true)")
@@ -1028,6 +1222,13 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
         .allow("npc-placements", "placement")
         .await
         .unwrap();
+    db.entity("items", "item:ore", json!({"name":"Ore"}), true, true)
+        .await;
+    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Loot','loot:rat',$2,true)")
+        .bind(db.version)
+        .bind(json!({"algorithm":"IndependentBernoulliPpm","entries":[{"item":"item:ore","probability_ppm":1200,"min_count":1,"max_count":2}]}))
+        .execute(&db.pool).await.unwrap();
+    db.world().allow("Loot", "loot:rat").await.unwrap();
     let directory = std::env::temp_dir().join(format!("wiki_atlas_{}", Uuid::now_v7()));
     let version = "a".repeat(40);
     let floor = directory.join(&version).join("7");
@@ -1042,69 +1243,149 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
         .unwrap(),
     )
     .unwrap();
-    let app = db
-        .app(true)
-        .merge(oteryn_atlas::spawns::router(db.pool.clone(), true, true))
-        .merge(oteryn_atlas::web::router(oteryn_atlas::web::Viewer {
-            enabled: true,
-            directory: directory.clone(),
-            world: db.world(),
-        }));
-    for (uri, marker) in [
-        (
-            format!(
-                "/atlas/spawns?version={version}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201"
-            ),
-            "rat",
-        ),
-        ("/en/atlas?x=100&y=200&z=7&zoom=0".into(), "guide"),
-    ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(uri)
-                    .extension(ConnectInfo(
-                        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(
-            to_bytes(response.into_body(), 1_000_000)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(
-            html.contains(marker),
-            "missing canonical marker {marker}: {html}"
-        );
+    let atlas = oteryn_atlas::delivery::router(
+        db.pool.clone(),
+        oteryn_atlas::delivery::Options { enabled: true },
+        WorldOptions { enabled: true },
+    )
+    .merge(oteryn_atlas::spawns::router(db.pool.clone(), true, true))
+    .merge(oteryn_atlas::web::router(oteryn_atlas::web::Viewer {
+        enabled: true,
+        directory: directory.clone(),
+        world: db.world(),
+    }));
+    (atlas, directory, version)
+}
+
+#[tokio::test]
+async fn postgres_atlas_npc_links_require_shared_wiki_authority() {
+    assert_atlas_wiki_links("npcs/guide", |_, lang| {
+        [
+            format!("/{lang}/atlas?x=100&y=200&z=7&zoom=0"),
+            format!("/{lang}/atlas/7/100/200?zoom=0"),
+        ]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_atlas_spawn_links_require_shared_wiki_authority() {
+    assert_atlas_wiki_links("creatures/rat", |commit, lang| {
+        [format!("/atlas/spawns?version={commit}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201&lang={lang}")]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_atlas_delivery_creature_links_require_shared_wiki_authority() {
+    assert_atlas_wiki_links("creatures/rat", |_, lang| {
+        [format!("/{lang}/atlas/delivery?item=item%3Aore")]
+    })
+    .await;
+}
+
+async fn assert_atlas_wiki_links<const N: usize>(
+    target: &str,
+    source: impl Fn(&str, &str) -> [String; N],
+) {
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    let (atlas, directory, commit) = atlas_with_public_entities(&db).await;
+    let marker = target.rsplit('/').next().unwrap();
+    for (enabled, native) in [(false, false), (true, true), (true, false)] {
+        db.catalog =
+            native.then(|| oteryn_world::catalog::CatalogStore::new(db.pool.clone(), None));
+        let app = db.app(enabled).merge(atlas.clone().layer(axum::Extension(
+            oteryn_atlas::WikiLinks::new(enabled, native),
+        )));
+        for lang in ["pl", "en"] {
+            let target = format!("/{lang}/wiki/{target}");
+            let href = format!("{target}?publication={}", db.version);
+            for uri in source(&commit, lang) {
+                let (status, body) = request_atlas_wiki(app.clone(), &uri).await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(body.contains(marker));
+                if enabled && !native {
+                    assert!(body.contains(&href), "missing {href}");
+                } else {
+                    assert!(!body.contains(&target));
+                }
+            }
+            if enabled && !native {
+                assert_eq!(
+                    request_atlas_wiki(app.clone(), &href).await.0,
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    request_atlas_wiki(app.clone(), &format!("{target}?publication=bad"))
+                        .await
+                        .0,
+                    StatusCode::BAD_REQUEST
+                );
+            } else {
+                assert_eq!(
+                    request_atlas_wiki(app.clone(), &href).await.0,
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
     }
-    for uri in ["/en/wiki/creatures/rat", "/en/wiki/npcs/guide"] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(uri)
-                    .extension(ConnectInfo(
-                        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+
+    let app = db.app(true);
+    let path = format!("/en/wiki/{target}");
+    let href = format!("{path}?publication={}", db.version);
+    let next = switch_legacy_publication(&db, &commit).await;
+    let (status, body) = request_atlas_wiki(app.clone(), &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(&next.to_string()));
+    assert_eq!(
+        request_atlas_wiki(app.clone(), &href).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(db.world().rollback().await.unwrap(), db.version);
+    assert_eq!(
+        request_atlas_wiki(app.clone(), &href).await.0,
+        StatusCode::OK
+    );
+    let (kind, key) = target.split_once('/').unwrap();
+    db.world().deny(world_kind(kind), key).await.unwrap();
+    assert_eq!(
+        request_atlas_wiki(app, &href).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let atlas = atlas.layer(axum::Extension(oteryn_atlas::WikiLinks::new(true, false)));
+    for uri in source(&commit, "en") {
+        let (status, body) = request_atlas_wiki(atlas.clone(), &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&path));
     }
+
     std::fs::remove_dir_all(directory).unwrap();
     db.close().await;
-    eprintln!(
-        "canonical_atlas_markers_follow_wiki_through_merged_router: {:?}",
-        started.elapsed()
-    );
+}
+
+async fn switch_legacy_publication(db: &Database, commit: &str) -> Uuid {
+    let next = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES($1,$2,'ready')")
+        .bind(next)
+        .bind(commit)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) SELECT $1,kind,key,data,publishable FROM world_entities WHERE version_id=$2")
+        .bind(next)
+        .bind(db.version)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE world_active_version SET version_id=$1,previous_version_id=$2 WHERE singleton",
+    )
+    .bind(next)
+    .bind(db.version)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    next
 }
 
 #[tokio::test]

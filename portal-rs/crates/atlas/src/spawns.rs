@@ -1,5 +1,8 @@
 //! Spawn overlay and owner-only annotations, disabled by default.
-use crate::web::{active_world, configured_directory, contains, manifest};
+use crate::{
+    WikiLinks,
+    web::{active_world, configured_directory, contains, manifest},
+};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRef, Path, Query, State},
@@ -24,6 +27,7 @@ pub fn configured_router(pool: PgPool) -> Router {
         flag("OTERYN_ATLAS_SPAWNS_ENABLED"),
         flags.viewer && flags.world,
     )
+    .layer(Extension(WikiLinks::configured()))
     .layer(Extension(oteryn_web::csrf::CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
             .ok()
@@ -112,12 +116,15 @@ pub struct SpawnPoint {
     pub spawn: String,
     #[serde(flatten)]
     pub point: Point,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki_href: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Viewport {
     version: String,
     publication: Option<Uuid>,
+    lang: Option<String>,
     floor: u8,
     min_x: u16,
     min_y: u16,
@@ -136,6 +143,7 @@ impl Viewport {
 async fn spawn_layer(
     State(pool): State<PgPool>,
     Query(view): Query<Viewport>,
+    wiki: Option<Extension<WikiLinks>>,
 ) -> Result<Json<Vec<SpawnPoint>>, StatusCode> {
     if view.min_x > view.max_x || view.min_y > view.max_y {
         return Err(StatusCode::BAD_REQUEST);
@@ -150,6 +158,7 @@ async fn spawn_layer(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut after = None;
+    let wiki = wiki.map(|Extension(links)| links).unwrap_or_default();
     let mut creatures = HashMap::new();
     let mut output = Vec::new();
     loop {
@@ -185,6 +194,9 @@ async fn spawn_layer(
                 if creatures[&point.creature] {
                     output.push(SpawnPoint {
                         spawn: entity.key.clone(),
+                        wiki_href: view.lang.as_deref().and_then(|lang| {
+                            wiki.href(lang, "creatures", &point.creature, version)
+                        }),
                         point,
                     });
                     if output.len() > 100_000 {

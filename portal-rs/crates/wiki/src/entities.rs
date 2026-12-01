@@ -615,7 +615,7 @@ struct Detail {
     version: String,
     classification: String,
     facts: Vec<(String, String)>,
-    editorial: String,
+    editorial: Vec<String>,
     route: String,
 }
 impl Detail {
@@ -623,6 +623,12 @@ impl Detail {
         t(self.lang, key)
     }
 }
+
+#[derive(Deserialize)]
+struct EntityPublication {
+    publication: Option<uuid::Uuid>,
+}
+
 async fn detail(
     State(state): State<EntityState>,
     OriginalUri(uri): OriginalUri,
@@ -636,6 +642,13 @@ async fn detail(
     if !state.enabled {
         return error(StatusCode::NOT_FOUND, lang);
     }
+    let publication = match Query::<EntityPublication>::try_from_uri(&uri) {
+        Ok(Query(query)) => query.publication,
+        Err(_) => return error(StatusCode::BAD_REQUEST, lang),
+    };
+    if publication.is_some() && state.catalog.is_some() {
+        return error(StatusCode::NOT_FOUND, lang);
+    }
     let kind = params.get("kind").map(String::as_str).unwrap_or_default();
     let key = params.get("key").map(String::as_str).unwrap_or_default();
     if !KINDS.contains(&kind)
@@ -646,8 +659,8 @@ async fn detail(
         return error(StatusCode::NOT_FOUND, lang);
     }
     let entity = match state.get_entity(world_kind(kind), key).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return error(StatusCode::NOT_FOUND, lang),
+        Ok(Some(v)) if publication.is_none_or(|version| version == v.version_id) => v,
+        Ok(_) => return error(StatusCode::NOT_FOUND, lang),
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let mut facts = Vec::new();
@@ -686,21 +699,37 @@ async fn detail(
             facts.push((t(lang, field), value.to_string()));
         }
     }
-    // Resolve only the current published revision; multiple bindings are ambiguous.
+    // Each guide contributes its current published translation in stable guide order.
     let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT r.markdown FROM wiki_guides g
          JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
          WHERE COALESCE(g.entity_key_extended,g.entity_key)=$1 AND g.status='published'
-           AND g.published_at<=now() AND r.locale=$2 LIMIT 2",
+           AND g.published_at<=now() AND r.locale=$2 ORDER BY g.id",
     )
     .bind(format!("{kind}:{key}"))
     .bind(lang)
     .fetch_all(&state.pool)
     .await;
-    let editorial = match markdown.as_deref() {
-        Ok([]) => String::new(),
-        Ok([source]) => domain::render(source),
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+    let editorial = match markdown {
+        Ok(sources) => sources
+            .iter()
+            .map(|source| domain::render(source))
+            .filter(|html| !html.is_empty())
+            .collect(),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+    };
+    let map_link = if state.delivery && state.catalog.is_none() {
+        oteryn_atlas::delivery::published_wiki_map_link(
+            &state.world,
+            entity.version_id,
+            lang,
+            kind,
+            key,
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        String::new()
     };
     // Recheck after editorial I/O, so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {
@@ -716,11 +745,7 @@ async fn detail(
         key: key.into(),
         version: entity.version_id.to_string(),
         classification: scalar(body(&entity), "classification").into(),
-        map_link: if state.delivery {
-            oteryn_atlas::delivery::wiki_map_link(lang, kind, key).unwrap_or_default()
-        } else {
-            String::new()
-        },
+        map_link,
         facts,
         editorial,
     })

@@ -653,7 +653,8 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         enabled: true,
         directory: directory.path().into(),
         world: store.clone(),
-    }));
+    }))
+    .layer(axum::Extension(crate::WikiLinks::new(true, false)));
     let get_delivery = |query: &str| {
         let query = query.to_owned();
         let app = app.clone();

@@ -735,6 +735,167 @@ async fn database_history_immutable_and_audit_atomic() {
     db.close().await;
 }
 #[tokio::test]
+async fn postgres_entity_detail_renders_all_published_guides_after_browser_publish() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    sqlx::raw_sql(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES ('01900000-0000-7000-8000-000000000001',repeat('a',40),'ready');
+         UPDATE world_active_version SET version_id='01900000-0000-7000-8000-000000000001';
+         INSERT INTO world_entities(version_id,kind,key,data,publishable)
+             VALUES ('01900000-0000-7000-8000-000000000001','Item','ore','{\"name\":\"Ore\"}',true);
+         INSERT INTO world_visibility(kind,key,allowed) VALUES ('Item','ore',true);
+         INSERT INTO wiki_guides(id,entity_key,status,published_at)
+             VALUES ('01900000-0000-7000-8000-000000000002','items:ore','published',now());
+         INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+             SELECT uuidv7(),'01900000-0000-7000-8000-000000000002',1,locale,'Legacy guide','legacy-guide','Summary',
+                    'Legacy '||locale,uuidv7(),'' FROM unnest(ARRAY['pl','en']) AS locale",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let mut publish_paths = Vec::new();
+    for label in ["first", "second"] {
+        let values = format!(
+            "pl_title=Ore&pl_slug={label}-pl&pl_summary=Summary&pl_markdown={label}+pl&en_title=Ore&en_slug={label}-en&en_summary=Summary&en_markdown={label}+en"
+        );
+        let response = post(
+            app.clone(),
+            "/admin/wiki/articles",
+            &cookie,
+            &token,
+            &values,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let edit = response.headers()[header::LOCATION].to_str().unwrap();
+        let path = edit.strip_suffix("/edit").unwrap();
+        assert_eq!(
+            post(
+                app.clone(),
+                path,
+                &cookie,
+                &token,
+                &format!("{values}&entity_key=items%3Aore&lock_version=1")
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            post(
+                app.clone(),
+                &format!("{path}/submit-review"),
+                &cookie,
+                &token,
+                "lock_version=2"
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        publish_paths.push(path.to_owned());
+    }
+    let first = format!("{}/publish", publish_paths[0]);
+    let second = format!("{}/publish", publish_paths[1]);
+    assert_eq!(
+        post(app.clone(), &first, &cookie, "wrong", "lock_version=3")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let (one, two) = tokio::join!(
+        post(app.clone(), &first, &cookie, &token, "lock_version=3"),
+        post(app.clone(), &second, &cookie, &token, "lock_version=3"),
+    );
+    assert_eq!(one.status(), StatusCode::SEE_OTHER);
+    assert_eq!(two.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        post(app.clone(), &second, &cookie, &token, "lock_version=3")
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let public = || {
+        crate::entities::mount(
+            public_router(db.pool.clone()),
+            crate::entities::EntityState::new(db.pool.clone(), true),
+        )
+    };
+    for (lang, other) in [("pl", "en"), ("en", "pl")] {
+        let uri = format!("/{lang}/wiki/items/ore");
+        let response = get(public(), &uri).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        let positions = ["Legacy", "first", "second"].map(|label| {
+            html.find(&format!("{label} {lang}"))
+                .unwrap_or_else(|| panic!("missing {label} guide for {lang}: {html}"))
+        });
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!html.contains(&format!("second {other}")));
+        for slug in [
+            "legacy-guide".into(),
+            format!("first-{lang}"),
+            format!("second-{lang}"),
+        ] {
+            assert_eq!(
+                get(public(), &format!("/{lang}/wiki/articles/{slug}"))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        let response = get(public(), &format!("/{lang}/wiki/search?q=Ore")).await;
+        let search = body(response).await;
+        assert!(search.contains(&format!("/{lang}/wiki/items/ore")));
+        assert!(search.contains(&format!("/{lang}/wiki/articles/first-{lang}")));
+        assert!(search.contains(&format!("/{lang}/wiki/articles/second-{lang}")));
+    }
+    assert_eq!(
+        post(
+            app.clone(),
+            &format!("{}/unpublish", publish_paths[0]),
+            &cookie,
+            &token,
+            "lock_version=4"
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let html = body(get(public(), "/en/wiki/items/ore").await).await;
+    assert!(html.contains("Legacy en"));
+    assert!(html.contains("second en"));
+    assert!(!html.contains("first en"));
+    for (action, version) in [
+        ("revisions/2/restore", 5),
+        ("submit-review", 6),
+        ("publish", 7),
+    ] {
+        assert_eq!(
+            post(
+                app.clone(),
+                &format!("{}/{action}", publish_paths[0]),
+                &cookie,
+                &token,
+                &format!("lock_version={version}"),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    let response = get(public(), "/pl/wiki/items/ore").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    for label in ["Legacy pl", "first pl", "second pl"] {
+        assert_eq!(html.matches(label).count(), 1);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn database_browser_create_review_publish_and_csrf() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::open().await else {

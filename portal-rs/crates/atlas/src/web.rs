@@ -5,10 +5,13 @@ use std::{
     sync::Arc,
 };
 
-use crate::tiles::{Manifest, NpcMarker};
+use crate::{
+    WikiLinks,
+    tiles::{Manifest, NpcMarker},
+};
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     middleware::map_response,
@@ -41,6 +44,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
             },
         ),
     })
+    .layer(Extension(WikiLinks::configured()))
 }
 
 pub(crate) fn configured_directory() -> PathBuf {
@@ -147,11 +151,19 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
 struct MapData {
     publication: Uuid,
     manifests: Vec<Manifest>,
-    markers: Vec<NpcMarker>,
+    markers: Vec<MapMarker>,
     x: u32,
     y: u32,
     floor: u8,
     zoom: u32,
+}
+
+#[derive(Serialize)]
+struct MapMarker {
+    #[serde(flatten)]
+    marker: NpcMarker,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wiki_href: Option<String>,
 }
 
 struct SearchHit {
@@ -213,14 +225,22 @@ async fn page(
     State(v): State<Arc<Viewer>>,
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
+    wiki: Option<Extension<WikiLinks>>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords).await
+    render_page(
+        &v,
+        &lang,
+        coords,
+        wiki.map(|Extension(links)| links).unwrap_or_default(),
+    )
+    .await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
     Query(mut coords): Query<Coordinates>,
+    wiki: Option<Extension<WikiLinks>>,
 ) -> Result<Response, StatusCode> {
     if coords.x.is_some() || coords.y.is_some() || coords.z.is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -228,10 +248,21 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords).await
+    render_page(
+        &v,
+        &lang,
+        coords,
+        wiki.map(|Extension(links)| links).unwrap_or_default(),
+    )
+    .await
 }
 
-async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Response, StatusCode> {
+async fn render_page(
+    v: &Viewer,
+    lang: &str,
+    coords: Coordinates,
+    wiki: WikiLinks,
+) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -311,7 +342,13 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
     let data = serde_json::to_string(&MapData {
         publication: id,
         manifests,
-        markers,
+        markers: markers
+            .into_iter()
+            .map(|marker| MapMarker {
+                wiki_href: wiki.href(lang, "npcs", &marker.entity_key, id),
+                marker,
+            })
+            .collect(),
         x,
         y,
         floor,
