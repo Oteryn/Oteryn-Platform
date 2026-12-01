@@ -99,6 +99,36 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
     Ok(())
 }
 
+#[tokio::test]
+async fn disabled_staff_panel_has_no_client_build_route_or_link() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
+    let identity = PortalIdentity::configured(pool.clone());
+    let app = layer(
+        public_routes(pool.clone()).merge(oteryn_admin::web::router(
+            pool,
+            panel(false),
+            identity.clone(),
+            identity,
+        )),
+        panel(false),
+    );
+    for path in ["/admin", "/admin/client-build"] {
+        let response = app
+            .clone()
+            .oneshot(browser_request(path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+    let response = app
+        .oneshot(browser_request("/en/", STAFF).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(!html.contains("/admin/client-build"));
+    Ok(())
+}
+
 async fn form_page(response: Response) -> TestResult<(String, String, String)> {
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = session_cookie(&response)?;
@@ -147,14 +177,26 @@ async fn finish_mfa(
     sign_in: &str,
     recovery_code: &str,
     destination: &str,
+    restart: bool,
 ) -> TestResult<String> {
+    let locale = if sign_in.starts_with("/pl/") {
+        "pl"
+    } else {
+        "en"
+    };
+    let staff_title = if locale == "pl" {
+        "Logowanie do panelu administracyjnego"
+    } else {
+        "Admin panel sign-in"
+    };
+    let challenge_path = format!("/{locale}/mfa/challenge");
     let response = app
         .clone()
         .oneshot(browser_request(sign_in, host).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
     if host == STAFF {
-        assert_staff_layout(&html, "Admin panel sign-in");
+        assert_staff_layout(&html, staff_title);
     } else {
         assert!(html.contains("<title>Sign in · Oteryn</title>"));
         assert!(html.contains("id=\"portal-navigation\""));
@@ -179,7 +221,15 @@ async fn finish_mfa(
         assert_eq!(other_tab.status(), StatusCode::OK);
     }
     let post = |path: &str, cookie: &str, data: String| {
-        browser_request(path, host)
+        let mut request = browser_request(path, host);
+        if restart {
+            let last_octet = if locale == "pl" { 45 } else { 46 };
+            request = request.extension(ConnectInfo(SocketAddr::from((
+                [192, 0, 2, last_octet],
+                1234,
+            ))));
+        }
+        request
             .method(Method::POST)
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, format!("https://{host}"))
@@ -195,13 +245,84 @@ async fn finish_mfa(
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    assert_eq!(response.headers()[header::LOCATION], challenge_path);
     let pending_cookie = session_cookie(&response)?;
     assert_ne!(pending_cookie, cookie);
+    let pending_cookie = if restart {
+        let conflict = app
+            .clone()
+            .oneshot(
+                browser_request(sign_in, host)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert!(!conflict.headers().contains_key(header::SET_COOKIE));
+        let page = String::from_utf8(to_bytes(conflict.into_body(), 128 * 1024).await?.to_vec())?;
+        let query = page
+            .split_once("href=\"?")
+            .and_then(|(_, link)| link.split_once('"'))
+            .ok_or("restart link")?
+            .0
+            .replace("&amp;", "&");
+        let path = sign_in.split('?').next().ok_or("login path")?;
+        let restart_path = format!("{path}?{query}");
+        for (path, site) in [
+            (restart_path.as_str(), "cross-site"),
+            (
+                "/en/login?restart_session=1&next=https%3A%2F%2Foutside.example.test%2Fadmin",
+                "same-origin",
+            ),
+        ] {
+            let refused = app
+                .clone()
+                .oneshot(
+                    browser_request(path, host)
+                        .header(header::COOKIE, &cookie)
+                        .header("sec-fetch-site", site)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(refused.status(), StatusCode::CONFLICT);
+            assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        }
+        let restarted = app
+            .clone()
+            .oneshot(
+                browser_request(&restart_path, host)
+                    .header(header::COOKIE, &cookie)
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let (fresh_cookie, fresh_csrf, html) = form_page(restarted).await?;
+        assert_ne!(fresh_cookie, cookie);
+        assert_ne!(fresh_cookie, pending_cookie);
+        assert_ne!(fresh_csrf, csrf);
+        let action = html
+            .split_once("method=\"post\" action=\"")
+            .and_then(|(_, action)| action.split_once('"'))
+            .ok_or("restarted login form action")?
+            .0;
+        let retried = app
+            .clone()
+            .oneshot(post(
+                action,
+                &fresh_cookie,
+                format!("_csrf={fresh_csrf}&email=operator%40example.test&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(retried.status(), StatusCode::FOUND);
+        assert_eq!(retried.headers()[header::LOCATION], challenge_path);
+        session_cookie(&retried)?
+    } else {
+        pending_cookie
+    };
     let response = app
         .clone()
         .oneshot(
-            browser_request("/en/mfa/challenge", host)
+            browser_request(&challenge_path, host)
                 .header(header::COOKIE, &pending_cookie)
                 .body(Body::empty())?,
         )
@@ -209,7 +330,7 @@ async fn finish_mfa(
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
     if host == STAFF {
-        assert_staff_layout(&html, "Admin panel sign-in");
+        assert_staff_layout(&html, staff_title);
     } else {
         assert!(html.contains("<title>Account security · Oteryn</title>"));
         assert!(html.contains("id=\"portal-navigation\""));
@@ -218,7 +339,7 @@ async fn finish_mfa(
     let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", recovery_code)])?;
     let response = app
         .clone()
-        .oneshot(post("/en/mfa/challenge", &pending_cookie, data)?)
+        .oneshot(post(&challenge_path, &pending_cookie, data)?)
         .await?;
     assert_eq!(
         response.status(),
@@ -314,7 +435,15 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let location = response.headers()[header::LOCATION].to_str()?;
     assert!(location.starts_with("/login?"));
     let mut codes = codes.iter();
-    let cookie = finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, "/admin").await?;
+    let cookie = finish_mfa(
+        &app,
+        STAFF,
+        location,
+        codes.next().ok_or("code")?,
+        "/admin",
+        false,
+    )
+    .await?;
     let admin = app
         .clone()
         .oneshot(
@@ -360,7 +489,15 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
-    finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, path).await?;
+    finish_mfa(
+        &app,
+        STAFF,
+        location,
+        codes.next().ok_or("code")?,
+        path,
+        false,
+    )
+    .await?;
     for rejected in ["/en/news", "https://outside.example.test/admin"] {
         let query = serde_urlencoded::to_string([("next", rejected)])?;
         finish_mfa(
@@ -369,6 +506,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             &format!("/en/login?{query}"),
             codes.next().ok_or("code")?,
             "/admin",
+            false,
         )
         .await?;
     }
@@ -378,8 +516,41 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         "/en/login?next=%2Fadmin",
         codes.next().ok_or("code")?,
         "/en/",
+        false,
     )
     .await?;
+    for locale in ["en", "pl"] {
+        let path = format!("/admin/client-build?lang={locale}");
+        let required = app
+            .clone()
+            .oneshot(browser_request(&path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(required.status(), StatusCode::SEE_OTHER);
+        let login = format!(
+            "/{locale}{}",
+            required.headers()[header::LOCATION].to_str()?
+        );
+        let cookie = finish_mfa(
+            &app,
+            STAFF,
+            &login,
+            codes.next().ok_or("code")?,
+            &path,
+            true,
+        )
+        .await?;
+        let panel = app
+            .clone()
+            .oneshot(
+                browser_request(&path, STAFF)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(panel.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(panel.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{locale}\"")));
+    }
     for (host, admin, news) in [
         (STAFF, StatusCode::SEE_OTHER, StatusCode::NOT_FOUND),
         (PUBLIC, StatusCode::NOT_FOUND, StatusCode::OK),

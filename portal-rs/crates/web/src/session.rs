@@ -122,6 +122,11 @@ struct Record {
     csrf: String,
     account_id: Option<Uuid>,
 }
+#[derive(Clone)]
+struct RetiredToken {
+    checkout_return: Option<String>,
+}
+
 struct Inner {
     record: Option<Record>,
     cookie: Option<String>,
@@ -134,7 +139,7 @@ pub struct BrowserSession {
     ip: Option<IpAddr>,
     agent: String,
     native_target: Option<(Uuid, String)>,
-    retired: bool,
+    retired: Option<RetiredToken>,
     inner: Arc<Mutex<Inner>>,
 }
 impl std::fmt::Debug for BrowserSession {
@@ -149,7 +154,7 @@ impl BrowserSession {
             config,
             ip,
             native_target: None,
-            retired: false,
+            retired: None,
             agent: agent
                 .chars()
                 .filter(|c| !c.is_control())
@@ -841,12 +846,26 @@ async fn with_session(
     let stale_cookie_must_not_rotate =
         !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
     match run(&layer, &mut request, refresh).await {
-        Ok(session) => {
-            if session.retired
+        Ok(mut session) => {
+            if let Some(retired) = session.retired.take()
                 && matches!(*request.method(), Method::GET | Method::HEAD)
-                && let Some(conflict) = retired_navigation(&request)
             {
-                return conflict;
+                if let Some(conflict) = retired_navigation(&request) {
+                    return conflict;
+                }
+                if request.extensions().get::<StaffLoginReturn>().is_none()
+                    && let Some(CheckoutLoginRestart(valid)) = request.extensions().get()
+                    && let Some(target) = retired
+                        .checkout_return
+                        .as_deref()
+                        .filter(|target| valid(target))
+                    && session
+                        .set(SessionKey::new(oteryn_identity::login::RETURN_KEY), &target)
+                        .await
+                        .is_err()
+                {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
             }
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
                 return (
@@ -884,8 +903,16 @@ async fn with_session(
 
 const RESTART_SESSION_QUERY: &str = "restart_session=1";
 
+/// Only the staff host boundary supplies a validated destination.
+#[derive(Clone, Debug)]
+pub struct StaffLoginReturn(pub Option<String>);
+
+/// Installed by the composition root when a checkout service is mounted.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckoutLoginRestart(pub fn(&str) -> bool);
+
 /// Show a conflict for a retired token without replacing the browser's cookie.
-/// An explicit same-origin login GET can continue with an empty session.
+/// An explicit same-origin login GET can continue with a fresh session.
 fn retired_navigation(request: &Request) -> Option<Response> {
     use crate::Language;
 
@@ -902,9 +929,19 @@ fn retired_navigation(request: &Request) -> Option<Response> {
         };
         return Some((StatusCode::CONFLICT, cache, message).into_response());
     }
+    let staff_query = request
+        .extensions()
+        .get::<StaffLoginReturn>()
+        .and_then(|staff| staff.0.as_deref())
+        .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
+        .map(|query| format!("{RESTART_SESSION_QUERY}&{query}"));
+    let query = request.uri().query();
     let mut sites = request.headers().get_all("sec-fetch-site").iter();
     if request.method() == Method::GET
-        && request.uri().query() == Some(RESTART_SESSION_QUERY)
+        && (query == Some(RESTART_SESSION_QUERY)
+            || staff_query
+                .as_deref()
+                .is_some_and(|staff_query| query == Some(staff_query)))
         && sites.next().is_some_and(|site| site == "same-origin")
         && sites.next().is_none()
     {
@@ -917,10 +954,14 @@ fn retired_navigation(request: &Request) -> Option<Response> {
         Language::Pl => ("Sesja się zmieniła.", "Rozpocznij logowanie od nowa"),
     };
     let lang = language.code();
+    let restart_query = staff_query
+        .as_deref()
+        .unwrap_or(RESTART_SESSION_QUERY)
+        .replace('&', "&amp;");
     let page = Html(format!(
         "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
          <title>{message}</title></head><body><main><h1>{message}</h1>\
-         <p><a href=\"?{RESTART_SESSION_QUERY}\">{link}</a></p></main></body></html>"
+         <p><a href=\"?{restart_query}\">{link}</a></p></main></body></html>"
     ));
     Some(
         (
@@ -983,14 +1024,15 @@ async fn run(
             });
         } else if refresh {
             session.retired = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens retired
+                "SELECT retired.checkout_return FROM web_retired_session_tokens retired
                  JOIN web_sessions active USING (session_id)
                  WHERE retired.id_hash=$1 AND active.idle_expires_at>clock_timestamp()
-                   AND active.absolute_expires_at>clock_timestamp())",
+                   AND active.absolute_expires_at>clock_timestamp()",
             )
             .bind(hash(id))
-            .fetch_one(&layer.pool)
-            .await?;
+            .fetch_optional(&layer.pool)
+            .await?
+            .map(|checkout_return| RetiredToken { checkout_return });
         }
     }
     if let Some(attempt) = NativeLoginSelector::from_uri(request.uri())
@@ -1016,7 +1058,7 @@ async fn run(
                     csrf,
                     account_id: None,
                 });
-                session.retired = false;
+                session.retired = None;
             }
         }
     }

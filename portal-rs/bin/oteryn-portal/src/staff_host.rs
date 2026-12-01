@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use oteryn_admin::web::PanelConfig;
-use oteryn_web::{Language, chrome::Shell, csrf::CsrfConfig};
+use oteryn_web::{Language, chrome::Shell, csrf::CsrfConfig, session::StaffLoginReturn};
 use serde::Deserialize;
 
 #[derive(Clone)]
@@ -56,7 +56,8 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path) {
-        let destination = if login_path(path) {
+        let login = login_path(path);
+        let destination = if login {
             request.uri().query().map(|query| {
                 serde_urlencoded::from_str::<LoginQuery>(query)
                     .ok()
@@ -68,6 +69,11 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         } else {
             None
         };
+        if login {
+            request
+                .extensions_mut()
+                .insert(StaffLoginReturn(destination.clone()));
+        }
         request.extensions_mut().insert(StaffHost {
             origin: config.csrf_origin(),
             destination,

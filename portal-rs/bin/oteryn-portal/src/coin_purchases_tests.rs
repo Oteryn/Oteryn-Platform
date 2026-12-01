@@ -118,6 +118,12 @@ struct Database {
 }
 impl Database {
     async fn open() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        Self::open_through(None).await
+    }
+
+    async fn open_through(
+        version: Option<i64>,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED coin purchase PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -146,7 +152,11 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         let client = Uuid::now_v7();
         sqlx::query("INSERT INTO oauth_native_clients(client_id,enabled,first_party,public_client,native_ticket) VALUES($1,true,true,true,true)")
             .bind(client).execute(&pool).await?;
@@ -350,6 +360,238 @@ async fn every_route_answers_503_when_off() -> TestResult {
     let off = CoinSettings::from_lookup(|_| None);
     assert!(!off.enabled && off.packages.is_empty());
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_checkout_restart_preserves_return_and_owner_check() -> TestResult {
+    const CHILD: &str = "COIN_CHECKOUT_RESTART_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "coin_purchases::tests::postgres_checkout_restart_preserves_return_and_owner_check",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let db = Database::open_through(Some(20261205011000))
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let payer = db.account().await?;
+    let other = db.account().await?;
+    for (account, email) in [(payer, "payer@example.test"), (other, "other@example.test")] {
+        sqlx::query("UPDATE accounts SET email=$2,password_hash=$3 WHERE id=$1")
+            .bind(account)
+            .bind(email)
+            .bind(oteryn_identity::password::hash("test password")?)
+            .execute(&db.pool)
+            .await?;
+    }
+    let service = db.service(vec![]);
+    let token = db.token(payer).await?;
+    let quote = quote(db.app(&service), &token).await;
+    let (status, created) = post(
+        db.app(&service),
+        &token,
+        order_body(Uuid::now_v7(), &quote, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let order: Uuid = json(&created)["order_id"]
+        .as_str()
+        .ok_or("order id")?
+        .parse()?;
+    let app = |enabled| {
+        let (routes, restart) = router_with_lookup(db.pool.clone(), |key| match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" => Some(if enabled { "true" } else { "false" }.into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+            _ => None,
+        });
+        let app = routes.merge(crate::login_http::test_login_router(db.pool.clone()));
+        match restart {
+            Some(restart) => app.layer(axum::Extension(restart)),
+            None => app,
+        }
+    };
+    for (locale, account, email, expected) in [
+        ("en", payer, "payer@example.test", StatusCode::OK),
+        ("pl", payer, "payer@example.test", StatusCode::OK),
+        ("pl", other, "other@example.test", StatusCode::NOT_FOUND),
+    ] {
+        let target = format!("/native-account/coin-checkout/{order}?lang={locale}");
+        let initial = app(true)
+            .oneshot(checkout_navigation(&target, "", None)?)
+            .await?;
+        assert_eq!(initial.status(), StatusCode::SEE_OTHER);
+        let login = initial.headers()[header::LOCATION].to_str()?.to_owned();
+        assert_eq!(login, format!("/{locale}/login"));
+        let old = checkout_cookie(&initial)?;
+        if locale == "en" {
+            // A checkout handoff created on the previous schema survives upgrade and rotation.
+            oteryn_db::migrate(&db.pool).await?;
+        }
+        let form = app(true)
+            .oneshot(checkout_navigation(&login, &old, None)?)
+            .await?;
+        let csrf = checkout_csrf(form).await?;
+        let signed_in = app(true)
+            .oneshot(checkout_sign_in(&login, &old, &csrf, email)?)
+            .await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        assert_eq!(signed_in.headers()[header::LOCATION], target);
+        let lost_cookie = checkout_cookie(&signed_in)?;
+
+        // Rebuild the app against the same database, as after a web process restart.
+        let recovered = app(true);
+        let conflict = recovered
+            .clone()
+            .oneshot(checkout_navigation(&login, &old, None)?)
+            .await?;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert!(!conflict.headers().contains_key(header::SET_COOKIE));
+        let html = String::from_utf8(to_bytes(conflict.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(!html.contains(&target));
+        let query = html
+            .split_once("href=\"?")
+            .and_then(|(_, link)| link.split_once('"'))
+            .ok_or("restart link")?
+            .0;
+        let restart = format!("{login}?{query}");
+        let cross_site = recovered
+            .clone()
+            .oneshot(checkout_navigation(&restart, &old, Some("cross-site"))?)
+            .await?;
+        assert_eq!(cross_site.status(), StatusCode::CONFLICT);
+        assert!(!cross_site.headers().contains_key(header::SET_COOKIE));
+        if account == other {
+            let off = app(false);
+            let checkout = off
+                .clone()
+                .oneshot(checkout_navigation(&target, "", None)?)
+                .await?;
+            assert_eq!(checkout.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!checkout.headers().contains_key(header::LOCATION));
+            let page = off
+                .clone()
+                .oneshot(checkout_navigation(&restart, &old, Some("same-origin"))?)
+                .await?;
+            let cookie = checkout_cookie(&page)?;
+            let token = checkout_csrf(page).await?;
+            let signed_in = off
+                .oneshot(checkout_sign_in(&login, &cookie, &token, email)?)
+                .await?;
+            assert_eq!(signed_in.status(), StatusCode::FOUND);
+            assert_eq!(signed_in.headers()[header::LOCATION], "/pl/");
+        }
+        let form = recovered
+            .clone()
+            .oneshot(checkout_navigation(&restart, &old, Some("same-origin"))?)
+            .await?;
+        let fresh = checkout_cookie(&form)?;
+        assert_ne!(fresh, old);
+        assert_ne!(fresh, lost_cookie);
+        let fresh_csrf = checkout_csrf(form).await?;
+        let replay = recovered
+            .clone()
+            .oneshot(checkout_sign_in(&login, &old, &csrf, email)?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        assert!(!replay.headers().contains_key(header::SET_COOKIE));
+        let refusal = recovered
+            .clone()
+            .oneshot(checkout_sign_in(&login, &fresh, &csrf, email)?)
+            .await?;
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        let signed_in = recovered
+            .clone()
+            .oneshot(checkout_sign_in(&login, &fresh, &fresh_csrf, email)?)
+            .await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        assert_eq!(signed_in.headers()[header::LOCATION], target);
+        let cookie = checkout_cookie(&signed_in)?;
+        let digest =
+            Sha256::digest(cookie.split_once('=').ok_or("session cookie")?.1.as_bytes()).to_vec();
+        let stored: (Uuid, bool) = sqlx::query_as(
+            "SELECT account_id, data ? 'oauth_return' FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(digest)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(stored, (account, false));
+        let checkout = recovered
+            .oneshot(checkout_navigation(&target, &cookie, None)?)
+            .await?;
+        assert_eq!(checkout.status(), expected);
+        if expected == StatusCode::OK {
+            let html =
+                String::from_utf8(to_bytes(checkout.into_body(), 128 * 1024).await?.to_vec())?;
+            assert!(html.contains(&format!("<html lang=\"{locale}\"")));
+        }
+    }
+    assert_eq!(top_ups(&db, payer).await, 0);
+    db.close().await
+}
+
+fn checkout_navigation(
+    path: &str,
+    cookie: &str,
+    site: Option<&str>,
+) -> Result<Request<Body>, axum::http::Error> {
+    let mut request = Request::get(path).header(header::COOKIE, cookie);
+    if let Some(site) = site {
+        request = request.header("sec-fetch-site", site);
+    }
+    request.body(Body::empty())
+}
+
+fn checkout_sign_in(
+    path: &str,
+    cookie: &str,
+    csrf: &str,
+    email: &str,
+) -> Result<Request<Body>, Box<dyn std::error::Error>> {
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf),
+        ("email", email),
+        ("password", "test password"),
+    ])?;
+    Ok(Request::post(path)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [192, 0, 2, 47],
+            1234,
+        ))))
+        .body(Body::from(form))?)
+}
+
+fn checkout_cookie(
+    response: &axum::response::Response,
+) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("session cookie")?
+        .to_owned())
+}
+
+async fn checkout_csrf(
+    response: axum::response::Response,
+) -> Result<String, Box<dyn std::error::Error>> {
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    Ok(html
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, token)| token.split_once('"'))
+        .ok_or("CSRF token")?
+        .0
+        .to_owned())
 }
 
 #[tokio::test]

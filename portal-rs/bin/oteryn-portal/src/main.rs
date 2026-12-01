@@ -321,7 +321,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
             )?);
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
-            let app = app.merge(coin_purchases::configured_router(db.clone()));
+            let (coin_routes, checkout_restart) = coin_purchases::configured_router(db.clone());
+            let app = app.merge(coin_routes);
             let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
             let app = app.merge(login_http::configured_router(db.clone()));
             let app = app.merge(oteryn_content::pages::configured_router(db.clone())?);
@@ -603,6 +604,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             record_route_registrations("internal", &app)?;
             let public_app = public_app.merge(readiness::worker_route(db.clone()));
             let public_app = staff_host::configured(public_app)?;
+            let public_app = match checkout_restart {
+                Some(restart) => public_app.layer(axum::Extension(restart)),
+                None => public_app,
+            };
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);

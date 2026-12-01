@@ -11,7 +11,7 @@ use oteryn_characters::{lcfa, overview};
 use oteryn_gameauth::oauth;
 use oteryn_payments::{
     TestProvider,
-    coin::CoinSettings,
+    coin::{CoinSettings, is_checkout_return},
     coin_http,
     coin_store::{
         CoinError, CoinHost, CoinPurchases, Debit, HostFuture, Ownership, WalletSnapshot,
@@ -20,6 +20,7 @@ use oteryn_payments::{
     stripe::StripeProvider,
 };
 use oteryn_wallet::{self as wallet, AdjustmentKind, Ledger, Refusal, WalletFlags};
+use oteryn_web::session::CheckoutLoginRestart;
 use serde_json::json;
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction};
 use std::sync::Arc;
@@ -27,8 +28,16 @@ use uuid::Uuid;
 
 use crate::wallet_topup::Policy;
 
-pub fn configured_router(pool: PgPool) -> Router {
-    let settings = CoinSettings::from_lookup(|key| std::env::var(key).ok());
+pub fn configured_router(pool: PgPool) -> (Router, Option<CheckoutLoginRestart>) {
+    router_with_lookup(pool, |key| std::env::var(key).ok())
+}
+
+fn router_with_lookup(
+    pool: PgPool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (Router, Option<CheckoutLoginRestart>) {
+    let restart = CheckoutLoginRestart(is_checkout_return);
+    let settings = CoinSettings::from_lookup(&lookup);
     let host = Host {
         pool: pool.clone(),
         oauth: oauth::Config::from_env(),
@@ -45,7 +54,7 @@ pub fn configured_router(pool: PgPool) -> Router {
             (coins, provider)
         })
     } else if let Some((settings, provider)) =
-        StripeProvider::configured_checkout(pool.clone(), |key| std::env::var(key).ok())
+        StripeProvider::configured_checkout(pool.clone(), lookup)
     {
         let coins = Arc::new(CoinPurchases::with_stripe(
             pool.clone(),
@@ -54,12 +63,19 @@ pub fn configured_router(pool: PgPool) -> Router {
             Arc::new(host),
         ));
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
-        return coin_http::router(pool, Some(coins)).merge(webhook);
+        return (
+            coin_http::router(pool, Some(coins)).merge(webhook),
+            Some(restart),
+        );
     } else {
         None
     };
     let webhook = provider_webhook::configured_router(pool.clone(), service.clone());
-    coin_http::router(pool, service.map(|(coins, _)| coins)).merge(webhook)
+    let restart = service.as_ref().map(|_| restart);
+    (
+        coin_http::router(pool, service.map(|(coins, _)| coins)).merge(webhook),
+        restart,
+    )
 }
 
 /// A fresh random signing key; only this process can sign sandbox events.

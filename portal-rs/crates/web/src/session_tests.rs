@@ -32,6 +32,12 @@ fn retired_navigation_requires_explicit_same_origin_login_get() -> TestResult {
         (Method::GET, "/en/login?restart_session=1", None, false),
         (
             Method::GET,
+            "/en/login?restart_session=1&next=%2Fadmin%2Fclient-build",
+            Some("same-origin"),
+            false,
+        ),
+        (
+            Method::GET,
             "/en/login?restart_session=1",
             Some("same-site"),
             false,
@@ -59,6 +65,34 @@ fn retired_navigation_requires_explicit_same_origin_login_get() -> TestResult {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             assert!(!response.headers().contains_key(header::SET_COOKIE));
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_staff_login_preserves_only_the_validated_return() -> TestResult {
+    let target = "/admin/client-build?lang=pl&channel=stable";
+    let encoded = "next=%2Fadmin%2Fclient-build%3Flang%3Dpl%26channel%3Dstable";
+    let request = |query: &str| {
+        HttpRequest::get(format!("/pl/mfa/login?{query}"))
+            .extension(StaffLoginReturn(Some(target.into())))
+            .header("sec-fetch-site", "same-origin")
+    };
+    let conflict =
+        retired_navigation(&request(encoded).body(Body::empty())?).ok_or("expected conflict")?;
+    let html = String::from_utf8(to_bytes(conflict.into_body(), 4096).await?.to_vec())?;
+    assert!(html.contains(&format!("href=\"?restart_session=1&amp;{encoded}\"")));
+    let restart = format!("restart_session=1&{encoded}");
+    assert!(retired_navigation(&request(&restart).body(Body::empty())?).is_none());
+    for bad in [
+        request(&restart).header("sec-fetch-site", "same-origin"),
+        request(&format!("{restart}&native_login=bad")),
+        request(&format!("{restart}&next=%2Fadmin")),
+        request("restart_session=1&next=%2F%2Fexternal.test"),
+    ] {
+        let response = retired_navigation(&bad.body(Body::empty())?).ok_or("expected refusal")?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
     }
     Ok(())
 }
