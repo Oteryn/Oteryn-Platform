@@ -8,6 +8,7 @@ mod wire;
 use super::*;
 use ed25519_dalek::{Signature, VerifyingKey};
 use prost::Message;
+use reconcile::ProjectionUse;
 use sha2::{Digest, Sha256, Sha512};
 pub use wire::{AccountClosureDecisionV1, Intent, Projection, Receipt, Watermark};
 
@@ -180,23 +181,44 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let intent = Intent::parse(&intent_raw)?;
-        // A delayed resolution commit acknowledges the original decision. A delayed
-        // refusal records the terminal outcome for reconciliation.
         let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        let resolution = intent.command == "ResolveAccountClosure";
-        let historical = ((resolution && receipt.outcome == "COMMITTED")
-            || receipt.outcome == "REJECTED")
-            && decided_generation < current;
-        receipt.bind(
-            &intent,
-            if historical {
-                decided_generation
-            } else {
-                current
-            },
-        )?;
+        let historical = reconcile::bind_receipt(&receipt, &intent, current)?;
         if digest(&intent_raw) != intent_hash {
             return Err(Error::UnknownState);
+        }
+        let hash = digest(raw);
+        if historical && receipt.outcome == "COMMITTED" {
+            // A first delivery may be a delayed packet from the discarded timeline.
+            // Keep the operation pending until the restored feed attests these bytes.
+            self.require_published_decision(
+                &mut tx,
+                account,
+                &receipt,
+                &hash,
+                true,
+                ProjectionUse::HistoricalReceipt,
+            )
+            .await?;
+        }
+        if historical && receipt.outcome == "REJECTED" {
+            // A refusal has no projection to prove that it survived. Once a
+            // notice covers its generation, Game must answer in the resumed
+            // generation before the rejection can consume the attempt.
+            let rolled_back: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM character_restore_notices
+                    WHERE notice_json::jsonb->>'source_authority'=$2
+                      AND (notice_json::jsonb->>'restored_generation')::numeric <= $1::text::numeric
+                      AND new_recovery_generation::numeric > $1::text::numeric
+                )",
+            )
+            .bind(&receipt.recovery_generation)
+            .bind(&self.authority)
+            .fetch_one(&mut *tx)
+            .await?;
+            if rolled_back {
+                return Err(Error::Conflict);
+            }
         }
         if existing.is_some() {
             let recorded = sqlx::query(
@@ -204,7 +226,7 @@ impl GameBoundary {
                  VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
             )
             .bind(operation)
-            .bind(digest(raw))
+            .bind(&hash)
             .bind(raw)
             .execute(&mut *tx)
             .await?
@@ -227,7 +249,6 @@ impl GameBoundary {
             tx.commit().await?;
             return Err(Error::Conflict);
         }
-        let hash = digest(raw);
         sqlx::query("INSERT INTO plat3_closure_receipts(operation_id,receipt,signature,receipt_sha256,recovery_generation) VALUES($1,$2,$3,$4,$5)")
             .bind(operation).bind(raw).bind(publication_digest(raw)).bind(&hash).bind(&receipt.recovery_generation).execute(&mut *tx).await?;
         let payload = AccountClosureDecisionV1 {
@@ -672,7 +693,7 @@ impl GameBoundary {
         }
         let intent = Intent::parse(&intent_raw)?;
         let receipt = Receipt::parse(&receipt_raw)?;
-        let historical = reconcile::bind_retained_close_receipt(&receipt, &intent, current)?;
+        let historical = reconcile::bind_receipt(&receipt, &intent, current)?;
         if receipt.source_authority != self.authority
             || receipt.outcome != "COMMITTED"
             || digest(&receipt_raw) != hash
@@ -688,33 +709,16 @@ impl GameBoundary {
         {
             return Err(Error::UnknownState);
         }
-        let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
-        let (wm, now) = self.fresh_watermark(tx).await?;
-        let (raw,signature,invalid):(Vec<u8>,Vec<u8>,bool)=sqlx::query_as("SELECT snapshot,signature,invalid FROM plat3_closure_snapshots WHERE account_id=$1 FOR UPDATE").bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
-        if publication_digest(&raw) != signature.as_slice() {
-            return Err(Error::UnknownState);
-        }
-        let projection = Projection::parse(&raw)?;
-        if invalid {
-            return Err(Error::UnknownState);
-        }
-        reconcile::require_matching_projection(
-            &projection,
-            &wm,
-            &receipt,
-            result,
-            &hash,
-            historical,
-        )?;
-        self.require_detached_portfolio(
+        self.require_published_decision(
             tx,
             termination.account_id,
             &receipt,
-            result,
-            now,
+            &hash,
             historical,
+            ProjectionUse::Worker,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn require_detached_portfolio(
