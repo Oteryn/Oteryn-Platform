@@ -153,6 +153,11 @@ impl From<rbac::Error> for Error {
 /// Implementations validate target authority in this transaction. No external
 /// effects may occur here; use the transactional outbox for provider requests.
 pub trait Effects: Send + Sync {
+    /// Whether the installed adapter can execute the per-intent review command.
+    fn supports_payment_intent_review(&self) -> bool {
+        false
+    }
+
     /// Read current target authority before accepting a pending request.
     fn inspect(
         &self,
@@ -184,6 +189,14 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
             flags,
         }
     }
+    fn validate_submission(&self, command: &Command) -> Result<(), Error> {
+        command.validate(self.flags)?;
+        if matches!(command, Command::Reconcile) && !self.effects.supports_payment_intent_review() {
+            return Err(Error::Disabled);
+        }
+        Ok(())
+    }
+
     async fn authorize(&self, context: rbac::CheckContext, command: &Command) -> Result<(), Error> {
         let mut connection = self.pool.acquire().await?;
         self.authorize_in(&mut connection, context, command).await
@@ -212,7 +225,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         context: rbac::CheckContext,
         mut request: Request,
     ) -> Result<Outcome, Error> {
-        request.command.validate(self.flags)?;
+        self.validate_submission(&request.command)?;
         if !valid_id(request.request_id) || !valid_id(request.target) {
             return Err(Error::Invalid);
         }

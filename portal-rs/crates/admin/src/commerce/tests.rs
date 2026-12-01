@@ -2649,6 +2649,8 @@ async fn reconcile_loads_charged_back_intent() {
             .to_vec(),
     )
     .unwrap();
+    assert!(html.contains("action=\"/admin/commerce/reconcile\""));
+    assert!(html.contains("Review payment without changing its state"));
     let token = html
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -3649,14 +3651,24 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
         .await
         .unwrap();
 
+    let intent = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES ($1,$2,'stripe','pi_fixture',499,'PLN','succeeded')",
+    )
+    .bind(intent)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await
+    .unwrap();
     let id: Uuid = sqlx::query_scalar(
         "WITH run AS (
             INSERT INTO payment_reconciliation_runs(environment,merchant,window_start,window_end)
-            VALUES ('stripe:testing','acct_fixture', now() - interval '1 day', now()) RETURNING id
+            VALUES ('stripe:production','acct_fixture', now() - interval '1 day', now()) RETURNING id
          ) INSERT INTO payment_reconciliation_discrepancies
-            (first_run_id,environment,merchant,kind,reference,reason,provider_evidence,evidence_sha256)
-         SELECT id,'stripe:testing','acct_fixture','charge','ch_fixture','missing_local',
-             '{\"fact\":{\"amount\":499,\"currency\":\"PLN\"}}'::jsonb,repeat('a',64)
+            (first_run_id,environment,merchant,kind,reference,reason,provider_evidence,evidence_sha256,created_at)
+         SELECT id,'stripe:production','acct_fixture','charge','ch_fixture','missing_local',
+             '{\"fact\":{\"amount\":499,\"currency\":\"PLN\"}}'::jsonb,repeat('a',64),now() - interval '1 day'
          FROM run RETURNING id",
     )
     .fetch_one(&h.pool)
@@ -3664,7 +3676,10 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
     .unwrap();
 
     let make_app = |actor, flags| {
-        router(
+        crate::web::guarded(
+            // Production has no legacy test adapter. The queue reads durable
+            // Stripe observations without contacting the provider.
+            http::configured_routes(h.pool.clone(), flags, None),
             h.pool.clone(),
             crate::web::PanelConfig {
                 admin_panel: true,
@@ -3672,8 +3687,7 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
             },
             Session(actor, h.pool.clone()),
             Authority(h.pool.clone()),
-            h.effects(),
-            flags,
+            rbac::Permission::Access,
         )
     };
     let url = "/admin/commerce/reconciliation";
@@ -3685,20 +3699,81 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
             .unwrap()
     };
     let staff = make_app(h.actor, flags());
+    let payments_off = make_app(
+        h.actor,
+        Flags {
+            payments: false,
+            ..flags()
+        },
+    );
     assert_eq!(
-        make_app(
-            h.actor,
-            Flags {
-                payments: false,
-                ..flags()
-            }
-        )
-        .oneshot(get())
-        .await
-        .unwrap()
-        .status(),
+        payments_off.clone().oneshot(get()).await.unwrap().status(),
         StatusCode::METHOD_NOT_ALLOWED
     );
+    let panel = |language| {
+        HttpRequest::get("/admin/commerce")
+            .header("host", "staff.test")
+            .header("accept-language", language)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (panel_cookie, panel_csrf) = login(staff.clone()).await;
+    let operation = Uuid::now_v7();
+    let response = staff
+        .clone()
+        .oneshot(
+            HttpRequest::post("/admin/commerce/reconcile")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", panel_cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={panel_csrf}&request_id={operation}&target={intent}&reason=Reviewed+support+request"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    for (app, language, link) in [
+        (staff.clone(), "en", Some("Open payment discrepancies")),
+        (staff.clone(), "pl", Some("Otwarte rozbieżności płatności")),
+        (payments_off.clone(), "en", None),
+        (payments_off.clone(), "pl", None),
+    ] {
+        let page = app.oneshot(panel(language)).await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html =
+            String::from_utf8(to_bytes(page.into_body(), 100_000).await.unwrap().to_vec()).unwrap();
+        assert_eq!(
+            (
+                html.contains("action=\"/admin/commerce/reconcile\""),
+                response.status()
+            ),
+            (false, StatusCode::NOT_FOUND)
+        );
+        assert!(html.contains("action=\"/admin/commerce/grant\""));
+        assert_eq!(html.contains(&format!("href=\"{url}\"")), link.is_some());
+        if let Some(label) = link {
+            assert!(html.contains(&format!("href=\"{url}\">{label}</a>")));
+        }
+    }
+    assert_eq!(h.count("commerce_operations").await, 0);
+    let page = staff
+        .clone()
+        .oneshot(
+            HttpRequest::get(url)
+                .header("host", "staff.test")
+                .header("accept-language", "pl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html =
+        String::from_utf8(to_bytes(page.into_body(), 100_000).await.unwrap().to_vec()).unwrap();
+    assert!(html.contains("Brak rekordu lokalnego"));
+    assert!(html.contains("Zamknij rozbieżność"));
     let moderator = make_app(h.second, flags());
     assert_eq!(
         moderator.clone().oneshot(get()).await.unwrap().status(),
@@ -3767,6 +3842,7 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
             .to_vec(),
     )
     .unwrap();
+    assert!(!mod_html.contains(&format!("href=\"{url}\"")));
     let mod_csrf = mod_html
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -3775,6 +3851,14 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
         .next()
         .unwrap();
     let note = "Confirmed+outside+the+portal";
+    assert_eq!(
+        payments_off
+            .oneshot(post(&cookie, csrf, note))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         moderator
             .oneshot(post(&mod_cookie, mod_csrf, note))
@@ -3801,6 +3885,17 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
         );
     }
 
+    drop(staff);
+    let restarted = make_app(h.actor, flags());
+    assert_eq!(
+        restarted
+            .clone()
+            .oneshot(post(&cookie, csrf, note))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
     let (actor, stored, audit_count): (Uuid, String, i64) = sqlx::query_as(
         "SELECT resolved_by,resolution_note,
          (SELECT count(*) FROM audit_log WHERE action='commerce.payment_reconciliation.resolved'
@@ -3816,7 +3911,14 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
         (actor, stored.as_str(), audit_count),
         (h.actor, "Confirmed outside the portal", 1)
     );
-    let page = staff.oneshot(get()).await.unwrap();
+    assert_eq!(h.count("commerce_operations").await, 0);
+    let state: String = sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+        .bind(intent)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "succeeded");
+    let page = restarted.oneshot(get()).await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     let html =
         String::from_utf8(to_bytes(page.into_body(), 100_000).await.unwrap().to_vec()).unwrap();

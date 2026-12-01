@@ -107,6 +107,12 @@ async fn refund_route_in(db: &mut PgConnection, request: &Request) -> Result<Ref
 }
 
 impl PaymentActions for ConfiguredPayments {
+    fn supports_payment_intent_review(&self) -> bool {
+        self.legacy
+            .as_ref()
+            .is_some_and(PaymentActions::supports_payment_intent_review)
+    }
+
     async fn inspect(
         &self,
         connection: &mut PgConnection,

@@ -14,6 +14,10 @@ pub struct LedgerEffects<W, B, H, P> {
     pub payments: P,
 }
 pub trait PaymentActions: Send + Sync {
+    fn supports_payment_intent_review(&self) -> bool {
+        false
+    }
+
     fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -33,6 +37,10 @@ impl<
     P: PaymentActions,
 > Effects for LedgerEffects<W, B, H, P>
 {
+    fn supports_payment_intent_review(&self) -> bool {
+        self.payments.supports_payment_intent_review()
+    }
+
     async fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -445,6 +453,10 @@ async fn release_refund(pool: &PgPool, operation: Uuid, attempt: Uuid) -> Result
     Ok(())
 }
 impl PaymentActions for TestPaymentAdapter {
+    fn supports_payment_intent_review(&self) -> bool {
+        self.enabled
+    }
+
     async fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,

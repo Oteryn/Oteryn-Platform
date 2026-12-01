@@ -343,7 +343,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ("refund", Command::Refund),
         ("refund-coins", Command::RefundCoins { coins: 1 }),
     ] {
-        if command.validate(s.flags).is_err() {
+        if s.validate_submission(&command).is_err() {
             continue;
         }
         match s.authorize(context, &command).await {
@@ -380,9 +380,9 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     } else {
         None
     };
-    let operation_status = match s.authorize(context, &Command::Reconcile).await {
-        Ok(()) => Some(locale.text("status-title")),
-        Err(Error::Denied) => None,
+    let can_reconcile = match s.authorize(context, &Command::Reconcile).await {
+        Ok(()) => true,
+        Err(Error::Denied) => false,
         Err(error) => return failure(locale, error),
     };
     // Apply permission predicates in SQL before exposing any queue entries.
@@ -444,7 +444,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     oteryn_web::render(&Page {
         locale,
-        reconciliation: s.flags.payments && qualification.is_some(),
+        reconciliation: s.flags.payments && can_reconcile,
         qualification,
         lang: locale.0,
         title: locale.text("title"),
@@ -464,7 +464,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         next_label: locale.text("next"),
         next,
         csrf,
-        operation_status,
+        operation_status: can_reconcile.then(|| locale.text("status-title")),
         actions,
         pending,
         wallet_lookup,
