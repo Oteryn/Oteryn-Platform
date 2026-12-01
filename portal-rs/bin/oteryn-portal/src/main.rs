@@ -974,12 +974,15 @@ mod browser_configuration_tests {
             .split_once("\ntype ListenerCompletion")
             .ok_or("missing listener boundary")?;
         assert!(serve.contains("operator_publication::mount(app, db.clone())?"));
-        let routes = include_str!("operator_publication.rs");
+        assert!(
+            include_str!("operator_publication.rs").contains("operator_routes::mount_configured")
+        );
+        let routes = concat!(
+            include_str!("operator_publication.rs"),
+            include_str!("operator_routes.rs")
+        );
         for (factory, permission) in [
-            (
-                "puzzles::configured_publication_router",
-                "Permission::PublishWiki",
-            ),
+            ("puzzles::publication_router", "Permission::PublishWiki"),
             (
                 "fixed_sets::configured_operator_routes",
                 "Permission::ActivateStoreCatalog",
