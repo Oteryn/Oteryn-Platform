@@ -1,58 +1,77 @@
-//! Read-only enforcement journal scan for the E7 operator alarm.
+//! Durable deadline queue for the E7 operator alarm.
 
+use crate::sanctions::enforcement::{Error, lock_restore};
 use sqlx::PgPool;
-use std::sync::atomic::{AtomicI64, Ordering};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-const PAGE_SIZE: i64 = 1024;
+const BATCH_SIZE: i64 = 100;
 
 #[derive(Debug)]
 pub struct Scan {
     pool: PgPool,
-    after: AtomicI64,
 }
 
 impl Scan {
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            pool,
-            after: AtomicI64::new(0),
-        }
+        Self { pool }
     }
 
-    /// Examine one indexed page and wrap at the end to revisit unresolved operations.
-    pub async fn overdue(&self) -> Result<Vec<Uuid>, sqlx::Error> {
-        let after = self.after.load(Ordering::Relaxed);
-        // Publication time is the journal's created_at. As in reconciliation,
-        // only receipts in the active restore epoch can satisfy the deadline.
-        let rows: Vec<(i64, Option<Uuid>)> = sqlx::query_as(
-            "SELECT c.position,
-                    CASE WHEN c.created_at <= statement_timestamp() - interval '5 minutes'
-                         AND (SELECT r.receipt_revision FROM support_enforcement_current_results r
-                              WHERE r.operation_id = c.operation_id
-                              ORDER BY r.receipt_revision DESC LIMIT 1) IS NULL
-                         THEN c.operation_id END
-             FROM (SELECT position, operation_id, created_at FROM support_enforcement_commands
-                   WHERE position > $1 ORDER BY position LIMIT $2) c
-             ORDER BY c.position",
+    /// Record one batch of due alarms using the database clock.
+    pub async fn overdue(&self) -> Result<Vec<Uuid>, Error> {
+        let now = sqlx::query_scalar("SELECT statement_timestamp()")
+            .fetch_one(&self.pool)
+            .await?;
+        self.overdue_at(now).await
+    }
+
+    pub(crate) async fn overdue_at(&self, now: OffsetDateTime) -> Result<Vec<Uuid>, Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        // Match receipt admission's lock order. Exclude restores until after
+        // committing the alarms and skip any receipt currently being written.
+        lock_restore(&mut tx, false).await?;
+        let operations: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT locked.operation_id
+             FROM support_enforcement_result_candidates due
+             CROSS JOIN LATERAL (
+                 SELECT operation_id FROM support_enforcement_commands
+                 WHERE operation_id = due.operation_id FOR UPDATE SKIP LOCKED
+             ) locked
+             WHERE due.published_at <= $1::timestamptz - interval '5 minutes'
+             ORDER BY due.published_at, due.operation_id LIMIT $2",
         )
-        .bind(after)
-        .bind(PAGE_SIZE)
-        .fetch_all(&self.pool)
+        .bind(now)
+        .bind(BATCH_SIZE)
+        .fetch_all(&mut *tx)
         .await?;
-        let next = if rows.len() == PAGE_SIZE as usize {
-            rows.last().map_or(0, |row| row.0)
-        } else {
-            0
-        };
-        // Concurrent claims can repeat an alarm, but a late scan must not
-        // replace progress made by another scan from the same cursor.
-        let _ = self
-            .after
-            .compare_exchange(after, next, Ordering::Relaxed, Ordering::Relaxed);
-        Ok(rows
-            .into_iter()
-            .filter_map(|(_, operation)| operation)
-            .collect())
+        if operations.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Recheck the queue after locking. Another worker or a receipt may
+        // have already retired a candidate visible to the previous statement.
+        let alarms = sqlx::query_scalar(
+            "WITH resultless AS (
+                 DELETE FROM support_enforcement_result_candidates
+                 WHERE operation_id = ANY($1) RETURNING operation_id, published_at
+             ), alarms AS (
+                 INSERT INTO audit_log (action, target, before, after, request_id, created_at)
+                 SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
+                        jsonb_build_object('published_at', published_at), uuidv7(), $2
+                 FROM resultless
+                 RETURNING id, target::uuid AS operation_id
+             )
+             SELECT operation_id, pg_notify('oteryn_operator_alerts', id::text) FROM alarms",
+        )
+        .bind(&operations)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(alarms)
     }
 }
