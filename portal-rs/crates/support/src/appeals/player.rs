@@ -12,6 +12,9 @@ pub(super) const LAST_PAGE: u32 = 10_000;
 pub(super) struct Sanction {
     pub id: Uuid,
     pub category: String,
+    pub enforcement_profile: Option<String>,
+    pub character_id: Option<Uuid>,
+    pub game_outcome: Option<String>,
     pub state: String,
     pub public_reason: String,
     pub effective_at: OffsetDateTime,
@@ -25,6 +28,9 @@ pub(super) struct Sanction {
 
 const HISTORY: &str = "
     SELECT s.id, s.category, s.public_reason, s.effective_at, s.expires_at,
+        lower(s.enforcement_profile) AS enforcement_profile,
+        s.enforcement_character_id AS character_id,
+        CASE WHEN c.operation_id IS NOT NULL THEN COALESCE(lower(r.state), 'pending') END AS game_outcome,
         CASE
             WHEN s.status = 'active' AND s.effective_at > statement_timestamp() THEN 'scheduled'
             WHEN s.status = 'active' AND s.expires_at <= statement_timestamp() THEN 'expired'
@@ -35,6 +41,17 @@ const HISTORY: &str = "
         s.lock_version + (COALESCE(a.version, 1) - 1) AS version
     FROM sanctions s
     LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
+    LEFT JOIN LATERAL (
+        SELECT operation_id FROM support_enforcement_commands
+        WHERE sanction_stream_id = s.id AND account_id = s.account_id
+          AND character_id = s.enforcement_character_id AND profile = s.enforcement_profile
+        ORDER BY decision_revision DESC, position DESC LIMIT 1
+    ) c ON true
+    LEFT JOIN LATERAL (
+        SELECT state FROM support_enforcement_current_results
+        WHERE operation_id = c.operation_id
+        ORDER BY receipt_revision DESC LIMIT 1
+    ) r ON true
     WHERE s.account_id = $1 AND s.status <> 'pending' AND (s.expires_at IS NOT NULL OR s.approved_by IS NOT NULL) AND ($2::uuid IS NULL OR s.id = $2)
     ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4";
 
