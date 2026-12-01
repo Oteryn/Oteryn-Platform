@@ -76,9 +76,9 @@ impl<'a> CapturePhase<'a> {
 #[derive(sqlx::FromRow)]
 struct CaptureTotals {
     refunded: i64,
-    disputed: i64,
+    proven_disputed: i64,
+    unproven_disputed: i64,
     reversed_coins: i64,
-    dispute: Option<String>,
     closed: Option<String>,
     opened: Option<i64>,
     closed_amount: Option<i64>,
@@ -86,40 +86,40 @@ struct CaptureTotals {
 }
 
 impl CaptureTotals {
-    fn advance(&self, phase: CapturePhase<'_>, minor: i64) -> Result<Option<(i64, i64)>, Error> {
+    fn advance(&mut self, phase: CapturePhase<'_>, minor: i64) -> Result<bool, Error> {
         if matches!(phase, CapturePhase::Refund) {
-            return Ok((minor > self.refunded).then_some((minor, self.disputed)));
+            if minor <= self.refunded {
+                return Ok(false);
+            }
+            self.refunded = minor;
+            return Ok(true);
         }
-        let (label, dispute) = phase.fields();
+        let (label, _) = phase.fields();
         if self
-            .dispute
-            .as_deref()
-            .is_some_and(|id| Some(id) != dispute)
-            || self
-                .opened
-                .or(self.closed_amount)
-                .is_some_and(|amount| amount != minor)
+            .opened
+            .or(self.closed_amount)
+            .is_some_and(|amount| amount != minor)
         {
             return Err(Error::InvalidInput);
         }
-        if let Some(closed) = self.closed.as_deref() {
-            if closed == "lost"
-                && matches!(phase, CapturePhase::Lost(_, true))
-                && !self.dispute_debit_proven
-            {
-                return Ok(Some((self.refunded, self.disputed)));
-            }
-            return if label == "open" || label == closed {
-                Ok(None)
-            } else {
-                Err(Error::InvalidInput)
-            };
+        match (phase, self.closed.as_deref()) {
+            (CapturePhase::Lost(_, true), Some("lost")) if !self.dispute_debit_proven => (),
+            (CapturePhase::Open(_), Some(_)) => return Ok(false),
+            (_, Some(closed)) if closed == label => return Ok(false),
+            (_, Some(_)) => return Err(Error::InvalidInput),
+            (CapturePhase::Open(_), None) if self.opened.is_some() => return Ok(false),
+            (_, None) => (),
         }
-        Ok(match phase {
-            CapturePhase::Open(_) if self.opened.is_some() => None,
-            CapturePhase::Lost(..) => Some((self.refunded, minor)),
-            _ => Some((self.refunded, self.disputed)),
-        })
+        match phase {
+            CapturePhase::Lost(_, true) => {
+                self.proven_disputed = self.proven_disputed.saturating_add(minor);
+            }
+            CapturePhase::Lost(_, false) => {
+                self.unproven_disputed = self.unproven_disputed.max(minor);
+            }
+            _ => (),
+        }
+        Ok(true)
     }
 }
 
@@ -332,20 +332,8 @@ impl CoinPurchases {
             return Err(Error::IllegalTransition);
         }
         lock_wallets(tx, order.id, payer).await?;
-        let totals: CaptureTotals = sqlx::query_as(
-            "SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0) AS refunded,
-                    COALESCE(max(minor_units) FILTER (WHERE phase='lost'),0) AS disputed,
-                    COALESCE(sum(coins),0)::bigint AS reversed_coins,
-                    max(dispute_id) AS dispute,
-                    max(phase) FILTER (WHERE phase IN ('won','lost')) AS closed,
-                    max(minor_units) FILTER (WHERE phase='open') AS opened,
-                    max(minor_units) FILTER (WHERE phase IN ('won','lost')) AS closed_amount,
-                    COALESCE(bool_or(dispute_debit_proven),false) AS dispute_debit_proven
-             FROM coin_capture_reversals WHERE order_id=$1",
-        )
-        .bind(order.id)
-        .fetch_one(&mut **tx)
-        .await?;
+        let (label, dispute) = phase.fields();
+        let mut totals = capture_totals(tx, order.id, dispute, order.minor_units).await?;
         let voluntary = match crate::refund_policy::paid_refund_in(tx, order.id).await {
             Ok(voluntary) => voluntary,
             Err(Error::Unavailable)
@@ -354,8 +342,8 @@ impl CoinPurchases {
                     && (minor == order.minor_units || payout.is_some()) =>
             {
                 let needs_dispute_proof = minor < order.minor_units
-                    && (1..order.minor_units).contains(&totals.disputed)
-                    && !totals.dispute_debit_proven;
+                    && (1..order.minor_units).contains(&totals.unproven_disputed)
+                    && totals.unproven_disputed > totals.proven_disputed;
                 if needs_dispute_proof
                     || awaiting_game(tx, &order, &event.event_id).await?
                     || !crate::refund_policy::resolve_reversal_refund_in(
@@ -392,11 +380,10 @@ impl CoinPurchases {
                 .bind(order.id)
                 .fetch_optional(&mut **tx)
                 .await?;
-        let (label, dispute) = phase.fields();
         if let Some(dispute) = dispute {
             let contradictory: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM stripe_events WHERE pending_loss_order=$1
-                 AND (pending_loss_dispute<>$2 OR pending_loss_amount<>$3 OR $4))",
+                 AND pending_loss_dispute=$2 AND (pending_loss_amount<>$3 OR $4))",
             )
             .bind(order.id)
             .bind(dispute)
@@ -408,15 +395,15 @@ impl CoinPurchases {
                 return Err(Error::InvalidInput);
             }
         }
-        let Some((refunded, disputed)) = totals.advance(phase, minor)? else {
+        if !totals.advance(phase, minor)? {
             return Ok(Some(Outcome::Ignored));
-        };
-        let refunded = refunded.max(known_refunded);
+        }
+        let refunded = totals.refunded.max(known_refunded);
+        let disputed = totals.proven_disputed.max(totals.unproven_disputed);
         // A signed, unreversed dispute balance debit is a distinct financial
         // movement from cumulative charge refunds. Without that proof, two
         // partial amounts cannot establish the principal actually lost.
         let proved_debit = matches!(phase, CapturePhase::Lost(_, true));
-        let distinct = totals.dispute_debit_proven || proved_debit;
         let historical = first == Some(false) && totals.reversed_coins == 0;
         // A dispute for exactly the unpaid remainder after a verified local
         // payout covers the remaining principal on a qualified capture.
@@ -424,13 +411,22 @@ impl CoinPurchases {
             && voluntary_minor > 0
             && refunded == voluntary_minor
             && disputed == order.minor_units - voluntary_minor;
-        let distinct = distinct || exact_residual;
+        let proven = if exact_residual {
+            disputed
+        } else {
+            totals.proven_disputed
+        };
         let ambiguous = !historical
-            && !distinct
+            && proven == 0
             && refunded > 0
             && disputed > 0
             && refunded.max(disputed) < order.minor_units;
-        let covered = covered_principal(order.minor_units, refunded, disputed, distinct);
+        let covered = covered_principal(
+            order.minor_units,
+            refunded,
+            proven,
+            totals.unproven_disputed,
+        );
         // Convert only provider-initiated losses to coins. The customer
         // payout already debited an exact lot quantity before rounding to cents.
         let remaining = order.coins - voluntary.coins;
@@ -698,12 +694,43 @@ impl CoinPurchases {
     }
 }
 
-fn covered_principal(total: i64, refunded: i64, disputed: i64, distinct: bool) -> i64 {
-    if distinct {
-        refunded.saturating_add(disputed).min(total)
-    } else {
-        refunded.max(disputed)
-    }
+fn covered_principal(total: i64, refunded: i64, proven: i64, unproven: i64) -> i64 {
+    // Proven losses are distinct from refunds and from losses on other
+    // disputes. An unproven loss can overlap any of those movements.
+    refunded.saturating_add(proven).max(unproven).min(total)
+}
+
+async fn capture_totals(
+    db: &mut PgConnection,
+    order: Uuid,
+    dispute: Option<&str>,
+    principal: i64,
+) -> Result<CaptureTotals, Error> {
+    Ok(sqlx::query_as(
+        "WITH reversals AS (
+            SELECT * FROM coin_capture_reversals WHERE order_id=$1
+         ), losses AS (
+            SELECT dispute_id,max(minor_units) AS minor_units,bool_or(dispute_debit_proven) AS proven
+            FROM reversals WHERE phase='lost' GROUP BY dispute_id
+         )
+         SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0) AS refunded,
+                COALESCE(sum(coins),0)::bigint AS reversed_coins,
+                (SELECT least(COALESCE(sum(minor_units) FILTER (WHERE proven),0),$3::bigint)::bigint
+                 FROM losses) AS proven_disputed,
+                (SELECT COALESCE(max(minor_units) FILTER (WHERE NOT proven),0)
+                 FROM losses) AS unproven_disputed,
+                max(phase) FILTER (WHERE dispute_id=$2 AND phase IN ('won','lost')) AS closed,
+                max(minor_units) FILTER (WHERE dispute_id=$2 AND phase='open') AS opened,
+                max(minor_units) FILTER (WHERE dispute_id=$2 AND phase IN ('won','lost')) AS closed_amount,
+                COALESCE(bool_or(dispute_debit_proven) FILTER (WHERE dispute_id=$2),false)
+                    AS dispute_debit_proven
+         FROM reversals",
+    )
+    .bind(order)
+    .bind(dispute)
+    .bind(principal)
+    .fetch_one(db)
+    .await?)
 }
 
 /// Pre-credit losses are journaled without a Wallet debit. The lot records
@@ -714,16 +741,13 @@ pub(crate) async fn withheld_capture_coins(
     principal: i64,
     coins: i64,
 ) -> Result<i64, Error> {
-    let (refunded, disputed, distinct) = sqlx::query_as(
-        "SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0),
-                COALESCE(max(minor_units) FILTER (WHERE phase='lost'),0),
-                COALESCE(bool_or(dispute_debit_proven),false)
-         FROM coin_capture_reversals WHERE order_id=$1",
-    )
-    .bind(order)
-    .fetch_one(db)
-    .await?;
-    let covered = covered_principal(principal, refunded, disputed, distinct);
+    let totals = capture_totals(db, order, None, principal).await?;
+    let covered = covered_principal(
+        principal,
+        totals.refunded,
+        totals.proven_disputed,
+        totals.unproven_disputed,
+    );
     crate::refund_policy::proportional_amount(principal, coins, covered)
         .map_err(|_| Error::InvalidInput)
 }

@@ -943,10 +943,19 @@ impl CoinPurchases {
         order_row(&row)
     }
 
+    fn checkout_available(&self, row: &OrderRow) -> bool {
+        if stripe_environment(&row.environment) {
+            !self.provider.sandbox()
+                && row.environment == self.settings.environment
+                && !self.settings.packages.is_empty()
+                && self.issuance_enabled().is_ok()
+        } else {
+            self.provider.sandbox()
+        }
+    }
+
     fn public_order(&self, mut row: OrderRow) -> CoinOrder {
-        if stripe_environment(&row.environment)
-            && (row.environment != self.settings.environment || self.issuance_enabled().is_err())
-        {
+        if !self.checkout_available(&row) {
             row.order.checkout_url = None;
         }
         row.order
@@ -1236,12 +1245,7 @@ impl CoinPurchases {
         self.enabled()?;
         let mut row = self.find_order(payer, order).await?;
         if row.order.state == OrderState::AwaitingPayment {
-            if stripe_environment(&row.environment) == self.provider.sandbox()
-                || (!self.provider.sandbox() && row.environment != self.settings.environment)
-            {
-                return Err(CoinError::Unavailable);
-            }
-            if !self.provider.sandbox() && self.settings.packages.is_empty() {
+            if !self.checkout_available(&row) {
                 return Err(CoinError::Unavailable);
             }
             self.payable(payer, order, "checkout").await?;
@@ -2843,6 +2847,54 @@ pub(super) mod cutover_tests {
         tx.commit().await?;
         db.close().await
     }
+    #[tokio::test]
+    async fn postgres_round_three_sandbox_link_follows_active_checkout_provider() -> TestResult {
+        let fixture = Fixture::open().await?;
+        let payer = fixture.payer;
+        let request = fixture.request().await?;
+        let sandbox = &fixture.service;
+        let order = sandbox.create_order(payer, &request).await?;
+        let url = order.checkout_url.ok_or("missing sandbox checkout link")?;
+        assert_eq!(
+            sandbox.checkout(payer, order.order_id).await?.checkout_url,
+            Some(url.clone())
+        );
+        assert_eq!(
+            sandbox.order(payer, request.request_id).await?.checkout_url,
+            Some(url)
+        );
+
+        let mut settings = sandbox.settings.clone();
+        settings.environment = "stripe:testing".into();
+        let stripe = CoinPurchases::with_provider(
+            fixture.pool.clone(),
+            settings,
+            CoinProvider::Stripe(crate::stripe::tests::provider_for_offer_fixture(
+                fixture.pool.clone(),
+            )),
+            sandbox.host.clone(),
+        )
+        .with_test_maturity();
+        let status = stripe.order(payer, request.request_id).await?;
+        assert_eq!(status.order_id, order.order_id);
+        assert_eq!(status.checkout_url, None);
+        assert_eq!(stripe.create_order(payer, &request).await?, status);
+        assert!(matches!(
+            stripe.checkout(payer, order.order_id).await,
+            Err(CoinError::Unavailable)
+        ));
+        let other_payer = Uuid::now_v7();
+        assert!(matches!(
+            stripe.order(other_payer, request.request_id).await,
+            Err(CoinError::NotFound)
+        ));
+        assert!(matches!(
+            stripe.checkout(other_payer, order.order_id).await,
+            Err(CoinError::NotFound)
+        ));
+        fixture.close().await
+    }
+
     #[tokio::test]
     async fn postgres_round_two_stripe_requires_maturity_before_issuing_offers() -> TestResult {
         let fixture = Fixture::open().await?;

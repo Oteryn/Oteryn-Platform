@@ -77,18 +77,24 @@ pub async fn claim_excluding_with_deadline(
     budget: Duration,
     disabled: &[String],
 ) -> Result<Vec<Job>, Error> {
-    claim_with_coin_refund_environment(pool, batch, lease_seconds, budget, disabled, None).await
+    claim_with_coin_refund_scope(pool, batch, lease_seconds, budget, disabled, None).await
 }
 
-/// Restrict native refund claims to the active checkout environment. Old jobs
-/// carry only the order key, so resolve the scope from the durable order.
-pub async fn claim_with_coin_refund_environment(
+#[derive(Debug)]
+pub struct CoinRefundScope {
+    pub environment: String,
+    pub merchant: Option<String>,
+}
+
+/// Resolve refund routing from the durable order and its qualified capture
+/// before consuming an attempt.
+pub async fn claim_with_coin_refund_scope(
     pool: &PgPool,
     batch: i64,
     lease_seconds: i32,
     budget: Duration,
     disabled: &[String],
-    refund_environment: Option<&str>,
+    refund_scope: Option<&CoinRefundScope>,
 ) -> Result<Vec<Job>, Error> {
     if !(1..=1000).contains(&batch) || !(1..=86400).contains(&lease_seconds) {
         return Err(Error::Protocol(
@@ -130,6 +136,11 @@ pub async fn claim_with_coin_refund_environment(
              WHERE purchase.id = CASE WHEN pg_input_is_valid(outbox.idempotency_key, 'uuid')
                                       THEN outbox.idempotency_key::uuid END
                AND purchase.environment = $4
+               AND ($5::text IS NULL OR EXISTS (
+                 SELECT FROM stripe_capture_evidence capture
+                 WHERE capture.order_id = purchase.id AND capture.environment = purchase.environment
+                   AND capture.merchant = $5
+               ))
            ))
            ORDER BY run_after, id FOR UPDATE SKIP LOCKED LIMIT $1
          )
@@ -140,7 +151,8 @@ pub async fn claim_with_coin_refund_environment(
         .bind(batch)
         .bind(f64::from(lease_seconds))
         .bind(disabled)
-        .bind(refund_environment)
+        .bind(refund_scope.map(|scope| scope.environment.as_str()))
+        .bind(refund_scope.and_then(|scope| scope.merchant.as_deref()))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

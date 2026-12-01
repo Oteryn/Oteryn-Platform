@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Acquire, PgConnection};
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::{
@@ -16,6 +17,8 @@ use crate::{
     coin_store::CapturePhase,
     provider_webhook::{Delivery, Outcome},
 };
+
+const CAPTURE_CLOCK_SKEW: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -685,6 +688,19 @@ impl Service {
                     .fetch_one(&mut **tx)
                     .await?;
                 if captured_at > now {
+                    if captured_at - now <= CAPTURE_CLOCK_SKEW {
+                        sqlx::query(
+                            "UPDATE stripe_verified_events SET retry_at=GREATEST(retry_at,$4)
+                             WHERE environment=$1 AND merchant=$2 AND event_id=$3",
+                        )
+                        .bind(environment)
+                        .bind(merchant)
+                        .bind(&event.event_id)
+                        .bind(captured_at)
+                        .execute(&mut **tx)
+                        .await?;
+                        return Ok((None, false));
+                    }
                     self.review_event(tx, merchant, event, "capture_time_in_future")
                         .await?;
                     return Ok((Some(Outcome::Rejected), false));

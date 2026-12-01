@@ -131,8 +131,15 @@ impl Dispatch {
         Self::configured_stripe(pool, lookup)
     }
 
-    pub fn environment(&self) -> &str {
-        &self.environment
+    pub fn claim_scope(&self) -> outbox::CoinRefundScope {
+        outbox::CoinRefundScope {
+            environment: self.environment.clone(),
+            merchant: self
+                .stripe
+                .as_ref()
+                .and_then(StripeProvider::merchant)
+                .map(str::to_owned),
+        }
     }
 
     /// Stripe readback for existing obligations remains available when new
@@ -344,6 +351,9 @@ impl Dispatch {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
+        if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant) {
+            self.refund_capture(&mut *tx, &refund, merchant).await?;
+        }
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
         }
@@ -416,13 +426,13 @@ impl Dispatch {
         self.finish(&refund, outcome).await
     }
 
-    async fn recover_stripe(
+    async fn refund_capture<'e>(
         &self,
-        stripe: &StripeProvider,
+        db: impl sqlx::PgExecutor<'e>,
         refund: &Refund,
-        tagged: bool,
-    ) -> Result<(), Error> {
-        let capture: RefundReadback = sqlx::query_as(
+        merchant: &str,
+    ) -> Result<RefundReadback, Error> {
+        sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
              FROM stripe_capture_evidence c
              JOIN stripe_checkouts s USING(order_id)
@@ -436,10 +446,20 @@ impl Dispatch {
         .bind(refund.order)
         .bind(refund.intent)
         .bind(&self.environment)
-        .bind(stripe.merchant())
-        .fetch_optional(&self.pool)
+        .bind(merchant)
+        .fetch_optional(db)
         .await?
-        .ok_or(Error::Unavailable)?;
+        .ok_or(Error::Unavailable)
+    }
+
+    async fn recover_stripe(
+        &self,
+        stripe: &StripeProvider,
+        refund: &Refund,
+        tagged: bool,
+    ) -> Result<(), Error> {
+        let merchant = stripe.merchant().ok_or(Error::Unavailable)?;
+        let capture = self.refund_capture(&self.pool, refund, merchant).await?;
         let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
