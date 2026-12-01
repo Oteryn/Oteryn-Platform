@@ -1978,8 +1978,8 @@ pub(super) async fn persist_typed_decision(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO support_character_enforcement_decisions(sanction_id,decision_revision,operation_id,
-            profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms,reconcile_at_ms)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $6='APPLY' THEN $9 END)",
     )
     .bind(command.sanction_stream_id)
     .bind(command.decision_revision)
@@ -2005,7 +2005,7 @@ struct DueExpiry {
     operation_id: Uuid,
     head_operation: Uuid,
     head_revision: i64,
-    head_state: String,
+    head_state: Option<String>,
 }
 
 #[derive(Debug)]
@@ -2065,6 +2065,8 @@ impl Expiry {
         }
         // Recheck the selected timer and its journal head after acquiring the
         // fence. The join can only inspect the page's explicit decision keys.
+        // An initial APPLY can be reconciled without a terminal receipt while
+        // it is still the head. Successor decisions retain their receipt checks.
         let (streams, revisions): (Vec<_>, Vec<_>) = page
             .into_iter()
             .map(|(stream, revision, _)| (stream, revision))
@@ -2076,7 +2078,7 @@ impl Expiry {
              FROM unnest($1::uuid[], $2::bigint[]) AS page(sanction_id,decision_revision)
              JOIN support_character_enforcement_decisions d USING(sanction_id,decision_revision)
              JOIN support_enforcement_commands c ON c.operation_id=d.operation_id
-             JOIN support_enforcement_current_results confirmed
+             LEFT JOIN support_enforcement_current_results confirmed
                ON confirmed.operation_id=c.operation_id
                AND confirmed.terminal AND confirmed.state IN ('APPLIED','REPLACED')
              JOIN LATERAL (
@@ -2084,9 +2086,12 @@ impl Expiry {
                  FROM support_enforcement_commands WHERE sanction_stream_id=d.sanction_id
                  ORDER BY decision_revision DESC,position DESC LIMIT 1
              ) head ON true
-             JOIN support_enforcement_current_results terminal ON terminal.operation_id=head.operation_id AND terminal.terminal
+             LEFT JOIN support_enforcement_current_results terminal
+               ON terminal.operation_id=head.operation_id AND terminal.terminal
              WHERE d.reconcile_at_ms<=$3
                AND ((d.profile='MUTE' AND $4) OR (d.profile='JAIL' AND $5))
+               AND ((confirmed.operation_id IS NOT NULL AND terminal.operation_id IS NOT NULL)
+                 OR (c.intent='APPLY' AND head.operation_id=c.operation_id AND terminal.operation_id IS NULL))
              ORDER BY d.reconcile_at_ms,d.sanction_id",
         ).bind(streams).bind(revisions).bind(now).bind(self.profiles.enabled(Profile::Mute))
             .bind(self.profiles.enabled(Profile::Jail)).fetch_all(&mut *tx).await?;
@@ -2098,7 +2103,7 @@ impl Expiry {
             .bind(item.sanction_id)
             .bind(item.decision_revision)
             .bind(
-                (item.head_operation != item.operation_id && item.head_state == "REJECTED")
+                (item.head_operation != item.operation_id && item.head_state.as_deref() == Some("REJECTED"))
                     .then_some(item.head_operation),
             )
             .execute(&mut *tx)
@@ -2106,7 +2111,7 @@ impl Expiry {
             let stream = item.sanction_id;
             let revision = item.decision_revision;
             if item.head_operation != item.operation_id {
-                if item.head_state == "REJECTED" {
+                if item.head_state.as_deref() == Some("REJECTED") {
                     tracing::warn!(target: "support.enforcement_expiry_revision_blocked",
                         %stream, revision, head_revision = item.head_revision,
                         "Game expiry of the prior decision is unconfirmed after a newer refusal");

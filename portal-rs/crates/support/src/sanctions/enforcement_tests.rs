@@ -606,6 +606,23 @@ impl Database {
         Ok(db)
     }
     async fn legacy() -> TestResult<Option<Self>> {
+        let Some(db) = Self::empty().await? else {
+            return Ok(None);
+        };
+        sqlx::raw_sql(concat!(
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ))
+        .execute(&db.pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+        Ok(Some(db))
+    }
+    async fn empty() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -633,17 +650,6 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        sqlx::raw_sql(concat!(
-            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        ))
-        .execute(&pool)
-        .await?;
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
-        ))
-        .execute(&pool)
-        .await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -732,6 +738,126 @@ fn result_with(from: &str, to: &str) -> String {
     let applied = String::from_utf8_lossy(RESULT_APPLIED);
     assert!(applied.contains(from), "{from}");
     applied.replacen(from, to, 1)
+}
+
+#[tokio::test]
+async fn postgres_first_apply_expires_without_terminal_receipt() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let result = first_apply_expiry(&db).await;
+    db.cleanup().await?;
+    result
+}
+
+async fn first_apply_expiry(db: &Database) -> TestResult {
+    oteryn_db::MIGRATOR.run_to(20261202103000, &db.pool).await?;
+    let apply = apply();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+         VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                ($2,'staff@example.invalid','fixture','active','en')",
+    )
+    .bind(apply.account_id)
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    let future: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM clock_timestamp() + interval '1 hour')*1000)::bigint",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    for (n, deadline) in [
+        (0, apply.expires_at_ms),
+        (1, apply.expires_at_ms),
+        (2, apply.expires_at_ms),
+        (3, Some(future)),
+    ] {
+        let mut command = Command {
+            operation_id: id(0x101 + n),
+            sanction_stream_id: id(0x201 + n),
+            character_id: id(0x301 + n),
+            expires_at_ms: deadline,
+            ..apply.clone()
+        };
+        command.decision_revision = persist_platform_sanction(&mut tx, &command, id(1), None)
+            .await
+            .map_err(|error| format!("persist restriction: {error:?}"))?;
+        persist_typed_decision(&mut tx, &command).await?;
+        record(&mut tx, &mute(), &command)
+            .await?
+            .ok_or("missing APPLY")?;
+    }
+    tx.commit().await?;
+
+    // Reproduce a pre-upgrade APPLY whose deadline was never scheduled.
+    sqlx::query(
+        "UPDATE support_character_enforcement_decisions SET reconcile_at_ms=NULL
+         WHERE operation_id=$1",
+    )
+    .bind(id(0x102))
+    .execute(&db.pool)
+    .await?;
+
+    let pending = result_with(
+        r#""state":"APPLIED","result_code":"OK""#,
+        r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,
+    );
+    ingest_test_receipt(&db.pool, pending.as_bytes()).await?;
+    let refused = Command {
+        operation_id: id(0x103),
+        sanction_stream_id: id(0x203),
+        character_id: id(0x303),
+        ..apply
+    };
+    let receipt = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+            r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"#,
+            r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":1700000000500}}"#,
+        ),
+        refused.operation_id,
+        refused.sanction_stream_id,
+        digest(&refused.encode()?),
+    );
+    ingest_test_receipt(&db.pool, receipt.as_bytes()).await?;
+
+    let expired = || async {
+        sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT sanction_stream_id,decision_revision FROM support_enforcement_commands
+             WHERE intent='EXPIRE' ORDER BY sanction_stream_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+    };
+    Expiry::new(db.pool.clone(), Profiles::default())
+        .reconcile()
+        .await?;
+    assert!(expired().await?.is_empty());
+
+    let worker = Expiry::new(db.pool.clone(), mute());
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1)]);
+
+    oteryn_db::migrate(&db.pool).await?;
+    let scheduled: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM support_character_enforcement_decisions
+         WHERE reconcile_at_ms IS NOT NULL ORDER BY operation_id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(scheduled, [id(0x102), id(0x104)]);
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+
+    let late_confirmation = result_with(r#""receipt_revision":1"#, r#""receipt_revision":2"#);
+    ingest_test_receipt(&db.pool, late_confirmation.as_bytes()).await?;
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+    Ok(())
 }
 
 #[tokio::test]
