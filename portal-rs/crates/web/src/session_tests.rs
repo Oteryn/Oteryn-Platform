@@ -491,7 +491,7 @@ async fn database_idle_and_absolute_expiry_and_cleanup() -> TestResult {
             .header(header::COOKIE, format!("{COOKIE_NAME}={id}"))
             .body(Body::empty())?;
         assert!(
-            run(&layer, &mut request, true)
+            run(&layer, &mut request, true, None)
                 .await?
                 .inner
                 .lock()
@@ -537,7 +537,7 @@ async fn database_idle_and_absolute_expiry_and_cleanup() -> TestResult {
         .header(header::COOKIE, format!("{COOKIE_NAME}={id}"))
         .body(Body::empty())?;
     assert!(
-        run(&layer, &mut request, true)
+        run(&layer, &mut request, true, None)
             .await?
             .inner
             .lock()
@@ -584,7 +584,7 @@ async fn database_idle_and_absolute_expiry_and_cleanup() -> TestResult {
     let mut malformed = HttpRequest::get("/")
         .header(header::COOKIE, format!("{COOKIE_NAME}=bad"))
         .body(Body::empty())?;
-    assert!(run(&layer, &mut malformed, true).await.is_err());
+    assert!(run(&layer, &mut malformed, true, None).await.is_err());
     db.close().await
 }
 
@@ -789,7 +789,7 @@ async fn r7_logout_revokes_rotated_row() -> TestResult {
         .header(header::COOKIE, cookie)
         .body(Body::empty())?;
     let layer = SessionLayer::new(db.pool.clone());
-    let concurrent = run(&layer, &mut request, true).await?;
+    let concurrent = run(&layer, &mut request, true, None).await?;
     rotate(&concurrent, PrivilegeChange::Reissue).await?;
     let rotated_token = concurrent
         .inner
@@ -803,7 +803,7 @@ async fn r7_logout_revokes_rotated_row() -> TestResult {
     let mut request = HttpRequest::get("/")
         .header(header::COOKIE, format!("{COOKIE_NAME}={rotated_token}"))
         .body(Body::empty())?;
-    let logout = run(&layer, &mut request, true).await?;
+    let logout = run(&layer, &mut request, true, None).await?;
     rotate(&logout, PrivilegeChange::Logout).await?;
     let live: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions")
         .fetch_one(&db.pool)
@@ -828,8 +828,8 @@ async fn h175_stale_logout_preserves_concurrent_sign_in() -> TestResult {
         .body(Body::empty())?;
     let layer = SessionLayer::new(db.pool.clone());
     // Both requests resolve the same cookie before the sign-in commits.
-    let logout = run(&layer, &mut request, true).await?;
-    let signin = run(&layer, &mut request, true).await?;
+    let logout = run(&layer, &mut request, true, None).await?;
+    let signin = run(&layer, &mut request, true, None).await?;
     let old_hash = logout.identity_hash().await.ok_or("missing old token")?;
     rotate(
         &signin,

@@ -313,6 +313,204 @@ pub struct CommittedRotation {
     csrf: String,
     account: Option<Uuid>,
 }
+#[derive(Debug, Clone, Copy)]
+pub enum MfaRetryPurpose {
+    Challenge,
+    Trusted,
+}
+impl MfaRetryPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Challenge => "challenge",
+            Self::Trusted => "trusted",
+        }
+    }
+}
+
+impl CommittedRotation {
+    /// The new bearer is available before commit for a sealed delivery receipt.
+    pub fn token(&self) -> &str {
+        &self.id
+    }
+
+    pub fn csrf(&self) -> &str {
+        &self.csrf
+    }
+
+    pub fn identity_hash(&self) -> Vec<u8> {
+        hash(&self.id)
+    }
+}
+
+impl BrowserSession {
+    /// Lock the exact anonymous browser binding after taking any account lock.
+    /// Recheck expiry after waiting for the row.
+    pub async fn anonymous_deadline_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        expected: &serde_json::Value,
+    ) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+        let Some(hash) = self.identity_hash().await else {
+            return Ok(None);
+        };
+        sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED (
+                SELECT least(idle_expires_at,absolute_expires_at) AS deadline, account_id, data
+                FROM web_sessions WHERE id_hash=$1 FOR UPDATE
+             )
+             SELECT deadline FROM locked WHERE account_id IS NULL
+                AND deadline>clock_timestamp() AND data @> $2",
+        )
+        .bind(hash)
+        .bind(expected)
+        .fetch_optional(tx)
+        .await
+    }
+
+    /// Stage a login on the caller's transaction. A rollback keeps the old
+    /// anonymous binding and never releases an authenticated cookie. A login that
+    /// replaces the guest lifetime carries forward only the guest's referral.
+    pub async fn login_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        account: Uuid,
+        generation: i64,
+        data: &serde_json::Value,
+        clear: &[&str],
+        renew_lifetime: bool,
+    ) -> Result<Option<CommittedRotation>, sqlx::Error> {
+        let Some(previous) = self.identity_hash().await else {
+            return Ok(None);
+        };
+        let id = random_token()?;
+        let csrf = random_token()?;
+        let session_id = sqlx::query_scalar(
+            "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,
+                authorization_generation=$5,sudo_until=NULL,
+                data=(CASE WHEN $8 THEN jsonb_strip_nulls(jsonb_build_object('referral.code',data->'referral.code'))
+                           ELSE data-$7::text[] END) || $6,
+                last_seen_at=clock_timestamp(),updated_at=clock_timestamp(),
+                idle_expires_at=CASE WHEN $8 THEN clock_timestamp()+make_interval(secs=>$9) ELSE idle_expires_at END,
+                absolute_expires_at=CASE WHEN $8 THEN clock_timestamp()+make_interval(secs=>$10) ELSE absolute_expires_at END
+             WHERE id_hash=$1 AND account_id IS NULL
+                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+             RETURNING session_id",
+        )
+        .bind(previous)
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(account)
+        .bind(generation)
+        .bind(data)
+        .bind(clear)
+        .bind(renew_lifetime)
+        .bind(f64::from(self.config.idle_seconds.min(self.config.absolute_seconds)))
+        .bind(f64::from(self.config.absolute_seconds))
+        .fetch_optional(tx)
+        .await?;
+        Ok(session_id.map(|session_id| CommittedRotation {
+            session_id,
+            id,
+            csrf,
+            account: Some(account),
+        }))
+    }
+
+    /// Rotate a still-live guest into a new anonymous lifetime, retaining only
+    /// the same anonymous session data. The ceremony must use the returned CSRF.
+    pub async fn renew_anonymous_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<Option<(CommittedRotation, OffsetDateTime)>, sqlx::Error> {
+        let Some(previous) = self.identity_hash().await else {
+            return Ok(None);
+        };
+        let id = random_token()?;
+        let csrf = random_token()?;
+        let row: Option<(Uuid, OffsetDateTime)> = sqlx::query_as(
+            "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,updated_at=clock_timestamp(),
+                idle_expires_at=clock_timestamp()+make_interval(secs=>$4),
+                absolute_expires_at=clock_timestamp()+make_interval(secs=>$5)
+             WHERE id_hash=$1 AND account_id IS NULL
+                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+             RETURNING session_id,least(idle_expires_at,absolute_expires_at)",
+        )
+        .bind(previous)
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(f64::from(
+            self.config.idle_seconds.min(self.config.absolute_seconds),
+        ))
+        .bind(f64::from(self.config.absolute_seconds))
+        .fetch_optional(tx)
+        .await?;
+        Ok(row.map(|(session_id, deadline)| {
+            (
+                CommittedRotation {
+                    session_id,
+                    id,
+                    csrf,
+                    account: None,
+                },
+                deadline,
+            )
+        }))
+    }
+
+    pub async fn save_login_retry_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        rotation: &CommittedRotation,
+        sealed: &[u8],
+        purpose: MfaRetryPurpose,
+    ) -> Result<bool, sqlx::Error> {
+        let inner = self.inner.lock().await;
+        let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
+        let inserted = sqlx::query(
+            "INSERT INTO mfa_login_retries(previous_hash,previous_csrf,session_id,login_seen_at,expires_at,sealed_response,purpose)
+             SELECT $1,$2,session_id,last_seen_at,
+                least(idle_expires_at,absolute_expires_at,clock_timestamp()+interval '60 seconds'),$4,$5
+             FROM web_sessions WHERE id_hash=$3
+                 AND least(idle_expires_at,absolute_expires_at)>clock_timestamp()",
+        )
+        .bind(hash(&record.id)).bind(&record.csrf).bind(rotation.identity_hash()).bind(sealed)
+        .bind(purpose.as_str())
+        .execute(tx).await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
+    /// Caller locks the account first. The new cookie must still identify
+    /// the same live, unobserved login even after waiting for its row.
+    pub async fn resume_login_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        account: Uuid,
+        token: String,
+    ) -> Result<Option<CommittedRotation>, sqlx::Error> {
+        let Some(previous) = self.identity_hash().await else {
+            return Ok(None);
+        };
+        let row: Option<(Uuid, String)> = sqlx::query_as(
+            "WITH locked AS MATERIALIZED (
+                SELECT s.session_id,s.csrf_token,s.last_seen_at,s.idle_expires_at,s.absolute_expires_at
+                FROM mfa_login_retries r JOIN web_sessions s USING(session_id)
+                JOIN accounts a ON a.id=s.account_id AND a.native_security_generation=s.authorization_generation
+                WHERE r.previous_hash=$1 AND s.id_hash=$2 AND s.account_id=$3 FOR UPDATE OF s
+             )
+             SELECT s.session_id,s.csrf_token FROM locked s JOIN mfa_login_retries r USING(session_id)
+             WHERE r.previous_hash=$1 AND r.login_seen_at=s.last_seen_at
+                 AND least(s.idle_expires_at,s.absolute_expires_at,r.expires_at)>clock_timestamp()",
+        )
+        .bind(previous).bind(hash(&token)).bind(account).fetch_optional(tx).await?;
+        Ok(row.map(|(session_id, csrf)| CommittedRotation {
+            session_id,
+            id: token,
+            csrf,
+            account: Some(account),
+        }))
+    }
+}
+
 pub async fn rotate_in_transaction(
     session: &BrowserSession,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -531,7 +729,7 @@ pub async fn middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    with_session(layer, request, next, true).await
+    with_session(layer, request, next, true, None).await
 }
 
 /// Resolve a background GET without extending the lifetime of an existing session.
@@ -540,7 +738,17 @@ pub async fn passive_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    with_session(layer, request, next, false).await
+    with_session(layer, request, next, false, None).await
+}
+
+/// Resolve a delivery retry as anonymous, solely for the MFA completion POST.
+pub async fn mfa_completion_middleware(
+    State(layer): State<SessionLayer>,
+    request: Request,
+    next: Next,
+    purpose: MfaRetryPurpose,
+) -> Response {
+    with_session(layer, request, next, true, Some(purpose)).await
 }
 
 async fn with_session(
@@ -548,6 +756,7 @@ async fn with_session(
     mut request: Request,
     next: Next,
     refresh: bool,
+    mfa_retry: Option<MfaRetryPurpose>,
 ) -> Response {
     let mut csrf = request
         .extensions()
@@ -586,7 +795,7 @@ async fn with_session(
     };
     let stale_cookie_must_not_rotate =
         !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
-    match run(&layer, &mut request, refresh).await {
+    match run(&layer, &mut request, refresh, mfa_retry).await {
         Ok(session) => {
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
                 return (
@@ -617,6 +826,7 @@ async fn run(
     layer: &SessionLayer,
     request: &mut Request,
     refresh: bool,
+    mfa_retry: Option<MfaRetryPurpose>,
 ) -> Result<BrowserSession, sqlx::Error> {
     layer.config.validate()?;
     let ip = request
@@ -634,7 +844,7 @@ async fn run(
     if let Some(id) = cookie_id(request.headers())? {
         let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
             sqlx::query_as(
-                "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+                "UPDATE web_sessions SET last_seen_at=clock_timestamp(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
@@ -653,6 +863,20 @@ async fn run(
             .bind(hash(id))
             .fetch_optional(&layer.pool)
             .await?
+        };
+        let row = if let (None, Some(purpose)) = (&row, mfa_retry) {
+            sqlx::query_as(
+                "SELECT s.session_id,r.previous_csrf,NULL::uuid FROM mfa_login_retries r
+                 JOIN web_sessions s USING(session_id)
+                 WHERE r.previous_hash=$1 AND r.purpose=$2 AND r.login_seen_at=s.last_seen_at AND s.account_id IS NOT NULL
+                   AND least(s.idle_expires_at,s.absolute_expires_at,r.expires_at)>clock_timestamp()",
+            )
+            .bind(hash(id))
+            .bind(purpose.as_str())
+            .fetch_optional(&layer.pool)
+            .await?
+        } else {
+            row
         };
         if let Some((session_id, csrf, account_id)) = row {
             session.inner.lock().await.record = Some(Record {

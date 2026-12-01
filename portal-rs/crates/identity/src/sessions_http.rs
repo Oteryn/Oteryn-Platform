@@ -451,3 +451,40 @@ pub(crate) async fn complete_login(
     }
     Ok(())
 }
+
+/// Rotate and record the login using the caller's account and browser locks.
+pub(crate) async fn finish_login_in(
+    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session: &BrowserSession,
+    account: uuid::Uuid,
+    generation: i64,
+    patch: (&serde_json::Value, &[&str]),
+    renew_lifetime: bool,
+) -> Result<Option<session::CommittedRotation>, sqlx::Error> {
+    let (data, clear) = patch;
+    let Some(rotation) = session
+        .login_in(tx, account, generation, data, clear, renew_lifetime)
+        .await?
+    else {
+        return Ok(None);
+    };
+    (Sessions { pool: pool.clone() })
+        .record_login_in(
+            tx,
+            &Actor {
+                account,
+                hash: rotation.identity_hash(),
+            },
+        )
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1
+            AND least(idle_expires_at,absolute_expires_at)>clock_timestamp())",
+    )
+    .bind(rotation.identity_hash())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(live.then_some(rotation))
+}

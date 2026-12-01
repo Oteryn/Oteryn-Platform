@@ -327,7 +327,42 @@ async fn begin_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    serde_json::to_value(service.begin_authentication(binding).await?).map_err(|_| Error::Refused)
+    let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+    let deadline = session
+        .anonymous_deadline_in(&mut tx, &serde_json::json!({}))
+        .await?
+        .ok_or(Error::Refused)?;
+    let enough: bool = sqlx::query_scalar("SELECT $1>=clock_timestamp()+interval '5 minutes'")
+        .bind(deadline)
+        .fetch_one(&mut *tx)
+        .await?;
+    let rotation = if enough {
+        None
+    } else {
+        Some(
+            session
+                .renew_anonymous_in(&mut tx)
+                .await?
+                .ok_or(Error::Refused)?,
+        )
+    };
+    let (binding, deadline) = rotation
+        .as_ref()
+        .map_or((binding, deadline), |(rotation, deadline)| {
+            (rotation.csrf(), *deadline)
+        });
+    let challenge = service
+        .begin_authentication_in(&mut tx, binding, deadline)
+        .await?;
+    let mut response = serde_json::to_value(challenge).map_err(|_| Error::Refused)?;
+    if rotation.is_some() {
+        response["csrf"] = binding.into();
+    }
+    tx.commit().await?;
+    if let Some((rotation, _)) = rotation {
+        session::apply_rotation(session, rotation).await;
+    }
+    Ok(response)
 }
 async fn end_authenticate(
     service: &Passkeys,
@@ -339,34 +374,55 @@ async fn end_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    let proof = match service.finish_authorized(binding, input).await {
+    let attempt = service.consume_authentication(binding, input).await;
+    let proof = async {
+        let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+        let proof = service.finish_authorized_in(&mut tx, attempt?).await?;
+        if session
+            .anonymous_deadline_in(&mut tx, &serde_json::json!({}))
+            .await?
+            .is_none()
+        {
+            return Err(Error::Refused);
+        }
+        let target = session
+            .get_in(&mut tx, crate::login_http::RETURN)
+            .await?
+            .flatten()
+            .filter(|path| crate::login_http::accepted(path));
+        let rotation = crate::sessions_http::finish_login_in(
+            &service.pool,
+            &mut tx,
+            session,
+            proof.account,
+            proof.generation(),
+            (
+                &serde_json::json!({}),
+                &[
+                    "mfa_pending",
+                    "mfa_grant",
+                    "mfa_challenge_failed",
+                    oteryn_identity::login::RETURN_KEY,
+                ],
+            ),
+            false,
+        )
+        .await?
+        .ok_or(Error::Refused)?;
+        tx.commit().await?;
+        session::apply_rotation(session, rotation).await;
+        Ok::<_, Error>(target)
+    }
+    .await;
+    let target = match proof {
         Err(Error::Refused) => {
             crate::login_http::record_failure(&service.pool).await;
             return Err(Error::Refused);
         }
         result => result?,
     };
-    let account = proof.account;
-    session
-        .set(crate::mfa_http::PENDING, &String::new())
-        .await?;
-    session.set(crate::mfa_http::GRANT, &String::new()).await?;
-    session::rotate(
-        session,
-        PrivilegeChange::AuthorizedLogin(account, proof.generation()),
-    )
-    .await?;
-    let valid = service.authentication_current(&proof).await;
-    if !matches!(valid, Ok(true)) {
-        session::rotate(session, PrivilegeChange::Logout).await?;
-        valid?;
-        return Err(Error::Refused);
-    }
-    crate::sessions_http::complete_login(&service.pool(), session, account)
-        .await
-        .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::take_return(session).await? {
+    if let Some(target) = target {
         result["location"] = target.into();
     }
     Ok(result)

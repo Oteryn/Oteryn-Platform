@@ -16,18 +16,21 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, Mfa},
+    mfa::{Authenticated, EMAIL_HANDOFF_SECONDS, Mfa},
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
+use oteryn_notify::{Email, EmailSender, SmtpSender};
 use oteryn_web::{
     Language,
     chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
+    session::{self, BrowserSession, MfaRetryPurpose, PrivilegeChange, SessionKey, SessionLayer},
 };
-use serde::Deserialize;
-use sqlx::PgPool;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use std::net::SocketAddr;
+use std::{sync::Arc, time::Duration};
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
@@ -139,7 +142,21 @@ async fn mfa_session(
         let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
         csrf.trusted_origins = vec![format!("https://{}", host.to_ascii_lowercase())];
     }
-    session::middleware(State(layer), request, next).await
+    let purpose = match (request.method(), request.uri().path()) {
+        (&axum::http::Method::POST, CHALLENGE_PATH | "/pl/mfa/challenge" | "/en/mfa/challenge") => {
+            Some(MfaRetryPurpose::Challenge)
+        }
+        (&axum::http::Method::POST, "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login") => {
+            Some(MfaRetryPurpose::Trusted)
+        }
+        _ => None,
+    };
+    match purpose {
+        Some(purpose) => {
+            session::mfa_completion_middleware(State(layer), request, next, purpose).await
+        }
+        None => session::middleware(State(layer), request, next).await,
+    }
 }
 async fn audit_account_refusal(
     State(mfa): State<Mfa>,
@@ -545,50 +562,190 @@ async fn validate_rotated_session(
         StatusCode::UNAUTHORIZED
     })
 }
+#[derive(Deserialize, Serialize)]
+struct LoginDelivery {
+    token: String,
+    grant: String,
+    trusted: Option<String>,
+    target: Option<String>,
+    staff: bool,
+    remember: bool,
+}
+impl LoginDelivery {
+    fn response(&self, language: Language) -> Result<Response, StatusCode> {
+        let mut response = match (self.target.as_deref(), self.staff) {
+            (target, true) => Redirect::to(target.unwrap_or("/admin")).into_response(),
+            (Some(target), false) => {
+                let mut response = Redirect::to(target).into_response();
+                *response.status_mut() = StatusCode::FOUND;
+                response
+            }
+            (None, false) => redirect(language, "/"),
+        };
+        if let Some(device) = &self.trusted {
+            let value = HeaderValue::from_str(&format!(
+                "{TRUSTED}={device}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
+            ))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+        Ok(response)
+    }
+}
+
+struct RetryProof<'a> {
+    value: &'a str,
+    purpose: MfaRetryPurpose,
+    remember: bool,
+}
+
 async fn establish(
     context: &Context,
+    mut tx: Transaction<'_, Postgres>,
     language: Language,
     session: &BrowserSession,
     auth: Authenticated,
     staff: bool,
+    retry: RetryProof<'_>,
 ) -> Result<Response, StatusCode> {
-    let authorization = context
-        .mfa
-        .authorize_session(&auth)
+    let authorization = Mfa::authorize_session_in(&mut tx, &auth)
         .await
         .map_err(unavailable)?
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    session
-        .set(PENDING, &String::new())
+    let (return_key, key) = if staff {
+        (staff_host::RETURN_KEY, staff_host::RETURN)
+    } else {
+        (
+            oteryn_identity::login::RETURN_KEY,
+            crate::login_http::RETURN,
+        )
+    };
+    let target = session
+        .get_in(&mut tx, key)
         .await
-        .map_err(unavailable)?;
-    session::rotate(
+        .map_err(unavailable)?
+        .flatten();
+    let target = if staff {
+        target
+            .as_deref()
+            .and_then(oteryn_admin::web::admin_return_path)
+            .map(str::to_owned)
+    } else {
+        target.filter(|path| crate::login_http::accepted(path))
+    };
+    let Some(rotation) = crate::sessions_http::finish_login_in(
+        &context.mfa.pool(),
+        &mut tx,
         session,
-        PrivilegeChange::AuthorizedLogin(auth.account, authorization.generation()),
+        auth.account,
+        authorization.generation(),
+        (
+            &json!({"mfa_grant": auth.grant}),
+            &["mfa_pending", "mfa_challenge_failed", return_key],
+        ),
+        matches!(retry.purpose, MfaRetryPurpose::Trusted),
     )
     .await
-    .map_err(unavailable)?;
-    if let Err(error) = session.set(GRANT, &auth.grant).await {
-        session::rotate(session, PrivilegeChange::Logout)
-            .await
-            .map_err(unavailable)?;
-        return Err(unavailable(error));
-    }
-    validate_rotated_session(context, session, &authorization).await?;
-    crate::sessions_http::complete_login(&context.mfa.pool(), session, auth.account).await?;
-    let mut response = if staff {
-        staff_host::return_after_login(session).await?
-    } else {
-        home_or_return(language, session).await?
+    .map_err(unavailable)?
+    else {
+        tx.rollback().await.map_err(unavailable)?;
+        return Ok(redirect(language, "/login"));
     };
-    if let Some(device) = auth.trusted {
-        let value = HeaderValue::from_str(&format!(
-            "{TRUSTED}={device}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
-        ))
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        response.headers_mut().append(header::SET_COOKIE, value);
+    let delivery = LoginDelivery {
+        token: rotation.token().into(),
+        grant: auth.grant,
+        trusted: auth.trusted,
+        target,
+        staff,
+        remember: retry.remember,
+    };
+    let response = delivery.response(language)?;
+    let payload = serde_json::to_vec(&delivery).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let sealed = context
+        .mfa
+        .seal_login_retry(auth.account, retry.value, &payload)
+        .map_err(unavailable)?;
+    if !session
+        .save_login_retry_in(&mut tx, &rotation, &sealed, retry.purpose)
+        .await
+        .map_err(unavailable)?
+    {
+        tx.rollback().await.map_err(unavailable)?;
+        return Ok(redirect(language, "/login"));
     }
+    tx.commit().await.map_err(unavailable)?;
+    session::apply_rotation(session, rotation).await;
     Ok(response)
+}
+
+struct LoginReceipt {
+    account: uuid::Uuid,
+    sealed: Vec<u8>,
+}
+
+async fn retry_receipt(
+    pool: &PgPool,
+    session: &BrowserSession,
+    purpose: MfaRetryPurpose,
+) -> Result<Option<LoginReceipt>, StatusCode> {
+    let Some(hash) = session.identity_hash().await else {
+        return Ok(None);
+    };
+    let row: Option<(uuid::Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT s.account_id,r.sealed_response FROM mfa_login_retries r
+         JOIN web_sessions s USING(session_id)
+         WHERE r.previous_hash=$1 AND r.purpose=$2 AND r.login_seen_at=s.last_seen_at
+           AND s.account_id IS NOT NULL
+           AND least(s.idle_expires_at,s.absolute_expires_at,r.expires_at)>clock_timestamp()",
+    )
+    .bind(hash)
+    .bind(purpose.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(unavailable)?;
+    Ok(row.map(|(account, sealed)| LoginReceipt { account, sealed }))
+}
+
+async fn retry_delivery(
+    context: &Context,
+    language: Language,
+    session: &BrowserSession,
+    staff: bool,
+    receipt: LoginReceipt,
+    proof: RetryProof<'_>,
+) -> Result<(Response, session::CommittedRotation), StatusCode> {
+    let id = receipt.account;
+    let Some(payload) = context
+        .mfa
+        .open_login_retry(id, proof.value, &receipt.sealed)
+        .map_err(unavailable)?
+    else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let pool = context.mfa.pool();
+    let mut tx = oteryn_db::transaction::begin_mutation(&pool)
+        .await
+        .map_err(unavailable)?;
+    let delivery: LoginDelivery =
+        serde_json::from_slice(&payload).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if delivery.staff != staff
+        || delivery.remember != proof.remember
+        || !context
+            .mfa
+            .satisfied_in_transaction(&mut tx, id, &delivery.grant)
+            .await
+            .map_err(unavailable)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let response = delivery.response(language)?;
+    let rotation = session
+        .resume_login_in(&mut tx, id, delivery.token)
+        .await
+        .map_err(unavailable)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok((response, rotation))
 }
 async fn login(
     State(context): State<Context>,
@@ -652,11 +809,80 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
         return Ok(error.response(language, false));
     }
+    let device = device_cookie(&headers);
+    let retry_value = |device: &str| json!([email, input.password, device]).to_string();
+    if let Some(receipt) = retry_receipt(&pool, &session, MfaRetryPurpose::Trusted).await? {
+        let result = if let Some(device) = device.as_deref() {
+            let value = retry_value(device);
+            retry_delivery(
+                &context,
+                language,
+                &session,
+                staff.is_some(),
+                receipt,
+                RetryProof {
+                    value: &value,
+                    purpose: MfaRetryPurpose::Trusted,
+                    remember: false,
+                },
+            )
+            .await
+        } else {
+            Err(StatusCode::FORBIDDEN)
+        };
+        record_password_submission(
+            &pool,
+            source,
+            matches!(result, Err(StatusCode::FORBIDDEN)).then_some(email.as_str()),
+        )
+        .await?;
+        let (response, rotation) = result?;
+        session::apply_rotation(&session, rotation).await;
+        return Ok(response);
+    }
     let challenge = context.mfa.begin_login(&input).await;
     if !matches!(challenge, Ok(None)) {
         record_password_submission(&pool, source, None).await?;
     }
     if let Some(challenge) = challenge.map_err(unavailable)? {
+        if let Some(device) = device.as_deref() {
+            let mut tx = oteryn_db::transaction::begin_mutation(&pool)
+                .await
+                .map_err(unavailable)?;
+            if Mfa::lock_pending_account(&mut tx, &challenge.token)
+                .await
+                .map_err(unavailable)?
+                != Some(challenge.account)
+                || session
+                    .anonymous_deadline_in(&mut tx, &json!({}))
+                    .await
+                    .map_err(unavailable)?
+                    .is_none()
+            {
+                return Ok(redirect(language, "/login"));
+            }
+            if let Some(auth) = Mfa::trust_in(&mut tx, &challenge.token, device)
+                .await
+                .map_err(unavailable)?
+            {
+                let value = retry_value(device);
+                return establish(
+                    &context,
+                    tx,
+                    language,
+                    &session,
+                    auth,
+                    staff.is_some(),
+                    RetryProof {
+                        value: &value,
+                        purpose: MfaRetryPurpose::Trusted,
+                        remember: false,
+                    },
+                )
+                .await;
+            }
+            tx.commit().await.map_err(unavailable)?;
+        }
         // Carry the selected post-login target across the anonymous reset.
         let target = if staff.is_some() {
             staff_host::pending_return(&session).await
@@ -689,15 +915,6 @@ async fn login(
             .set(PENDING, &challenge.token)
             .await
             .map_err(unavailable)?;
-        if let Some(device) = device_cookie(&headers)
-            && let Some(auth) = context
-                .mfa
-                .trust(&challenge.token, &device)
-                .await
-                .map_err(unavailable)?
-        {
-            return establish(&context, language, &session, auth, staff.is_some()).await;
-        }
         return Ok(redirect(language, CHALLENGE_PATH));
     }
     let authorization = context.mfa.password_session(input).await;
@@ -769,15 +986,32 @@ async fn challenge(
     {
         return Ok(*r);
     }
-    let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
-    };
-    let id = context
-        .mfa
-        .pending_account(&token)
+    let pool = context.mfa.pool();
+    let token = session
+        .get(PENDING)
         .await
         .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .filter(|token| !token.is_empty());
+    let retry = if token.is_none() {
+        retry_receipt(&pool, &session, MfaRetryPurpose::Challenge).await?
+    } else {
+        None
+    };
+    let id = if let Some(token) = &token {
+        let Some(id) = context
+            .mfa
+            .pending_account(token)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(redirect(language, "/login"));
+        };
+        id
+    } else if let Some(receipt) = &retry {
+        receipt.account
+    } else {
+        return Ok(redirect(language, "/login"));
+    };
     if let Err(r) = charge(
         &limiter,
         peer,
@@ -794,21 +1028,75 @@ async fn challenge(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
+    let remember = input.remember.as_deref() == Some("yes");
+    let proof = RetryProof {
+        value: &input.code,
+        purpose: MfaRetryPurpose::Challenge,
+        remember,
+    };
+    if let Some(receipt) = retry {
+        let (response, rotation) = retry_delivery(
+            &context,
+            language,
+            &session,
+            staff.is_some(),
+            receipt,
+            proof,
+        )
+        .await?;
+        session::apply_rotation(&session, rotation).await;
+        return Ok(response);
+    }
+    let Some(token) = token else {
+        return Ok(redirect(language, "/login"));
+    };
+    let mut tx = oteryn_db::transaction::begin_mutation(&pool)
+        .await
+        .map_err(unavailable)?;
+    if Mfa::lock_pending_account(&mut tx, &token)
+        .await
+        .map_err(unavailable)?
+        != Some(id)
+        || pending_deadline(&session, &mut tx, &token).await?.is_none()
+    {
+        return Ok(redirect(language, "/login"));
+    }
     if let Some(auth) = context
         .mfa
-        .complete(
-            &token,
-            &input.code,
-            input.remember.as_deref() == Some("yes"),
-        )
+        .complete_in(&mut tx, &token, &input.code, remember)
         .await
         .map_err(unavailable)?
     {
-        return establish(&context, language, &session, auth, staff.is_some()).await;
+        return establish(
+            &context,
+            tx,
+            language,
+            &session,
+            auth,
+            staff.is_some(),
+            proof,
+        )
+        .await;
     }
-    crate::login_http::record_failure(&context.mfa.pool()).await;
+    tx.commit().await.map_err(unavailable)?;
+    crate::login_http::record_failure(&pool).await;
+    if pending(&context, &session).await?.is_none() {
+        return Ok(redirect(language, "/login"));
+    }
     refusal(language, &session, CHALLENGE_PATH).await
 }
+
+async fn pending_deadline(
+    session: &BrowserSession,
+    tx: &mut Transaction<'_, Postgres>,
+    token: &str,
+) -> Result<Option<OffsetDateTime>, StatusCode> {
+    session
+        .anonymous_deadline_in(tx, &json!({"mfa_pending": token}))
+        .await
+        .map_err(unavailable)
+}
+
 async fn email(
     State(context): State<Context>,
     supplied: Option<Extension<RateLimiter>>,
@@ -816,6 +1104,7 @@ async fn email(
     Extension(session): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
+    sender: Option<Extension<Arc<dyn EmailSender>>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/"));
@@ -835,15 +1124,17 @@ async fn email(
     {
         return Ok(*r);
     }
-    let Some(token) = pending(&context, &session).await? else {
+    let Some(token) = session.get(PENDING).await.map_err(unavailable)? else {
         return Ok(redirect(language, "/login"));
     };
-    let id = context
+    let Some(id) = context
         .mfa
         .pending_account(&token)
         .await
         .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    else {
+        return Ok(redirect(language, "/login"));
+    };
     if let Err(r) = charge(
         &limiter,
         peer,
@@ -859,24 +1150,88 @@ async fn email(
     {
         return Ok(*r);
     }
-    // SMTP must be configured before creating a fallback code; no browser response contains it.
-    let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
-        return Ok(redirect(language, "/login"));
-    };
-    let text = Page::new(language, "", false);
-    let subject = text.text("mfa-email-subject");
-    let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
-    send_email(&host, &from, &to, subject, body).await?;
-    context
-        .mfa
-        .email_delivered(&token, &code)
+    let pool = context.mfa.pool();
+    let mut tx = oteryn_db::transaction::begin_mutation(&pool)
         .await
         .map_err(unavailable)?;
-    Ok(redirect(language, CHALLENGE_PATH))
+    if Mfa::lock_pending_account(&mut tx, &token)
+        .await
+        .map_err(unavailable)?
+        != Some(id)
+    {
+        return Ok(redirect(language, "/login"));
+    }
+    let Some(deadline) = pending_deadline(&session, &mut tx, &token).await? else {
+        return Ok(redirect(language, "/login"));
+    };
+    let Some((to, code)) = Mfa::email_code_in(&mut tx, &token, Some(deadline))
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(redirect(language, "/login"));
+    };
+    let sender = match sender {
+        Some(Extension(sender)) => sender,
+        None => Arc::new(mfa_email_sender(
+            &std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        )?),
+    };
+    tx.commit().await.map_err(unavailable)?;
+
+    let text = Page::new(language, "", false);
+    let instructions = text.text("mfa-email-body");
+    let message = Email {
+        id: uuid::Uuid::now_v7(),
+        recipient: to,
+        subject: text.text("mfa-email-subject"),
+        html: format!("<p>{instructions}</p><p><code>{code}</code></p>"),
+        text: format!("{instructions}\n\n{code}"),
+        unsubscribe: None,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(u64::from(EMAIL_HANDOFF_SECONDS)),
+        sender.send(&message),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let mut tx = oteryn_db::transaction::begin_mutation(&pool)
+        .await
+        .map_err(unavailable)?;
+    if Mfa::lock_pending_account(&mut tx, &token)
+        .await
+        .map_err(unavailable)?
+        != Some(id)
+    {
+        return Ok(redirect(language, "/login"));
+    }
+    let Some(deadline) = pending_deadline(&session, &mut tx, &token).await? else {
+        return Ok(redirect(language, "/login"));
+    };
+    let delivered = Mfa::email_delivered_in(&mut tx, &token, &code, Some(deadline))
+        .await
+        .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(redirect(
+        language,
+        if delivered { CHALLENGE_PATH } else { "/login" },
+    ))
 }
 
+fn mfa_email_sender(host: &str, from: String) -> Result<SmtpSender, StatusCode> {
+    let config = |key| std::env::var(key).map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+    SmtpSender::new(
+        host,
+        config("OTERYN_SMTP_USERNAME")?,
+        config("OTERYN_SMTP_PASSWORD")?,
+        from,
+    )
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+#[cfg(test)]
 pub(crate) async fn send_email(
     host: &str,
     from: &str,
@@ -884,24 +1239,19 @@ pub(crate) async fn send_email(
     subject: String,
     body: String,
 ) -> Result<(), StatusCode> {
-    use lettre::AsyncTransport;
-    let smtp = oteryn_notify::smtp::transport(
-        host,
-        std::env::var("OTERYN_SMTP_USERNAME").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        std::env::var("OTERYN_SMTP_PASSWORD").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-    )
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let message = lettre::Message::builder()
-        .from(from.parse().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
-        .to(to.parse().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
-        .subject(subject)
-        .body(body)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    smtp.send(message)
+    mfa_email_sender(host, from.into())?
+        .send(&Email {
+            id: uuid::Uuid::now_v7(),
+            recipient: to.into(),
+            subject,
+            html: body.clone(),
+            text: body,
+            unsubscribe: None,
+        })
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(())
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
+
 async fn settings_mode(mfa: &Mfa, id: uuid::Uuid) -> Result<&'static str, StatusCode> {
     Ok(if mfa.enrolled(id).await.map_err(unavailable)? {
         "enabled"

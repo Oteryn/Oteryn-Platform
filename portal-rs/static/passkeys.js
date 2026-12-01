@@ -6,18 +6,26 @@
     const status = document.getElementById("passkey-status");
     const decode = value => Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
     const encode = value => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    let reloadOnRetry = false;
     async function post(path, body) {
         const response = await fetch(root.dataset.base + path, {
             method: "POST", credentials: "same-origin", cache: "no-store",
             headers: {"Content-Type": "application/json", "X-CSRF-Token": root.dataset.csrf},
             body: JSON.stringify(body)
         });
-        if (!response.ok) throw new Error("Request refused");
+        if (!response.ok) {
+            reloadOnRetry = response.status === 403 && path.startsWith("/authenticate/");
+            throw new Error("Request refused");
+        }
         return response.json();
     }
     root.addEventListener("click", async event => {
         const button = event.target.closest("button");
         if (!button || button.disabled) return;
+        if (reloadOnRetry) {
+            window.location.reload();
+            return;
+        }
         const buttons = root.querySelectorAll("button");
         buttons.forEach(b => { b.disabled = true; });
         try {
@@ -27,6 +35,7 @@
             } else {
                 const kind = button.dataset.passkey;
                 const start = await post("/" + kind + "/start", kind === "register" ? {password: password.value} : {});
+                if (start.csrf) root.dataset.csrf = start.csrf;
                 const options = start.options;
                 options.publicKey.challenge = decode(options.publicKey.challenge);
                 if (options.publicKey.user) options.publicKey.user.id = decode(options.publicKey.user.id);

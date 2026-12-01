@@ -46,6 +46,17 @@ impl std::fmt::Debug for Challenge {
         f.write_str("Challenge([redacted])")
     }
 }
+pub struct AuthenticationAttempt {
+    state: DiscoverableAuthentication,
+    expires_at: OffsetDateTime,
+    response: PublicKeyCredential,
+}
+impl std::fmt::Debug for AuthenticationAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthenticationAttempt([redacted])")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Completion {
@@ -227,6 +238,47 @@ impl Passkeys {
         self.save(binding, None, "authenticate", &state, encode(&options)?)
             .await
     }
+    /// Persist login challenges on the same transaction as their browser binding.
+    pub async fn begin_authentication_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        binding: &str,
+        browser_deadline: OffsetDateTime,
+    ) -> Result<Challenge, Error> {
+        let (options, state) = self
+            .webauthn
+            .start_discoverable_authentication()
+            .map_err(|_| Error::Refused)?;
+        let token = token()?;
+        let inserted = sqlx::query(
+            "INSERT INTO passkey_ceremonies (token_hash,session_hash,purpose,state,expires_at)
+             SELECT $1,$2,'authenticate',$3,least($4,clock_timestamp()+interval '5 minutes')
+             WHERE $4>clock_timestamp()
+             ON CONFLICT (session_hash,purpose) DO UPDATE SET
+                token_hash=EXCLUDED.token_hash,state=EXCLUDED.state,expires_at=EXCLUDED.expires_at,
+                updated_at=clock_timestamp()",
+        )
+        .bind(hash(&token))
+        .bind(hash(binding))
+        .bind(encode(&state)?)
+        .bind(browser_deadline)
+        .execute(&mut **tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(Error::Refused);
+        }
+        audit_tx(tx, None, "passkey.challenge").await?;
+        let mut options = encode(&options)?;
+        let remaining_ms: i64 = sqlx::query_scalar(
+            "SELECT greatest(1, floor(extract(epoch FROM expires_at-clock_timestamp())*1000)::bigint)
+             FROM passkey_ceremonies WHERE token_hash=$1",
+        ).bind(hash(&token)).fetch_one(&mut **tx).await?;
+        if let Some(timeout) = options["publicKey"]["timeout"].as_i64() {
+            options["publicKey"]["timeout"] = timeout.min(remaining_ms).into();
+        }
+        Ok(Challenge { token, options })
+    }
+
     pub async fn finish_authentication(
         &self,
         binding: &str,
@@ -239,19 +291,47 @@ impl Passkeys {
         binding: &str,
         input: Completion,
     ) -> Result<Authentication, Error> {
-        let (state, expires_at): (DiscoverableAuthentication, _) = self
+        let attempt = self.consume_authentication(binding, input).await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        let proof = self.finish_authorized_in(&mut tx, attempt).await?;
+        tx.commit().await?;
+        Ok(proof)
+    }
+
+    /// A malformed or replayed assertion still consumes its one-use ceremony.
+    pub async fn consume_authentication(
+        &self,
+        binding: &str,
+        input: Completion,
+    ) -> Result<AuthenticationAttempt, Error> {
+        let (state, expires_at) = self
             .consume(binding, &input.token, "authenticate", None)
             .await?;
-        let response: PublicKeyCredential = decode(input.credential)?;
+        Ok(AuthenticationAttempt {
+            state,
+            expires_at,
+            response: decode(input.credential)?,
+        })
+    }
+
+    pub async fn finish_authorized_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        attempt: AuthenticationAttempt,
+    ) -> Result<Authentication, Error> {
+        let AuthenticationAttempt {
+            state,
+            expires_at,
+            response,
+        } = attempt;
         let (account, credential_id) = self
             .webauthn
             .identify_discoverable_authentication(&response)
             .map_err(|_| Error::Refused)?;
-        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        eligible(&mut tx, account).await?;
-        live(&mut tx, expires_at).await?;
+        eligible(tx, account).await?;
+        live(tx, expires_at).await?;
         let value: Option<Value> = sqlx::query_scalar("SELECT credential FROM account_passkeys WHERE account_id=$1 AND credential_id=$2 FOR UPDATE")
-            .bind(account).bind(credential_id).fetch_optional(&mut *tx).await?;
+            .bind(account).bind(credential_id).fetch_optional(&mut **tx).await?;
         let mut key: Passkey = decode(value.ok_or(Error::Refused)?)?;
         let result = self
             .webauthn
@@ -260,15 +340,15 @@ impl Passkeys {
         if !result.user_verified() || key.update_credential(&result).is_none() {
             return Err(Error::Refused);
         }
+        live(tx, expires_at).await?;
         sqlx::query("UPDATE account_passkeys SET credential=$3,updated_at=now() WHERE account_id=$1 AND credential_id=$2")
-            .bind(account).bind(credential_id).bind(encode(&key)?).execute(&mut *tx).await?;
+            .bind(account).bind(credential_id).bind(encode(&key)?).execute(&mut **tx).await?;
         let generation =
             sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
                 .bind(account)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
-        audit_tx(&mut tx, Some(account), "passkey.authenticated").await?;
-        tx.commit().await?;
+        audit_tx(tx, Some(account), "passkey.authenticated").await?;
         Ok(Authentication {
             account,
             generation,

@@ -15,7 +15,8 @@ use oteryn_web::{
 };
 use serde::Deserialize;
 
-const RETURN: SessionKey<Option<String>> = SessionKey::new("identity.staff_return");
+pub(crate) const RETURN_KEY: &str = "identity.staff_return";
+pub(crate) const RETURN: SessionKey<Option<String>> = SessionKey::new(RETURN_KEY);
 
 #[derive(Clone)]
 pub(crate) struct StaffHost {
