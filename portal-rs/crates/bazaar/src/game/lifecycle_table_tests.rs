@@ -1144,6 +1144,60 @@ async fn bid_activity(db: &BrowserFixture, account: Uuid) -> (String, time::Offs
 }
 
 #[tokio::test]
+async fn seller_activity_reflects_item_restriction_without_listing_hold() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = item_in(State::Active).await;
+    let listing = uid("20");
+    let seller = uid("11");
+    let read_activity = |actor| {
+        sqlx::query(include_str!("../activity.sql"))
+            .bind(actor)
+            .bind(listing)
+            .bind(0_i64)
+            .bind(20_i64)
+            .fetch_optional(&db.pool)
+    };
+    let before = read_activity(seller).await.unwrap().unwrap();
+    assert_eq!(before.get::<String, _>("state"), "active");
+
+    for (denied, expected) in [(true, "suspended"), (false, "active")] {
+        let mut tx = db.pool.begin().await.unwrap();
+        execute_staff(
+            &mut tx,
+            uid("81"),
+            &StaffCommand::RestrictItem {
+                id: Uuid::now_v7(),
+                world: uid("12"),
+                family: "item".into(),
+                production_key: "fixture-sword".into(),
+                revision_ref: "v1".into(),
+                minimum_value: 1,
+                denied,
+                reason: "Seller activity restriction test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_moderation_holds WHERE listing_id=$1)",
+        )
+        .bind(listing)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(!held);
+        assert_eq!(item_state(&db).await, State::Active);
+        let row = read_activity(seller).await.unwrap().unwrap();
+        assert_eq!(row.get::<i32, _>("section"), 0);
+        assert_eq!(row.get::<String, _>("state"), expected);
+        assert!(read_activity(uid("13")).await.unwrap().is_none());
+    }
+    db.end().await;
+}
+
+#[tokio::test]
 async fn seller_activity_hides_private_maximum_increase_on_the_same_listing() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = item_in(State::Active).await;
