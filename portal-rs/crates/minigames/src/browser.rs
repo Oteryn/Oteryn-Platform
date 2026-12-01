@@ -1,9 +1,27 @@
 //! Bounds apply before account/domain/adapter locks on every browser transaction.
 use sqlx::{PgPool, Postgres, Transaction};
+
 pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-    let mut tx = tokio::time::timeout(std::time::Duration::from_millis(250), pool.begin())
-        .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+    begin_with(pool, "BEGIN").await
+}
+
+pub(crate) async fn begin_read_snapshot(
+    pool: &PgPool,
+) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+    // PostgreSQL must set the isolation level before the budget setup's queries.
+    begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY").await
+}
+
+async fn begin_with(
+    pool: &PgPool,
+    statement: &'static str,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        pool.begin_with(statement),
+    )
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)??;
     // Shared wallet and projection adapters re-arm the mutation budget. Keep
     // their timeouts within the browser caps for the rest of this transaction.
     sqlx::raw_sql(
