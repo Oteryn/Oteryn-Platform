@@ -420,11 +420,18 @@ def sync(scratch, receipts, result):
     inventory = remote.inventory()
     now = dt.datetime.now(UTC)
     groups = {}
-    missing_checksums = set()
+    missing_checksums = {}
+
+    def require_wal_receipt(identity):
+        previous = receipts.get(identity)
+        missing_checksums[identity] = previous
+        if previous is None:
+            raise BackupError(f'missing checksum for {identity} and no R2 receipt')
+
     inventory_errors = {}
     for cluster in CLUSTERS:
         try:
-            groups.update(local_groups(cluster, on_missing_checksum=missing_checksums.add))
+            groups.update(local_groups(cluster, on_missing_checksum=require_wal_receipt))
         except BackupError as error:
             inventory_errors[cluster] = str(error)
         except (OSError, ValueError, OverflowError) as error:
@@ -445,14 +452,13 @@ def sync(scratch, receipts, result):
     for group in groups.values():
         if group.identity in expired:
             continue
-        previous = receipts.get(group.identity)
         if group.identity in missing_checksums:
-            if previous is None:
-                raise BackupError(f'missing checksum for {group.identity} and no R2 receipt')
             # A receipt is recorded before upload, so also check the remote bytes.
+            previous = missing_checksums[group.identity]
             item = receipts.verify(group.identity, previous.plain, inventory)
             remote.verify(item, scratch)
             continue
+        previous = receipts.get(group.identity)
         plain = fingerprint(group)
         if previous and previous.plain != plain:
             raise BackupError(f'published plaintext changed for {group.identity}')

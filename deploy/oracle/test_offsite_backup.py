@@ -206,6 +206,82 @@ class OffsiteBackup(unittest.TestCase):
         self.assertIn('R2 ciphertext checksum mismatch', status['error'])
         self.assertEqual(status['uploaded'], {'platform': 0, 'game': 0})
 
+    def test_unreceipted_platform_wal_allows_game_uploads_and_retries(self):
+        name = '000000010000000000000007.gz'
+        identity = f'platform/wal/{name}'
+        wal_dir = self.roots['platform'] / 'wal'
+        checksum = name + '.sha256'
+        (wal_dir / checksum).unlink()
+
+        old = '20000101T000000Z'
+        item = backup.RemoteObject(f'platform/dump/{old}', old, 'a' * 64, 'b' * 64)
+        bucket = self.bin / 'bucket'
+        expired = bucket / item.key
+        expired.parent.mkdir(parents=True)
+        expired.touch()
+        self.state.mkdir()
+        db_path = self.state / 'receipts.sqlite3'
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
+            backup.Receipts(db).record(item)
+
+        status = self.run_sync(1)
+        error = f'missing checksum for {identity} and no R2 receipt'
+        self.assertEqual(status['inventory_errors'], {'platform': error})
+        self.assertEqual(status['error'], error)
+        self.assertEqual(status['missing_wal_checksums'], [identity])
+        self.assertEqual(status['uploaded'], {'platform': 0, 'game': 3})
+        self.assertEqual(list((bucket / 'platform').rglob('*.tar.age')), [expired])
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
+            receipts = backup.Receipts(db)
+            self.assertIsNone(receipts.get(identity))
+            game_uploads = {}
+            for game_identity in (f'game/wal/{name}', f'game/base/{self.stamp}',
+                                  f'game/dump/{self.stamp}'):
+                receipt = receipts.get(game_identity)
+                self.assertIsNotNone(receipt)
+                game_uploads[bucket / receipt.key] = receipt.cipher
+        self.assertEqual(set((bucket / 'game').rglob('*.tar.age')), game_uploads.keys())
+
+        self.assertEqual(self.run_sync(1)['uploaded'], {'platform': 0, 'game': 0})
+        self.assertTrue(expired.exists())
+        sums(wal_dir, checksum, (name,))
+        status = self.run_sync(0)
+        self.assertEqual(status['uploaded'], {'platform': 3, 'game': 0})
+        self.assertEqual(status['deleted'], 1)
+        self.assertFalse(expired.exists())
+        self.assertEqual({path: backup.sha256(path) for path in (bucket / 'game').rglob('*.tar.age')},
+                         game_uploads)
+
+    def test_unreceipted_game_wal_allows_platform_uploads(self):
+        name = '000000010000000000000007.gz'
+        identity = f'game/wal/{name}'
+        (self.roots['game'] / 'wal' / (name + '.sha256')).unlink()
+
+        status = self.run_sync(1)
+        self.assertEqual(status['inventory_errors'], {
+            'game': f'missing checksum for {identity} and no R2 receipt',
+        })
+        self.assertEqual(status['uploaded'], {'platform': 3, 'game': 0})
+        bucket = self.bin / 'bucket'
+        self.assertFalse((bucket / 'game').exists())
+        for kind in ('wal', 'base', 'dump'):
+            self.assertEqual(len(list((bucket / 'platform' / kind).rglob('*.tar.age'))), 1)
+
+    def test_expired_unreceipted_wal_is_still_an_inventory_error(self):
+        name = '000000010000000000000007.gz'
+        identity = f'platform/wal/{name}'
+        wal = self.roots['platform'] / 'wal' / name
+        old = backup.parse_stamp('20000101T000000Z').timestamp()
+        os.utime(wal, (old, old))
+        wal.with_name(name + '.sha256').unlink()
+
+        status = self.run_sync(1)
+        self.assertEqual(status['inventory_errors'], {
+            'platform': f'missing checksum for {identity} and no R2 receipt',
+        })
+        self.assertEqual(status['uploaded'], {'platform': 0, 'game': 3})
+        self.assertFalse((self.bin / 'bucket' / 'platform').exists())
+
     def test_missing_game_dump_does_not_block_platform_r2_uploads(self):
         game_dump = self.roots['game'] / 'daily' / self.stamp / 'game.dump'
         partial = game_dump.with_suffix('.dump.partial')
