@@ -36,9 +36,11 @@ fn mail_configured() -> bool {
         .iter()
         .any(|name| std::env::var_os(name).is_some())
 }
-pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn register(registry: &mut Registry, pool: PgPool) -> Result<bool, Box<dyn std::error::Error>> {
+    // A configuration error in either sender prevents this worker from starting.
+    crate::reset_delivery::register(registry, pool.clone())?;
     if !mail_configured() {
-        return Ok(());
+        return Ok(false);
     }
     let host =
         std::env::var("OTERYN_SMTP_HOST").map_err(|_| "registration SMTP host is required")?;
@@ -68,7 +70,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         registry.register(staff::MAIL_JOB, mailer.clone())?;
     }
     registry.register("email.account_exists", mailer)?;
-    Ok(())
+    Ok(true)
 }
 #[derive(serde::Deserialize)]
 struct Payload {
@@ -227,8 +229,7 @@ mod tests {
         };
         use tower::ServiceExt;
 
-        let app =
-            admission_with_readiness(Router::new().fallback(|| async { StatusCode::OK }), false);
+        let app = admission(Router::new().fallback(|| async { StatusCode::OK }), false);
         for path in [
             "/verify-email/resend",
             "/en/verify-email/resend",
@@ -425,13 +426,14 @@ mod account_exists_tests {
     }
 }
 
-/// Freeze delivery readiness at startup, before registration body/session work.
-/// Serve and worker use the identical validated configuration.
-pub fn admission(app: axum::Router, pool: PgPool) -> axum::Router {
-    let ready = mail_configured() && register(&mut Registry::default(), pool).is_ok();
-    admission_with_readiness(app, ready)
+/// Check the same SMTP job registration that the worker performs at startup.
+pub fn ready(pool: PgPool) -> bool {
+    register(&mut Registry::default(), pool).unwrap_or(false)
 }
-fn admission_with_readiness(app: axum::Router, ready: bool) -> axum::Router {
+
+/// Refuse signup and resend before reading the request body.
+pub fn admission(app: axum::Router, ready: bool) -> axum::Router {
+    let app = app.layer(axum::Extension(oteryn_web::verify::DeliveryReady(ready)));
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| async move {
             use axum::{

@@ -633,7 +633,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     )?;
     register_playerdata_jobs(&mut registry, &pool)?;
     oteryn_stats::watch::register(&pool, |job| registry.cleanup(STATS_WATCHES_JOB, 1, job))?;
-    crate::reset_delivery::register(&mut registry, pool.clone())?;
     crate::registration_delivery::register(&mut registry, pool.clone())?;
     if std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true") {
         registry.cleanup(

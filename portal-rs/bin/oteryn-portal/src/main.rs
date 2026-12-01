@@ -373,7 +373,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 None => oteryn_bazaar::characters::http::configured_router(),
             });
             let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
-            let app = app.merge(reset_http::configured_router(db.clone()));
+            let recovery_mail_ready = registration_delivery::ready(db.clone());
+            let app = app.merge(reset_http::configured_router(
+                db.clone(),
+                recovery_mail_ready,
+            ));
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
             let app = oteryn_wiki::entities::mount(
                 app,
@@ -565,7 +569,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
-            let app = registration_delivery::admission(app, db.clone());
+            let app = registration_delivery::admission(app, recovery_mail_ready);
             let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
             let app = match turnstile {

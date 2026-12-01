@@ -166,6 +166,31 @@ async fn fixture(name: &str, mode: &str) -> Result {
             .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
             .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32));
     }
+    if matches!(
+        name,
+        "correction_requires_recovery_mail" | "forgot_password_requires_recovery_mail"
+    ) {
+        let enabled = if mode == "off" { "false" } else { "true" };
+        command
+            .env("RECOVERY_MAIL_TEST_MODE", mode)
+            .env("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED", enabled)
+            .env("OTERYN_ACCOUNT_PASSWORD_RESET", enabled)
+            .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32));
+    }
+    if mode == "off" {
+        command.env("OTERYN_SMTP_TLS_MODE", "starttls");
+    }
+    if matches!(
+        name,
+        "signup_requires_recovery_mail" | "resend_requires_recovery_mail"
+    ) {
+        command
+            .env(
+                "OTERYN_ACCOUNT_PASSWORD_RESET",
+                if mode == "off" { "false" } else { "true" },
+            )
+            .env("OTERYN_RESET_DELIVERY_KEY", "invalid");
+    }
     if name == "production_suspended_report_notification" {
         command
             .env("OTERYN_ACCOUNT_SESSIONS", "true")
@@ -227,6 +252,26 @@ async fn fixture(name: &str, mode: &str) -> Result {
     }
     if name == "production_smtp_senders_both_tls_modes" {
         assert_eq!(count, 4);
+    }
+    if matches!(
+        name,
+        "correction_requires_recovery_mail" | "forgot_password_requires_recovery_mail"
+    ) {
+        let path = if name == "correction_requires_recovery_mail" {
+            "verify-email?token="
+        } else {
+            "reset-password/"
+        };
+        assert_eq!(count, if mode == "starttls" { 3 } else { 0 });
+        if count != 0 {
+            for locale in ["pl", "en"] {
+                assert!(emails.iter().any(|email| {
+                    email
+                        .replace("=\r\n", "")
+                        .contains(&format!("/{locale}/{path}"))
+                }));
+            }
+        }
     }
     Ok(())
 }
@@ -1029,7 +1074,8 @@ async fn missing_mail_refuses_admission() -> Result {
     sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
         .execute(&db.pool)
         .await?;
-    let app = crate::registration_delivery::admission(app(db.pool.clone()), db.pool.clone());
+    let ready = crate::registration_delivery::ready(db.pool.clone());
+    let app = crate::registration_delivery::admission(app(db.pool.clone()), ready);
     let body = registration_body(
         &app,
         &db.pool,
@@ -1066,6 +1112,354 @@ async fn missing_mail_refuses_admission() -> Result {
     );
     Ok(())
 }
+#[tokio::test]
+async fn correction_requires_recovery_mail() -> Result {
+    use oteryn_identity::verify;
+
+    let Ok(mode) = std::env::var("RECOVERY_MAIL_TEST_MODE") else {
+        for mode in ["invalid", "off", "starttls"] {
+            fixture("correction_requires_recovery_mail", mode).await?;
+        }
+        return Ok(());
+    };
+    let db = empty_database().await?;
+    let ready = mode == "starttls";
+    let enabled = mode != "off";
+    let app = crate::registration_delivery::admission(
+        app(db.pool.clone()),
+        crate::registration_delivery::ready(db.pool.clone()),
+    );
+    let password = "valid pending signup password";
+    let hash = oteryn_identity::password::hash(password)?;
+    let reset_key =
+        oteryn_identity::reset::DeliveryKey::parse(&"11".repeat(32)).ok_or("reset key")?;
+    let browser = browser(&db.pool, None).await?;
+    for (prefix, locale, source) in [("", "pl", 81), ("/en", "en", 82), ("/pl", "pl", 83)] {
+        let old = format!("typo{source}@example.test");
+        let new = format!("corrected{source}@example.test");
+        let mut tx = db.pool.begin().await?;
+        let account = oteryn_identity::accounts::Accounts::create(&mut tx, &old, &hash, locale)
+            .await?
+            .ok_or("pending account")?;
+        verify::issue(&mut tx, account.id, locale).await?;
+        tx.commit().await?;
+        oteryn_identity::reset::request(&db.pool, &old, &reset_key).await?;
+        let old_token: String = sqlx::query_scalar(
+            "SELECT payload->>'token' FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=$1",
+        )
+        .bind(account.id.to_string())
+        .fetch_one(&db.pool)
+        .await?;
+        let path = format!("{prefix}/verify-email/correct");
+        let form = serde_urlencoded::to_string([
+            ("email", old.as_str()),
+            ("new_email", new.as_str()),
+            ("password", password),
+        ])?;
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &browser,
+                "10.0.0.1:1234",
+                &format!("192.0.2.{source}"),
+                &form,
+            )?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            match (enabled, ready) {
+                (_, true) => StatusCode::SEE_OTHER,
+                (true, false) => StatusCode::SERVICE_UNAVAILABLE,
+                (false, false) => StatusCode::NOT_FOUND,
+            },
+            "{path}"
+        );
+        let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+            .bind(account.id)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(email, if ready { new } else { old });
+        assert_eq!(verify::available(&db.pool, &old_token).await?, !ready);
+        let reset_live: bool = sqlx::query_scalar(
+            "SELECT used_at IS NULL FROM account_password_resets WHERE account_id=$1",
+        )
+        .bind(account.id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(reset_live, !ready);
+        let jobs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=$1",
+        )
+        .bind(account.id.to_string())
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(jobs, if ready { 2 } else { 1 });
+
+        let page = app
+            .clone()
+            .oneshot(Request::get(format!("/{locale}/register/check-inbox")).body(Body::empty())?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = to_bytes(page.into_body(), 100_000).await?;
+        assert_eq!(
+            std::str::from_utf8(&html)?.contains(&format!("/{locale}/verify-email/correct")),
+            enabled
+        );
+    }
+    if ready {
+        drain(&db.pool).await?;
+    } else if enabled {
+        assert!(crate::worker::configured(db.pool.clone()).await.is_err());
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn forgot_password_requires_recovery_mail() -> Result {
+    use oteryn_identity::reset::{self, DeliveryKey};
+
+    let Ok(mode) = std::env::var("RECOVERY_MAIL_TEST_MODE") else {
+        for mode in ["invalid", "off", "starttls"] {
+            fixture("forgot_password_requires_recovery_mail", mode).await?;
+        }
+        return Ok(());
+    };
+    let ready = mode == "starttls";
+    let enabled = mode != "off";
+    let db = empty_database().await?;
+    let pool = &db.pool;
+    let app = app(pool.clone()).merge(crate::reset_http::configured_router(
+        pool.clone(),
+        crate::registration_delivery::ready(pool.clone()),
+    ));
+    let browser = browser(pool, None).await?;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("reset key")?;
+    for (prefix, locale, source) in [("/pl", "pl", 84), ("/en", "en", 85), ("", "pl", 86)] {
+        let email = format!("reset{source}@example.test");
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES($1,'old',$2,'active',now()) RETURNING id",
+        )
+        .bind(&email)
+        .bind(locale)
+        .fetch_one(pool)
+        .await?;
+        reset::request(pool, &email, &key).await?;
+        let (ciphertext, old_hash): (serde_json::Value, Vec<u8>) = sqlx::query_as(
+            "WITH aged AS (
+                UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+                WHERE account_id=$1 RETURNING created_at,token_hash
+             )
+             UPDATE outbox SET mail_reset_issued_at=aged.created_at FROM aged
+             WHERE kind='email.password-reset' AND payload->>'account_id'=$1::uuid::text
+             RETURNING payload->'ciphertext',aged.token_hash",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        let token = key
+            .open(&serde_json::from_value::<Vec<u8>>(ciphertext)?)
+            .ok_or("token")?;
+        let path = format!("{prefix}/forgot-password");
+        let form = serde_urlencoded::to_string([("email", &email)])?;
+        let submit = || {
+            request(
+                "POST",
+                &path,
+                &browser,
+                "10.0.0.1:1234",
+                &format!("192.0.2.{source}"),
+                &form,
+            )
+        };
+        if enabled {
+            let mut without_csrf = submit()?;
+            without_csrf.headers_mut().remove("x-csrf-token");
+            assert_eq!(
+                app.clone().oneshot(without_csrf).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let response = app.clone().oneshot(submit()?).await?;
+        assert_eq!(
+            response.status(),
+            match (enabled, ready) {
+                (_, true) => StatusCode::FOUND,
+                (true, false) => StatusCode::SERVICE_UNAVAILABLE,
+                // The legacy alias redirects to the localized route, which is absent.
+                (false, false) if prefix.is_empty() => StatusCode::MOVED_PERMANENTLY,
+                (false, false) => StatusCode::NOT_FOUND,
+            },
+            "{path}"
+        );
+        if enabled && !ready {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let (hash, jobs): (Vec<u8>, i64) = sqlx::query_as(
+            "SELECT token_hash,(SELECT count(*) FROM outbox
+                WHERE kind='email.password-reset' AND payload->>'account_id'=$1::uuid::text)
+             FROM account_password_resets WHERE account_id=$1 AND used_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(hash != old_hash, ready);
+        assert_eq!(jobs, if ready { 2 } else { 1 });
+        if !ready {
+            let link = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{locale}/reset-password/{token}")).body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                link.status(),
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+        }
+    }
+    if ready {
+        drain(pool).await?;
+    } else if enabled {
+        assert!(crate::worker::configured(pool.clone()).await.is_err());
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn signup_requires_recovery_mail() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        fixture("signup_requires_recovery_mail", "starttls").await?;
+        return fixture("signup_requires_recovery_mail", "off").await;
+    }
+    let ready = std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").as_deref() == Ok("false");
+    let db = database().await?;
+    let browser = browser(&db.pool, None).await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let app = crate::registration_delivery::admission(
+        app(db.pool.clone()),
+        crate::registration_delivery::ready(db.pool.clone()),
+    );
+    let body = registration_body(
+        &app,
+        &db.pool,
+        &browser,
+        "new-signup@example.test",
+        "192.0.2.87",
+    )
+    .await?;
+    let prefixes: &[_] = if ready { &["/en"] } else { &["", "/en", "/pl"] };
+    for prefix in prefixes {
+        let path = format!("{prefix}/register");
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &browser,
+                "10.0.0.1:1234",
+                "192.0.2.87",
+                &body,
+            )?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            if ready {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            "{path}"
+        );
+    }
+    let counts: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM accounts),(SELECT count(*) FROM outbox)")
+            .fetch_one(&db.pool)
+            .await?;
+    if ready {
+        assert_eq!(counts, (1, 1));
+        drain(&db.pool).await?;
+    } else {
+        assert_eq!(counts, (0, 0));
+        assert!(crate::worker::configured(db.pool.clone()).await.is_err());
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn resend_requires_recovery_mail() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        fixture("resend_requires_recovery_mail", "starttls").await?;
+        return fixture("resend_requires_recovery_mail", "off").await;
+    }
+    let ready = std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").as_deref() == Ok("false");
+    let db = empty_database().await?;
+    let pool = &db.pool;
+    let browser = browser(pool, None).await?;
+    let mut tx = pool.begin().await?;
+    let pending = oteryn_identity::accounts::Accounts::create(
+        &mut tx,
+        "pending@example.test",
+        "unused",
+        "pl",
+    )
+    .await?
+    .ok_or("pending account")?;
+    oteryn_identity::verify::issue(&mut tx, pending.id, "pl").await?;
+    sqlx::query(
+        "UPDATE account_email_tokens SET updated_at=clock_timestamp()-interval '61 seconds'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let app = crate::registration_delivery::admission(
+        app(pool.clone()),
+        crate::registration_delivery::ready(pool.clone()),
+    );
+    for prefix in ["", "/en", "/pl"] {
+        let path = format!("{prefix}/verify-email/resend");
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &browser,
+                "10.0.0.1:1234",
+                "192.0.2.88",
+                "email=pending%40example.test",
+            )?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            if ready {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            "{path}"
+        );
+    }
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='email.verify'")
+        .fetch_one(pool)
+        .await?;
+    if ready {
+        assert_eq!(jobs, 2);
+        drain(pool).await?;
+    } else {
+        assert_eq!(jobs, 1);
+        assert!(crate::worker::configured(db.pool.clone()).await.is_err());
+    }
+    db.close().await
+}
+
 #[tokio::test]
 async fn browser_account_source_budgets_separate_proxy_clients() -> Result {
     if std::env::var("L9_CHILD").is_err() {

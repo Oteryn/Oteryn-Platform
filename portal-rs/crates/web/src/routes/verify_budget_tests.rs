@@ -368,6 +368,7 @@ fn correction_app(
         "static",
     )
     .layer(Extension(flags))
+    .layer(Extension(super::DeliveryReady(true)))
     .layer(Extension(ConnectInfo(
         "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
     ))))

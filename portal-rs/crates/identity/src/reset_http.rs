@@ -28,7 +28,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-pub fn configured_router(pool: PgPool) -> Router {
+pub fn configured_router(pool: PgPool, mail_ready: bool) -> Router {
     if !std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").is_ok_and(|v| v == "true") {
         return Router::new();
     }
@@ -44,9 +44,15 @@ pub fn configured_router(pool: PgPool) -> Router {
         .into_iter()
         .collect();
     let reissue = Enabled(std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true"));
-    router(pool, key, sessions, reissue)
+    router(pool, key, sessions, reissue, mail_ready)
 }
-fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabled) -> Router {
+fn router(
+    pool: PgPool,
+    key: DeliveryKey,
+    sessions: SessionLayer,
+    reissue: Enabled,
+    mail_ready: bool,
+) -> Router {
     let limiter = RateLimiter::new(pool.clone());
     let mut routes = Router::new();
     routes = routes
@@ -92,6 +98,7 @@ fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabl
                 pool: pool.clone(),
                 key,
                 reissue,
+                mail_ready,
             }))
             .layer(axum::middleware::from_fn_with_state(
                 limiter,
@@ -323,6 +330,7 @@ struct RecoveryState {
     pool: PgPool,
     key: DeliveryKey,
     reissue: Enabled,
+    mail_ready: bool,
 }
 async fn submit_forgot(
     Extension(state): Extension<RecoveryState>,
@@ -339,7 +347,12 @@ async fn submit_forgot(
     if turnstile.2.is_some() {
         return forgot(Extension(language), Extension(session), turnstile).await;
     }
-    let RecoveryState { pool, key, .. } = state;
+    let RecoveryState {
+        pool,
+        key,
+        mail_ready,
+        ..
+    } = state;
     let input = form.ok().map(|Form(i)| i);
     if let Err(e) = charge(
         &limiter,
@@ -364,6 +377,11 @@ async fn submit_forgot(
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         return Ok(redirect(language, ""));
+    }
+    if !mail_ready {
+        return Ok(private_response(
+            StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        ));
     }
     reset::request_with_replacement(&pool, input.as_ref().map_or("", |i| i.email.as_str()), &key)
         .await

@@ -25,6 +25,11 @@ const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash")
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const OAUTH_RETURN: SessionKey<serde_json::Value> = SessionKey::new(RETURN_KEY);
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
+
+/// Startup readiness of the worker that consumes verification mail.
+#[derive(Debug, Clone, Copy)]
+pub struct DeliveryReady(pub bool);
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/verify-email", get(verification).post(verification))
@@ -429,6 +434,7 @@ async fn correction_form(
 
 async fn correct(
     State(state): State<AppState>,
+    delivery: Option<Extension<DeliveryReady>>,
     Extension(limiter): Extension<RateLimiter>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -460,6 +466,13 @@ async fn correct(
     keys.email = Some(email.clone());
     if let Err(error) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
         return Ok(error.response(language, false));
+    }
+    if !matches!(delivery, Some(Extension(DeliveryReady(true)))) {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("cache-control", "no-store")],
+        )
+            .into_response());
     }
     if !correct_pending_email(&state.db, &email, &new_email, form.password)
         .await
