@@ -73,6 +73,7 @@
     if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
     else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
     url.searchParams.set('zoom',zoom);
+    url.searchParams.set('version',data.publication);
     shareUrl = url.href;
     if (historyTimer === undefined && shareUrl !== location.href) {
       // Coalesce pointer moves and tile callbacks below Safari's history update limit.

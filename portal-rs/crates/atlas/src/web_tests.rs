@@ -17,12 +17,59 @@ async fn flag_off_hides_route() -> TestResult {
         directory: PathBuf::from("unused"),
         world,
     });
-    for path in ["/en/atlas", "/en/atlas/7/100/200", "/en/atlas?q=npc"] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for lang in ["en", "pl"] {
+        for suffix in [
+            "",
+            "/7/100/200",
+            "?q=npc",
+            "?x=100&y=200&z=7&version=01900000-0000-7000-8000-000000000001",
+            "/7/100/200?version=01900000-0000-7000-8000-000000000001",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/{lang}/atlas{suffix}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn viewer_menu_respects_flag() -> TestResult {
+    const CHILD: &str = "OTERYN_ATLAS_TEST_MENU_FLAG";
+    // Isolate process-wide configuration from other tests.
+    if let Ok(flag) = std::env::var(CHILD) {
+        let mut registry = oteryn_ui::Registry::default();
+        crate::navigation::register(&mut registry);
+        for lang in ["en", "pl"] {
+            let chrome = registry.chrome(lang, &format!("/{lang}"), oteryn_ui::Account::Anonymous);
+            let atlas = chrome.entries.iter().find(|entry| entry.section == "atlas");
+            assert_eq!(
+                atlas.map(|entry| entry.url.clone()),
+                (flag == "true").then(|| format!("/{lang}/atlas"))
+            );
+            assert!(
+                chrome
+                    .entries
+                    .iter()
+                    .any(|entry| entry.section == "atlas-bestiary")
+            );
+        }
+        return Ok(());
+    }
+    for flag in ["true", "false"] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "web::tests::viewer_menu_respects_flag"])
+            .env(CHILD, flag)
+            .env("OTERYN_ATLAS_ENABLED", flag)
+            .env("OTERYN_ATLAS_DIRECTORY", "test-atlas")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
     Ok(())
 }
@@ -278,6 +325,8 @@ async fn postgres_viewer_routes() -> TestResult {
         "/en/atlas?x=100&x=101&y=200",
         "/en/atlas?zoom=999",
         "/en/atlas?unknown=1",
+        "/en/atlas?version=invalid",
+        "/pl/atlas/7/100/200?version=invalid",
     ] {
         assert_eq!(
             app.clone()

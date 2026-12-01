@@ -76,19 +76,17 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         .execute(&admin)
         .await?;
     let search = schema.clone();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .after_connect(move |conn, _| {
-            let search = search.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(search)
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
+    let pool_options = sqlx::postgres::PgPoolOptions::new().after_connect(move |conn, _| {
+        let search = search.clone();
+        Box::pin(async move {
+            sqlx::query("SELECT set_config('search_path',$1,false)")
+                .bind(search)
+                .execute(conn)
+                .await?;
+            Ok(())
         })
-        .connect(&url)
-        .await?;
+    });
+    let pool = pool_options.clone().connect(&url).await?;
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
@@ -436,9 +434,35 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     .bind(first)
     .execute(&pool)
     .await?;
-    browser_check(&pool, &app, directory.path(), &token).await?;
+    let saved_links = browser_check(&pool, &app, directory.path(), &token).await?;
     let same_commit = publish_test_map(&pool, directory.path()).await?;
     assert_ne!(same_commit, version);
+    if let Some(links) = &saved_links {
+        let reader = pool_options.connect(&url).await?;
+        let viewer = crate::web::router(crate::web::Viewer {
+            enabled: true,
+            directory: directory.path().into(),
+            world: WorldStore::new(reader.clone(), WorldOptions { enabled: true }),
+        });
+        for link in links {
+            for _ in 0..2 {
+                let response = call(&viewer, "GET", link, None, None, "").await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{link}");
+                assert_eq!(
+                    response.headers()[axum::http::header::CACHE_CONTROL],
+                    "no-store"
+                );
+                let body = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
+                assert!(!body.contains("data-map="));
+                assert!(body.contains(if link.starts_with("/pl/") {
+                    "Dane świata są obecnie niedostępne."
+                } else {
+                    "World data is currently unavailable."
+                }));
+            }
+        }
+        reader.close().await;
+    }
     assert_eq!(
         call(&app, "GET", &path, None, None, "").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -458,6 +482,19 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         .bind(version)
         .execute(&pool)
         .await?;
+    if let Some(links) = &saved_links {
+        let viewer = crate::web::router(crate::web::Viewer {
+            enabled: true,
+            directory: directory.path().into(),
+            world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+        });
+        for link in links {
+            let response = call(&viewer, "GET", link, None, None, "").await?;
+            assert_eq!(response.status(), StatusCode::OK, "{link}");
+            let body = String::from_utf8(to_bytes(response.into_body(), 16_384).await?.to_vec())?;
+            assert!(body.contains(&format!("&#34;publication&#34;:&#34;{version}&#34;")));
+        }
+    }
     for (age, expected) in [
         (23, StatusCode::TOO_MANY_REQUESTS),
         (25, StatusCode::CREATED),
@@ -624,9 +661,9 @@ async fn browser_check(
     app: &Router,
     directory: &std::path::Path,
     token: &str,
-) -> TestResult {
+) -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
     let Ok(node) = std::env::var("PORTAL_ATLAS_BROWSER_NODE") else {
-        return Ok(());
+        return Ok(None);
     };
     sqlx::query("UPDATE web_sessions SET idle_expires_at=now()+interval '1 hour'")
         .execute(pool)
@@ -666,13 +703,12 @@ async fn browser_check(
     })
     .await??;
     server.abort();
-    eprintln!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(
         output.status.success(),
         "browser check failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Ok(())
+    Ok(Some(serde_json::from_slice(&output.stdout)?))
 }
 
 #[tokio::test]

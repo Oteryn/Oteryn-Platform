@@ -2,6 +2,38 @@
 // Optional PostgreSQL-backed browser qualification; dependencies are supplied by the caller.
 const {chromium} = require(process.env.PORTAL_ATLAS_PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
+
+async function savedPlaceLinksPinTheirPublication(page, origin) {
+  const savedLinks = [];
+  for (const lang of ['en', 'pl']) {
+    const labels = await (await page.request.get(`${origin}/atlas/spawns-text/${lang}`)).json();
+    for (const suffix of ['', '/7/100/200']) {
+      const entry = `/${lang}/atlas${suffix}`;
+      assert.equal((await page.goto(origin + entry)).status(), 200);
+      const map = await page.locator('#atlas').evaluate(node => JSON.parse(node.dataset.map));
+      const place = page.getByRole('link', {name: labels.place});
+      const href = new URL(await place.getAttribute('href'));
+      assert.equal(href.searchParams.get('version'), map.publication, `publication in ${entry} share link`);
+      assert.equal(href.searchParams.get('zoom'), String(map.zoom));
+      if (suffix) {
+        assert.equal(href.pathname, entry);
+        assert.equal(href.searchParams.has('x'), false);
+      } else {
+        assert.equal(href.pathname, entry);
+        assert.equal(href.searchParams.get('x'), String(map.x));
+        assert.equal(href.searchParams.get('y'), String(map.y));
+        assert.equal(href.searchParams.get('z'), String(map.floor));
+      }
+      await page.waitForURL(href.href);
+      assert.equal((await page.goto(href.href)).status(), 200);
+      const replay = await page.locator('#atlas').evaluate(node => JSON.parse(node.dataset.map));
+      assert.deepEqual(replay, map);
+      savedLinks.push(href.pathname + href.search);
+    }
+  }
+  return savedLinks;
+}
+
 (async()=>{
   const browser=await chromium.launch({headless:true,executablePath:process.env.PORTAL_ATLAS_CHROMIUM});
   try {
@@ -10,6 +42,7 @@ const assert = require('node:assert/strict');
     await context.addCookies([{name:'__Host-oteryn_session',value:token,domain:new URL(origin).hostname,path:'/',secure:true,httpOnly:true,sameSite:'Lax'}]);
     const page=await context.newPage(), errors=[];
     page.on('pageerror',error=>errors.push(error.message));
+    const savedLinks = await savedPlaceLinksPinTheirPublication(page, origin);
     let placesFetches = 0;
     await page.route('**/en/atlas/places', async route => {
       placesFetches++;
@@ -156,6 +189,6 @@ const assert = require('node:assert/strict');
         `fixed-at-reset spawn must show "${label}"`);
     }
     assert.deepEqual(errors,[]);
-    console.log('Browser: 390/1440 px, PL/EN, grouping, viewport counts, place link, keyboard, private marker persistence/deletion, CSRF and report refusal passed');
+    console.log(JSON.stringify(savedLinks));
   } finally { await browser.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1;});
