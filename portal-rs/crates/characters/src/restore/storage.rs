@@ -82,7 +82,7 @@ impl Restore {
             if self.enforcement.is_none()
                 && row.try_get::<bool, _>("acknowledged")?
                 && (!store_installed || store_outstanding(&mut tx, notice.id).await? == 0)
-                && !enforcement_outstanding(&mut tx, notice.id).await?
+                && !enforcement_outstanding(&mut tx, Some(notice.id)).await?
             {
                 let response = wire::status(notice.id, row.try_get("reopened_count")?, 0);
                 tx.commit().await?;
@@ -209,7 +209,7 @@ impl Restore {
                     .await;
             }
             outstanding = add_count(outstanding, pending)?;
-        } else if enforcement_outstanding(&mut tx, notice.id).await?
+        } else if enforcement_outstanding(&mut tx, Some(notice.id)).await?
             || enforcement_results_exist(&mut tx).await?
         {
             // Historical results cannot be qualified without the participant.
@@ -281,10 +281,10 @@ async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result
     )
 }
 
-async fn enforcement_outstanding(
+pub(crate) async fn enforcement_outstanding(
     tx: &mut Transaction<'_, Postgres>,
-    event: Uuid,
-) -> Result<bool, Error> {
+    event: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
     let installed: bool =
         sqlx::query_scalar("SELECT to_regclass('support_enforcement_restore_events') IS NOT NULL")
             .fetch_one(&mut **tx)
@@ -294,11 +294,11 @@ async fn enforcement_outstanding(
     }
     // Match Support's terminal replacement rule, including replacement from a
     // later generation that also settles this earlier reopen.
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT FROM support_enforcement_restore_events e
            JOIN support_enforcement_reopens o USING (new_generation)
-           WHERE e.restore_event_id=$1 AND NOT EXISTS (
+           WHERE ($1::uuid IS NULL OR e.restore_event_id=$1) AND NOT EXISTS (
                SELECT FROM support_enforcement_replacement_results r
                WHERE r.operation_id=o.operation_id AND r.terminal AND r.result_epoch>=o.new_generation
            )
@@ -306,5 +306,5 @@ async fn enforcement_outstanding(
     )
     .bind(event)
     .fetch_one(&mut **tx)
-    .await?)
+    .await
 }

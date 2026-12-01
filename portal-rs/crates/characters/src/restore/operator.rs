@@ -307,7 +307,8 @@ async fn reviews(
                               ELSE false END
                           AND EXISTS (
                               SELECT 1 FROM character_restore_reopens x
-                              JOIN character_restore_receipts prior ON prior.id=x.superseded_receipt_id
+                              JOIN character_restore_receipts prior ON prior.operation_id=x.operation_id
+                                AND prior.id>=x.superseded_receipt_id
                               WHERE x.operation_id=q.operation_id AND x.new_receipt_id=r.id
                                 AND prior.operation_id=q.operation_id AND prior.superseded_at IS NOT NULL
                                 AND prior.recovery_generation<r.recovery_generation

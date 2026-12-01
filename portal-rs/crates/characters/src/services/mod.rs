@@ -7,7 +7,10 @@ mod projection;
 mod tests;
 mod transport;
 pub use crate::commands::services::{Action, Intent};
-use crate::commands::{self, Error, services as wire};
+use crate::{
+    commands::{self, Error, services as wire},
+    restore::Restore,
+};
 pub use browser::{SudoProof, show, submit};
 pub use operator::operator_status;
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck, WalletFlags};
@@ -329,7 +332,7 @@ impl Services {
             if known {
                 return Err(Error::NotFound);
             }
-            crate::restore::Restore::alarm_missing_intent(&mut tx, id).await?;
+            Restore::alarm_missing_intent(&mut tx, id).await?;
             tx.commit().await?;
             return Err(Error::NotFound);
         };
@@ -341,27 +344,40 @@ impl Services {
             .execute(&mut *tx)
             .await?;
         let row=sqlx::query("SELECT c.intent_json,c.receipt_json,o.account_id,o.character_id,o.reservation_id,o.settlement_id,o.financial_state,o.credit_from,o.credit_used_by,
-            EXISTS(SELECT 1 FROM character_restore_queue q WHERE q.operation_id=c.id AND q.reason='character_authority.operation_conflict' AND q.resolved_at IS NULL) AS held
+            EXISTS(SELECT 1 FROM character_restore_queue q WHERE q.operation_id=c.id AND q.reason='character_authority.operation_conflict' AND q.resolved_at IS NULL) AS held,
+            EXISTS(SELECT 1 FROM character_restore_reopens r WHERE r.operation_id=c.id AND r.new_receipt_id IS NULL) AS reopened
             FROM character_commands c JOIN character_service_orders o ON o.operation_id=c.id WHERE c.id=$1 FOR UPDATE OF c,o").bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
         if row.try_get::<Uuid, _>("account_id")? != account {
             return Err(Error::Conflict);
         }
         let intent: String = row.try_get("intent_json")?;
-        wire::validate_binding(&v, &intent)?;
         let existing: Option<String> = row.try_get("receipt_json")?;
+        let binding = wire::validate_binding(&v, &intent);
         if existing
             .as_ref()
             .is_some_and(|stored| stored.as_bytes() == raw)
         {
-            return Ok(());
+            return binding;
         }
-        let generation = wire::number(wire::string(&v, "recovery_generation")?, false)?;
+        // A differing terminal receipt is a conflict. Only a bound receipt can
+        // record a stale-generation alarm.
+        binding.map_err(|error| {
+            if existing.is_some() {
+                Error::Conflict
+            } else {
+                error
+            }
+        })?;
+        let generation = format!(
+            "{:020}",
+            wire::number(wire::string(&v, "recovery_generation")?, false)?
+        );
         let latest: Option<String> = sqlx::query_scalar(
             "SELECT max(new_recovery_generation) FROM character_restore_notices",
         )
         .fetch_one(&mut *tx)
         .await?;
-        if latest.is_some_and(|g| format!("{generation:020}") < g) {
+        if latest.is_some_and(|g| generation < g) {
             sqlx::query(
                 "INSERT INTO character_restore_queue(operation_id,account_id,reason)
                  VALUES ($1,$2,'character_authority.command_receipt_lost_to_restore')
@@ -377,14 +393,51 @@ impl Services {
         if existing.is_some() {
             return Err(Error::Conflict);
         }
+        let reopened: bool = row.try_get("reopened")?;
+        if reopened {
+            let evidence: Option<String> = sqlx::query_scalar(
+                "SELECT receipt_json FROM character_restore_receipts
+                 WHERE operation_id=$1 AND recovery_generation=$2 AND superseded_at IS NOT NULL
+                   AND CASE WHEN receipt_json IS JSON OBJECT
+                       THEN receipt_json::jsonb->>'result_code'='CHAR_CMD_OPERATION_CONFLICT'
+                       ELSE false END
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(id)
+            .bind(&generation)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(existing) = evidence {
+                return if existing.as_bytes() == raw {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                };
+            }
+        }
         let committed = wire::string(&v, "outcome")? == "COMMITTED";
-        let account: Uuid = row.try_get("account_id")?;
         let financial: String = row.try_get("financial_state")?;
         let mut next = financial.clone();
         let contradictory = wire::string(&v, "result_code")? == "CHAR_CMD_OPERATION_CONFLICT";
+        let raw = std::str::from_utf8(raw).map_err(|_| Error::BadInput)?;
         if contradictory {
             sqlx::query("INSERT INTO character_restore_queue(operation_id,account_id,reason) VALUES ($1,$2,'character_authority.operation_conflict') ON CONFLICT (restore_event_id,operation_id,reason) DO UPDATE SET resolved_at=NULL")
                 .bind(id).bind(account).execute(&mut *tx).await?;
+            if reopened {
+                // Retain the exact evidence without answering any restore reopen.
+                sqlx::query(
+                    "INSERT INTO character_restore_receipts
+                     (operation_id,receipt_json,recovery_generation,superseded_at)
+                     VALUES ($1,$2,$3,clock_timestamp())",
+                )
+                .bind(id)
+                .bind(raw)
+                .bind(&generation)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
         }
         if !contradictory && !row.try_get::<bool, _>("held")? {
             if financial == "RESERVED" {
@@ -400,7 +453,6 @@ impl Services {
                     .into();
             } else if financial == "SETTLED" && !committed {
                 // Only the existing restore trigger can reopen a terminal receipt.
-                let reopened:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_restore_reopens WHERE operation_id=$1 AND new_receipt_id IS NULL)").bind(id).fetch_one(&mut *tx).await?;
                 if !reopened {
                     return Err(Error::Conflict);
                 }
@@ -408,15 +460,25 @@ impl Services {
             } else if financial == "RELEASED" && committed {
                 // Keep the actual wallet release. RECOVERY_REQUIRED grants a free
                 // replacement service, which a restored commit does not require.
-                let alarms = sqlx::query("INSERT INTO character_restore_queue(restore_event_id,operation_id,account_id,reason) SELECT restore_event_id,operation_id,$2,'character_authority.restore_outcome_reversed' FROM character_restore_reopens WHERE operation_id=$1 AND new_receipt_id IS NULL")
-                .bind(id).bind(account).execute(&mut *tx).await?;
-                if alarms.rows_affected() == 0 {
+                if !reopened {
                     return Err(Error::Conflict);
                 }
+                sqlx::query(
+                    "INSERT INTO character_restore_queue(restore_event_id,operation_id,account_id,reason)
+                     SELECT r.restore_event_id,r.operation_id,$2,'character_authority.restore_outcome_reversed'
+                     FROM character_restore_reopens r
+                     JOIN character_restore_receipts prior ON prior.id=r.superseded_receipt_id
+                     WHERE r.operation_id=$1 AND r.new_receipt_id IS NULL
+                       AND prior.receipt_json::jsonb->>'outcome'='REJECTED'",
+                )
+                .bind(id)
+                .bind(account)
+                .execute(&mut *tx)
+                .await?;
             }
             if financial == "RECOVERY_REQUIRED" && committed {
-                if row.try_get::<Option<Uuid>, _>("credit_used_by")?.is_some() {
-                    return Err(Error::Conflict);
+                if let Some(used) = row.try_get::<Option<Uuid>, _>("credit_used_by")? {
+                    return Err(credit_claim_error(&mut tx, used).await?);
                 }
                 next = "SETTLED".into();
             }
@@ -430,11 +492,14 @@ impl Services {
                     || parent.try_get::<Uuid, _>("character_id")?
                         != row.try_get::<Uuid, _>("character_id")?
                     || parent.try_get::<String, _>("financial_state")? != "RECOVERY_REQUIRED"
-                    || parent
-                        .try_get::<Option<Uuid>, _>("credit_used_by")?
-                        .is_some_and(|used| used != id)
                 {
                     return Err(Error::Conflict);
+                }
+                if let Some(used) = parent
+                    .try_get::<Option<Uuid>, _>("credit_used_by")?
+                    .filter(|used| *used != id)
+                {
+                    return Err(credit_claim_error(&mut tx, used).await?);
                 }
                 sqlx::query("UPDATE character_service_orders SET credit_used_by=$2,updated_at=now() WHERE operation_id=$1")
                 .bind(credit).bind(id).execute(&mut *tx).await?;
@@ -443,13 +508,30 @@ impl Services {
                 sqlx::query("UPDATE character_service_orders SET credit_used_by=NULL,updated_at=now() WHERE operation_id=$1 AND credit_used_by=$2").bind(credit).bind(id).execute(&mut *tx).await?;
             }
         }
-        let raw = std::str::from_utf8(raw).map_err(|_| Error::BadInput)?;
         // The existing history trigger enforces recovery generations and immutable replay.
         sqlx::query("UPDATE character_commands SET receipt_json=$2,state='TERMINAL',updated_at=now() WHERE id=$1").bind(id).bind(raw).execute(&mut *tx).await?;
         sqlx::query("UPDATE character_service_orders SET financial_state=$2,updated_at=now() WHERE operation_id=$1").bind(id).bind(next).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
+}
+
+// Issuance and settlement both hold the publication lock here. A competing
+// claim without authoritative terminal evidence can still be released.
+async fn credit_claim_error(tx: &mut PgConnection, claimant: Uuid) -> Result<Error, Error> {
+    let unresolved = sqlx::query_scalar::<_, bool>(
+        "SELECT state='PENDING' OR coalesce(
+             receipt_json::jsonb->>'result_code'='CHAR_CMD_OPERATION_CONFLICT',false)
+         FROM character_commands WHERE id=$1",
+    )
+    .bind(claimant)
+    .fetch_optional(tx)
+    .await?;
+    Ok(if unresolved == Some(true) {
+        Error::Unavailable
+    } else {
+        Error::Conflict
+    })
 }
 // A committed receipt ahead of the companion snapshot cannot become a fresh precondition.
 async fn awaiting_projection(

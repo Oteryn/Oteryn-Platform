@@ -4,6 +4,7 @@
 mod http;
 pub mod operator;
 mod storage;
+pub(crate) use storage::enforcement_outstanding;
 mod wire;
 pub use http::router;
 use sqlx::{PgPool, Postgres, Transaction};
