@@ -134,6 +134,19 @@ async fn database() -> Result<Option<Database>, Box<dyn std::error::Error>> {
         include_str!("../../../migrations/20261130080000_stripe_events.sql"),
         include_str!("../../../migrations/20261130170000_money_stripe_recovery.sql"),
         include_str!("../../../migrations/20261205043001_payments_refund_surface.sql"),
+        include_str!("../../../migrations/20261105170000_t10_rbac_audit.sql"),
+        include_str!("../../../migrations/20261105220222_t08b_email_change.sql"),
+        include_str!("../../../migrations/20261106010001_t05b_recovery_keys.sql"),
+        include_str!("../../../migrations/20261115110023_fix_w2c_support_evidence.sql"),
+        include_str!("../../../migrations/20261114100004_coin_debt_settlement.sql"),
+        include_str!("../../../migrations/20261129120000_integration_wallet_outgoing_guard.sql"),
+        include_str!("../../../migrations/20261105152830_t57_bazaar_core.sql"),
+        include_str!("../../../migrations/20261105230101_t58_game_outbox.sql"),
+        include_str!("../../../migrations/20261106090001_plat3_bazaar_authority.sql"),
+        include_str!(
+            "../../../migrations/20261129160000_integration_bazaar_maturity_chargeback.sql"
+        ),
+        include_str!("../../../migrations/20261209101740_payments_refund_provider_evidence.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&pool).await?;
     }

@@ -395,12 +395,7 @@ async fn entries(
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
         (SELECT l.order_id FROM refundable_coin_purchase_lots l
          WHERE l.order_id=o.id AND l.environment=$3 AND l.provider=$4
-           AND (l.provider <> 'stripe' OR EXISTS (
-               SELECT FROM stripe_capture_evidence c JOIN stripe_checkouts s USING (order_id)
-               WHERE c.order_id=o.id AND c.environment=l.environment AND c.merchant=$5
-                 AND s.session_id=p.provider_reference AND s.payment_intent=c.payment_intent
-                 AND s.captured_at IS NOT NULL AND c.minor_units=p.amount AND c.currency=p.currency
-           ))) AS refund_order
+           AND l.merchant IS NOT DISTINCT FROM $5) AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
@@ -516,3 +511,22 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::cookie as test_session_cookie;
+
+#[cfg(test)]
+pub(crate) fn test_refund_router(
+    pool: &PgPool,
+    environment: &str,
+    merchant: Option<&str>,
+) -> Router {
+    router_with_refunds(
+        pool.clone(),
+        Flags {
+            panel_premium_payments: true,
+        },
+        Some(RefundSurface {
+            environment: environment.to_owned(),
+            provider: crate::stripe::NAME,
+            merchant: merchant.map(str::to_owned),
+        }),
+    )
+}
