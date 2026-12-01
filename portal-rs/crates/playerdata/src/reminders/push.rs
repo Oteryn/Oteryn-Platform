@@ -39,17 +39,14 @@ fn enabled(flags: Flags) -> bool {
     flags.reminders && flags.web_push
 }
 
-pub fn router(pool: PgPool) -> Router {
-    let flags = configured_flags();
-    match WebPushTransport::configured() {
-        Ok(Some(transport)) => browser_router(
-            pool,
-            flags,
-            &transport.contact,
-            URL_SAFE_NO_PAD.encode(transport.key.public_key()),
-        ),
-        _ => Router::new(),
-    }
+/// Mount only alongside a worker that dispatches and consumes Web Push intents.
+pub fn router(pool: PgPool, flags: Flags, transport: &WebPushTransport) -> Router {
+    browser_router(
+        pool,
+        flags,
+        &transport.contact,
+        URL_SAFE_NO_PAD.encode(transport.key.public_key()),
+    )
 }
 
 #[derive(Clone)]

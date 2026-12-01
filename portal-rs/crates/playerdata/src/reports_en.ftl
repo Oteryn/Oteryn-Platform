@@ -19,3 +19,4 @@ report-unavailable = Weekly gameplay data is unavailable.
 weeks = Select week
 previous-week = Previous week
 next-week = Next week
+report-partial = Partial report. Only sessions in the retained journal prefix are included.

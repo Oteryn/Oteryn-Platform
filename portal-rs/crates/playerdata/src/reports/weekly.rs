@@ -95,55 +95,21 @@ impl WeeklyEmail {
             *self.cursor.lock().map_err(|_| Error::Unavailable)? = Some(account_id);
             if self
                 .reports
-                .weekly(account_id, week_start, now)
+                .complete_week(account_id, week_start, now)
                 .await
                 .is_ok()
             {
-                self.enqueue(Reference {
-                    account_id,
-                    week_start,
-                })
-                .await?;
+                self.reports
+                    .enqueue_weekly_email(Reference {
+                        account_id,
+                        week_start,
+                    })
+                    .await?;
             }
         }
         if owners.len() < PAGE {
             *self.cursor.lock().map_err(|_| Error::Unavailable)? = None;
         }
-        Ok(())
-    }
-
-    async fn enqueue(&self, reference: Reference) -> Result<()> {
-        let mut tx = self.reports.pool.begin().await?;
-        if recipient(&mut *tx, reference.account_id, None)
-            .await?
-            .is_none()
-        {
-            return Ok(());
-        }
-        let inserted = sqlx::query(
-            "INSERT INTO pd_report_deliveries(account_id,week_start) VALUES($1,$2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(reference.account_id)
-        .bind(reference.week_start)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if inserted == 0 {
-            return Ok(());
-        }
-        let payload = serde_json::to_string(&reference).map_err(|_| Error::Invalid)?;
-        let key = format!("{}:{}", reference.account_id, reference.week_start);
-        outbox::enqueue(
-            &mut tx,
-            DELIVERY_JOB,
-            &payload,
-            &key,
-            OffsetDateTime::now_utc(),
-            5,
-        )
-        .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -159,21 +125,18 @@ impl WeeklyEmail {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let source_unavailable = match self
             .reports
-            .weekly(reference.account_id, reference.week_start, now)
+            .complete_week(reference.account_id, reference.week_start, now)
             .await
         {
-            Ok(_) => false,
+            Ok(()) => false,
             Err(Error::Unavailable) => true,
             Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
         };
         // Resolve the current verified address and both consents after the source
         // check, immediately before rendering/sending. Queue payloads carry neither.
-        let Some((address, locale, source_retry_open)) = recipient(
-            &self.reports.pool,
-            reference.account_id,
-            Some(reference.week_start),
-        )
-        .await?
+        let mut tx = self.reports.pool.begin().await?;
+        let Some((address, locale, source_retry_open)) =
+            recipient(&mut *tx, reference.account_id, Some(reference.week_start)).await?
         else {
             return Ok(Delivery::Complete);
         };
@@ -206,7 +169,37 @@ impl WeeklyEmail {
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
-        // The job ID is the SMTP Message-ID on every retry.
+        // Claim the external side effect before SMTP. Consent and address remain
+        // locked through commit. An uncertain commit or SMTP result never grants
+        // another automatic attempt, including after lease expiry.
+        let claimed = sqlx::query(
+            "UPDATE pd_report_deliveries SET send_started_at=clock_timestamp()
+             WHERE account_id=$1 AND week_start=$2 AND send_started_at IS NULL",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            return Ok(Delivery::Complete);
+        }
+        let leased = sqlx::query(
+            "UPDATE outbox SET max_attempts=1
+             WHERE id=$1 AND attempts=$2 AND kind=$3 AND idempotency_key=$4
+               AND state='running' AND leased_until>clock_timestamp()",
+        )
+        .bind(job.id)
+        .bind(job.attempts)
+        .bind(DELIVERY_JOB)
+        .bind(reference.key())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if leased == 0 {
+            return Ok(Delivery::Complete);
+        }
+        tx.commit().await?;
         self.sender
             .send(&Email {
                 id: job.id,
@@ -219,6 +212,62 @@ impl WeeklyEmail {
             .await
             .map(|()| Delivery::Complete)
             .map_err(|_| Error::Unavailable)
+    }
+}
+
+impl Reference {
+    fn key(&self) -> String {
+        format!("{}:{}", self.account_id, self.week_start)
+    }
+}
+
+impl Reports {
+    /// Queue a reference only after checking coverage and both email consents.
+    pub async fn email_week(&self, account_id: Uuid, week_start: i64, now: i64) -> Result<bool> {
+        if !self.flags.weekly_email {
+            return Err(Error::Disabled);
+        }
+        self.complete_week(account_id, week_start, now).await?;
+        self.enqueue_weekly_email(Reference {
+            account_id,
+            week_start,
+        })
+        .await
+    }
+
+    async fn enqueue_weekly_email(&self, reference: Reference) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if recipient(&mut *tx, reference.account_id, None)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO pd_report_deliveries(account_id,week_start) VALUES($1,$2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            return Ok(false);
+        }
+        let payload = serde_json::to_string(&reference).map_err(|_| Error::Invalid)?;
+        let key = reference.key();
+        outbox::enqueue(
+            &mut tx,
+            DELIVERY_JOB,
+            &payload,
+            &key,
+            OffsetDateTime::now_utc(),
+            5,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 }
 
@@ -242,7 +291,7 @@ async fn recipient<'e>(
          LEFT JOIN pd_report_deliveries d ON d.account_id=a.id AND d.week_start=$2
          WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
            AND r.email_enabled AND n.category='news' AND n.email_enabled
-           AND ($2::bigint IS NULL OR d.account_id IS NOT NULL)
+           AND ($2::bigint IS NULL OR (d.account_id IS NOT NULL AND d.send_started_at IS NULL))
          FOR SHARE OF a,r,n",
     )
     .bind(account)

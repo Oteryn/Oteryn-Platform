@@ -46,28 +46,40 @@ pub fn message(locale: Locale, key: &str) -> Result<String> {
     }
     Ok(text)
 }
+pub(super) struct Preferences<'a> {
+    available: bool,
+    enabled: bool,
+    csrf: &'a str,
+    optin: String,
+    optout: String,
+    save: String,
+}
+
+impl<'a> Preferences<'a> {
+    pub fn new(locale: Locale, csrf: &'a str, available: bool, enabled: bool) -> Result<Self> {
+        Ok(Self {
+            available,
+            enabled,
+            csrf,
+            optin: message(locale, "optin")?,
+            optout: message(locale, "optout")?,
+            save: message(locale, "preferences")?,
+        })
+    }
+}
+
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul>\
-        {% if email_available || email_enabled %}\
-            <form class=\"op-stack\" method=\"post\" action=\"reports/email\">\
-                <input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">\
-                {% if email_available %}\
-                    <label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label>\
-                    <button class=\"op-button\">{{ preferences }}</button>\
-                {% else %}\
-                    <button class=\"op-button\">{{ optout }}</button>\
-                {% endif %}\
-            </form>\
-        {% endif %}\
+    config = "src/hunts.askama.toml",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p>{% if !report.complete %}<p role=\"status\">{{ partial }}</p>{% endif %}<p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul>\
+        {% include \"playerdata/reports/email-preference.html\" %}\
     </main></body></html>",
     ext = "html"
 )]
 struct Weekly<'a> {
     report: &'a Report,
     weekly_notes: String,
-    email_available: bool,
-    email_enabled: bool,
+    partial: String,
     note_label: String,
     character_note: String,
     lang: &'a str,
@@ -84,23 +96,17 @@ struct Weekly<'a> {
     seconds: &'a str,
     gain: &'a str,
     loss: &'a str,
-    csrf: &'a str,
-    optin: String,
-    optout: String,
-    preferences: String,
+    preferences: Preferences<'a>,
 }
-pub fn weekly(
+pub(super) fn weekly(
     locale: Locale,
     report: &Report,
-    csrf: &str,
-    email_available: bool,
-    email_enabled: bool,
+    preferences: Preferences<'_>,
 ) -> Result<String> {
     Weekly {
         report,
         weekly_notes: message(locale, "weekly-notes")?,
-        email_available,
-        email_enabled,
+        partial: message(locale, "report-partial")?,
         note_label: message(locale, "notes")?,
         character_note: message(locale, "character-note")?,
         lang: locale.code(),
@@ -123,10 +129,7 @@ pub fn weekly(
         seconds: &report.duration_seconds,
         gain: &report.experience_gained,
         loss: &report.experience_lost,
-        csrf,
-        optin: message(locale, "optin")?,
-        optout: message(locale, "optout")?,
-        preferences: message(locale, "preferences")?,
+        preferences,
     }
     .render()
     .map_err(|_| Error::Unavailable)
@@ -162,21 +165,27 @@ pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
     path = "playerdata/reports/unavailable.html",
     config = "src/hunts.askama.toml"
 )]
-struct Unavailable {
+struct Unavailable<'a> {
     lang: &'static str,
     title: String,
     unavailable: String,
     notes: String,
     week: i64,
+    preferences: Preferences<'a>,
 }
 
-pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
+pub(super) fn unavailable(
+    locale: Locale,
+    week: i64,
+    preferences: Preferences<'_>,
+) -> Result<String> {
     Unavailable {
         lang: locale.code(),
         title: message(locale, "title")?,
         unavailable: message(locale, "report-unavailable")?,
         notes: message(locale, "weekly-notes")?,
         week,
+        preferences,
     }
     .render()
     .map_err(|_| Error::Unavailable)
@@ -191,6 +200,7 @@ struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
     reports: String,
+    reports_enabled: bool,
     label: String,
     hint: String,
     save: String,
@@ -214,6 +224,7 @@ pub fn weekly_note(
     clock: i64,
     csrf: &str,
     body: &str,
+    reports_enabled: bool,
     invalid: bool,
 ) -> Result<String> {
     let date = |seconds| {
@@ -225,6 +236,7 @@ pub fn weekly_note(
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
         reports: message(locale, "title")?,
+        reports_enabled,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,

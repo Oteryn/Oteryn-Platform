@@ -120,7 +120,7 @@ pub struct Drop {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub account_id: Uuid,
-    /// Must prove the whole requested interval, including known-empty intervals.
+    /// Proven time bounds. Equal bounds represent no proven time coverage.
     pub covered_start: i64,
     pub covered_end: i64,
     pub complete: bool,
@@ -164,6 +164,7 @@ impl JournalSource for DenySource {
 pub struct Report {
     pub schema_version: u8,
     pub week: Week,
+    pub complete: bool,
     pub session_count: usize,
     pub duration_seconds: String,
     pub experience_gained: String,
@@ -200,9 +201,8 @@ fn session_experience(value: &str) -> Result<u128> {
 }
 fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
     if data.account_id != account
-        || !data.complete
-        || data.covered_start > week.start
-        || data.covered_end < week.end
+        || data.covered_end < data.covered_start
+        || data.complete != (data.covered_start <= week.start && data.covered_end >= week.end)
         || data.sessions.len() > 10000
         || data.drops.len() > 50000
     {
@@ -249,6 +249,7 @@ fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
     Ok(Report {
         schema_version: 1,
         week,
+        complete: data.complete,
         session_count: data.sessions.len(),
         duration_seconds: duration.to_string(),
         experience_gained: gained.to_string(),
@@ -308,6 +309,14 @@ impl Reports {
         let week = Week::new(start, now)?;
         build(account, week, self.source.snapshot(account, week).await?)
     }
+    async fn complete_week(&self, account: Uuid, start: i64, now: i64) -> Result<()> {
+        let report = self.weekly(account, start, now).await?;
+        if !report.complete {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
     pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
         self.enabled()?;
         target.validate()?;
@@ -346,12 +355,34 @@ impl Reports {
         Ok(value == Some(true))
     }
     pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
+        self.write_email_preference(&self.pool, account, enabled)
+            .await
+    }
+
+    async fn write_email_preference<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+        account: Uuid,
+        enabled: bool,
+    ) -> Result<()> {
         self.enabled()?;
         if enabled && !self.flags.weekly_email {
             return Err(Error::Disabled);
         }
-        sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
-            .bind(account).bind(enabled).execute(&self.pool).await?;
+        let written = sqlx::query(
+            "INSERT INTO pd_report_preferences(account_id,email_enabled)
+             SELECT id,$2 FROM accounts
+             WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR SHARE
+             ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()",
+        )
+        .bind(account)
+        .bind(enabled)
+        .execute(executor)
+        .await?
+        .rows_affected();
+        if written == 0 {
+            return Err(Error::Denied);
+        }
         Ok(())
     }
     /// T09 composition seam: caller supplies the authenticated owner. Reauthorize
@@ -382,88 +413,6 @@ impl Reports {
         }
         tx.commit().await?;
         Ok(result)
-    }
-    /// Optional reference-only email. Both the report opt-in and T36's optional
-    /// news email preference are required. Queue carries no gameplay or note data.
-    /// T36 rechecks account state and preference at delivery. Retries deduplicate.
-    pub async fn email_week(
-        &self,
-        account: Uuid,
-        start: i64,
-        now: i64,
-        locale: render::Locale,
-        notify: &oteryn_notify::Notifications,
-    ) -> Result<bool> {
-        if !self.flags.weekly_email {
-            return Err(Error::Disabled);
-        }
-        self.weekly(account, start, now).await?;
-        // The account adapter may use this same pool. Prepare before reserving
-        // a connection, then lock and revalidate the database identity below.
-        let prepared = notify
-            .accounts
-            .active_verified(account)
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .ok_or(Error::Denied)?;
-        let mut tx = self.pool.begin().await?;
-        let current: Option<(String, String)> = sqlx::query_as("SELECT email,locale FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR SHARE")
-            .bind(account).fetch_optional(&mut *tx).await?;
-        let locale_code = match prepared.locale {
-            oteryn_notify::Locale::Pl => "pl",
-            oteryn_notify::Locale::En => "en",
-        };
-        if current
-            .as_ref()
-            .is_none_or(|(email, locale)| email != &prepared.email || locale != locale_code)
-        {
-            return Err(Error::Denied);
-        }
-        let prepared_notify = oteryn_notify::Notifications {
-            pool: notify.pool.clone(),
-            accounts: Arc::new(PreparedNotificationAccount {
-                id: account,
-                state: prepared,
-            }),
-            unsubscribe: notify.unsubscribe.clone(),
-        };
-        let enabled: Option<bool> = sqlx::query_scalar(
-            "SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1 FOR UPDATE",
-        )
-        .bind(account)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if enabled != Some(true) {
-            return Ok(false);
-        }
-        let pref: Option<bool> = sqlx::query_scalar("SELECT email_enabled FROM account_notification_prefs WHERE account_id=$1 AND category='news' FOR UPDATE")
-            .bind(account).fetch_optional(&mut *tx).await?;
-        if pref != Some(true) {
-            return Ok(false);
-        }
-        let inserted = sqlx::query("INSERT INTO pd_report_deliveries(account_id,week_start) VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(account).bind(start).execute(&mut *tx).await?.rows_affected();
-        if inserted == 0 {
-            return Ok(false);
-        }
-        let template = oteryn_notify::EmailTemplate::News {
-            title: render::message(locale, "title")?,
-            body: format!(
-                "{} /{}/account/journal/reports?week={start}",
-                render::message(locale, "email")?,
-                locale.code()
-            ),
-        };
-        if prepared_notify
-            .enqueue(&mut tx, account, &template)
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        tx.commit().await?;
-        Ok(true)
     }
 }
 fn validate_note_body(body: &str) -> Result<()> {
@@ -503,6 +452,12 @@ pub fn csv(report: &Report, drops: bool) -> String {
         out.push_str("\r\n");
     }
     let mut out = String::new();
+    // The header carries the coverage even for a dataset with zero rows.
+    let coverage = if report.complete {
+        "complete_week"
+    } else {
+        "partial_prefix"
+    };
     if drops {
         row(
             &mut out,
@@ -512,6 +467,7 @@ pub fn csv(report: &Report, drops: bool) -> String {
                 "occurred_at",
                 "item_key",
                 "quantity",
+                coverage,
             ]
             .map(str::to_owned),
         );
@@ -524,6 +480,7 @@ pub fn csv(report: &Report, drops: bool) -> String {
                     d.occurred_at.to_string(),
                     d.item_key.clone(),
                     d.quantity.clone(),
+                    true.to_string(),
                 ],
             );
         }
@@ -539,6 +496,7 @@ pub fn csv(report: &Report, drops: bool) -> String {
                 "duration_seconds",
                 "experience_gained",
                 "experience_lost",
+                coverage,
             ]
             .map(str::to_owned),
         );
@@ -554,6 +512,7 @@ pub fn csv(report: &Report, drops: bool) -> String {
                     s.duration_seconds.to_string(),
                     s.experience_gained.clone(),
                     s.experience_lost.clone(),
+                    true.to_string(),
                 ],
             );
         }
@@ -564,19 +523,3 @@ pub fn csv(report: &Report, drops: bool) -> String {
 #[cfg(test)]
 #[path = "reports_tests.rs"]
 mod tests;
-
-/// Immutable account preparation, used only while its database row is locked
-/// and revalidated by email_week. It never performs another pool acquisition.
-#[derive(Debug)]
-struct PreparedNotificationAccount {
-    id: Uuid,
-    state: oteryn_notify::Account,
-}
-impl oteryn_notify::AccountState for PreparedNotificationAccount {
-    fn active_verified(
-        &self,
-        account: Uuid,
-    ) -> oteryn_notify::NotifyFuture<'_, Option<oteryn_notify::Account>> {
-        Box::pin(async move { Ok((account == self.id).then(|| self.state.clone())) })
-    }
-}

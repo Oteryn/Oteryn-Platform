@@ -136,3 +136,22 @@ async fn postgres_login_rehash_refusals_and_bad_input() -> Result<(), Box<dyn st
     database.close().await?;
     Ok(())
 }
+
+#[test]
+fn journal_return_accepts_only_localized_report_weeks() {
+    for lang in ["en", "pl"] {
+        assert!(journal_report_return(&format!(
+            "/{lang}/account/journal/reports?week=1792972800"
+        )));
+    }
+    for target in [
+        "//example.invalid/en/account/journal/reports?week=1792972800",
+        "/en/account/journal/reports?week=1792972800&next=//example.invalid",
+        "/en/account/journal/reports?week=%310",
+        "/en/account/journal/reports?week=1#fragment",
+        "/en/account/journal/reports?week=",
+        "/pl/account/journal/reports/notes?week=1792972800",
+    ] {
+        assert!(!journal_report_return(target), "{target}");
+    }
+}

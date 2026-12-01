@@ -317,6 +317,7 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
 async fn finish_browser_login(
     db: &database::Database,
     native_checkout: Option<&str>,
+    browser_return: &str,
 ) -> (Uuid, serde_json::Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
@@ -352,7 +353,7 @@ async fn finish_browser_login(
     let app = app(db, None).await;
     let attempt = Uuid::now_v7();
     let data = json!({
-        "oauth_return": native_checkout.unwrap_or(RETURN_TARGET),
+        "oauth_return": native_checkout.unwrap_or(browser_return),
         "mfa_pending": "previous challenge",
         "mfa_grant": "previous grant",
         "native_login_attempts": [{"id":attempt,"target":RETURN_TARGET}],
@@ -420,7 +421,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db, None).await;
+    let (account, _) = finish_browser_login(&db, None, RETURN_TARGET).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -442,7 +443,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db, None).await;
+    let (account, result) = finish_browser_login(&db, None, RETURN_TARGET).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -455,13 +456,46 @@ async fn passkey_login_consumes_oauth_return() {
 }
 
 #[tokio::test]
+async fn postgres_passkey_login_consumes_weekly_report_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TEST: &str = "passkeys_http::tests::postgres_passkey_login_consumes_weekly_report_return";
+    const CHILD: &str = "OTERYN_TEST_JOURNAL_PASSKEY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_JOURNAL_REPORTS_ENABLED", "true")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let target = "/en/account/journal/reports?week=1792972800";
+    let (account, result) = finish_browser_login(&db, None, target).await;
+    assert_eq!(result["location"], target);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored, None);
+    db.close().await
+}
+
+#[tokio::test]
 async fn native_passkey_login_preserves_checkout_return() {
     let db = database::Database::open()
         .await
         .unwrap()
         .expect("PostgreSQL required");
     let checkout = oteryn_payments::coin::checkout_path(Uuid::now_v7());
-    let (account, result) = finish_browser_login(&db, Some(&checkout)).await;
+    let (account, result) = finish_browser_login(&db, Some(&checkout), RETURN_TARGET).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: String =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")

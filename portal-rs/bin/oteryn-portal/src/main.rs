@@ -497,7 +497,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                     oteryn_admin::rbac::Permission::Access,
                 )?);
             let app = app.merge(oteryn_playerdata::items::configured_router(db.clone()));
-            let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone()));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
             let app = mfa_http::configured(app, db.clone()).await?;
@@ -571,6 +570,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             ));
             let app = app.merge(oteryn_admin::bazaar::configured_router(db.clone())?);
             let app = app.merge(oteryn_playerdata::places::configured_router(db.clone()));
+            // Browser reminder enrollment requires a worker that dispatches and delivers push intents.
             let app = app.merge(oteryn_playerdata::reports::http::configured_router(
                 db.clone(),
             ));

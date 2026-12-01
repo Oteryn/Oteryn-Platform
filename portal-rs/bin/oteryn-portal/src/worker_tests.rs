@@ -3164,3 +3164,68 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_weekly_email_registry_cannot_replay_an_ambiguous_smtp_attempt() -> TestResult {
+    use oteryn_notify::{Email, EmailSender, NotifyFuture};
+    use oteryn_playerdata::reports::{Flags, Reports};
+
+    #[derive(Debug)]
+    struct LostAck {
+        pool: PgPool,
+        accepted: std::sync::Mutex<Vec<Uuid>>,
+    }
+    impl EmailSender for LostAck {
+        fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.accepted.lock().map_err(|_| "capture lock")?.push(email.id);
+                // The transport accepted the mail. Simulate the process losing
+                // its lease before it can acknowledge the outcome.
+                query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+                    .bind(email.id).execute(&self.pool).await?;
+                Ok(())
+            })
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let owner: Uuid = query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('ambiguous@example.test','x','active','en',now()) RETURNING id")
+        .fetch_one(&db.pool).await?;
+    query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+        .bind(owner).execute(&db.pool).await?;
+    let reports = Reports {
+        pool: db.pool.clone(),
+        source: Arc::new(WeeklyTestSource {
+            unavailable: Vec::new(),
+            interrupted: owner,
+            outage: AtomicBool::new(false),
+        }),
+        flags: Flags { enabled: true, weekly_email: true },
+    };
+    reports.email_preference(owner, true).await?;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 604800;
+    assert!(reports.email_week(owner, week, now).await?);
+    let sender = Arc::new(LostAck {
+        pool: db.pool.clone(),
+        accepted: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = || -> Result<Registry, Box<dyn std::error::Error>> {
+        let mut registry = Registry::default();
+        register_weekly_reports(
+            &mut registry,
+            reports.clone(),
+            sender.clone(),
+            oteryn_notify::Unsubscribe::new(vec![42; 32], "https://portal.example.test/unsubscribe".into())
+                .map_err(|error| error.to_string())?,
+            "https://portal.example.test".into(),
+        )?;
+        Ok(registry)
+    };
+    assert!(registry()?.batch(&db.pool).await.is_err());
+    assert_eq!(registry()?.batch(&db.pool).await?, 0);
+    assert_eq!(outbox::counts(&db.pool).await?.dead, 1);
+    assert_eq!(sender.accepted.lock().map_err(|_| "capture lock")?.len(), 1);
+    db.close().await
+}

@@ -1,38 +1,23 @@
 # Weekly reports and private annotations
 
-`Reports` is the T82 service. `http::router` accepts an explicitly supplied service;
-`http::configured_router` defaults to disabled and uses `DenySource`. No public
-character projection, browser account ID or direct Game database can supply authority.
-The binary mounts the configured router. `OTERYN_JOURNAL_REPORTS_ENABLED=true`
-only enables the surface: it cannot enable the missing source adapter.
+`OTERYN_JOURNAL_REPORTS_ENABLED=true` enables the owner report routes. The
+configured source reads the retained G-9 prefix for the configured authority.
+It checks current ownership, erasure, restore, retention and session completeness.
+G-9 revisions have no time watermark. HTML labels the report as partial, JSON
+carries `complete: false`, and both CSV datasets use a `partial_prefix` column.
+Unavailable coverage without visible sessions produces an unavailable page.
 
-## Dependency integration
+The weekly email worker requires `OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp`, an
+active verified account, a report opt-in, News email consent and a source that
+proves the complete week. It rechecks those conditions on delivery. The outbox
+contains only an account/week reference. The email links to the selected week
+through localized sign-in. A database reservation permits one SMTP attempt per
+account and week. A crash or ambiguous reply after reservation can lose a
+message. Lease expiry and worker restart cannot automatically send it again.
 
-T73 was not present at implementation time. Its adapter must implement
-`JournalSource` from accepted, private, complete journal projections. `snapshot`
-must establish current account privacy, authoritative transfer cut, restore
-fences, accepted retention and contiguous coverage of the requested interval,
-including known-empty intervals. It must fence response publication at an
-ownership/privacy change; a boolean copied from a historical row is insufficient.
-`authorize` applies the same requirements to a session or character annotation.
-Unknown source evidence denies access. A source outage is unavailable, not empty.
-The default source denies every operation. No ingest wire is invented here;
-G-9/G-10/G-11 ingestion belongs to the upstream private journal boundary.
-
-T36 is used through its public `Notifications` API. A worker with a qualified
-source can invoke `email_week` once a completed week is ready. The operation
-requires both default-off flags, a report opt-in and the existing optional News
-email preference. It deduplicates account/week in the same transaction as the
-notification outbox. Mail contains a sign-in link only, never counts, drops or
-notes. Report opt-out prevents new enqueues; already queued links remain governed
-by T36's delivery-time account and News consent checks. An independent journal
-mail category and scheduling registration require the notification owner.
-
-T09 has no section-provider registry. `export_notes` is the composition seam for
-its owner-scoped export; `weekly` provides retained session/drop projections.
-The dedicated journal download routes work through the same service and source.
-The coordinator must connect the section to T09 when an extension API exists;
-this task does not edit identity implementation files.
+The owner can manage weekly email consent on the unavailable report page.
+Turning off SMTP delivery leaves withdrawal available for existing opt-ins.
+The report, download and note routes keep their owner scope.
 
 ## Conservative contract decisions
 
@@ -56,9 +41,10 @@ this task does not edit identity implementation files.
 
 ## Browser surface
 
-Both `pl` and `en` expose `/account/journal/reports` with a required `week` Unix
-second timestamp. `format=json` downloads the report; `format=csv` with
-`dataset=sessions` or `dataset=drops` selects a CSV. Unknown formats deny.
+Both `pl` and `en` expose `/account/journal/reports` with an optional `week` Unix
+second timestamp. The default is the most recent closed UTC week. `format=json`
+downloads the report. `format=csv` with `dataset=sessions` or `dataset=drops`
+selects a CSV. Unknown formats deny.
 `reports/notes?kind=session|character&id=<uuid7>` reads or updates a plain-text
 annotation; POST requires the current session CSRF token, and empty text deletes.
 `reports/notes/export` downloads authorized notes. `reports/email` updates the
@@ -68,5 +54,4 @@ Foreign targets return 404 and malformed or excessive notes return 422.
 
 The annotation tables cascade on account erasure. A journal adapter must suppress
 expired/deleted targets immediately and coordinate annotation payload purging with
-its retention job before activation. No upstream ingestion or mail scheduler is
-activated by this task.
+its retention job.

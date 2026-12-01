@@ -1417,3 +1417,97 @@ async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() ->
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_weekly_report_link_returns_to_selected_week_after_login() -> TestResult {
+    const TEST: &str =
+        "login_http::tests::postgres_weekly_report_link_returns_to_selected_week_after_login";
+    const CHILD: &str = "OTERYN_TEST_JOURNAL_LOGIN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_JOURNAL_REPORTS_ENABLED", "true")
+            .env_remove("PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY")
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return Ok(());
+    }
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = db.pool.clone();
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone())).merge(
+        oteryn_playerdata::reports::http::configured_router(pool.clone()),
+    );
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 2 * 604800;
+    for lang in ["pl", "en"] {
+        let email = format!("weekly-{lang}@example.test");
+        sqlx::query(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+            VALUES($1,$2,'active',$3,now())",
+        )
+        .bind(&email)
+        .bind(oteryn_identity::password::hash("test password")?)
+        .bind(lang)
+        .execute(&pool)
+        .await?;
+        let link = format!("/{lang}/account/journal/reports?week={week}");
+        let login = format!("/{lang}/login");
+        for (path, status) in [
+            (format!("{link}&format=json"), StatusCode::FORBIDDEN),
+            (format!("{link}&format=csv"), StatusCode::FORBIDDEN),
+            (
+                format!("{link}&next=//foreign.invalid"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("/{lang}/account/journal/reports?week={}", week + 1),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let refusal = app.clone().oneshot(request("GET", &path, "", "")?).await?;
+            assert_eq!(refusal.status(), status);
+            assert!(!refusal.headers().contains_key(header::LOCATION));
+        }
+        let redirect = app.clone().oneshot(request("GET", &link, "", "")?).await?;
+        assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+        assert_eq!(redirect.headers()[header::LOCATION], login);
+        let guest = cookie(&redirect)?;
+        let page = app
+            .clone()
+            .oneshot(request("GET", &login, &guest, "")?)
+            .await?;
+        let page = body(page).await?;
+        let token = csrf(&page)?;
+        let submit = format!("_csrf={token}&email={email}&password=test+password");
+        let signed_in = app
+            .clone()
+            .oneshot(request("POST", &login, &guest, &submit)?)
+            .await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        assert_eq!(signed_in.headers()[header::LOCATION], link);
+        let signed_in = cookie(&signed_in)?;
+        assert_ne!(signed_in, guest);
+        let report = app
+            .clone()
+            .oneshot(request("GET", &link, &signed_in, "")?)
+            .await?;
+        assert_eq!(report.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body(report)
+                .await?
+                .contains(&format!("weekly-note?week={week}"))
+        );
+    }
+    db.close().await?;
+    Ok(())
+}

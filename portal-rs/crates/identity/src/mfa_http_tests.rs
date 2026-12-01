@@ -93,11 +93,38 @@ async fn r3_native_mfa_return_survives_concurrent_checkout()
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_mfa_login_preserves_weekly_report_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TEST: &str = "mfa_http::tests::postgres_mfa_login_preserves_weekly_report_return";
+    const CHILD: &str = "OTERYN_TEST_JOURNAL_MFA_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_JOURNAL_REPORTS_ENABLED", "true")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    browser_flow(&db, BrowserFlow::WeeklyReport).await?;
+    db.close().await
+}
+
 #[derive(PartialEq, Eq)]
 enum BrowserFlow {
     Standard,
     RejectGrant,
     NativeWithCheckout,
+    WeeklyReport,
 }
 
 async fn browser_flow(
@@ -162,10 +189,17 @@ async fn browser_flow(
         .await?;
     // A stored authorize target survives the challenge rotation and is the
     // post-MFA destination, consumed once.
-    let target = "/oauth/authorize?response_type=code&client_id=c&state=s";
+    let target = if flow == BrowserFlow::WeeklyReport {
+        "/en/account/journal/reports?week=1792972800"
+    } else {
+        "/oauth/authorize?response_type=code&client_id=c&state=s"
+    };
     let native = uuid::Uuid::now_v7();
     let reject_grant = flow == BrowserFlow::RejectGrant;
-    if flow != BrowserFlow::Standard {
+    if matches!(
+        flow,
+        BrowserFlow::RejectGrant | BrowserFlow::NativeWithCheckout
+    ) {
         login_path.push_str(&format!("?native_login={native}"));
     }
     let fallback = if reject_grant {

@@ -1,0 +1,11 @@
+{% if preferences.available || preferences.enabled %}
+<form class="op-stack" method="post" action="reports/email">
+  <input type="hidden" name="_csrf" value="{{ preferences.csrf }}">
+  {% if preferences.available %}
+    <label><input type="checkbox" name="enabled" value="true"{% if preferences.enabled %} checked{% endif %}>{{ preferences.optin }}</label>
+    <button class="op-button">{{ preferences.save }}</button>
+  {% else %}
+    <button class="op-button">{{ preferences.optout }}</button>
+  {% endif %}
+</form>
+{% endif %}

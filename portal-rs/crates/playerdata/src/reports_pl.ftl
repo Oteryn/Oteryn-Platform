@@ -19,3 +19,4 @@ report-unavailable = Tygodniowe dane z gry są niedostępne.
 weeks = Wybierz tydzień
 previous-week = Poprzedni tydzień
 next-week = Następny tydzień
+report-partial = Raport częściowy. Obejmuje tylko sesje z zachowanego fragmentu dziennika.

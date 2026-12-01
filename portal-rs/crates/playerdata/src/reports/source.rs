@@ -34,13 +34,13 @@ impl JournalSource for SessionSource {
             let mut tx = self.pool.begin().await?;
             let data = self.read(&mut tx, account, Selection::Week(week)).await?;
             tx.commit().await?;
-            // The report is a view of the reconciled prefix at read time.
-            // A complete prefix with no visible sessions is still unproven for a week.
+            // G-9 revisions establish a retained prefix. They provide no
+            // time watermark, even when all known revisions are applied.
             Ok(Snapshot {
                 account_id: account,
                 covered_start: week.start,
-                covered_end: week.end,
-                complete: true,
+                covered_end: week.start,
+                complete: false,
                 sessions: data.sessions,
                 drops: data.drops,
             })

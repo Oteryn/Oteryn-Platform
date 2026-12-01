@@ -151,6 +151,20 @@ pub async fn authenticate_authorized(
 
 /// Coin checkout and native continuations stored before per-attempt OAuth login.
 pub const RETURN_KEY: &str = "oauth_return";
+const JOURNAL_REPORT_PATHS: [&str; 2] = [
+    "/en/account/journal/reports?week=",
+    "/pl/account/journal/reports?week=",
+];
+
+/// Accept only a local, localized report URL with a numeric week.
+pub fn journal_report_return(target: &str) -> bool {
+    JOURNAL_REPORT_PATHS.iter().any(|prefix| {
+        target.strip_prefix(prefix).is_some_and(|week| {
+            week.len() <= 19 && !week.is_empty() && week.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    })
+}
+
 /// The most recent native attempt, used across signup and verification.
 pub const NATIVE_RETURN_KEY: &str = "native_oauth_return";
 /// The OAuth pages a login returns to: the authorize route and the native

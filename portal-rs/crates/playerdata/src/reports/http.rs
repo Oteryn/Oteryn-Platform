@@ -2,12 +2,14 @@
 use super::*;
 use crate::quota::Action;
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use oteryn_identity::login;
+use oteryn_web::session::{BrowserSession, SessionKey};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -71,17 +73,26 @@ async fn actor(
     headers: &HeaderMap,
 ) -> std::result::Result<(Uuid, String), StatusCode> {
     service.enabled().map_err(status)?;
-    browser_actor(service, headers).await
+    browser_actor(&service.pool, headers).await
 }
 
-async fn browser_actor(
-    service: &Reports,
+async fn browser_actor<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     headers: &HeaderMap,
 ) -> std::result::Result<(Uuid, String), StatusCode> {
     let token = cookie(headers).ok_or(StatusCode::FORBIDDEN)?;
-    sqlx::query_as("SELECT a.id,s.csrf_token FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now() AND a.status='active' AND a.email_verified_at IS NOT NULL")
-        .bind(Sha256::digest(token.as_bytes()).to_vec()).fetch_optional(&service.pool).await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?.ok_or(StatusCode::FORBIDDEN)
+    sqlx::query_as(
+        "SELECT a.id,s.csrf_token FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+         WHERE s.id_hash=$1 AND s.idle_expires_at>clock_timestamp()
+           AND s.absolute_expires_at>clock_timestamp()
+           AND a.status='active' AND a.email_verified_at IS NOT NULL
+         FOR SHARE OF a,s",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .fetch_optional(executor)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::FORBIDDEN)
 }
 fn csrf(expected: &str, received: &str) -> std::result::Result<(), StatusCode> {
     if expected.len() < 32 || !bool::from(expected.as_bytes().ct_eq(received.as_bytes())) {
@@ -100,9 +111,10 @@ async fn report(
     State(service): State<Reports>,
     Path(lang): Path<String>,
     headers: HeaderMap,
+    Extension(session): Extension<BrowserSession>,
     Query(query): Query<Selection>,
 ) -> std::result::Result<Response, StatusCode> {
-    let (account, token) = actor(&service, &headers).await?;
+    service.enabled().map_err(status)?;
     let locale = Locale::parse(&lang).map_err(status)?;
     let format = query.format.as_deref().unwrap_or("html");
     let dataset = query.dataset.as_deref().unwrap_or("sessions");
@@ -112,29 +124,53 @@ async fn report(
     ) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let report = match service.weekly(account, query.week, now()?).await {
-        Ok(report) => report,
-        Err(Error::Unavailable) if format == "html" => {
-            return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
-            )
-                .into_response());
+    let clock = now()?;
+    let week = Week::closed(query.week, clock).map_err(status)?;
+    let (account, token) = match browser_actor(&service.pool, &headers).await {
+        Err(StatusCode::FORBIDDEN)
+            if format == "html" && login::enabled() && session.account_id().await.is_none() =>
+        {
+            let target = format!(
+                "/{}/account/journal/reports?week={}",
+                locale.code(),
+                week.start,
+            );
+            session
+                .set(SessionKey::new(login::RETURN_KEY), &Some(target))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            return Ok(Redirect::to(&format!("/{}/login", locale.code())).into_response());
         }
-        Err(error) => return Err(status(error)),
+        actor => actor?,
     };
-    match (format, dataset) {
-        ("html", "sessions") => Ok(Html(
-            render::weekly(
-                locale,
-                &report,
-                &token,
-                service.flags.weekly_email,
-                service.email_enabled(account).await.map_err(status)?,
-            )
-            .map_err(status)?,
+    let report = service.weekly(account, week.start, clock).await;
+    if format == "html" {
+        let preferences = render::Preferences::new(
+            locale,
+            &token,
+            service.flags.weekly_email,
+            service.email_enabled(account).await.map_err(status)?,
         )
-        .into_response()),
+        .map_err(status)?;
+        let (code, html) = match report {
+            Ok(report) => (StatusCode::OK, render::weekly(locale, &report, preferences)),
+            Err(error) => (
+                status(error),
+                render::unavailable(locale, week.start, preferences),
+            ),
+        };
+        let mut response = (code, Html(html.map_err(status)?)).into_response();
+        let other = if locale.code() == "pl" { "en" } else { "pl" };
+        response
+            .extensions_mut()
+            .insert(oteryn_web::chrome::AlternateUrl(format!(
+                "/{other}/account/journal/reports?week={}",
+                week.start,
+            )));
+        return Ok(response);
+    }
+    let report = report.map_err(status)?;
+    match (format, dataset) {
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -199,15 +235,24 @@ async fn preference(
     Form(form): Form<PreferenceForm>,
 ) -> std::result::Result<StatusCode, StatusCode> {
     Locale::parse(&lang).map_err(status)?;
-    let (account, token) = actor(&service, &headers).await?;
+    service.enabled().map_err(status)?;
+    let mut tx = service
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (account, token) = browser_actor(&mut *tx, &headers).await?;
     csrf(&token, &form.csrf)?;
     if form.enabled.as_deref().is_some_and(|v| v != "true") {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     service
-        .email_preference(account, form.enabled.is_some())
+        .write_email_preference(&mut *tx, account, form.enabled.is_some())
         .await
         .map_err(status)?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn notes_export(
@@ -248,7 +293,7 @@ async fn weekly_note(
     Query(query): Query<NoteWeek>,
 ) -> std::result::Result<Response, StatusCode> {
     let locale = Locale::parse(&lang).map_err(status)?;
-    let (account, token) = browser_actor(&service, &headers).await?;
+    let (account, token) = browser_actor(&service.pool, &headers).await?;
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
     let note = service.weekly_note(account, week).await.map_err(status)?;
@@ -258,6 +303,7 @@ async fn weekly_note(
         clock,
         &token,
         note.as_ref().map_or("", |note| &note.body),
+        service.flags.enabled,
         false,
     )
     .map_err(status)?;
@@ -287,7 +333,7 @@ async fn save_weekly_note(
     Form(form): Form<NoteForm>,
 ) -> std::result::Result<Response, StatusCode> {
     let locale = Locale::parse(&lang).map_err(status)?;
-    let (account, token) = browser_actor(&service, &headers).await?;
+    let (account, token) = browser_actor(&service.pool, &headers).await?;
     csrf(&token, &form.csrf)?;
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
@@ -297,8 +343,16 @@ async fn save_weekly_note(
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service.save_weekly_note(account, week, &body).await {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                service.flags.enabled,
+                true,
+            )
+            .map_err(status)?;
             return Ok(weekly_note_response(
                 locale,
                 week,
@@ -323,7 +377,7 @@ async fn weekly_note_export(
     Query(query): Query<NoteExport>,
 ) -> std::result::Result<Response, StatusCode> {
     Locale::parse(&lang).map_err(status)?;
-    let (account, _) = browser_actor(&service, &headers).await?;
+    let (account, _) = browser_actor(&service.pool, &headers).await?;
     if query
         .format
         .as_deref()

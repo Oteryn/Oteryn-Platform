@@ -540,6 +540,8 @@ fn accepted_return(target: &str) -> bool {
     login::authorize_return(target)
         || oteryn_payments::coin::is_checkout_return(target)
         || create_return(target)
+        || (std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true")
+            && login::journal_report_return(target))
 }
 
 fn create_return(target: &str) -> bool {

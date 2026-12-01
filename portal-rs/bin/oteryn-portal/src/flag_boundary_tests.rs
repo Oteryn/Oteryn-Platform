@@ -344,6 +344,11 @@ mod flag_boundary {
         run_case("game_staff_browser_permissions", false)
     }
 
+    #[test]
+    fn browser_push_enrollment_requires_delivery_wiring() -> TestResult {
+        run_case("browser_push_enrollment_requires_delivery_wiring", false)
+    }
+
     fn run_case(test: &str, referrals_enabled: bool) -> TestResult {
         if std::env::var_os(CHILD).is_some() {
             return tokio::runtime::Builder::new_current_thread()
@@ -355,6 +360,12 @@ mod flag_boundary {
                 );
         }
         let route_profiles = tempfile::tempdir()?;
+        if test == "browser_push_enrollment_requires_delivery_wiring" {
+            for profile in ["reports-off", "reports-on"] {
+                launch_case(test, false, route_profiles.path(), profile)?;
+            }
+            return Ok(());
+        }
         if test == "game_staff_browser_permissions" {
             return launch_case(test, false, route_profiles.path(), "game-staff");
         }
@@ -457,6 +468,11 @@ mod flag_boundary {
             command.env("OTERYN_ACCOUNT_LOGIN", "true");
         }
 
+        if test == "browser_push_enrollment_requires_delivery_wiring" {
+            command
+                .env("OTERYN_JOURNAL_REPORTS_ENABLED", if route_profile == "reports-on" { "true" } else { "false" })
+                .env("OTERYN_JOURNAL_PUSH_VAPID_PRIVATE_KEY", "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE");
+        }
         if test.starts_with("turnstile::") {
             turnstile::configure_child(&mut command, route_profile);
             let verify = LISTENER_SETTINGS
@@ -728,6 +744,7 @@ mod flag_boundary {
                 return capture_enabled_routes(&pool, &profile).await;
             }
             match test {
+                "browser_push_enrollment_requires_delivery_wiring" => exercise_browser_push_disabled(&pool).await,
                 "paused_intake_keeps_authenticated_cancellation" => {
                     exercise_cancellation(&pool).await
                 }
@@ -755,6 +772,44 @@ mod flag_boundary {
             started.elapsed().as_secs_f64()
         );
         Ok(())
+    }
+
+    async fn exercise_browser_push_disabled(pool: &PgPool) -> TestResult {
+        let (owner, _) = seed_browser_accounts(pool).await?;
+        sqlx::query("INSERT INTO pd_journal_push_subscriptions(id,account_id,endpoint,p256dh,auth)
+            VALUES($1,$2,'https://fcm.googleapis.com/fcm/send/old',repeat('x',87),repeat('x',22))")
+            .bind(Uuid::now_v7()).bind(owner).execute(pool).await?;
+        let public = std::env::var("OTERYN_BIND")?.parse()?;
+        let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
+        let result = async {
+            wait_for_serve(&serve, public).await?;
+            for lang in ["en", "pl"] {
+                let path = format!("/{lang}/account/journal/reminders");
+                for method in ["GET", "POST", "DELETE"] {
+                    let response = exchange(public, None, method, &path).await?;
+                    assert!(response.starts_with("HTTP/1.1 404 "), "{method} {path}");
+                }
+                let page = format!("/{lang}/account/journal/reports/weekly-note");
+                let response = exchange(public, None, "GET", &page).await?;
+                assert!(response.starts_with("HTTP/1.1 200 "));
+                assert!(!response.contains("account/journal/reminders"));
+                let reports = std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true");
+                assert_eq!(response.contains("href=\"../reports?week="), reports);
+                assert_eq!(response.contains(&format!("href=\"/{lang}/account/journal/reports\"")), reports);
+            }
+            assert!(exchange(public, None, "GET", "/journal-reminders/worker.js").await?
+                .starts_with("HTTP/1.1 404 "));
+            let endpoints: Vec<String> = sqlx::query_scalar("SELECT endpoint FROM pd_journal_push_subscriptions")
+                .fetch_all(pool).await?;
+            assert_eq!(endpoints, ["https://fcm.googleapis.com/fcm/send/old"]);
+            Ok(())
+        }.await;
+        if serve.is_finished() {
+            return serve.await?;
+        }
+        serve.abort();
+        let _ = serve.await;
+        result
     }
 
     async fn seed_browser_accounts(pool: &PgPool) -> TestResult<(Uuid, Uuid)> {
