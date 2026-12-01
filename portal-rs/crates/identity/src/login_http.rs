@@ -1,4 +1,5 @@
 //! Binary composition adapter: keeps identity independent of the web crate.
+use crate::staff_host::{self, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -75,6 +76,7 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
 struct LoginPage {
     lang: &'static str,
     language: Language,
+    staff: bool,
     csrf: String,
     failed: bool,
     passkeys_enabled: bool,
@@ -82,6 +84,14 @@ struct LoginPage {
     turnstile: Widget,
 }
 impl LoginPage {
+    fn title(&self) -> String {
+        if self.staff {
+            staff_host::title(self.language)
+        } else {
+            self.text("shell-login")
+        }
+    }
+
     fn text(&self, key: &str) -> String {
         if !key.starts_with("login-") && key != "logout-submit" {
             return self.language.text(key);
@@ -115,11 +125,13 @@ async fn page(
     session: &BrowserSession,
     failed: bool,
     passkeys_enabled: bool,
+    staff: bool,
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
         language,
+        staff,
         csrf: session
             .csrf_token()
             .await
@@ -168,8 +180,15 @@ async fn show(
     headers: HeaderMap,
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
+    if let Some(staff) = &staff {
+        staff.remember_return(&session).await?;
+    }
     if session.account_id().await.is_some() {
+        if staff.is_some() {
+            return staff_host::return_after_login(&session).await;
+        }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
     let failed = session
@@ -187,7 +206,8 @@ async fn show(
         language,
         &session,
         failed,
-        crate::passkeys_http::sign_in_available(&uri, &headers),
+        staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
+        staff.is_some(),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
     )
     .await
@@ -215,6 +235,7 @@ async fn submit(
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
     ),
+    staff: Option<Extension<StaffHost>>,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if rejection.is_some() {
@@ -222,7 +243,8 @@ async fn submit(
             language,
             &session,
             false,
-            crate::passkeys_http::sign_in_available(&uri, &headers),
+            staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
+            staff.is_some(),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
         )
         .await;
@@ -251,6 +273,9 @@ async fn submit(
     }
     if session.account_id().await.is_some() {
         record_password_submission(&pool, source, None).await?;
+        if staff.is_some() {
+            return staff_host::return_after_login(&session).await;
+        }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
     let email = input.email.clone();
@@ -263,7 +288,7 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof).await
+        establish(&pool, language, &session, proof, staff.is_some()).await
     } else {
         record_failure(&pool).await;
         refuse(language, &session).await
@@ -388,6 +413,7 @@ async fn establish(
     language: Language,
     session: &BrowserSession,
     proof: login::Authorization,
+    staff: bool,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     session
@@ -411,6 +437,9 @@ async fn establish(
         return refuse(language, session).await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
+    if staff {
+        return staff_host::return_after_login(session).await;
+    }
     let target = take_return(session)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -421,6 +450,7 @@ async fn establish(
 async fn logout(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
         return Ok(redirect(&format!("/{}/login", language.code())));
@@ -428,6 +458,9 @@ async fn logout(
     session::rotate(&session, PrivilegeChange::LogoutUnlessRotated)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if staff.is_some() {
+        return Ok(redirect(&format!("/{}/login", language.code())));
+    }
     Ok(redirect(&format!("/{}/", language.code())))
 }
 

@@ -77,7 +77,10 @@ async fn native_login_status_requires_staff_sign_in() {
         .unwrap();
     let response = request(app(pool, None, true), "/admin/native-login", "staff.test").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(response.headers()[header::LOCATION], "/login");
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/login?next=%2Fadmin%2Fnative-login"
+    );
 }
 #[tokio::test]
 async fn host_flag_session_and_mfa_boundaries() {
@@ -119,7 +122,7 @@ async fn host_flag_session_and_mfa_boundaries() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(response.headers()[header::LOCATION], "/login");
+    assert_eq!(response.headers()[header::LOCATION], "/login?next=%2Fadmin");
     let response = request(
         app(
             pool,
@@ -150,7 +153,38 @@ async fn client_build_qualification_uses_the_staff_session() {
         .unwrap();
     let response = request(app(pool, None, true), "/admin/client-build", "staff.test").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(response.headers()[header::LOCATION], "/login");
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/login?next=%2Fadmin%2Fclient-build"
+    );
+}
+
+#[test]
+fn staff_return_path_stays_inside_admin_after_url_normalization() {
+    for target in [
+        "/admin",
+        "/admin/roles?view=active",
+        "/admin/items/caf%C3%A9",
+    ] {
+        assert_eq!(admin_return_path(target), Some(target));
+    }
+    for target in [
+        "/en/",
+        "/administrator",
+        "admin",
+        "https://staff.example.test/admin",
+        "//outside.example.test/admin",
+        "/admin/../en/",
+        "/admin/.%2e/en/",
+        "/admin/%252e%252e/en/",
+        "/admin/..%2fen/",
+        "/admin/%5c/en/",
+        r"/admin/..\en/",
+        "/admin#fragment",
+        "/admin/ bad",
+    ] {
+        assert_eq!(admin_return_path(target), None, "{target}");
+    }
 }
 
 #[test]

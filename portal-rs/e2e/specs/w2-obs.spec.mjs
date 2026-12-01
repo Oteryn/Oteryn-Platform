@@ -9,7 +9,7 @@ test('staff triages a grouped portal incident and sees it reopen on recurrence',
     : { title: 'Portal errors', resolved: 'Resolved', ignored: 'Ignored', open: 'Open', filter: 'Filter', skip: 'Skip to content' };
   const guest = await page.request.get('/admin/errors', { maxRedirects: 0 });
   expect(guest.status()).toBe(303);
-  expect(guest.headers().location).toBe('/login');
+  expect(guest.headers().location).toBe(`/login?next=${encodeURIComponent('/admin/errors')}`);
   const actor = await seededStaff(page, lang, 'platform_admin');
   await page.goto('/admin');
   await page.getByRole('link', { name: labels.title, exact: true }).click();
