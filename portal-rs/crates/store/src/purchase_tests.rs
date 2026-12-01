@@ -1605,6 +1605,7 @@ async fn db_wallet_upgrade_preserves_existing_rows_and_uuid_history() {
         .execute(&pool)
         .await
         .unwrap();
+    crate::codes::tests::migrate_checkout_capacity(&pool).await;
     sqlx::query("INSERT INTO purchase_test_accounts VALUES($1,'active')")
         .bind(uuid(ACCOUNT).unwrap())
         .execute(&pool)
