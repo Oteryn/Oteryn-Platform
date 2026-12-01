@@ -203,12 +203,9 @@ async fn catalog_cli_refuses_approval_after_catalog_generation_changes() -> Test
     let revision = import(&db).await?;
     let old = request_activation(&db, &revision).await?;
     let raw = std::fs::read_to_string(fixtures().join("price-list.valid.json"))?;
-    let mut value: serde_json::Value = serde_json::from_str(&raw)?;
-    value["offers"][0]["unit_price"] = json!("26");
+    let changed = raw.replace(r#""unit_price":"25""#, r#""unit_price":"26""#);
     let store = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
-    let next = store
-        .import(&serde_json::to_vec(&value)?, db.actor, &Access)
-        .await?;
+    let next = store.import(changed.as_bytes(), db.actor, &Access).await?;
     assert_ne!(revision, next);
     activate(&db, &next).await?;
     assert_eq!(

@@ -53,7 +53,7 @@ fn values() -> Values {
 #[tokio::test]
 async fn db_browser_store_refuses_fresh_checkout_without_effective_delivery() {
     use axum::http::Request;
-    let db = Database::new().await.expect("PostgreSQL required");
+    let mut db = Database::new().await.expect("PostgreSQL required");
     db.fund(100).await;
     let account: Uuid = ACCOUNT.parse().unwrap();
     let character = Uuid::now_v7();
@@ -71,7 +71,21 @@ async fn db_browser_store_refuses_fresh_checkout_without_effective_delivery() {
     sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Store Buyer','AVAILABLE')")
         .bind(account).bind(character).bind(world).execute(&db.pool).await.unwrap();
     let operation = Uuid::now_v7();
-    let offer = Catalog::parse(PRICE_LIST.as_bytes()).unwrap().offers()[0].clone();
+    // Only Premium Time has passed the browser offer rollout gate.
+    let premium = PRICE_LIST
+        .replace("oteryn.test_supply", "oteryn.premium_time")
+        .replace("ITEM", "PREMIUM_TIME");
+    let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let actor = MODERATOR.parse().unwrap();
+    db.revision = catalog
+        .import(premium.as_bytes(), actor, &Funding)
+        .await
+        .unwrap();
+    catalog
+        .activate(&db.revision, actor, &Funding)
+        .await
+        .unwrap();
+    let offer = Catalog::parse(premium.as_bytes()).unwrap().offers()[0].clone();
     for (overlap, listener, checkout, committed) in [
         (true, true, false, false),
         (false, false, false, false),
@@ -79,6 +93,10 @@ async fn db_browser_store_refuses_fresh_checkout_without_effective_delivery() {
         (true, true, false, true),
     ] {
         let mut values = values();
+        values.insert(
+            "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS".into(),
+            r#"["PREMIUM_TIME"]"#.into(),
+        );
         if overlap {
             values.insert(PREMIUM_IDENTITY.into(), STORE.into());
         }
@@ -89,7 +107,9 @@ async fn db_browser_store_refuses_fresh_checkout_without_effective_delivery() {
             None,
             settings,
             |key| match key {
-                "OTERYN_SHOP_ENABLED" | "OTERYN_LCFA_ENABLED" => Some("true".into()),
+                "OTERYN_SHOP_ENABLED" | "OTERYN_LCFA_ENABLED" | "OTERYN_PREMIUM_ENABLED" => {
+                    Some("true".into())
+                }
                 "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster.into()),
                 "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
                 _ => None,
