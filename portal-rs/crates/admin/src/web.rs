@@ -1212,7 +1212,10 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     } else {
         vec![]
     };
-    let privileged_grants = if manage && grant_flag.is_some() && uri.path() == "/admin/roles" {
+    let can_grant = s.grant_confirmation
+        && manage
+        && s.auth.check(context, Permission::GrantRoles).await.is_ok();
+    let privileged_grants = if can_grant && grant_flag.is_some() && uri.path() == "/admin/roles" {
         match privileged_grants::pending(&s.pool, query.grant_after, ROLE_PAGE_SIZE).await {
             Ok(rows) => Some(rows),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1487,9 +1490,6 @@ async fn page<I: StaffSession, A: AccountStateReader>(
             }
         }
     }
-    let can_grant = s.grant_confirmation
-        && manage
-        && s.auth.check(context, Permission::GrantRoles).await.is_ok();
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1696,6 +1696,9 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
             return StatusCode::NOT_FOUND.into_response();
         }
         "request-grant" | "approve-grant" => {
+            if !s.grant_confirmation {
+                return staff_actions::Error::Forbidden.response(chrome);
+            }
             let reason =
                 match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
                     Ok(reason) => reason,

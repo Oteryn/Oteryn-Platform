@@ -5,7 +5,11 @@ use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-const MANAGE: &[Permission] = &[Permission::Access, Permission::ManageRoles];
+const GRANT_PERMISSIONS: &[Permission] = &[
+    Permission::Access,
+    Permission::ManageRoles,
+    Permission::GrantRoles,
+];
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct PendingGrant {
@@ -49,7 +53,7 @@ async fn protected_role_snapshot(
 }
 
 impl<A: AccountStateReader> Authorizer<A> {
-    async fn check_grant_manager(
+    async fn check_grant_actor(
         &self,
         connection: &mut PgConnection,
         context: CheckContext,
@@ -57,8 +61,11 @@ impl<A: AccountStateReader> Authorizer<A> {
         if !context.require_staff_mfa || !context.mfa_verified {
             return Err(Error::Denied);
         }
-        for permission in MANAGE {
-            self.check_in(connection, context, *permission).await?;
+        for &permission in GRANT_PERMISSIONS {
+            self.check_in(connection, context, permission).await?;
+        }
+        if !crate::staff_actions::recent_password_in(connection, context).await? {
+            return Err(Error::Denied);
         }
         Ok(())
     }
@@ -79,7 +86,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         let mut tx = self.pool.begin().await?;
         super::mutation_budget(&mut tx).await?;
         super::lock_accounts_and_mutation(&mut tx, &[context.account, target]).await?;
-        self.check_grant_manager(&mut tx, context).await?;
+        self.check_grant_actor(&mut tx, context).await?;
         if !self.account_active_in(&mut tx, target).await
             || !super::requires_grant_approval(&mut tx, &[role]).await?
         {
@@ -118,7 +125,7 @@ impl<A: AccountStateReader> Authorizer<A> {
             Some(reason),
         )
         .await?;
-        self.check_grant_manager(&mut tx, context).await?;
+        self.check_grant_actor(&mut tx, context).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -146,9 +153,9 @@ impl<A: AccountStateReader> Authorizer<A> {
             return Err(Error::Denied);
         }
         super::lock_accounts_and_mutation(&mut tx, &[context.account, requester, target]).await?;
-        self.check_grant_manager(&mut tx, context).await?;
-        for permission in MANAGE {
-            self.check_subject_in(&mut tx, requester, *permission)
+        self.check_grant_actor(&mut tx, context).await?;
+        for &permission in GRANT_PERMISSIONS {
+            self.check_subject_in(&mut tx, requester, permission)
                 .await?;
         }
         if !self.account_active_in(&mut tx, target).await {
@@ -191,13 +198,13 @@ impl<A: AccountStateReader> Authorizer<A> {
             Some(reason),
         )
         .await?;
-        self.check_grant_manager(&mut tx, context).await?;
         Change::Grant {
             account: target,
             role,
         }
         .revoke_browser_credentials(&mut tx, context)
         .await?;
+        self.check_grant_actor(&mut tx, context).await?;
         tx.commit().await?;
         Ok(())
     }

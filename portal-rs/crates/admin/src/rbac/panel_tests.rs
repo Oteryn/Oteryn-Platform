@@ -91,6 +91,9 @@ fn app(db: &Fixture) -> Router {
     app_for(db, db.actor.account)
 }
 fn app_for(db: &Fixture, actor: Uuid) -> Router {
+    app_for_with_confirmation(db, actor, true)
+}
+fn app_for_with_confirmation(db: &Fixture, actor: Uuid, confirmation: bool) -> Router {
     panel_router_with_confirmation(
         db.pool.clone(),
         PanelConfig {
@@ -100,7 +103,7 @@ fn app_for(db: &Fixture, actor: Uuid) -> Router {
         Session(actor, db.pool.clone()),
         PortalIdentity::configured(db.pool.clone()),
         false,
-        true,
+        confirmation,
     )
 }
 async fn insert_account(db: &Fixture, id: Uuid, status: &str) -> TestResult {
@@ -1299,6 +1302,7 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
     let requester_app = enabled(requester);
     let approver_app = enabled(approver);
     let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    crate::test_staff::recent_password(&db.pool, &cookie).await?;
     let submit = |action| format!("action={action}&account={target}&role={role}");
     assert_eq!(
         post_role(
@@ -1345,6 +1349,7 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
     };
     assert!(!assigned().await?);
     let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
+    crate::test_staff::recent_password(&db.pool, &second_cookie).await?;
     assert!(html.contains(&target.to_string()));
     assert!(html.contains("platform_admin"));
     let request: Uuid = html
@@ -1472,25 +1477,184 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
         .await?;
     let assignment =
         |action| format!("action={action}&account={target}&role={role}&reason=role_assignment");
+    // Both sessions retain access and role management after losing grant authority.
+    sqlx::query("DELETE FROM role_permissions WHERE permission='admin.roles.grant' AND role_id=(SELECT id FROM roles WHERE key='platform_admin')")
+        .execute(&db.pool).await?;
+    assert_eq!(
+        request_as_manager(assignment("request-grant")).await?,
+        StatusCode::FORBIDDEN
+    );
+    let assign = "INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)";
+    let revoke = "DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2";
+    sqlx::query(assign)
+        .bind(requester)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let (unconfirmed_cookie, unconfirmed_csrf, _) =
+        role_page(&db, requester_app.clone(), requester).await?;
+    assert_eq!(
+        post_role(
+            requester_app.clone(),
+            &unconfirmed_cookie,
+            &unconfirmed_csrf,
+            assignment("request-grant")
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM privileged_role_grants")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
     assert_eq!(
         request_as_manager(assignment("grant")).await?,
         StatusCode::FORBIDDEN
     );
+    // Same shape as a pending request created before the authorization change.
+    let older = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO privileged_role_grants(id,target,role,requester,role_key,permissions)
+        VALUES ($1,$2,$3,$4,'grant_only',ARRAY['admin.roles.grant'])",
+    )
+    .bind(older)
+    .bind(target)
+    .bind(role)
+    .bind(requester)
+    .execute(&db.pool)
+    .await?;
     assert_eq!(
         request_as_manager(assignment("request-grant")).await?,
         StatusCode::SEE_OTHER
     );
 
     let approver_app = enabled(approver);
-    let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
-    let request: Uuid = html
-        .split("name=\"grant_request\" value=\"")
-        .nth(1)
-        .and_then(|s| s.split('"').next())
-        .ok_or("missing grant approval form")?
-        .parse()?;
-    let approve =
-        format!("action=approve-grant&grant_request={request}&version=1&reason=role_assignment");
+    let (second_cookie, second_csrf, _) = role_page(&db, approver_app.clone(), approver).await?;
+    let read_panel = |routes: Router, path: String| {
+        let cookie = second_cookie.clone();
+        async move {
+            let response = routes
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "staff.test")
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(String::from_utf8(
+                to_bytes(response.into_body(), 100_000).await?.to_vec(),
+            )?)
+        }
+    };
+    let panel_path = |lang| format!("/admin/roles?lang={lang}");
+    let html = read_panel(approver_app.clone(), panel_path("en")).await?;
+    assert!(!html.contains("value=\"request-grant\""));
+    assert!(!html.contains("value=\"approve-grant\""));
+    let request: Uuid =
+        sqlx::query_scalar("SELECT id FROM privileged_role_grants WHERE target=$1 AND id<>$2")
+            .bind(target)
+            .bind(older)
+            .fetch_one(&db.pool)
+            .await?;
+    let approval = |id, version| {
+        format!("action=approve-grant&grant_request={id}&version={version}&reason=role_assignment")
+    };
+    let approve = approval(request, 1);
+    let approve_as_second = || {
+        post_role(
+            enabled(approver),
+            &second_cookie,
+            &second_csrf,
+            approve.clone(),
+        )
+    };
+    crate::test_staff::recent_password(&db.pool, &second_cookie).await?;
+    assert_eq!(approve_as_second().await?, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post_role(
+            enabled(approver),
+            &second_cookie,
+            &second_csrf,
+            approval(older, 1)
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query(assign)
+        .bind(approver)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp()-interval '1 second' WHERE account_id=$1")
+        .bind(approver).execute(&db.pool).await?;
+    assert_eq!(approve_as_second().await?, StatusCode::FORBIDDEN);
+    crate::test_staff::recent_password(&db.pool, &second_cookie).await?;
+    sqlx::query(revoke)
+        .bind(requester)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(approve_as_second().await?, StatusCode::FORBIDDEN);
+    sqlx::query(assign)
+        .bind(requester)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+
+    for (lang, pending_label, approval_label) in [
+        ("en", "Pending role grants", "Approve and grant role"),
+        ("pl", "Wnioski o nadanie ról", "Zatwierdź i nadaj rolę"),
+    ] {
+        let off = read_panel(app_for(&db, approver), panel_path(lang)).await?;
+        assert!(!off.contains(pending_label));
+        assert!(!off.contains("value=\"request-grant\""));
+        assert!(!off.contains("value=\"approve-grant\""));
+        assert!(off.contains("value=\"grant\""));
+        let on = read_panel(enabled(approver), panel_path(lang)).await?;
+        assert!(on.contains(pending_label));
+        assert!(on.contains(approval_label));
+        assert!(on.contains(&format!("name=\"grant_request\" value=\"{request}\"")));
+        assert!(on.contains(&format!("/{lang}/admin/roles/confirm")));
+        let older_page = read_panel(
+            enabled(approver),
+            format!("{}&grant_after={request}", panel_path(lang)),
+        )
+        .await?;
+        assert!(older_page.contains(&format!("name=\"grant_request\" value=\"{older}\"")));
+        assert!(!older_page.contains(&format!("name=\"grant_request\" value=\"{request}\"")));
+    }
+    assert_eq!(
+        post_role(
+            app_for(&db, approver),
+            &second_cookie,
+            &second_csrf,
+            approve.clone()
+        )
+        .await?,
+        StatusCode::NOT_FOUND
+    );
+    let sudo_off = app_for_with_confirmation(&db, approver, false)
+        .layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let html = read_panel(sudo_off.clone(), panel_path("en")).await?;
+    assert!(!html.contains("value=\"approve-grant\""));
+    assert!(!html.contains("/admin/roles/confirm"));
+    assert_eq!(
+        post_role(sudo_off, &second_cookie, &second_csrf, approve.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_role(
+            enabled(approver),
+            &second_cookie,
+            "wrong-csrf-token",
+            approve.clone()
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         request_as_manager(approve.clone()).await?,
         StatusCode::FORBIDDEN
@@ -1505,10 +1669,91 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
     };
     assert!(!assigned().await?);
     assert_eq!(
-        post_role(approver_app, &second_cookie, &second_csrf, approve).await?,
-        StatusCode::SEE_OTHER
+        post_role(
+            enabled(approver),
+            &second_cookie,
+            &second_csrf,
+            approval(request, 0)
+        )
+        .await?,
+        StatusCode::BAD_REQUEST
     );
+    assert_eq!(approve_as_second().await?, StatusCode::SEE_OTHER);
     assert!(assigned().await?);
+    assert_eq!(approve_as_second().await?, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post_role(
+            enabled(approver),
+            &second_cookie,
+            &second_csrf,
+            approval(older, 1)
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i32, Uuid)>(
+            "SELECT version, approved_by FROM privileged_role_grants WHERE id=$1"
+        )
+        .bind(request)
+        .fetch_one(&db.pool)
+        .await?,
+        (2, approver)
+    );
+    for lang in ["en", "pl"] {
+        let html = read_panel(enabled(approver), panel_path(lang)).await?;
+        assert!(!html.contains(&format!("name=\"grant_request\" value=\"{request}\"")));
+        assert!(!html.contains(&format!("name=\"grant_request\" value=\"{older}\"")));
+    }
+
+    use crate::console::access::{self, Flags, StoredMetadata};
+    let flags = Flags { console: true };
+    let identity = PortalIdentity::configured(db.pool.clone());
+    let audit_panel = access::router(
+        db.pool.clone(),
+        flags,
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(approver, db.pool.clone()),
+        identity.clone(),
+        StoredMetadata::new(
+            db.pool.clone(),
+            flags,
+            identity,
+            crate::control::Config::from_env(),
+        ),
+    );
+    for lang in ["en", "pl"] {
+        let audit = read_panel(
+            audit_panel.clone(),
+            format!("/admin/console/audit?lang={lang}&request_id={request}"),
+        )
+        .await?;
+        assert!(audit.contains("rbac.role.grant_requested"));
+        assert!(audit.contains("rbac.role.granted"));
+    }
+
+    let (_, target_cookie) = crate::test_staff::proof_with_cookie(&db.pool, target).await?;
+    crate::test_staff::recent_password(&db.pool, &target_cookie).await?;
+    let (_, bearer) = target_cookie.split_once('=').ok_or("invalid cookie")?;
+    let export = oteryn_identity::export::stream_download(
+        &db.pool,
+        &oteryn_identity::export::ExportConfig { enabled: true },
+        bearer,
+    )
+    .await
+    .map_err(|status| format!("account export returned {status}"))?;
+    let export: serde_json::Value = serde_json::from_slice(&to_bytes(export, 100_000).await?)?;
+    assert_eq!(export["account_roles"][0]["role_id"], role.to_string());
+    assert!(
+        export["privileged_role_grants"]
+            .as_array()
+            .ok_or("missing role grant records")?
+            .iter()
+            .any(|row| row["id"] == request.to_string())
+    );
     db.close().await
 }
 
