@@ -429,6 +429,17 @@ impl<A: AccountStateReader> Authorizer<A> {
         Err(Error::Denied)
     }
 
+    pub(crate) async fn check_all(
+        &self,
+        context: CheckContext,
+        permissions: &[Permission],
+    ) -> Result<(), Error> {
+        for &permission in permissions {
+            self.check(context, permission).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn account_active(&self, account: Uuid) -> bool {
         matches!(self.accounts.state(account).await, Ok(AccountState::Active))
     }

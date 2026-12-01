@@ -1,7 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::rbac::{AccountState, AccountStateUnavailable};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+    response::Response,
+};
 use sha2::{Digest, Sha256};
+use tower::ServiceExt;
 #[test]
 fn transitions_success_refusal_and_bad_input() {
     let reply = Command::Reply {
@@ -775,5 +781,279 @@ async fn disabled_routes_hide_all_support_surfaces() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+const SANCTION_CREATE: &str = "/admin/moderation/enforcement/create";
+
+#[tokio::test]
+async fn postgres_game_sanction_create_offers_controls_only_to_issuers() -> BrowserTestResult {
+    let Some(browser) = SanctionBrowser::open().await? else {
+        return Ok(());
+    };
+    browser.grant("moderator").await?;
+    sqlx::query("CREATE TABLE support_game_probe (request_key uuid PRIMARY KEY, profile text)")
+        .execute(&browser.pool)
+        .await?;
+    let app = browser.app(true, true)?;
+    for role in [None, Some("game_support"), Some("game_master_senior")] {
+        if let Some(role) = role {
+            browser.grant(role).await?;
+        }
+        let qualified = role == Some("game_master_senior");
+        for lang in ["en", "pl"] {
+            for (app, offered) in [
+                (app.clone(), qualified),
+                (browser.app(false, true)?, false),
+                (browser.app(true, false)?, false),
+            ] {
+                let page = browser.request(app, SANCTION_CREATE, lang, None).await?;
+                assert_eq!(page.status(), StatusCode::OK);
+                let html = response_html(page).await?;
+                assert!(html.contains("name=\"action\" value=\"sanction\""));
+                assert_eq!(html.contains("value=\"issue_game_sanction\""), offered);
+                assert_eq!(
+                    html.contains(&format!(
+                        "href=\"/{lang}/admin/moderation/enforcement/confirm\""
+                    )),
+                    offered
+                );
+            }
+        }
+    }
+
+    let html = response_html(
+        browser
+            .request(app.clone(), SANCTION_CREATE, "en", None)
+            .await?,
+    )
+    .await?;
+    let (before, _) = html
+        .split_once("value=\"issue_game_sanction\"")
+        .ok_or("missing Game form")?;
+    let (_, action) = before
+        .rsplit_once("<form method=\"post\" action=\"")
+        .ok_or("missing form action")?;
+    let (path, _) = action.split_once('"').ok_or("invalid form action")?;
+    let form = format!(
+        "action=issue_game_sanction&lock_version=1&profile=MUTE&target={}&character={}&reason_code=42&public_reason=Reason&moderator_notes=&effective_at=1900000000&expires_at=1900000300",
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    for (app, form, expected) in [
+        (
+            browser.app(false, true)?,
+            form.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            app.clone(),
+            form.replace("reason_code=42", "reason_code=0"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (app.clone(), form.clone(), StatusCode::SEE_OTHER),
+        (app.clone(), form, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            browser
+                .request(app, path, "en", Some(&form))
+                .await?
+                .status(),
+            expected
+        );
+    }
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT request_key,profile FROM support_game_probe")
+            .fetch_all(&browser.pool)
+            .await?;
+    assert_eq!(
+        rows,
+        [(
+            path.rsplit('/')
+                .next()
+                .ok_or("missing request key")?
+                .parse()?,
+            "MUTE".into()
+        )]
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='support.game_issuance_probe'",
+    )
+    .fetch_one(&browser.pool)
+    .await?;
+    assert_eq!(audit_count, 1);
+
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=(SELECT id FROM roles WHERE key='game_master_senior')")
+        .bind(browser.actor).execute(&browser.pool).await?;
+    for lang in ["en", "pl"] {
+        let html = response_html(
+            browser
+                .request(app.clone(), SANCTION_CREATE, lang, None)
+                .await?,
+        )
+        .await?;
+        assert!(!html.contains("issue_game_sanction"));
+    }
+    browser.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_game_sanction_confirmation_requires_support_enforcement() -> BrowserTestResult {
+    let Some(browser) = SanctionBrowser::open().await? else {
+        return Ok(());
+    };
+    browser.grant("game_master_senior").await?;
+    let app = browser.app(true, true)?;
+    let password = "current_password=fixture";
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/admin/moderation/enforcement/confirm");
+        for form in [None, Some(password)] {
+            assert_eq!(
+                browser
+                    .request(app.clone(), &path, lang, form)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            browser
+                .request(browser.app(false, true)?, &path, lang, None)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    browser.grant("moderator").await?;
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/admin/moderation/enforcement/confirm");
+        for form in [None, Some(password)] {
+            assert_eq!(
+                browser
+                    .request(app.clone(), &path, lang, form)
+                    .await?
+                    .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+    }
+    let refusals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='admin.access.denied'
+         AND target LIKE '/%/admin/moderation/enforcement/confirm'",
+    )
+    .bind(browser.actor)
+    .fetch_one(&browser.pool)
+    .await?;
+    assert_eq!(refusals, 4);
+    browser.db.close().await;
+    Ok(())
+}
+
+type BrowserTestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+async fn response_html(response: Response) -> BrowserTestResult<String> {
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 65_536).await?.to_vec(),
+    )?)
+}
+
+struct SanctionBrowser {
+    _guard: oteryn_db::test_support::GlobalLockGuard,
+    db: crate::rbac::tests::Database,
+    pool: PgPool,
+    actor: Uuid,
+    cookie: String,
+    csrf: String,
+}
+
+impl SanctionBrowser {
+    async fn open() -> BrowserTestResult<Option<Self>> {
+        let guard = oteryn_db::test_support::global_lock_guard().await?;
+        let Some(db) = crate::rbac::tests::Database::open().await else {
+            return Ok(None);
+        };
+        let pool = db.pool.clone();
+        let actor = Uuid::now_v7();
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active','en',now())")
+            .bind(actor).bind(format!("{actor}@example.test"))
+            .execute(&pool).await?;
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+        let csrf = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+            .bind(proof.session_hash.as_slice())
+            .fetch_one(&pool)
+            .await?;
+        Ok(Some(Self {
+            _guard: guard.ok_or("missing PostgreSQL test guard")?,
+            db,
+            pool,
+            actor,
+            cookie,
+            csrf,
+        }))
+    }
+
+    async fn grant(&self, role: &str) -> BrowserTestResult {
+        let inserted = sqlx::query(
+            "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2",
+        )
+        .bind(self.actor)
+        .bind(role)
+        .execute(&self.pool)
+        .await?;
+        assert_eq!(inserted.rows_affected(), 1, "{role}");
+        Ok(())
+    }
+
+    fn app(&self, enabled: bool, profiles: bool) -> BrowserTestResult<axum::Router> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+            "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some(enabled.to_string()),
+            _ => None,
+        };
+        let pool = self.pool.clone();
+        let app = web::configured_router_from(pool.clone(), TestBackend(profiles, None), &lookup)?;
+        if enabled && profiles {
+            // Exercise the production admin guard at the binary's identity adapter boundary.
+            let confirm = axum::routing::get(|| async { StatusCode::NO_CONTENT })
+                .post(|| async { StatusCode::NO_CONTENT });
+            let routes =
+                axum::Router::new().route("/{lang}/admin/moderation/enforcement/confirm", confirm);
+            Ok(
+                app.merge(crate::web::configured_game_enforcement_confirmation_from(
+                    routes, pool, &lookup,
+                )?),
+            )
+        } else {
+            Ok(app)
+        }
+    }
+
+    async fn request(
+        &self,
+        app: axum::Router,
+        path: &str,
+        lang: &str,
+        form: Option<&str>,
+    ) -> BrowserTestResult<Response> {
+        let mut request = Request::builder()
+            .uri(path)
+            .header("host", "staff.test")
+            .header("accept-language", lang)
+            .header("cookie", &self.cookie);
+        let body = if let Some(form) = form {
+            request = request
+                .method("POST")
+                .header("origin", "https://staff.test")
+                .header("content-type", "application/x-www-form-urlencoded");
+            Body::from(format!("_csrf={}&{form}", self.csrf))
+        } else {
+            Body::empty()
+        };
+        Ok(web::with_browser_deadline(app)
+            .oneshot(request.body(body)?)
+            .await?)
     }
 }

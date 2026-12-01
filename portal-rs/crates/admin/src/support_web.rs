@@ -1,6 +1,7 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
 use crate::console::enforcement::{Language as GameLanguage, StateLabel};
+use crate::rbac::GamePermissionFlags;
 use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
@@ -95,6 +96,7 @@ pub fn configured_router_from<B: Backend>(
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut routes = Router::new();
     let character_enabled = lookup(CHARACTER_ENFORCEMENT_FLAG).as_deref() == Some("true");
+    let game_enforcement = lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true");
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         // Fence disabled surfaces before staff authorization and form extraction.
         let flag = match area {
@@ -109,9 +111,13 @@ pub fn configured_router_from<B: Backend>(
             auth: Authorizer::new(
                 pool.clone(),
                 web::PortalIdentity::configured_from(pool.clone(), lookup),
-            ),
+            )
+            .with_game_flags(GamePermissionFlags {
+                enabled: game_enforcement,
+                deploy: false,
+            }),
             backend: backend.clone(),
-            game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
+            game_enforcement,
         });
         routes = routes.merge(web::configured_guard_any_from(
             area_routes(area, state, character_enabled),
@@ -134,7 +140,12 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         let state = Arc::new(Panel {
             pool: pool.clone(),
-            auth: Authorizer::new(pool.clone(), accounts.clone()),
+            auth: Authorizer::new(pool.clone(), accounts.clone()).with_game_flags(
+                GamePermissionFlags {
+                    enabled: true,
+                    deploy: false,
+                },
+            ),
             backend: backend.clone(),
             // The injected issuer supplies the configured profiles for this constructor.
             game_enforcement: true,
@@ -616,10 +627,22 @@ async fn show<A: AccountStateReader, B: Backend>(
 async fn create_page<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(session): Extension<BrowserSession>,
+    Extension(context): Extension<CheckContext>,
     Extension(config): Extension<AreaConfig>,
     headers: HeaderMap,
 ) -> Response {
     let lang = language(&headers);
+    let game_profiles = s.game_profiles();
+    let game_profiles = if !game_profiles.is_empty()
+        && s.auth
+            .check_all(context, web::GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS)
+            .await
+            .is_ok()
+    {
+        game_profiles
+    } else {
+        &[]
+    };
     let record = Record {
         id: Uuid::now_v7(),
         version: 1,
@@ -642,7 +665,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
             character_enabled: config.character_enabled,
             ..Default::default()
         },
-        s.game_profiles(),
+        game_profiles,
     )
     .await
 }

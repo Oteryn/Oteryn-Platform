@@ -263,15 +263,29 @@ pub fn configured_guard_from(
     configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
-/// Protect game sanction confirmation with both issuer permissions.
+/// Protect Game sanction confirmation with the same grants as sanction creation.
 pub fn configured_game_enforcement_confirmation(
     routes: Router,
     pool: PgPool,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_guard_all(routes, pool, GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS)
+    configured_game_enforcement_confirmation_from(routes, pool, &|key| std::env::var(key).ok())
 }
 
-const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
+pub(crate) fn configured_game_enforcement_confirmation_from(
+    routes: Router,
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_guard_with_permissions(
+        routes,
+        pool,
+        GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS,
+        lookup,
+    )
+}
+
+pub(crate) const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
+    Permission::ManageSupportEnforcement,
     Permission::GameSanctionRead,
     Permission::GameSanctionEnforce,
 ];
@@ -848,9 +862,7 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         if s.use_any_permission {
             s.auth.check_any(context, permissions).await?;
         } else {
-            for &permission in permissions {
-                s.auth.check(context, permission).await?;
-            }
+            s.auth.check_all(context, permissions).await?;
         }
         Ok::<_, Error>(())
     }
