@@ -906,3 +906,193 @@ fn invitation_mail_localizes_the_actual_utc_expiry() -> TestResult {
     assert!(!en.contains("48 hours") && !pl.contains("48 godzin"));
     Ok(())
 }
+
+#[tokio::test]
+async fn rollback_at_retry_limit_preserves_delivery_and_fences_old_claims() -> TestResult {
+    use oteryn_db::outbox;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    for acknowledged in [false, true] {
+        let (invite, token) = f.create().await?;
+        for count in 1..5 {
+            let jobs = outbox::claim(pool, 1, 60).await?;
+            let job = jobs.first().ok_or("missing delivery retry")?;
+            assert_eq!(job.attempts, count);
+            assert!(outbox::finish(pool, job, Some("staff invite delivery failed"), false).await?);
+            sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+                .bind(job.id)
+                .execute(pool)
+                .await?;
+        }
+        let old = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing rollback claim")?;
+        assert_eq!(old.attempts, 5);
+        if acknowledged {
+            assert!(
+                outbox::finish(
+                    pool,
+                    &old,
+                    Some("unknown job kind: email.staff-invite"),
+                    true
+                )
+                .await?
+            );
+        } else {
+            sqlx::query("UPDATE outbox SET leased_until=clock_timestamp() WHERE id=$1")
+                .bind(old.id)
+                .execute(pool)
+                .await?;
+            assert!(outbox::claim(pool, 1, 60).await?.is_empty());
+        }
+
+        let wrong = DeliveryKey::parse(&"cd".repeat(32)).ok_or("test delivery key")?;
+        assert_eq!(recover_rollback_mail(pool, &wrong).await?, 0);
+        assert_eq!(recover_rollback_mail(pool, &f.key).await?, 1);
+        let interrupted = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing restored claim")?;
+        assert!(interrupted.attempts > old.attempts);
+        assert!(!outbox::finish(pool, &old, None, false).await?);
+        sqlx::query("UPDATE outbox SET leased_until=clock_timestamp() WHERE id=$1")
+            .bind(old.id)
+            .execute(pool)
+            .await?;
+        assert!(outbox::claim(pool, 1, 60).await?.is_empty());
+        assert_eq!(recover_rollback_mail(pool, &f.key).await?, 1);
+
+        let current = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing retried claim")?;
+        assert!(current.attempts > interrupted.attempts);
+        assert!(!outbox::renew(pool, &interrupted, 60).await?);
+        assert!(!outbox::finish(pool, &interrupted, None, false).await?);
+        assert!(matches!(
+            delivery(pool, &f.key, &current.payload).await?,
+            DeliveryDecision::Send { token: restored, .. } if restored == token
+        ));
+        assert!(outbox::start_invitation_delivery(pool, &current).await?);
+        let expected = if acknowledged {
+            assert!(outbox::finish(pool, &current, None, false).await?);
+            "done"
+        } else {
+            sqlx::query("UPDATE outbox SET leased_until=clock_timestamp() WHERE id=$1")
+                .bind(current.id)
+                .execute(pool)
+                .await?;
+            assert!(outbox::claim(pool, 1, 60).await?.is_empty());
+            "dead"
+        };
+        // A crash after reaching SMTP really did spend the final attempt.
+        assert_eq!(recover_rollback_mail(pool, &f.key).await?, 0);
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM outbox WHERE kind=$1 AND idempotency_key=$2")
+                .bind(MAIL_KIND)
+                .bind(invite.to_string())
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(state, expected);
+    }
+    f.close().await
+}
+
+#[tokio::test]
+async fn approval_keeps_recovered_mail_due_in_both_deferral_orders() -> TestResult {
+    use oteryn_db::outbox;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let approver = account(pool, "approver@example.invalid").await?;
+    let platform: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin' RETURNING role_id",
+    )
+    .bind(approver.account)
+    .fetch_one(pool)
+    .await?;
+
+    for approval_first in [true, false] {
+        let id = f
+            .invites
+            .create(
+                f.inviter,
+                &f.key,
+                "recipient@example.invalid",
+                vec![platform],
+                "pl",
+                request(Uuid::now_v7()),
+            )
+            .await?;
+        sqlx::query("UPDATE staff_invites SET expires_at=clock_timestamp()+interval '40 seconds' WHERE id=$1")
+            .bind(id).execute(pool).await?;
+        sqlx::query(
+            "UPDATE outbox SET run_after=clock_timestamp() WHERE idempotency_key=$1 AND kind=$2",
+        )
+        .bind(id.to_string())
+        .bind(MAIL_KIND)
+        .execute(pool)
+        .await?;
+        let old = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing rollback claim")?;
+        assert!(
+            outbox::finish(
+                pool,
+                &old,
+                Some("unknown job kind: email.staff-invite"),
+                true
+            )
+            .await?
+        );
+        assert_eq!(recover_rollback_mail(pool, &f.key).await?, 1);
+        let waiting = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing waiting claim")?;
+        assert!(matches!(
+            delivery(pool, &f.key, &waiting.payload).await?,
+            DeliveryDecision::AwaitingApproval
+        ));
+        assert!(matches!(
+            f.invites.approve(f.inviter, id, REASON).await,
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            f.invites.approve(approver, id, "").await,
+            Err(Error::InvalidInput)
+        ));
+        if approval_first {
+            f.invites.approve(approver, id, REASON).await?;
+        }
+        assert!(outbox::defer_invitation(pool, &waiting).await?);
+        if !approval_first {
+            assert!(outbox::claim(pool, 1, 60).await?.is_empty());
+            f.invites.approve(approver, id, REASON).await?;
+        }
+        let ready = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("approval lost the mail wake-up")?;
+        assert!(ready.attempts > waiting.attempts);
+        assert!(!outbox::finish(pool, &waiting, None, false).await?);
+        assert!(matches!(delivery(pool, &f.key, &ready.payload).await?,
+            DeliveryDecision::Send { locale, .. } if locale == "pl"));
+        assert!(outbox::start_invitation_delivery(pool, &ready).await?);
+        assert!(outbox::finish(pool, &ready, None, false).await?);
+        assert_eq!(
+            f.actions(id).await?,
+            [
+                ("staff.invite.created".into(), f.inviter.account),
+                ("staff.invite.approved".into(), approver.account),
+            ]
+        );
+    }
+    f.close().await
+}

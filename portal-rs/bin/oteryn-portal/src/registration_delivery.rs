@@ -6,6 +6,7 @@ use oteryn_admin::{
     rbac::staff::{self, InvitationKey},
     staff_invites,
 };
+use oteryn_db::outbox::{self, Job};
 use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -136,9 +137,8 @@ impl Handler for StaffInviteMailer {
                         expires_at,
                     } => (email, locale, token, expires_at),
                     DeliveryDecision::AwaitingApproval
-                    | DeliveryDecision::AwaitingIssuerAuthority => {
-                        return Ok(DeliveryOutcome::Deferred);
-                    }
+                    | DeliveryDecision::AwaitingIssuerAuthority
+                    | DeliveryDecision::KeyUnavailable => return Ok(DeliveryOutcome::Deferred),
                     DeliveryDecision::Closed => return Ok(DeliveryOutcome::Complete),
                 };
             let (subject, body) = staff_invites::mail_text(&locale, expires_at);
@@ -153,25 +153,111 @@ impl Handler for StaffInviteMailer {
                     self.mailer.origin
                 ))
                 .map_err(|_| "invalid staff invite message")?;
-            self.mailer
-                .smtp
-                .send(message)
-                .await
-                .map_err(|_| "staff invite delivery failed")?;
-            Ok(DeliveryOutcome::Complete)
+            self.mailer.send_invitation(job, message).await
         })
     }
 }
 
-impl Cleanup for StaffInviteMailer {
-    fn clean(&self) -> HandlerFuture<'_> {
+#[derive(Debug)]
+struct RoleInvitationMailer {
+    mailer: Arc<Mailer>,
+    key: InvitationKey,
+}
+
+impl Handler for RoleInvitationMailer {
+    fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
+        Box::pin(async move { self.deliver(job).await.map(|_| ()) })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
         Box::pin(async move {
-            staff_invites::recover_rollback_mail(&self.mailer.pool, &self.key)
-                .await
-                .map(|_| ())
-                .map_err(|_| "staff invite rollback recovery failed".into())
+            let payload: InvitationPayload =
+                serde_json::from_str(&job.payload).map_err(|_| "invalid invitation payload")?;
+            let mail = match staff::mail(
+                &self.mailer.pool,
+                &self.key,
+                payload.invitation,
+                &self.mailer.origin,
+            )
+            .await
+            .map_err(|_| "invitation delivery unavailable")?
+            {
+                staff::InvitationDelivery::Send(mail) => mail,
+                staff::InvitationDelivery::Closed => return Ok(DeliveryOutcome::Complete),
+                staff::InvitationDelivery::KeyUnavailable => {
+                    return Ok(DeliveryOutcome::Deferred);
+                }
+            };
+            let message = Message::builder()
+                .from(self.mailer.from.clone())
+                .to(mail
+                    .recipient
+                    .parse()
+                    .map_err(|_| "invalid invitation recipient")?)
+                .subject(mail.subject)
+                .body(mail.body)
+                .map_err(|_| "invitation message unavailable")?;
+            self.mailer.send_invitation(job, message).await
         })
     }
+}
+
+#[derive(Debug)]
+struct InviteRecovery {
+    staff: Option<Arc<StaffInviteMailer>>,
+    roles: Option<Arc<RoleInvitationMailer>>,
+}
+
+impl Cleanup for InviteRecovery {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            if let Some(staff) = &self.staff {
+                staff_invites::recover_rollback_mail(&staff.mailer.pool, &staff.key)
+                    .await
+                    .map_err(|_| "staff invite rollback recovery failed")?;
+            }
+            if let Some(roles) = &self.roles {
+                staff::recover_mail(&roles.mailer.pool, &roles.key)
+                    .await
+                    .map_err(|_| "role invitation recovery failed")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn register_invitations(
+    registry: &mut Registry,
+    mailer: &Arc<Mailer>,
+    staff_key: Option<DeliveryKey>,
+    role_key: Option<InvitationKey>,
+) -> Result<(), String> {
+    let staff = staff_key.map(|key| {
+        Arc::new(StaffInviteMailer {
+            mailer: mailer.clone(),
+            key,
+        })
+    });
+    let roles = role_key.map(|key| {
+        Arc::new(RoleInvitationMailer {
+            mailer: mailer.clone(),
+            key,
+        })
+    });
+    if let Some(handler) = &staff {
+        registry.register(staff_invites::MAIL_KIND, handler.clone())?;
+    }
+    if let Some(handler) = &roles {
+        registry.register(staff::MAIL_JOB, handler.clone())?;
+    }
+    if staff.is_some() || roles.is_some() {
+        registry.cleanup(
+            STAFF_INVITE_ROLLBACK_JOB,
+            60,
+            Arc::new(InviteRecovery { staff, roles }),
+        )?;
+    }
+    Ok(())
 }
 
 pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -185,21 +271,45 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         origin,
     });
     let panel_enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
-    if let Some(key) = staff_invite_key_from(panel_enabled, true, invite_key_env) {
-        let invite_mailer = Arc::new(StaffInviteMailer {
-            mailer: mailer.clone(),
-            key,
-        });
-        registry.register(staff_invites::MAIL_KIND, invite_mailer.clone())?;
-        registry.cleanup(STAFF_INVITE_ROLLBACK_JOB, 60, invite_mailer)?;
-    }
+    register_invitations(
+        registry,
+        &mailer,
+        staff_invite_key_from(panel_enabled, true, invite_key_env),
+        if panel_enabled {
+            InvitationKey::configured()
+        } else {
+            None
+        },
+    )?;
     registry.register("email.verify", mailer.clone())?;
-    if InvitationKey::configured().is_some() {
-        registry.register(staff::MAIL_JOB, mailer.clone())?;
-    }
     registry.register("email.account_exists", mailer)?;
     Ok(())
 }
+#[cfg(test)]
+pub(crate) fn invitation_test_registry(
+    pool: PgPool,
+    port: u16,
+    reset_key: &str,
+    mfa_key: &str,
+) -> Result<Registry, Box<dyn std::error::Error>> {
+    let mut registry = Registry::default();
+    let mailer = Arc::new(Mailer {
+        pool,
+        smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(port)
+            .build(),
+        from: "portal@example.test".parse()?,
+        origin: "https://localhost".into(),
+    });
+    register_invitations(
+        &mut registry,
+        &mailer,
+        DeliveryKey::parse(reset_key),
+        InvitationKey::from_secret(mfa_key),
+    )?;
+    Ok(registry)
+}
+
 #[derive(serde::Deserialize)]
 struct Payload {
     account_id: uuid::Uuid,
@@ -218,27 +328,24 @@ struct InvitationPayload {
 }
 
 impl Mailer {
-    async fn prepare_invitation(
+    async fn send_invitation(
         &self,
-        payload: InvitationPayload,
-    ) -> Result<Option<Message>, String> {
-        let key = InvitationKey::configured().ok_or("invitation mail configuration unavailable")?;
-        let mail = staff::mail(&self.pool, &key, payload.invitation, &self.origin)
+        job: &Job,
+        message: Message,
+    ) -> Result<DeliveryOutcome, String> {
+        if !outbox::start_invitation_delivery(&self.pool, job)
             .await
-            .map_err(|_| "invitation delivery unavailable")?;
-        mail.map(|mail| {
-            Message::builder()
-                .from(self.from.clone())
-                .to(mail
-                    .recipient
-                    .parse()
-                    .map_err(|_| "invalid invitation recipient")?)
-                .subject(mail.subject)
-                .body(mail.body)
-                .map_err(|_| "invitation message unavailable".into())
-        })
-        .transpose()
+            .map_err(|_| "invitation claim unavailable")?
+        {
+            return Err("invitation lease lost".into());
+        }
+        self.smtp
+            .send(message)
+            .await
+            .map_err(|_| "staff invite delivery failed")?;
+        Ok(DeliveryOutcome::Complete)
     }
+
     async fn prepare_existing(&self, payload: &ExistingPayload) -> Result<Option<Message>, String> {
         // Primary email changes permanently advance the hold from its initial -infinity.
         // A legacy payload has no address to match once that has happened.
@@ -324,10 +431,6 @@ impl Handler for Mailer {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid account-exists payload")?;
                 self.prepare_existing(&payload).await?
-            } else if job.kind == staff::MAIL_JOB {
-                let payload =
-                    serde_json::from_str(&job.payload).map_err(|_| "invalid invitation payload")?;
-                self.prepare_invitation(payload).await?
             } else {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid verification payload")?;

@@ -276,6 +276,7 @@ impl Default for Registry {
             // Registering a handler re-enables claims for its kind.
             disabled: vec![
                 oteryn_admin::staff_invites::MAIL_KIND.into(),
+                oteryn_admin::rbac::staff::MAIL_JOB.into(),
                 crate::registration_delivery::STAFF_INVITE_ROLLBACK_JOB.into(),
             ],
             handlers: BTreeMap::new(),
@@ -459,6 +460,14 @@ async fn execute_observed(
     let acknowledged = match result {
         Ok(DeliveryOutcome::Complete) => outbox::finish(pool, &job, None, false).await?,
         Err(error) => outbox::finish(pool, &job, Some(&error), false).await?,
+        Ok(DeliveryOutcome::Deferred)
+            if matches!(
+                job.kind.as_str(),
+                oteryn_admin::staff_invites::MAIL_KIND | oteryn_admin::rbac::staff::MAIL_JOB
+            ) =>
+        {
+            outbox::defer_invitation(pool, &job).await?
+        }
         Ok(DeliveryOutcome::Deferred) => {
             // The handler has finished and no further acknowledgement can use
             // this claim. Release the live lease and return its attempt together.
@@ -889,7 +898,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.password-reset",
         "email.verify",
         "email.account_exists",
-        oteryn_admin::rbac::staff::MAIL_JOB,
         oteryn_notify::EMAIL_JOB,
         "operations.refresh-statistics",
         money_events::SCAN_JOB,

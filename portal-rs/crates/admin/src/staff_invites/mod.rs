@@ -35,6 +35,7 @@ pub enum DeliveryDecision {
     },
     AwaitingApproval,
     AwaitingIssuerAuthority,
+    KeyUnavailable,
     Closed,
 }
 
@@ -44,6 +45,7 @@ impl std::fmt::Debug for DeliveryDecision {
             Self::Send { .. } => "Send([redacted])",
             Self::AwaitingApproval => "AwaitingApproval",
             Self::AwaitingIssuerAuthority => "AwaitingIssuerAuthority",
+            Self::KeyUnavailable => "KeyUnavailable",
             Self::Closed => "Closed",
         })
     }
@@ -94,50 +96,70 @@ macro_rules! awaiting_approval {
     ) };
 }
 
-/// Recover mail discarded before the rollback worker knew this kind. Delivery
-/// still decides whether the issuer and approval are current when it is claimed.
+/// Recover unspent claims left by an older or interrupted worker. The current
+/// credential and live invite must agree before making the job due again.
 pub async fn recover_rollback_mail(pool: &PgPool, key: &DeliveryKey) -> Result<u64, sqlx::Error> {
-    let mut recovered = 0;
-    let mut after = None;
-    let unknown_kind = format!("unknown job kind: {MAIL_KIND}");
-    loop {
-        let mut tx = pool.begin().await?;
-        let jobs: Vec<(Uuid, String, Vec<u8>)> = sqlx::query_as(concat!(
-            "SELECT o.id,o.payload::text,i.token_hash
-             FROM staff_invites i JOIN outbox o ON o.idempotency_key=i.id::text
-             WHERE o.kind=$1 AND o.state='dead' AND o.last_error=$2
-               AND o.mail_cancelled_at IS NULL AND o.payload->>'invite'=i.id::text
-               AND ($3::uuid IS NULL OR o.id>$3) AND ",
+    recover_mail(
+        pool,
+        concat!(
+            "SELECT o.id,o.payload::text,i.token_hash,i.expires_at
+             FROM outbox o JOIN staff_invites i ON o.idempotency_key=i.id::text
+             WHERE o.kind=$1 AND o.state='dead' AND o.mail_cancelled_at IS NULL
+               AND (o.last_error IN ('unknown job kind: email.staff-invite','invalid staff invite ciphertext')
+                 OR (o.last_error='lease expired on final attempt'
+                     AND o.mail_delivery_attempt IS DISTINCT FROM o.attempts))
+               AND o.payload->>'invite'=i.id::text
+               AND ($2::uuid IS NULL OR o.id>$2) AND ",
             pending_invite!(),
             " ORDER BY o.id LIMIT 64 FOR UPDATE OF o,i SKIP LOCKED"
-        ))
-        .bind(MAIL_KIND)
-        .bind(&unknown_kind)
-        .bind(after)
-        .fetch_all(&mut *tx)
-        .await?;
-        let Some(&(last, _, _)) = jobs.last() else {
+        ),
+        MAIL_KIND,
+        |payload, expected| {
+            serde_json::from_str::<Delivery>(payload)
+                .ok()
+                .and_then(|job| key.open(&job.ciphertext))
+                .is_some_and(|token| token_hash(&token) == expected)
+        },
+    )
+    .await
+}
+
+pub(crate) async fn recover_mail(
+    pool: &PgPool,
+    candidates: &'static str,
+    kind: &str,
+    credential_matches: impl Fn(&str, &[u8]) -> bool,
+) -> Result<u64, sqlx::Error> {
+    let mut recovered = 0;
+    let mut after = None;
+    loop {
+        let mut tx = pool.begin().await?;
+        let jobs: Vec<(Uuid, String, Vec<u8>, OffsetDateTime)> = sqlx::query_as(candidates)
+            .bind(kind)
+            .bind(after)
+            .fetch_all(&mut *tx)
+            .await?;
+        let Some(&(last, _, _, _)) = jobs.last() else {
             tx.commit().await?;
             return Ok(recovered);
         };
         after = Some(last);
-        let valid: Vec<Uuid> = jobs
+        let (ids, expiries): (Vec<Uuid>, Vec<OffsetDateTime>) = jobs
             .into_iter()
-            .filter_map(|(id, payload, expected)| {
-                let job: Delivery = serde_json::from_str(&payload).ok()?;
-                let token = key.open(&job.ciphertext)?;
-                (token_hash(&token) == expected).then_some(id)
-            })
-            .collect();
-        // Both rows are locked. Check expiry again and retain the attempt
-        // counter as a fence against acknowledgements from older claims.
-        recovered += sqlx::query(concat!(
+            .filter(|(_, payload, expected, _)| credential_matches(payload, expected))
+            .map(|(id, _, _, expires_at)| (id, expires_at))
+            .unzip();
+        // Preserve the old claim number and restore at least one usable
+        // attempt, including rows previously revived with attempts at the cap.
+        recovered += sqlx::query(
             "UPDATE outbox o SET state='pending',run_after=clock_timestamp(),
+                 mail_attempts_credited=least(attempts,greatest(mail_attempts_credited+1,attempts-max_attempts+1)),
                  last_error=NULL,updated_at=clock_timestamp()
-             FROM staff_invites i WHERE o.id=ANY($1) AND o.idempotency_key=i.id::text AND ",
-            pending_invite!()
-        ))
-        .bind(&valid)
+             FROM unnest($1::uuid[],$2::timestamptz[]) AS valid(id,expires_at)
+             WHERE o.id=valid.id AND valid.expires_at>clock_timestamp()",
+        )
+        .bind(&ids)
+        .bind(&expiries)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -145,43 +167,50 @@ pub async fn recover_rollback_mail(pool: &PgPool, key: &DeliveryKey) -> Result<u
     }
 }
 
+const DELIVERY_STATUS: &str = concat!(
+    "SELECT i.email,i.locale,i.expires_at,i.token_hash,",
+    current_manager!("a.id=i.invited_by", "$2"),
+    ",",
+    awaiting_approval!("$2"),
+    " FROM staff_invites i WHERE i.id=$1 AND ",
+    pending_invite!()
+);
+
+type DeliveryStatus = (String, String, OffsetDateTime, Vec<u8>, bool, bool);
+
 /// Decide from current delegation authority and the exact delivery credential.
-/// A live invite that needs approval or a currently eligible issuer keeps its
-/// encrypted outbox job.
 pub async fn delivery(
     pool: &PgPool,
     key: &DeliveryKey,
     payload: &str,
 ) -> Result<DeliveryDecision, &'static str> {
     let job: Delivery = serde_json::from_str(payload).map_err(|_| "invalid staff invite job")?;
-    let token = key
-        .open(&job.ciphertext)
-        .ok_or("invalid staff invite ciphertext")?;
-    let address: Option<(String, String, OffsetDateTime, bool, bool)> = sqlx::query_as(concat!(
-        "SELECT i.email,i.locale,i.expires_at,",
-        current_manager!("a.id=i.invited_by", "$3"),
-        ",",
-        awaiting_approval!("$3"),
-        " FROM staff_invites i WHERE ",
-        pending_invite!(),
-        " AND i.id=$1 AND i.token_hash=$2"
-    ))
-    .bind(job.invite)
-    .bind(token_hash(&token))
-    .bind(issue_permissions().as_slice())
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| "staff invite delivery unavailable")?;
-    Ok(match address {
-        Some((_, _, _, false, _)) => DeliveryDecision::AwaitingIssuerAuthority,
-        Some((_, _, _, true, true)) => DeliveryDecision::AwaitingApproval,
-        Some((email, locale, expires_at, true, false)) => DeliveryDecision::Send {
+    let address: Option<DeliveryStatus> = sqlx::query_as(DELIVERY_STATUS)
+        .bind(job.invite)
+        .bind(issue_permissions().as_slice())
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| "staff invite delivery unavailable")?;
+    let Some((email, locale, expires_at, expected, issuer_current, awaiting_approval)) = address
+    else {
+        return Ok(DeliveryDecision::Closed);
+    };
+    let Some(token) = key.open(&job.ciphertext) else {
+        return Ok(DeliveryDecision::KeyUnavailable);
+    };
+    Ok(if token_hash(&token) != expected {
+        DeliveryDecision::Closed
+    } else if !issuer_current {
+        DeliveryDecision::AwaitingIssuerAuthority
+    } else if awaiting_approval {
+        DeliveryDecision::AwaitingApproval
+    } else {
+        DeliveryDecision::Send {
             email,
             locale,
             token,
             expires_at,
-        },
-        None => DeliveryDecision::Closed,
+        }
     })
 }
 
@@ -424,8 +453,18 @@ impl<A: AccountStateReader> Invites<A> {
         if updated.rows_affected() != 1 {
             return Err(Error::Denied);
         }
-        sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE kind=$1 AND idempotency_key=$2 AND state='pending'")
-            .bind(MAIL_KIND).bind(id.to_string()).execute(&mut *tx).await?;
+        // The outbox row serializes approval with release. If it is still
+        // running, wake this exact claim when it defers.
+        sqlx::query(
+            "UPDATE outbox SET
+                run_after=CASE WHEN state='pending' THEN clock_timestamp() ELSE run_after END,
+                mail_wake_attempt=CASE WHEN state='running' THEN attempts END
+             WHERE kind=$1 AND idempotency_key=$2 AND state IN ('pending','running')",
+        )
+        .bind(MAIL_KIND)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
         record(
             &mut tx,
             actor.account,

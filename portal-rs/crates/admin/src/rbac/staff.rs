@@ -66,7 +66,7 @@ impl InvitationKey {
         Self::from_secret(&secret)
     }
 
-    pub(super) fn from_secret(secret: &str) -> Option<Self> {
+    pub fn from_secret(secret: &str) -> Option<Self> {
         if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
@@ -441,25 +441,38 @@ impl std::fmt::Debug for InvitationMail {
     }
 }
 
-/// Resolve the recipient and content only while the invitation is pending.
+#[derive(Debug)]
+pub enum InvitationDelivery {
+    Send(InvitationMail),
+    KeyUnavailable,
+    Closed,
+}
+
+/// Resolve the live invitation independently of the worker's signing key.
+/// A live row with a different token hash must survive a worker key mismatch.
 pub async fn mail(
     pool: &PgPool,
     key: &InvitationKey,
     invitation: Uuid,
     origin: &str,
-) -> Result<Option<InvitationMail>, sqlx::Error> {
-    let token = key.token(invitation);
-    let recipient: Option<(String, String)> = sqlx::query_as(
-        "SELECT i.email,coalesce(a.locale,i.locale)
+) -> Result<InvitationDelivery, sqlx::Error> {
+    let recipient: Option<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT i.email,coalesce(a.locale,i.locale),i.token_hash
         FROM staff_invitations i LEFT JOIN accounts a ON lower(a.email)=i.email
-        WHERE i.id=$1 AND i.token_hash=$2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+        WHERE i.id=$1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
           AND i.expires_at>clock_timestamp()",
     )
     .bind(invitation)
-    .bind(token_hash(&token))
     .fetch_optional(pool)
     .await?;
-    Ok(recipient.map(|(recipient, locale)| InvitationMail {
+    let Some((recipient, locale, expected)) = recipient else {
+        return Ok(InvitationDelivery::Closed);
+    };
+    let token = key.token(invitation);
+    if token_hash(&token) != expected {
+        return Ok(InvitationDelivery::KeyUnavailable);
+    }
+    Ok(InvitationDelivery::Send(InvitationMail {
         recipient,
         subject: crate::web::text(&locale, "invite-mail-subject"),
         body: format!(
@@ -467,4 +480,24 @@ pub async fn mail(
             crate::web::text(&locale, "invite-mail-body")
         ),
     }))
+}
+
+/// Older workers acknowledged a signing-key mismatch exactly like a send.
+/// Replay those indistinguishable legacy completions once while still live.
+pub async fn recover_mail(pool: &PgPool, key: &InvitationKey) -> Result<u64, sqlx::Error> {
+    crate::staff_invites::recover_mail(
+        pool,
+        "SELECT o.id,i.id::text,i.token_hash,i.expires_at
+         FROM outbox o JOIN staff_invitations i ON o.idempotency_key=i.id::text
+         WHERE o.kind=$1 AND o.mail_cancelled_at IS NULL
+           AND o.payload->>'invitation'=i.id::text AND ($2::uuid IS NULL OR o.id>$2)
+           AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp()
+           AND (o.state='dead' AND o.last_error='unknown job kind: email.staff_invitation'
+                OR o.mail_delivery_attempt IS DISTINCT FROM o.attempts
+                   AND (o.state='done' OR o.state='dead' AND o.last_error='lease expired on final attempt'))
+         ORDER BY o.id LIMIT 64 FOR UPDATE OF o,i SKIP LOCKED",
+        MAIL_JOB,
+        |id, expected| Uuid::parse_str(id).is_ok_and(|id| token_hash(&key.token(id)) == expected),
+    )
+    .await
 }

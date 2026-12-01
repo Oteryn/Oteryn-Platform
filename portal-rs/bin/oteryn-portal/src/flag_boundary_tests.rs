@@ -365,6 +365,16 @@ mod flag_boundary {
         run_case("staff_invite_returns_503_when_delivery_key_is_malformed", false)
     }
 
+    #[test]
+    fn invitation_mail_survives_wrong_keys_and_legacy_terminal_rows() -> TestResult {
+        run_case("invitation_mail_survives_wrong_keys_and_legacy_terminal_rows", false)
+    }
+
+    #[test]
+    fn invitation_flag_off_hides_routes_and_keeps_mail_pending() -> TestResult {
+        run_case("invitation_flag_off_hides_routes_and_keeps_mail_pending", false)
+    }
+
     fn run_case(test: &str, referrals_enabled: bool) -> TestResult {
         if std::env::var_os(CHILD).is_some() {
             return tokio::runtime::Builder::new_current_thread()
@@ -528,6 +538,20 @@ mod flag_boundary {
                     command.env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture");
                 }
             }
+        }
+        if matches!(test, "invitation_mail_survives_wrong_keys_and_legacy_terminal_rows"
+            | "invitation_flag_off_hides_routes_and_keeps_mail_pending")
+        {
+            command
+                .env("OTERYN_ADMIN_PANEL", if test.starts_with("invitation_flag_off") { "false" } else { "true" })
+                .env("OTERYN_SMTP_HOST", "localhost")
+                .env("OTERYN_SMTP_USERNAME", "local")
+                .env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture")
+                .env("OTERYN_SMTP_FROM", "security@example.test")
+                .env("OTERYN_MAIL_FROM", "portal@example.test")
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "flag-boundary-notification-key-00000000")
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://localhost/unsubscribe")
+                .env("OTERYN_RESET_DELIVERY_KEY", "02".repeat(32));
         }
         if test == "flags_off_keep_routes_jobs_and_tables_inert" {
             let route_dir = if route_profile.is_empty() {
@@ -785,6 +809,10 @@ mod flag_boundary {
                 return capture_enabled_routes(&pool, &profile).await;
             }
             match test {
+                "invitation_mail_survives_wrong_keys_and_legacy_terminal_rows"
+                | "invitation_flag_off_hides_routes_and_keeps_mail_pending" => {
+                    exercise_invitation_mail(&pool, test.starts_with("invitation_flag_off")).await
+                }
                 "staff_invite_returns_503_when_smtp_password_is_missing"
                 | "staff_invite_returns_503_when_smtp_password_is_empty"
                 | "staff_invite_returns_503_when_shared_smtp_sender_is_missing" => {
@@ -915,6 +943,291 @@ mod flag_boundary {
             Ok(())
         }
         .await;
+        if serve.is_finished() {
+            serve.await??;
+        } else {
+            serve.abort();
+            let _ = serve.await;
+        }
+        result
+    }
+
+    #[derive(Debug)]
+    struct PauseInviteDeferral {
+        handler: Arc<dyn Handler>,
+        observed: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl Handler for PauseInviteDeferral {
+        fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
+            self.handler.run(job)
+        }
+
+        fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+            Box::pin(async move {
+                let outcome = self.handler.deliver(job).await?;
+                assert!(matches!(outcome, DeliveryOutcome::Deferred));
+                self.observed.notify_one();
+                self.resume.notified().await;
+                Ok(outcome)
+            })
+        }
+    }
+
+    async fn capture_invitation_messages(
+        listener: &tokio::net::TcpListener,
+        count: usize,
+    ) -> TestResult<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut messages = Vec::new();
+        while messages.len() < count {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            socket.get_mut().write_all(b"220 localhost test SMTP\r\n").await?;
+            let mut command = String::new();
+            while socket.read_line(&mut command).await? > 0 {
+                let reply: &[u8] = if command.starts_with("DATA") {
+                    socket.get_mut().write_all(b"354 End with a dot\r\n").await?;
+                    let mut message = String::new();
+                    loop {
+                        command.clear();
+                        if socket.read_line(&mut command).await? == 0 {
+                            return Err("SMTP ended during message".into());
+                        }
+                        if command == ".\r\n" {
+                            break;
+                        }
+                        message.push_str(&command);
+                    }
+                    messages.push(message);
+                    b"250 Accepted\r\n"
+                } else if command.starts_with("QUIT") {
+                    socket.get_mut().write_all(b"221 Bye\r\n").await?;
+                    break;
+                } else {
+                    b"250 localhost\r\n"
+                };
+                socket.get_mut().write_all(reply).await?;
+                command.clear();
+            }
+        }
+        Ok(messages)
+    }
+
+    async fn exercise_invitation_mail(pool: &PgPool, flag_off: bool) -> TestResult {
+        use crate::registration_delivery::invitation_test_registry;
+        use oteryn_admin::{rbac::staff::MAIL_JOB, staff_invites::MAIL_KIND};
+        use sqlx::{query, query_scalar};
+
+        let (recipient, staff) = seed_browser_accounts(pool).await?;
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+            .fetch_one(pool).await?;
+        query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+            .bind(staff).bind(role).execute(pool).await?;
+        let address = std::env::var("OTERYN_BIND")?.parse()?;
+        let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
+        let result = async {
+            wait_for_serve(&serve, address).await?;
+            if flag_off {
+                let worker = configured(pool.clone()).await?;
+                for kind in [MAIL_KIND, MAIL_JOB] {
+                    assert!(worker.disabled.iter().any(|disabled| disabled == kind));
+                    let mut tx = pool.begin().await?;
+                    outbox::enqueue(&mut tx, kind, "{}", "queued-before-disable",
+                        time::OffsetDateTime::now_utc(), 5).await?;
+                    tx.commit().await?;
+                }
+                for path in ["/admin/staff-invites", "/admin/roles/invitations",
+                    "/en/staff-invite", "/pl/staff-invite",
+                    "/en/staff-invitation", "/pl/staff-invitation"] {
+                    for method in ["GET", "POST"] {
+                        let response = exchange(address, None, method, path).await?;
+                        assert_eq!(response.split_whitespace().nth(1), Some("404"), "{method} {path}");
+                    }
+                }
+                query("DELETE FROM web_sessions WHERE account_id=$1")
+                    .bind(recipient).execute(pool).await?;
+                let link = format!("/en/staff-invitation?token={}", "a".repeat(86));
+                let response = exchange(address, None, "GET", &link).await?;
+                assert_eq!(response.split_whitespace().nth(1), Some("404"));
+                let home = exchange(address, None, "GET", "/en/").await?;
+                assert_eq!(home.split_whitespace().nth(1), Some("200"));
+                assert!(!home.contains("/admin/staff-invites"));
+                assert!(!home.contains("/admin/roles/invitations"));
+                assert_eq!(worker.batch(pool).await?, 0);
+                let pending: i64 = query_scalar("SELECT count(*) FROM outbox WHERE state='pending' AND attempts=0")
+                    .fetch_one(pool).await?;
+                assert_eq!(pending, 2);
+                return Ok(());
+            }
+
+            query("UPDATE accounts SET email='role-live@example.test' WHERE id=$1")
+                .bind(recipient).execute(pool).await?;
+            crate::test_staff::browser(pool, recipient, &format!("__Host-oteryn_session={SESSION}")).await?;
+            let smtp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = smtp.local_addr()?.port();
+            for (label, path) in [
+                ("modern-pl", "/admin/staff-invites?lang=pl"),
+                ("modern-en", "/admin/staff-invites?lang=en"),
+                ("role-live", "/admin/roles/invitations"),
+                ("role-legacy", "/admin/roles/invitations"),
+                ("role-crash", "/admin/roles/invitations"),
+            ] {
+                let fields = format!("&email={label}%40example.test&role={role}&days=1&request_key={}&reason=Staff+fixture", Uuid::now_v7());
+                let created = exchange_with_fields(address, None, "POST", path, &fields).await?;
+                assert_eq!(created.split_whitespace().nth(1), Some("303"), "{label}: {created}");
+                let listed = exchange(address, None, "GET", path).await?;
+                assert!(listed.contains(&format!("{label}@example.test")), "{path}: {listed}");
+            }
+
+            // Model the old handlers at the retry limit. In particular the old
+            // role mailer returns success without a send when the key differs.
+            query("UPDATE outbox SET attempts=max_attempts-1").execute(pool).await?;
+            let jobs = outbox::claim(pool, 16, 60).await?;
+            assert_eq!(jobs.len(), 5);
+            for job in &jobs {
+                let email: String = query_scalar(
+                    "SELECT email FROM staff_invites WHERE id::text=($1::jsonb)->>'invite'
+                     UNION ALL SELECT email FROM staff_invitations WHERE id::text=($1::jsonb)->>'invitation'",
+                ).bind(&job.payload).fetch_one(pool).await?;
+                match email.split('@').next().ok_or("test email")? {
+                    "modern-en" => {
+                        assert!(outbox::finish(pool, job, Some("invalid staff invite ciphertext"), false).await?);
+                    }
+                    "role-legacy" => assert!(outbox::finish(pool, job, None, false).await?),
+                    "role-crash" => {
+                        query("UPDATE outbox SET leased_until=clock_timestamp() WHERE id=$1")
+                            .bind(job.id).execute(pool).await?;
+                    }
+                    _ => {
+                        // These two claims have not yet reached a delivery handler.
+                        query("UPDATE outbox SET state='pending',attempts=attempts-1,leased_until=NULL WHERE id=$1")
+                            .bind(job.id).execute(pool).await?;
+                    }
+                }
+            }
+
+            let wrong_worker = invitation_test_registry(pool.clone(), port, &"03".repeat(32), &"20".repeat(32))?;
+            assert_eq!(wrong_worker.batch(pool).await?, 2);
+            wrong_worker.schedule(pool).await?;
+            assert_eq!(wrong_worker.batch(pool).await?, 1);
+            let states: Vec<(String, i64)> = outbox::query_as(
+                "SELECT state,count(*) FROM outbox WHERE kind IN ($1,$2) AND mail_delivery_attempt IS NULL
+                 GROUP BY state ORDER BY state",
+            ).bind(MAIL_KIND).bind(MAIL_JOB).fetch_all(pool).await?;
+            assert_eq!(states, [("dead".into(), 2), ("done".into(), 1), ("pending".into(), 2)]);
+            assert!(tokio::time::timeout(Duration::from_millis(25), smtp.accept()).await.is_err());
+
+            // A fresh registry with the issuance keys recovers older rows and
+            // claims the two parked jobs once their backoff elapses.
+            let restored = invitation_test_registry(pool.clone(), port,
+                &std::env::var("OTERYN_RESET_DELIVERY_KEY")?, &std::env::var("OTERYN_MFA_KEY")?)?;
+            outbox::schedule(pool, "cleanup.staff-invite-rollback", 1).await?;
+            assert_eq!(restored.batch(pool).await?, 1);
+            query("UPDATE outbox SET run_after=clock_timestamp() WHERE state='pending' AND kind IN ($1,$2)")
+                .bind(MAIL_KIND).bind(MAIL_JOB).execute(pool).await?;
+            let (batch, received) = tokio::join!(
+                restored.batch(pool),
+                tokio::time::timeout(Duration::from_secs(5), capture_invitation_messages(&smtp, 5)),
+            );
+            assert_eq!(batch?, 5);
+            let messages = received??;
+            for message in messages {
+                let message = message.replace("=\r\n", "").replace("=3D", "=");
+                let url = message.lines().find(|line| line.starts_with("https://localhost/"))
+                    .ok_or("missing invitation link")?;
+                let path = url.strip_prefix("https://localhost").ok_or("mail origin")?;
+                let (_, token) = path.split_once("?token=").ok_or("mail token")?;
+                let matches: i64 = query_scalar(
+                    "SELECT (SELECT count(*) FROM staff_invites WHERE token_hash=$1)
+                          + (SELECT count(*) FROM staff_invitations WHERE token_hash=$1)",
+                ).bind(oteryn_identity::verify::token_hash(token)).fetch_one(pool).await?;
+                assert_eq!(matches, 1);
+                if message.contains("modern-pl@example.test") {
+                    assert!(path.starts_with("/pl/staff-invite?"));
+                } else if message.contains("modern-en@example.test") {
+                    assert!(path.starts_with("/en/staff-invite?"));
+                } else if message.contains("role-live@example.test") {
+                    assert!(path.starts_with("/en/staff-invitation?"));
+                    let confirmation = exchange(address, None, "GET", path).await?;
+                    assert_eq!(confirmation.split_whitespace().nth(1), Some("200"));
+                    let malformed = exchange(address, None, "GET", "/en/staff-invitation?token=invalid").await?;
+                    assert_eq!(malformed.split_whitespace().nth(1), Some("404"));
+                } else {
+                    assert!(path.starts_with("/pl/staff-invitation?"));
+                }
+            }
+            let delivered: i64 = query_scalar(
+                "SELECT count(*) FROM outbox WHERE kind IN ($1,$2) AND state='done' AND mail_delivery_attempt=attempts",
+            ).bind(MAIL_KIND).bind(MAIL_JOB).fetch_one(pool).await?;
+            assert_eq!(delivered, 5);
+            // Re-run the recovery handler via another schedule slot.
+            outbox::schedule(pool, "cleanup.staff-invite-rollback", 2).await?;
+            assert_eq!(restored.batch(pool).await?, 1);
+            assert_eq!(restored.batch(pool).await?, 0);
+            // Interleave a real browser approval with the worker after it has
+            // prepared a deferral and before it acknowledges that outcome.
+            let admin_role: Uuid = query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+                .fetch_one(pool).await?;
+            let path = "/admin/staff-invites?lang=pl";
+            let fields = format!("&email=protected%40example.test&role={admin_role}&request_key={}&reason=Staff+fixture", Uuid::now_v7());
+            let created = exchange_with_fields(address, None, "POST", path, &fields).await?;
+            assert_eq!(created.split_whitespace().nth(1), Some("303"));
+            let invite: Uuid = query_scalar(
+                "UPDATE staff_invites SET expires_at=clock_timestamp()+interval '40 seconds'
+                 WHERE email='protected@example.test' RETURNING id",
+            ).fetch_one(pool).await?;
+            query("UPDATE outbox SET run_after=clock_timestamp() WHERE kind=$1 AND idempotency_key=$2")
+                .bind(MAIL_KIND).bind(invite.to_string()).execute(pool).await?;
+            let old = outbox::claim(pool, 1, 60).await?.pop().ok_or("missing old claim")?;
+            assert!(outbox::finish(pool, &old, Some("unknown job kind: email.staff-invite"), true).await?);
+            outbox::schedule(pool, "cleanup.staff-invite-rollback", 3).await?;
+            assert_eq!(restored.batch(pool).await?, 1);
+
+            let approval = format!("&approve={invite}&reason=Independent+approval");
+            let rejected = exchange_with_fields(address, None, "POST", path, &approval).await?;
+            assert_eq!(rejected.split_whitespace().nth(1), Some("403"));
+            query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+                .bind(recipient).bind(admin_role).execute(pool).await?;
+            crate::test_staff::browser(pool, recipient, &format!("__Host-oteryn_session={STAFF_SESSION}")).await?;
+
+            let pause = Arc::new(PauseInviteDeferral {
+                handler: restored.handlers.get(MAIL_KIND).ok_or("missing staff invite handler")?.clone(),
+                observed: tokio::sync::Notify::new(),
+                resume: tokio::sync::Notify::new(),
+            });
+            let mut racing = Registry::default();
+            racing.register(MAIL_KIND, pause.clone())?;
+            let approve = async {
+                let result = async {
+                    tokio::time::timeout(Duration::from_secs(5), pause.observed.notified()).await?;
+                    let page = exchange(address, None, "GET", &format!("{path}&approval={invite}")).await?;
+                    assert!(page.contains("protected@example.test"), "{page}");
+                    let response = exchange_with_fields(address, None, "POST", path, &approval).await?;
+                    assert_eq!(response.split_whitespace().nth(1), Some("303"), "{response}");
+                    Ok::<_, Box<dyn std::error::Error>>(())
+                }.await;
+                pause.resume.notify_one();
+                result
+            };
+            let (batch, approved) = tokio::join!(racing.batch(pool), approve);
+            assert_eq!(batch?, 1);
+            approved?;
+            let (approved_by, due): (Uuid, bool) = outbox::query_as(
+                "SELECT i.approved_by,o.run_after<=clock_timestamp() FROM staff_invites i
+                 JOIN outbox o ON o.kind=$2 AND o.idempotency_key=i.id::text WHERE i.id=$1 AND o.state='pending'",
+            ).bind(invite).bind(MAIL_KIND).fetch_one(pool).await?;
+            assert_eq!((approved_by, due), (recipient, true));
+            let (batch, received) = tokio::join!(
+                restored.batch(pool),
+                tokio::time::timeout(Duration::from_secs(5), capture_invitation_messages(&smtp, 1)),
+            );
+            assert_eq!(batch?, 1);
+            assert!(received??[0].contains("protected@example.test"));
+            Ok(())
+        }.await;
         if serve.is_finished() {
             serve.await??;
         } else {

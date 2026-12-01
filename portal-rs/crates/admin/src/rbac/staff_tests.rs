@@ -230,10 +230,13 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         .await
         .unwrap();
     assert_eq!(payload, serde_json::json!({"invitation": id}));
-    let message = staff::mail(pool, &key, id, "https://portal.example.invalid")
-        .await
-        .unwrap()
-        .unwrap();
+    let staff::InvitationDelivery::Send(message) =
+        staff::mail(pool, &key, id, "https://portal.example.invalid")
+            .await
+            .unwrap()
+    else {
+        panic!("expected invitation mail");
+    };
     assert!(message.body.ends_with(&token));
 
     let foreign_proof = crate::test_staff::proof(pool, foreign).await.unwrap();
@@ -325,12 +328,12 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         Err(InviteError::Rbac(Error::Denied))
     ));
     staff::revoke(pool, &auth, actor, revoked).await.unwrap();
-    assert!(
+    assert!(matches!(
         staff::mail(pool, &key, revoked, "https://portal.example.invalid")
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap(),
+        staff::InvitationDelivery::Closed,
+    ));
     assert!(matches!(
         staff::accept(
             pool,
