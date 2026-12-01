@@ -1627,6 +1627,103 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
 }
 
 #[tokio::test]
+async fn coin_refund_worker_switch_preserves_and_recovers_sandbox_bookings() -> TestResult {
+    use oteryn_payments::refund_policy::{Dispatch, JOB_KIND, RECOVERY_JOB};
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let secrets = std::env::temp_dir().join(format!("refund-worker-{}", Uuid::now_v7()));
+    std::fs::create_dir(&secrets)?;
+    std::fs::write(secrets.join("api"), "sk_test_fixture00000000000000")?;
+    std::fs::write(secrets.join("webhook"), "whsec_fixture0000000000000000")?;
+    let lookup = |enabled, sandbox| {
+        let secrets = secrets.clone();
+        move |key: &str| Some(match key {
+            "OTERYN_REFUNDS_ENABLED" if enabled => "true".into(),
+            "PORTAL_COIN_PURCHASES_ENABLED" if sandbox => "true".into(),
+            "OTERYN_STRIPE_ENABLED" if !sandbox => "true".into(),
+            "OTERYN_ENV" => "testing".into(),
+            "OTERYN_PUBLIC_ORIGIN" => "https://example.test".into(),
+            "OTERYN_STRIPE_MERCHANT_ACCOUNT" => "acct_fixture".into(),
+            "OTERYN_STRIPE_SECRET_KEY_FILE" => secrets.join("api").to_string_lossy().into_owned(),
+            "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => secrets.join("webhook").to_string_lossy().into_owned(),
+            "PORTAL_COIN_PACKAGES" => r#"[{"id":"01934f10-7c02-7001-805b-3b1122334402","title":"100 coins","coins":100,"price":{"minor_units":499,"currency":"PLN","exponent":2},"valid_for_seconds":120}]"#.into(),
+            _ => return None,
+        })
+    };
+    let sandbox = Dispatch::configured(db.pool.clone(), lookup(true, true)).ok_or("sandbox config")?;
+    let mut stripe = Registry::default();
+    stripe.coin_refunds(Dispatch::configured(db.pool.clone(), lookup(true, false)).ok_or("Stripe config")?)?;
+    let mut worker = Registry::default();
+    worker.coin_refunds(sandbox.clone())?;
+    worker.cleanup(RECOVERY_JOB, 60, Arc::new(
+        Dispatch::configured_recovery(db.pool.clone(), lookup(true, true)).ok_or("sandbox recovery config")?
+    ))?;
+    assert!(Dispatch::configured(db.pool.clone(), lookup(false, true)).is_none());
+    assert!(Dispatch::configured_recovery(db.pool.clone(), lookup(false, true)).is_none());
+
+    for (original_state, attempts) in [("pending", 0), ("running", 3), ("running", 10), ("dead", 10)] {
+        let account = Uuid::now_v7();
+        let intent = Uuid::now_v7();
+        let order = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+               VALUES($1,$2,'test-only','active',now(),'en')")
+            .bind(account).bind(format!("{account}@example.test")).execute(&mut *tx).await?;
+        query("WITH quote AS (
+                   INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+                   VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,'testing',now()) RETURNING id,package_id
+               ), intent AS (
+                   INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                   VALUES($2,$1,'test',$2::uuid::text,499,'PLN','succeeded') RETURNING id
+               ), invoice AS (
+                   INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+                   SELECT uuidv7(),id,$1,499,'PLN' FROM intent RETURNING id
+               )
+               INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
+                   minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
+               SELECT $3,$1,uuidv7(),quote.id,package_id,100,499,'PLN',2,'testing',intent.id,'paid','COIN_ORDER_PAID',invoice.id
+               FROM quote CROSS JOIN intent CROSS JOIN invoice")
+            .bind(account).bind(intent).bind(order).execute(&mut *tx).await?;
+        query("INSERT INTO wallet_accounts(account_id) VALUES($1)").bind(account).execute(&mut *tx).await?;
+        query("INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,100)")
+            .bind(intent).bind(account).execute(&mut *tx).await?;
+        query("INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+               VALUES(uuidv7(),$1,$2,100,0)").bind(intent).bind(account).execute(&mut *tx).await?;
+        query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,
+                   method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+               VALUES($1,$2,$3,'test',$3::uuid::text,'test:sandbox',true,now(),now(),0,'fixture',100,100)")
+            .bind(order).bind(account).bind(intent).execute(&mut *tx).await?;
+        sandbox.queue_in(&mut tx, intent, request, Some(100), account, Some(account)).await?;
+        let job: Uuid = query_scalar("UPDATE outbox SET state=$3,attempts=$4,
+                    leased_until=CASE WHEN $3='running' THEN now() END
+               WHERE kind=$1 AND idempotency_key=$2 RETURNING id")
+            .bind(JOB_KIND).bind(order.to_string()).bind(original_state).bind(attempts)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        assert_eq!(stripe.batch(&db.pool).await?, 0);
+        let preserved: (String, i32) = sqlx::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+            .bind(job).fetch_one(&db.pool).await?;
+        assert_eq!(preserved, (original_state.into(), attempts));
+
+        worker.batch(&db.pool).await?;
+        if attempts == 10 {
+            db.enqueue(RECOVERY_JOB, &order.to_string(), 1).await?;
+            assert_eq!(worker.batch(&db.pool).await?, 1);
+        }
+        assert_eq!(worker.batch(&db.pool).await?, 0);
+        let settled: (String, i32, String, i64) = sqlx::query_as(
+            "SELECT j.state,j.attempts,o.state,
+                 (SELECT count(*) FROM audit_log WHERE request_id=$3 AND action='coin_purchase.refund_dispatched')
+             FROM outbox j,coin_purchase_orders o WHERE j.id=$1 AND o.id=$2"
+        ).bind(job).bind(order).bind(request).fetch_one(&db.pool).await?;
+        assert_eq!(settled, ("done".into(), (attempts + 1).min(10), "refunded".into(), 1));
+    }
+    std::fs::remove_dir_all(secrets)?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestResult {
     use oteryn_admin::commerce::*;
     // A child process supplies enabled configuration without racing global

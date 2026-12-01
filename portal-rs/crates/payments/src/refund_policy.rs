@@ -8,7 +8,7 @@ use crate::{
 use oteryn_db::outbox::{self, Job};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 
 use uuid::Uuid;
 
@@ -74,6 +74,15 @@ pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
 pub(crate) const REFUSED_CODE: &str = "COIN_ORDER_REFUND_REFUSED";
 pub(crate) const PARTIAL_CODE: &str = "COIN_ORDER_PARTIALLY_REFUNDED";
+
+// Shared by checkout eligibility, dispatch and authoritative readback.
+pub(crate) const STRIPE_CAPTURE_BINDING: &str = "s.order_id=o.id AND c.order_id=o.id
+    AND s.captured_at IS NOT NULL AND p.provider_reference=s.session_id
+    AND c.payment_intent=s.payment_intent AND c.environment=o.environment
+    AND c.minor_units=p.amount AND c.currency=p.currency";
+
+const JOB_ORDER: &str = "o.id=CASE WHEN pg_input_is_valid(j.idempotency_key,'uuid')
+                                  THEN j.idempotency_key::uuid END";
 
 #[derive(Clone, Debug)]
 pub struct Dispatch {
@@ -146,8 +155,12 @@ impl Dispatch {
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<impl outbox::Cleanup> {
-        if CoinSettings::from_lookup(&lookup).enabled {
-            return None;
+        let sandbox = CoinSettings::from_lookup(&lookup);
+        let enabled = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
+        if sandbox.enabled {
+            return enabled.then(|| {
+                Self::for_checkout(pool, sandbox.environment, None).with_recovery_flags(lookup)
+            });
         }
         Self::configured_stripe(pool, &lookup).map(|dispatch| dispatch.with_recovery_flags(lookup))
     }
@@ -155,6 +168,89 @@ impl Dispatch {
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
         let (settings, stripe) = StripeProvider::configured(pool.clone(), lookup)?;
         Some(Self::for_checkout(pool, settings.environment, Some(stripe)))
+    }
+
+    fn provider(&self) -> &'static str {
+        if self.stripe.is_some() {
+            "stripe"
+        } else {
+            "test"
+        }
+    }
+
+    /// Requires the caller's order and payment intent aliases `o` and `p`.
+    fn push_binding(&self, query: &mut QueryBuilder<Postgres>) {
+        query.push(" AND o.environment=").push_bind(&self.environment)
+            .push(" AND p.provider=").push_bind(self.provider())
+            .push(" AND p.account_id=o.payer_account_id AND p.amount=o.minor_units AND p.currency=o.currency");
+        if let Some(stripe) = &self.stripe {
+            query
+                .push(
+                    " AND EXISTS (SELECT FROM stripe_capture_evidence c
+                         JOIN stripe_checkouts s USING (order_id) WHERE ",
+                )
+                .push(STRIPE_CAPTURE_BINDING)
+                .push(" AND c.merchant=")
+                .push_bind(stripe.merchant())
+                .push(")");
+        }
+    }
+
+    pub(crate) fn push_checkout_binding(&self, query: &mut QueryBuilder<Postgres>) {
+        query
+            .push(" AND o.state='paid' AND o.code=")
+            .push_bind(crate::coin::OrderState::Paid.code())
+            .push(" AND NOT o.review_required AND p.state='succeeded'");
+        self.push_binding(query);
+    }
+
+    pub(crate) async fn offers_checkout(
+        &self,
+        order: Uuid,
+        payer: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let mut query = QueryBuilder::new(
+            "SELECT EXISTS (SELECT FROM coin_purchase_orders o
+             JOIN payment_intents p ON p.id=o.payment_intent_id WHERE o.id=",
+        );
+        query
+            .push_bind(order)
+            .push(" AND o.payer_account_id=")
+            .push_bind(payer);
+        self.push_checkout_binding(&mut query);
+        query
+            .push(")")
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    /// Keep a differently configured worker from claiming or exhausting this booking.
+    pub fn push_outbox_scope(&self, query: &mut QueryBuilder<Postgres>) {
+        query
+            .push(" AND (j.kind<>")
+            .push_bind(JOB_KIND)
+            .push(
+                " OR EXISTS (SELECT FROM coin_purchase_orders o
+                   JOIN payment_intents p ON p.id=o.payment_intent_id WHERE ",
+            )
+            .push(JOB_ORDER);
+        self.push_binding(query);
+        query.push("))");
+    }
+
+    async fn check_binding_in(
+        &self,
+        tx: &mut PgConnection,
+        order: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let mut query = QueryBuilder::new(
+            "SELECT EXISTS (SELECT FROM coin_purchase_orders o
+             JOIN payment_intents p ON p.id=o.payment_intent_id WHERE o.id=",
+        );
+        query.push_bind(order);
+        self.push_binding(&mut query);
+        query.push(")").build_query_scalar().fetch_one(tx).await
     }
 
     /// Staff authorization and four-eyes approval belong to Commerce.
@@ -234,18 +330,13 @@ impl Dispatch {
         coins: Option<i64>,
         payer: Option<Uuid>,
     ) -> Result<Refund, Refusal> {
-        let provider = if self.stripe.is_some() {
-            "stripe"
-        } else {
-            "test"
-        };
         let (state, account, captured_minor, captured_currency): (String, Uuid, i64, String) =
             sqlx::query_as(
                 "SELECT state,account_id,amount,currency FROM payment_intents
              WHERE id=$1 AND provider=$2 AND ($3::uuid IS NULL OR account_id=$3) FOR UPDATE",
             )
             .bind(intent)
-            .bind(provider)
+            .bind(self.provider())
             .bind(payer)
             .fetch_optional(&mut *tx)
             .await?
@@ -273,7 +364,11 @@ impl Dispatch {
             Some(binding) if binding == (request_id, coins) => (),
             Some(_) => return Err(Refusal::AlreadyRequested),
             None => {
-                if state != "succeeded" || purchase.state != "paid" || purchase.review_required {
+                if state != "succeeded"
+                    || purchase.state != "paid"
+                    || purchase.review_required
+                    || !self.check_binding_in(tx, purchase.id).await?
+                {
                     return Err(Refusal::UnavailablePurchase);
                 }
                 check_in(tx, purchase.payer_account_id, purchase.id, coins).await?;
@@ -309,6 +404,9 @@ impl Dispatch {
         let purchase = lock_delivery_in(&mut tx, refund, &self.environment).await?;
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
+        }
+        if !self.check_binding_in(&mut tx, purchase.id).await? {
+            return Err(Error::Unavailable);
         }
         let send = purchase.state == "paid" && !purchase.review_required;
         let mut tagged = true;
@@ -376,24 +474,27 @@ impl Dispatch {
         refund: &Refund,
         tagged: bool,
     ) -> Result<(), Error> {
-        let capture: RefundReadback = sqlx::query_as(
+        let mut query = QueryBuilder::new(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
-             FROM stripe_capture_evidence c
-             JOIN stripe_checkouts s USING(order_id)
+             FROM stripe_capture_evidence c JOIN stripe_checkouts s USING (order_id)
              JOIN coin_purchase_orders o ON o.id=c.order_id
-             JOIN payment_intents i ON i.id=o.payment_intent_id
-             WHERE c.order_id=$1 AND i.id=$2 AND i.provider='stripe'
-               AND i.provider_reference=s.session_id AND c.payment_intent=s.payment_intent
-               AND c.environment=$3 AND o.environment=$3 AND c.merchant=$4
-               AND i.currency=c.currency AND i.amount=c.minor_units",
-        )
-        .bind(refund.order)
-        .bind(refund.intent)
-        .bind(&self.environment)
-        .bind(stripe.merchant())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Unavailable)?;
+             JOIN payment_intents p ON p.id=o.payment_intent_id
+             WHERE p.provider='stripe' AND ",
+        );
+        let capture: RefundReadback = query
+            .push(STRIPE_CAPTURE_BINDING)
+            .push(" AND o.id=")
+            .push_bind(refund.order)
+            .push(" AND p.id=")
+            .push_bind(refund.intent)
+            .push(" AND o.environment=")
+            .push_bind(&self.environment)
+            .push(" AND c.merchant=")
+            .push_bind(stripe.merchant())
+            .build_query_as()
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::Unavailable)?;
         let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
@@ -671,38 +772,62 @@ pub(crate) async fn resolve_reversal_refund_in(
 
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
-        Box::pin(async { self.recover_dead().await.map_err(|error| error.to_string()) })
+        Box::pin(async { self.recover_due().await.map_err(|error| error.to_string()) })
     }
 }
 
 impl Dispatch {
-    async fn recover_dead(&self) -> Result<(), Error> {
-        let Some(stripe) = &self.stripe else {
+    async fn recover_due(&self) -> Result<(), Error> {
+        if self.stripe.is_none() && !self.recovery_post_enabled {
             return Ok(());
-        };
-        // Back off before releasing the claim. Recovery may send the first
-        // POST for the booking, but never resets the existing POST budget.
-        let job: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+        }
+        // Reserve the original row until the backoff expires. An expired
+        // running row becomes pending (or dead on its final attempt), which
+        // fences its previous lease without consuming another payout attempt.
+        let mut query = QueryBuilder::new(
             "WITH due AS (
                  SELECT j.id,o.id AS order_id FROM outbox j
-                 JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
-                 JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
-                   AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
-                   AND EXISTS (SELECT FROM wallet_incoming_capacity w
-                               WHERE w.id::text=j.payload->>'request_id'
-                                 AND w.account_id=o.payer_account_id)
-                 ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+                 JOIN coin_purchase_orders o ON ",
+        );
+        query
+            .push(JOB_ORDER)
+            .push(
+                " JOIN payment_intents p ON p.id=o.payment_intent_id
+                    CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
+                              THEN (j.payload->>'request_id')::uuid END AS request_id) booking
+                    LEFT JOIN wallet_incoming_capacity w ON w.account_id=o.payer_account_id
+                      AND w.id=booking.request_id
+                    WHERE j.kind=",
+            )
+            .push_bind(JOB_KIND)
+            .push(" AND j.run_after<=statement_timestamp() AND (j.state='dead'");
+        if self.stripe.is_some() && !self.recovery_post_enabled {
+            query.push(
+                " OR ((j.state='pending' OR
+                               (j.state='running' AND j.leased_until<=statement_timestamp()))
+                         AND EXISTS (SELECT FROM audit_log a
+                                     WHERE a.request_id=booking.request_id
+                                       AND a.action='coin_purchase.refund_attempted'))",
+            );
+        }
+        // Capacity identifies an unsettled booking. Also acknowledge a payout
+        // if a worker stopped after committing settlement but before finishing
+        // the outbox row.
+        query.push(") AND (w.id IS NOT NULL OR EXISTS (
+                     SELECT FROM audit_log a WHERE a.request_id=booking.request_id
+                       AND a.action IN ('coin_purchase.refund_dispatched',
+                                        'coin_purchase.refund_refused','coin_purchase.refund_superseded')))");
+        self.push_binding(&mut query);
+        query.push(" ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,due.order_id,j.payload::text",
-        )
-        .bind(JOB_KIND)
-        .bind(&self.environment)
-        .bind(stripe.merchant())
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some((job, order, payload)) = job else {
+             UPDATE outbox j SET run_after=statement_timestamp()+interval '5 minutes',
+               state=CASE WHEN j.state='dead' OR j.attempts>=j.max_attempts THEN 'dead' ELSE 'pending' END,
+               leased_until=NULL, updated_at=statement_timestamp()
+             FROM due WHERE j.id=due.id
+             RETURNING j.id,due.order_id,j.payload::text,j.state,j.attempts,j.run_after");
+        let job: Option<(Uuid, Uuid, String, String, i32, outbox::OffsetDateTime)> =
+            query.build_query_as().fetch_optional(&self.pool).await?;
+        let Some((job, order, payload, state, attempts, reserved_until)) = job else {
             return Ok(());
         };
         if payload.len() > 1024 {
@@ -718,8 +843,21 @@ impl Dispatch {
             StripePost::ReadOnly
         };
         self.deliver_refund(&refund, post).await?;
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        let acknowledged = sqlx::query(
+            "UPDATE outbox SET state='done',last_error=NULL,updated_at=now()
+                     WHERE id=$1 AND state=$2 AND attempts=$3 AND run_after=$4 AND run_after>now()",
+        )
+        .bind(job)
+        .bind(state)
+        .bind(attempts)
+        .bind(reserved_until)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if !acknowledged {
+            return Err(Error::Unavailable);
+        }
         Ok(())
     }
 }

@@ -498,6 +498,151 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
 }
 
 #[tokio::test]
+async fn postgres_staff_refund_rechecks_stripe_merchant_at_approval()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_payments::refund_policy::{Dispatch, Refusal};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let secrets = std::env::temp_dir().join(format!("refund-approval-{}", Uuid::now_v7()));
+    std::fs::create_dir(&secrets)?;
+    std::fs::write(secrets.join("api"), "sk_test_fixture00000000000000")?;
+    std::fs::write(secrets.join("webhook"), "whsec_fixture0000000000000000")?;
+    let commerce = |merchant: &str, refunds| {
+        let mut effects = domain_effects(h.pool.clone(), flags(), None);
+        effects.payments.coin_refunds = Dispatch::configured(h.pool.clone(), |key| {
+            Some(match key {
+                "OTERYN_REFUNDS_ENABLED" if refunds => "true".into(),
+                "OTERYN_STRIPE_ENABLED" => "true".into(),
+                "OTERYN_STRIPE_MERCHANT_ACCOUNT" => merchant.into(),
+                "OTERYN_ENV" => "testing".into(),
+                "OTERYN_PUBLIC_ORIGIN" => "https://staff.test".into(),
+                "OTERYN_STRIPE_SECRET_KEY_FILE" => secrets.join("api").to_string_lossy().into_owned(),
+                "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => secrets.join("webhook").to_string_lossy().into_owned(),
+                "PORTAL_COIN_PACKAGES" => r#"[{"id":"01934f10-7c02-7001-805b-3b1122334402","title":"100 coins","coins":100,"price":{"minor_units":499,"currency":"PLN","exponent":2},"valid_for_seconds":120}]"#.into(),
+                _ => return None,
+            })
+        });
+        assert_eq!(effects.payments.coin_refunds.is_some(), refunds);
+        Commerce::new(h.pool.clone(), Authority(h.pool.clone()), effects, flags())
+    };
+    let intent = Uuid::now_v7();
+    let order = Uuid::now_v7();
+    sqlx::query("WITH payment AS (
+        INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+        VALUES($1,$2,'stripe','cs_test_fixture',499,'PLN','succeeded') RETURNING id
+    ), invoice AS (
+        INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+        SELECT uuidv7(),id,$2,499,'PLN' FROM payment RETURNING id
+    ), quote AS (
+        INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+        VALUES(uuidv7(),$2,uuidv7(),100,499,'PLN',2,'stripe:testing',now()) RETURNING id,package_id
+    ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
+        minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
+      SELECT $3,$2,uuidv7(),quote.id,package_id,100,499,'PLN',2,'stripe:testing',payment.id,'paid','COIN_ORDER_PAID',invoice.id
+      FROM payment CROSS JOIN invoice CROSS JOIN quote")
+        .bind(intent).bind(h.target).bind(order).execute(&h.pool).await?;
+    let mut tx = h.pool.begin().await?;
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(h.target)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,100)",
+    )
+    .bind(intent)
+    .bind(h.target)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+                 VALUES(uuidv7(),$1,$2,100,0)",
+    )
+    .bind(intent)
+    .bind(h.target)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,
+                   method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+                 VALUES($1,$2,$3,'stripe','ch_fixture','stripe:card',true,now(),now(),0,'fixture',100,100)")
+        .bind(order).bind(h.target).bind(intent).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let first = context(&h.pool, h.actor).await;
+    let second = context(&h.pool, h.second).await;
+    let original = commerce("acct_original", true);
+    let unavailable = |result| {
+        matches!(
+            result,
+            Err(Error::RefundPolicy(Refusal::UnavailablePurchase))
+        )
+    };
+    assert!(unavailable(
+        original
+            .submit(first, request(intent, Command::Refund))
+            .await
+    ));
+
+    sqlx::query("WITH checkout AS (
+        INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+        VALUES($1,'cs_test_fixture','pi_fixture',now()) RETURNING order_id
+    ), binding AS (
+        INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+        SELECT order_id,'stripe:testing','acct_original',uuidv7(),499,'PLN','fixture','bound'
+         FROM checkout RETURNING order_id
+    ) INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,
+               method,market,authentication,minor_units,currency)
+      SELECT order_id,'stripe:testing','acct_original','ch_fixture','pi_fixture',now(),'card','PL','authenticated',499,'PLN'
+        FROM binding").bind(order).execute(&h.pool).await?;
+    let requested = request(intent, Command::RefundCoins { coins: 40 });
+    assert!(original.submit(first, requested.clone()).await?.pending);
+    let switched = commerce("acct_changed", true);
+    assert!(unavailable(
+        switched
+            .submit(first, request(intent, Command::Refund))
+            .await
+    ));
+    assert!(unavailable(
+        switched.approve(second, requested.request_id).await
+    ));
+    assert!(matches!(
+        commerce("acct_original", false)
+            .approve(second, requested.request_id)
+            .await,
+        Err(Error::Disabled)
+    ));
+    assert!(matches!(
+        original.approve(first, requested.request_id).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(h.count("outbox").await, 0);
+    assert_eq!(h.count("wallet_entries").await, 1);
+    assert!(
+        !original
+            .approve(second, requested.request_id)
+            .await?
+            .pending
+    );
+    assert!(
+        original
+            .approve(second, requested.request_id)
+            .await?
+            .replayed
+    );
+    assert_eq!(h.count("outbox").await, 1);
+    assert_eq!(h.count("wallet_entries").await, 2);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1")
+            .bind(order)
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(remaining, 60);
+    std::fs::remove_dir_all(secrets)?;
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_payments_review_and_refund_queue_without_forged_settlement() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(h) = Harness::new().await else {

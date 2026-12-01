@@ -13,10 +13,12 @@ use oteryn_store::account::{
     PREMIUM_PAGE_SIZE, PremiumEvent, PremiumHistoryQuery, premium_history,
 };
 use oteryn_web::session::{BrowserSession, SessionLayer};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, QueryBuilder, Row};
 use std::{future::Future, pin::Pin};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
+
+use crate::{coin_store::CoinPurchases, refund_policy::Dispatch};
 
 /// Implemented only by server-side session adapters, never from request parameters.
 pub trait CurrentAccount {
@@ -35,12 +37,23 @@ pub struct Flags {
 
 /// Route construction keeps the feature absent by default, including receipts.
 pub fn router(pool: PgPool, flags: Flags) -> Router {
+    router_with_checkout(pool, flags, None)
+}
+
+pub(crate) fn router_with_checkout(
+    pool: PgPool,
+    flags: Flags,
+    refunds: Option<Dispatch>,
+) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
     Router::new()
         .route("/{lang}/panel/premium", get(premium))
-        .route("/{lang}/panel/payments", get(history))
+        .route(
+            "/{lang}/panel/payments",
+            get(history).layer(Extension(refunds)),
+        )
         .route("/{lang}/panel/payments/receipts/{id}", get(receipt))
         .route_layer(middleware::from_fn_with_state(
             SessionLayer::new(pool.clone()),
@@ -50,13 +63,14 @@ pub fn router(pool: PgPool, flags: Flags) -> Router {
         .with_state(pool)
 }
 
-pub fn configured_router(pool: PgPool) -> Router {
-    router(
+pub fn configured_router(pool: PgPool, checkout: Option<&CoinPurchases>) -> Router {
+    router_with_checkout(
         pool,
         Flags {
             panel_premium_payments: std::env::var("PANEL_PREMIUM_PAYMENTS").as_deref()
                 == Ok("true"),
         },
+        checkout.and_then(CoinPurchases::refund_dispatcher).cloned(),
     )
 }
 
@@ -353,20 +367,28 @@ async fn entries(
     account: Uuid,
     page: u32,
     locale: Locale,
+    refunds: Option<&Dispatch>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let show_refunds = std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true");
-    let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
+    let mut query = QueryBuilder::new(
+        "SELECT p.id,p.amount,p.currency,
         CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
              WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
-             ELSE p.state END AS state,p.created_at,i.id AS receipt,
-        CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
-             THEN o.id END AS refund_order
-        FROM payment_intents p
+             ELSE p.state END AS state,p.created_at,i.id AS receipt, ",
+    );
+    if let Some(refunds) = refunds {
+        query.push("CASE WHEN o.id IS NOT NULL");
+        refunds.push_checkout_binding(&mut query);
+        query.push(" THEN o.id END");
+    } else {
+        query.push("NULL::uuid");
+    }
+    let rows = query.push(" AS refund_order FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
-        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
-        .bind(account).bind(i64::from(page - 1) * 20).fetch_all(pool).await?;
+        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=")
+        .push_bind(account).push(" ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET ")
+        .push_bind(i64::from(page - 1) * 20).build().fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
             Ok(Entry {
@@ -381,12 +403,9 @@ async fn entries(
                 date: row.try_get::<OffsetDateTime, _>("created_at")?.to_string(),
                 receipt: row.try_get("receipt")?,
                 payment: None,
-                refund_checkout: if show_refunds {
-                    row.try_get::<Option<Uuid>, _>("refund_order")?
-                        .map(crate::coin::checkout_path)
-                } else {
-                    None
-                },
+                refund_checkout: row
+                    .try_get::<Option<Uuid>, _>("refund_order")?
+                    .map(crate::coin::checkout_path),
             })
         })
         .collect()
@@ -394,6 +413,7 @@ async fn entries(
 async fn history(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
+    Extension(refunds): Extension<Option<Dispatch>>,
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
 ) -> Result<Response, StatusCode> {
@@ -405,7 +425,7 @@ async fn history(
     let number = paging(query.as_deref())?;
     let mut page = Page::new(locale, "payments");
     page.sandbox_label = crate::coin_http::browser::enabled().then(|| locale.text("sandbox-title"));
-    page.rows = entries(&pool, account, number, locale)
+    page.rows = entries(&pool, account, number, locale, refunds.as_ref())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if page.rows.len() > 20 {

@@ -1,6 +1,7 @@
 //! Transactional, at-least-once job delivery. Handlers must make their effects idempotent.
 
 use sqlx::Connection;
+use sqlx::QueryBuilder;
 pub use sqlx::types::{Uuid, time::OffsetDateTime};
 pub use sqlx::{Error, PgPool, Postgres, Transaction};
 use std::time::Duration;
@@ -77,6 +78,19 @@ pub async fn claim_excluding_with_deadline(
     budget: Duration,
     disabled: &[String],
 ) -> Result<Vec<Job>, Error> {
+    claim_matching_with_deadline(pool, batch, lease_seconds, budget, disabled, |_| {}).await
+}
+
+/// A consumer can add a bound SQL predicate on the candidate outbox row (`j`).
+/// Apply the same scope before expiring final attempts and before claiming.
+pub async fn claim_matching_with_deadline(
+    pool: &PgPool,
+    batch: i64,
+    lease_seconds: i32,
+    budget: Duration,
+    disabled: &[String],
+    filter: impl Fn(&mut QueryBuilder<Postgres>),
+) -> Result<Vec<Job>, Error> {
     if !(1..=1000).contains(&batch) || !(1..=86400).contains(&lease_seconds) {
         return Err(Error::Protocol(
             "invalid outbox batch or lease duration".into(),
@@ -93,36 +107,39 @@ pub async fn claim_excluding_with_deadline(
             .execute(&mut *tx)
             .await?;
         // Exhausted jobs also become dead after a crash on their final attempt.
-        sqlx::query(
+        let mut exhausted = QueryBuilder::new(
             "WITH exhausted AS (
-           SELECT id FROM outbox WHERE state = 'running' AND leased_until <= now()
-             AND attempts >= max_attempts AND NOT (kind = ANY($2)) ORDER BY leased_until
-           FOR UPDATE SKIP LOCKED LIMIT $1
+           SELECT j.id FROM outbox j WHERE j.state = 'running' AND j.leased_until <= now()
+             AND j.attempts >= j.max_attempts AND NOT (j.kind = ANY(",
+        );
+        exhausted.push_bind(disabled).push("))");
+        filter(&mut exhausted);
+        exhausted.push(" ORDER BY j.leased_until FOR UPDATE OF j SKIP LOCKED LIMIT ")
+            .push_bind(batch)
+            .push("
          )
          UPDATE outbox o SET state = 'dead', leased_until = NULL,
            last_error = 'lease expired on final attempt', updated_at = now()
-         FROM exhausted WHERE o.id = exhausted.id",
-        )
-        .bind(batch)
-        .bind(disabled)
-        .execute(&mut *tx)
-        .await?;
-        let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+         FROM exhausted WHERE o.id = exhausted.id");
+        exhausted.build().execute(&mut *tx).await?;
+        let mut due = QueryBuilder::new(
             "WITH due AS (
-           SELECT id FROM outbox WHERE state IN ('pending','running') AND NOT (kind = ANY($3)) AND (
-             (state = 'pending' AND run_after <= now()) OR
-             (state = 'running' AND leased_until <= now() AND attempts < max_attempts))
-           ORDER BY run_after, id FOR UPDATE SKIP LOCKED LIMIT $1
+           SELECT j.id FROM outbox j WHERE j.state IN ('pending','running') AND NOT (j.kind = ANY(",
+        );
+        due.push_bind(disabled).push(")) AND (
+             (j.state = 'pending' AND j.run_after <= now()) OR
+             (j.state = 'running' AND j.leased_until <= now() AND j.attempts < j.max_attempts))");
+        filter(&mut due);
+        due.push(" ORDER BY j.run_after, j.id FOR UPDATE OF j SKIP LOCKED LIMIT ")
+            .push_bind(batch)
+            .push("
          )
          UPDATE outbox o SET state = 'running', attempts = attempts + 1,
-           leased_until = now() + make_interval(secs => $2), updated_at = now()
-         FROM due WHERE o.id = due.id RETURNING o.id, o.kind, o.payload::text, o.attempts",
-        )
-        .bind(batch)
-        .bind(f64::from(lease_seconds))
-        .bind(disabled)
-        .fetch_all(&mut *tx)
-        .await?;
+           leased_until = now() + make_interval(secs => ")
+            .push_bind(f64::from(lease_seconds))
+            .push("), updated_at = now()
+         FROM due WHERE o.id = due.id RETURNING o.id, o.kind, o.payload::text, o.attempts");
+        let rows: Vec<(Uuid, String, String, i32)> = due.build_query_as().fetch_all(&mut *tx).await?;
         tx.commit().await?;
         Ok(rows
             .into_iter()

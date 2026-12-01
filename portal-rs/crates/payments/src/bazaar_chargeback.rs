@@ -189,8 +189,8 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    pub(crate) fn refund_dispatcher(&self) -> Option<&crate::refund_policy::Dispatch> {
+        self.refunds.as_ref()
     }
 
     pub async fn refund_order(
