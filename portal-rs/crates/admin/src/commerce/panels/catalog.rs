@@ -44,6 +44,7 @@ struct Page {
     offers: Vec<Offer>,
     proposals: Vec<(String, i64)>,
     revisions: Vec<Comparison>,
+    next_revision: Option<String>,
     activation: bool,
 }
 
@@ -63,6 +64,7 @@ const GENERATION: &str =
     "SELECT COALESCE(max(activation_sequence),0) FROM store_catalog_activations";
 const DOCUMENT: &str =
     "SELECT canonical_bytes FROM store_price_list_imports WHERE catalog_revision=$1";
+const REVISION_PAGE_SIZE: usize = 10;
 
 fn parse(bytes: &[u8]) -> Result<Catalog, Error> {
     Catalog::parse(bytes).map_err(|_| Error::Unavailable)
@@ -113,18 +115,30 @@ async fn offer_page(
         offers,
         proposals,
         revisions: vec![],
+        next_revision: None,
         activation: false,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionQuery {
+    lang: Option<String>,
+    before: Option<String>,
 }
 
 async fn revisions(
     State(pool): State<PgPool>,
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
-    Query(query): Query<Language>,
+    Query(query): Query<RevisionQuery>,
 ) -> Response {
     let chrome = localized(chrome, query.lang.as_deref());
-    match revision_page(&pool, &session, chrome.clone()).await {
+    let before = query.before.as_deref();
+    if before.is_some_and(|revision| !revision_valid(revision)) {
+        return Error::Invalid.response(&chrome);
+    }
+    match revision_page(&pool, &session, chrome.clone(), before).await {
         Ok(page) => render(&page),
         Err(error) => error.response(&chrome),
     }
@@ -134,6 +148,7 @@ async fn revision_page(
     pool: &PgPool,
     session: &BrowserSession,
     chrome: Chrome,
+    cursor: Option<&str>,
 ) -> Result<Page, Error> {
     let csrf = session.csrf_token().await.map_err(|_| Error::Unavailable)?;
     let (current, generation): (Option<String>, i64) = sqlx::query_as(
@@ -142,16 +157,30 @@ async fn revision_page(
     )
     .fetch_one(pool)
     .await?;
-    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+    // Page by import order, so newly imported revisions do not shift the next page.
+    let mut rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
         r#"SELECT catalog_revision,canonical_bytes FROM store_price_list_imports
            WHERE catalog_revision IS DISTINCT FROM $1
              AND position(convert_to('"schema":"OTERYN_STORE_RUNTIME_CATALOGUE/v1"','UTF8')
                           IN canonical_bytes)>0
-           ORDER BY created_at DESC,catalog_revision LIMIT 10"#,
+             AND ($2::text IS NULL OR (created_at,catalog_revision) < (
+                 SELECT created_at,catalog_revision FROM store_price_list_imports
+                 WHERE catalog_revision=$2
+             ))
+           ORDER BY created_at DESC,catalog_revision DESC LIMIT $3"#,
     )
     .bind(&current)
+    .bind(cursor)
+    .bind((REVISION_PAGE_SIZE + 1) as i64)
     .fetch_all(pool)
     .await?;
+    let has_older = rows.len() > REVISION_PAGE_SIZE;
+    rows.truncate(REVISION_PAGE_SIZE);
+    // Use the last candidate even when verification keeps it off the page.
+    let next_revision = rows
+        .last()
+        .filter(|_| has_older)
+        .map(|(revision, _)| revision.clone());
     let before = if let Some(revision) = &current {
         let bytes: Vec<u8> = sqlx::query_scalar(DOCUMENT)
             .bind(revision)
@@ -201,6 +230,7 @@ async fn revision_page(
         offers: vec![],
         proposals: vec![],
         revisions,
+        next_revision,
         activation: true,
     })
 }
