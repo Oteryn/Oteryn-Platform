@@ -150,6 +150,13 @@ The receiving agent cannot see this skill, so paste these lines verbatim:
   `oteryn-platform-review` §3 at high effort.
 - Tests derive expected values from the data, goldens or the constant
   under test; no new hard-coded counts or versions.
+- Prove the whole flow (`oteryn-platform-coding`, *Whole flow, flags and
+  both locales*): a test through the real caller to the durable result;
+  flag off (not linked, not reachable, nothing else broken) and on; pl and
+  en; separate worker, restart, restore, retry and replay; existing older
+  rows; every list, detail, export, panel and link that reads the changed
+  state. List each in the final report as covered with a test name or
+  `NOT_APPLICABLE` with the reason.
 
 ## Taking the result back
 
