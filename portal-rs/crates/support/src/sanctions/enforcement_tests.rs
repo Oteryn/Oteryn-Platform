@@ -321,13 +321,15 @@ async fn staff_issuer_requires_positive_policy_revision() -> TestResult {
         unsubscribe: oteryn_notify::Unsubscribe::new(
             vec![1; 32],
             "https://portal.example.test/unsubscribe".to_owned(),
-        )?,
+        )
+        .map_err(|error| error.to_string())?,
     });
     let issuer = |configured: Option<&str>| {
-        StaffIssuer::configured_from(pool.clone(), mute(), notifications.clone(), &|key| match key {
+        let lookup = |key: &str| match key {
             "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => configured.map(str::to_owned),
             _ => None,
-        })
+        };
+        StaffIssuer::configured_from(pool.clone(), mute(), notifications.clone(), &lookup)
     };
     assert_eq!(
         issuer(Some("9")).map(|issuer| issuer.policy_revision),

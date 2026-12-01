@@ -608,9 +608,9 @@ fn named_policies_match_the_existing_portal_limits() -> TestResult {
 
 #[tokio::test]
 async fn export_and_profile_budgets_are_independent_by_account_and_source() -> TestResult {
-    let Some(db) = Database::open().await? else {
-        return Ok(());
-    };
+    let db = Database::open()
+        .await?
+        .ok_or("PostgreSQL is required for paired rate limits")?;
     let limiter = RateLimiter::new(db.pool.clone());
     for (policy, source) in [
         (
@@ -626,6 +626,15 @@ async fn export_and_profile_budgets_are_independent_by_account_and_source() -> T
             sqlx::query_as::<_, (String, Vec<u8>, String, i64)>(
                 "SELECT limiter_name, key_hash, window_start::text, count FROM web_rate_limits
                  WHERE limiter_name IN ($1, $2) ORDER BY limiter_name, key_hash, window_start",
+            )
+            .bind(policy.name())
+            .bind(source.name())
+            .fetch_all(&db.pool)
+        };
+        let denied_windows = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT limiter_name FROM web_rate_limits
+                 WHERE limiter_name IN ($1, $2) AND denied ORDER BY limiter_name",
             )
             .bind(policy.name())
             .bind(source.name())
@@ -647,6 +656,7 @@ async fn export_and_profile_budgets_are_independent_by_account_and_source() -> T
         for _ in 0..policy.limit() {
             limiter.check(policy, &[first.clone()]).await?;
         }
+        assert!(denied_windows().await?.is_empty());
         let mut rotated = keys("192.0.2.2")?;
         rotated.account.clone_from(&first.account);
         let before = counters().await?;
@@ -655,6 +665,7 @@ async fn export_and_profile_budgets_are_independent_by_account_and_source() -> T
             Err(Denial::Limited { .. })
         ));
         assert_eq!(counters().await?, before);
+        assert_eq!(denied_windows().await?, [policy.name()]);
 
         for index in 0..source.limit() - policy.limit() {
             first.account = Some(format!("source-account-{index}"));
@@ -672,6 +683,7 @@ async fn export_and_profile_budgets_are_independent_by_account_and_source() -> T
             matches!(result, Err(Denial::Limited { retry_after }) if (1..=source.window_seconds()).contains(&retry_after))
         );
         assert_eq!(counters().await?, before);
+        assert_eq!(denied_windows().await?, [policy.name(), source.name()]);
         limiter.check(policy, &[first.clone()]).await?;
         let before = counters().await?;
         assert!(matches!(
@@ -679,6 +691,10 @@ async fn export_and_profile_budgets_are_independent_by_account_and_source() -> T
             Err(Denial::Limited { .. })
         ));
         assert_eq!(counters().await?, before);
+        assert_eq!(
+            denied_windows().await?,
+            [policy.name(), policy.name(), source.name()]
+        );
     }
     db.close().await
 }
