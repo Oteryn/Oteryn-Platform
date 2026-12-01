@@ -164,6 +164,8 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
     for target in [
         "/admin",
         "/admin/roles?view=active",
+        "/admin/pass/pl/operator",
+        "/admin/console/sanctions?lang=en",
         "/admin/items/caf%C3%A9",
     ] {
         assert_eq!(admin_return_path(target), Some(target));
@@ -203,6 +205,7 @@ fn localized_responsive_labelled_template() {
             mail_link: None,
             client_build_link: Some(text(lang, "build-title")),
             world_daily_link: Some(text(lang, "world-daily")),
+            season_pass_link: Some(text(lang, "season-pass-publisher")),
             character_cases_link: Some(text(lang, "character-case-title")),
             projections_link: None,
             operations_link: Some(text(lang, "ops-title")),

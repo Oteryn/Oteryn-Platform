@@ -291,9 +291,14 @@ fn diff(action: &str, before: &Value, after: &Value) -> Vec<String> {
         "rbac.role.created" | "rbac.role.permissions_changed" => {
             &[("permissions", Field::Permissions)]
         }
-        "rbac.role.granted" | "rbac.role.revoked" => {
+        "rbac.role.granted" | "rbac.role.revoked" | "rbac.first_admin.bootstrapped" => {
             &[("role", Field::Role), ("assigned", Field::Bool)]
         }
+        "rbac.first_admin.approver_bootstrapped" => &[
+            ("role", Field::Role),
+            ("assigned", Field::Bool),
+            ("first_administrator", Field::Id),
+        ],
         "rbac.invitation.created" | "rbac.invitation.revoked" | "rbac.invitation.accepted" => &[
             ("role", Field::Role),
             ("assigned", Field::Bool),

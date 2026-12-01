@@ -331,3 +331,33 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
     }
     cleanup(pool, root, schema).await
 }
+
+#[test]
+fn approver_bootstrap_audit_only_displays_typed_fields() {
+    let role = Uuid::now_v7();
+    let first = Uuid::now_v7();
+    let visible = diff(
+        "rbac.first_admin.approver_bootstrapped",
+        &serde_json::json!({"assigned": false}),
+        &serde_json::json!({
+            "role": role, "assigned": true, "first_administrator": first,
+            "sensitive": "redacted",
+        }),
+    );
+    assert_eq!(
+        visible,
+        [
+            format!("role: — → {role}"),
+            "assigned: false → true".to_owned(),
+            format!("first_administrator: — → {first}"),
+        ]
+    );
+    assert!(
+        diff(
+            "rbac.first_admin.approver_bootstrapped",
+            &serde_json::Value::Null,
+            &serde_json::json!({"role": "raw", "assigned": "true", "first_administrator": "raw"}),
+        )
+        .is_empty()
+    );
+}

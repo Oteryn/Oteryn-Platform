@@ -385,6 +385,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 closure.terminations.accepts_requests()
                     && oteryn_identity::navigation::game_closure_enabled(),
             ));
+            let app = app.merge(credentials_http::configured_staff_router(db.clone())?);
             let app = app.merge(export_http::router(
                 db.clone(),
                 export::ExportConfig::configured(),
@@ -521,7 +522,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
             ));
             let app = app.merge(oteryn_wiki::places::configured_with_catalog(db.clone()));
-            let app = app.merge(oteryn_minigames::pass::web::configured_router(db.clone()));
+            let app = staff_host::mount_pass(app, db.clone());
             let app = app.merge(oteryn_minigames::league::web::configured_router(db.clone()));
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),

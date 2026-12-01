@@ -41,16 +41,15 @@ impl Operator {
     }
 
     pub(super) fn router(&self, mut csrf: CsrfConfig) -> Router {
-        csrf.trusted_origins
-            .push(format!("https://{}", self.host.to_ascii_lowercase()));
-        let mut sessions = SessionLayer::new(self.mfa.pool());
-        sessions.csrf = csrf;
+        csrf.trusted_origins = vec![format!("https://{}", self.host.to_ascii_lowercase())];
+        let sessions = SessionLayer::new(self.mfa.pool());
         Router::new()
-            .route("/{lang}/pass/operator", get(status).post(publish))
+            .route("/admin/pass/{lang}/operator", get(status).post(publish))
             .layer(axum::middleware::from_fn_with_state(
                 sessions,
                 oteryn_web::session::middleware,
             ))
+            .layer(Extension(csrf))
             .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
             .layer(tower_http::limit::RequestBodyLimitLayer::new(
                 MAX_FORM_BYTES,
@@ -242,7 +241,7 @@ async fn publish(
         return status.into_response();
     }
     match operator.publish(&session, &form.definition).await {
-        Ok(()) => Redirect::to(&format!("/{lang}/pass/operator")).into_response(),
+        Ok(()) => Redirect::to(&format!("/admin/pass/{lang}/operator")).into_response(),
         Err(error) => web::refusal(lang, error),
     }
 }
@@ -408,7 +407,7 @@ mod tests {
             },
         };
         let app = operator.router(CsrfConfig::default());
-        let path = "/en/pass/operator";
+        let path = "/admin/pass/en/operator";
         let season = Uuid::now_v7();
         let start = OffsetDateTime::now_utc() + Duration::days(45);
         let definition = serde_json::json!({

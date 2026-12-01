@@ -2009,6 +2009,24 @@ mod flag_boundary {
     const WORLD_FLAGS: &[&str] = &["OTERYN_WORLD_ENABLED", "PORTAL_WORLD_ENABLED"];
     const ROUTE_PREREQUISITES: &[RoutePrerequisites] = &[
         RoutePrerequisites {
+            flags: &["OTERYN_ADMIN_PANEL", "OTERYN_SEASON_PASS_ENABLED"],
+            paths: &["/admin/pass/{lang}/operator"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_ADMIN_PANEL", "OTERYN_ADMIN_CONSOLE"],
+            paths: &["/admin/console/sanctions/confirm"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_ADMIN_PANEL", "OTERYN_COLLECTION_SETS_ENABLED", "OTERYN_WORLD_ENABLED", "PORTAL_WORLD_ENABLED"],
+            paths: &["/admin/collection/fixed-sets"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
             flags: &["OTERYN_SUPPORT_TICKETS"],
             paths: &["/admin/support/tickets", "/{lang}/admin/support/tickets"],
             registration_removed: true,

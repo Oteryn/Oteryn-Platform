@@ -710,6 +710,7 @@ struct Page {
     can_ban: bool,
     can_read_dossier: bool,
     confirmed: bool,
+    confirmation: String,
     csrf: String,
     next: Option<Uuid>,
 }
@@ -823,6 +824,13 @@ async fn page<A: AccountStateReader>(
         reviews.push(ReviewView::new(row, target, actor.account, now, can_change));
     }
     tx.commit().await?;
+    let mut confirmation = format!("{PATH}/confirm?lang={lang}");
+    if let Some(id) = filter.id {
+        confirmation.push_str(&format!("&id={id}"));
+    }
+    if let Some(before) = filter.before {
+        confirmation.push_str(&format!("&before={before}"));
+    }
     let mut response = oteryn_web::render(&Page {
         lang,
         targets,
@@ -832,6 +840,7 @@ async fn page<A: AccountStateReader>(
         can_ban,
         can_read_dossier,
         confirmed,
+        confirmation,
         csrf,
         next,
     });

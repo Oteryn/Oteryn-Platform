@@ -39,3 +39,5 @@ conflict = This operation conflicts with an existing request or season.
 invalid = Check the season pass input and try again.
 denied = You do not have access to this season pass operation.
 claim-reference = Claim reference
+
+staff-panel = Admin panel

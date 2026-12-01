@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
+use oteryn_admin::rbac::{CheckContext, MutationAuthorization, Permission};
 use oteryn_identity::{
     accounts::Accounts,
     credentials::{self, Credentials, Outcome, PasswordChange},
@@ -66,26 +67,55 @@ impl oteryn_notify::AccountState for AccountState {
         })
     }
 }
-pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> Router {
-    let enabled = oteryn_identity::navigation::sudo_enabled();
-    // Security messages never use unsubscribe links. Keep the optional service
-    // unconfigured if its signing configuration cannot be constructed.
-    let Ok(unsubscribe) =
+fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
+    // Security messages never use unsubscribe links.
+    let unsubscribe =
         oteryn_notify::Unsubscribe::new(vec![0; 32], "https://localhost/unsubscribe".into())
-    else {
-        return Router::new();
-    };
-    let service = Credentials {
+            .ok()?;
+    Some(Credentials {
         pool: pool.clone(),
-        enabled,
+        enabled: oteryn_identity::navigation::sudo_enabled(),
         revoker: Arc::new(credentials::TransactionalRevoker),
         notifications: Arc::new(oteryn_notify::Notifications {
             pool: pool.clone(),
-            accounts: Arc::new(AccountState(Accounts { pool: pool.clone() })),
+            accounts: Arc::new(AccountState(Accounts { pool })),
             unsubscribe,
         }),
-    };
-    router(service, closure_intake)
+    })
+}
+
+pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> Router {
+    configured_service(pool).map_or_else(Router::new, |service| router(service, closure_intake))
+}
+
+pub(crate) fn configured_staff_router(
+    pool: sqlx::PgPool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() != Ok("true")
+        || std::env::var("OTERYN_ADMIN_PANEL").as_deref() != Ok("true")
+    {
+        return Ok(Router::new());
+    }
+    configured_service(pool).map_or_else(|| Ok(Router::new()), sanction_confirmation_router)
+}
+
+const SANCTION_CONFIRMATION: &str = "/admin/console/sanctions/confirm";
+
+fn sanction_confirmation_router(
+    service: Credentials,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let pool = service.pool.clone();
+    let routes = Router::new()
+        .route(SANCTION_CONFIRMATION, get(show_sudo).post(sudo))
+        .layer(Extension(ClosureIntake(false)))
+        .layer(axum::middleware::from_fn_with_state(
+            RateLimiter::new(pool.clone()),
+            oteryn_web::ratelimit::supply,
+        ))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(8192))
+        .with_state(service);
+    let routes = oteryn_admin::web::configured_guard(routes, pool, Permission::GameSanctionRead)?;
+    Ok(oteryn_web::ratelimit::finish_routes(routes))
 }
 
 #[derive(Clone, Copy)]
@@ -184,8 +214,7 @@ async fn page(
     lang: Language,
     session: BrowserSession,
     change: bool,
-    return_to: SudoReturn,
-    before: Option<uuid::Uuid>,
+    target: SudoTarget,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
         return Ok(redirect("/login"));
@@ -227,17 +256,21 @@ async fn page(
                 (true, false) => "refused",
             },
         ),
-        back: match return_to {
-            SudoReturn::Security if oteryn_identity::navigation::overview_enabled() => {
+        back: match target {
+            SudoTarget::Account(SudoReturn::Security, ..)
+                if oteryn_identity::navigation::overview_enabled() =>
+            {
                 "/account".into()
             }
-            SudoReturn::Security => String::new(),
-            target => device_page_path(target.path(lang.code()), before),
+            SudoTarget::Account(SudoReturn::Security, ..) => String::new(),
+            target => target.destination(lang),
         },
         native_devices: SudoReturn::NativeDevices.path(lang.code()),
         native_devices_label: lang.text("shell-account-native-devices"),
-        back_label: match return_to {
-            SudoReturn::Security => lang.text("shell-account-overview-back"),
+        back_label: match target {
+            SudoTarget::Account(SudoReturn::Security, ..) => {
+                lang.text("shell-account-overview-back")
+            }
             _ => text(lang, "back-to-action"),
         },
     };
@@ -259,7 +292,13 @@ async fn show_password(
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(lang, session, true, SudoReturn::default(), None).await
+    page(
+        lang,
+        session,
+        true,
+        SudoTarget::Account(SudoReturn::default(), "", None),
+    )
+    .await
 }
 #[derive(serde::Deserialize)]
 struct SudoQuery {
@@ -285,12 +324,14 @@ async fn show_sudo(
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
-    let (return_to, _, before) = sudo_target(&uri)?;
-    if !service.enabled {
+    let (lang, target) = sudo_target(&uri, lang)?;
+    if !service.enabled
+        && let SudoTarget::Account(return_to, ..) = target
+    {
         let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
         check_closure_sudo(&service.pool, return_to, intake, account).await?;
     }
-    page(lang, session, false, return_to, before).await
+    page(lang, session, false, target).await
 }
 
 async fn check_closure_sudo<'a>(
@@ -313,18 +354,99 @@ async fn check_closure_sudo<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum SudoTarget {
+    Account(SudoReturn, &'static str, Option<uuid::Uuid>),
+    SanctionReview(Option<uuid::Uuid>, Option<uuid::Uuid>),
+}
+
+impl SudoTarget {
+    fn destination(self, lang: Language) -> String {
+        match self {
+            Self::Account(target, _, before) => device_page_path(target.path(lang.code()), before),
+            Self::SanctionReview(id, before) => {
+                Self::review_path("/admin/console/sanctions", lang, id, before)
+            }
+        }
+    }
+
+    fn confirmation_path(self, lang: Language) -> String {
+        match self {
+            Self::Account(_, query, before) => {
+                let mut path = format!("/{}/account/sudo{query}", lang.code());
+                if let Some(before) = before {
+                    path.push_str(&format!("&before={before}"));
+                }
+                path
+            }
+            Self::SanctionReview(id, before) => {
+                Self::review_path(SANCTION_CONFIRMATION, lang, id, before)
+            }
+        }
+    }
+
+    fn review_path(
+        path: &str,
+        lang: Language,
+        id: Option<uuid::Uuid>,
+        before: Option<uuid::Uuid>,
+    ) -> String {
+        let mut path = format!("{path}?lang={}", lang.code());
+        if let Some(id) = id {
+            path.push_str(&format!("&id={id}"));
+        }
+        if let Some(before) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        path
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SanctionQuery {
+    lang: String,
+    id: Option<uuid::Uuid>,
+    before: Option<uuid::Uuid>,
+}
+
 fn sudo_target(
     uri: &axum::http::Uri,
-) -> Result<(SudoReturn, &'static str, Option<uuid::Uuid>), StatusCode> {
+    lang: Language,
+) -> Result<(Language, SudoTarget), StatusCode> {
+    if uri.path() == SANCTION_CONFIRMATION {
+        let Query(query) =
+            Query::<SanctionQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let lang = match query.lang.as_str() {
+            "pl" => Language::Pl,
+            "en" => Language::En,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        if (query.id.is_some() && query.before.is_some())
+            || [query.id, query.before]
+                .into_iter()
+                .flatten()
+                .any(|id| id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return Ok((lang, SudoTarget::SanctionReview(query.id, query.before)));
+    }
     if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
-        return Ok((SudoReturn::Export, "?continue=account-export", None));
+        return Ok((
+            lang,
+            SudoTarget::Account(SudoReturn::Export, "?continue=account-export", None),
+        ));
     }
     let Query(query) =
         Query::<SudoQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok((
-        query.return_to,
-        query.return_to.query(),
-        query.device_cursor()?,
+        lang,
+        SudoTarget::Account(
+            query.return_to,
+            query.return_to.query(),
+            query.device_cursor()?,
+        ),
     ))
 }
 fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
@@ -428,7 +550,7 @@ async fn sudo(
     parts: axum::http::request::Parts,
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
-    let (return_to, query, before) = sudo_target(&parts.uri)?;
+    let (lang, target) = sudo_target(&parts.uri, lang)?;
     if let Err(response) = check(
         &limiter,
         &session,
@@ -446,27 +568,50 @@ async fn sudo(
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if matches!(target, SudoTarget::SanctionReview(..)) {
+        oteryn_db::mutation_budget(&mut tx)
+            .await
+            .map_err(unavailable)?;
+    }
     let Some((id, password)) = credentials::authenticated(&mut tx, &hash)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if !service.enabled {
+    if !service.enabled
+        && let SudoTarget::Account(return_to, ..) = target
+    {
         check_closure_sudo(&mut *tx, return_to, intake, id).await?;
     }
-    if !credentials::verify(input.current_password, password)
+    let confirmed = credentials::verify(input.current_password, password)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if matches!(target, SudoTarget::SanctionReview(..)) {
+        let context = parts
+            .extensions
+            .get::<CheckContext>()
+            .ok_or(StatusCode::FORBIDDEN)?;
+        let authority = parts
+            .extensions
+            .get::<MutationAuthorization>()
+            .ok_or(StatusCode::FORBIDDEN)?;
+        if id != context.account {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        authority
+            .check_in(&mut tx, *context, Permission::GameSanctionRead)
+            .await
+            .map_err(|error| match error {
+                oteryn_admin::rbac::Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::FORBIDDEN,
+            })?;
+    }
+    if !confirmed {
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut path = format!("account/sudo{query}");
-        if let Some(before) = before {
-            path.push_str(&format!("&before={before}"));
-        }
-        return refuse(lang, &session, &path).await;
+        return refuse_to(&session, &target.confirmation_path(lang)).await;
     }
     let until = credentials::record_sudo_confirmation(&mut tx, id)
         .await
@@ -478,10 +623,7 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     session::apply_rotation(&session, rotation).await;
-    Ok(redirect(&device_page_path(
-        return_to.path(lang.code()),
-        before,
-    )))
+    Ok(redirect(&target.destination(lang)))
 }
 
 #[cfg(test)]
@@ -500,11 +642,15 @@ async fn refuse(
     session: &BrowserSession,
     path: &str,
 ) -> Result<Response, StatusCode> {
+    refuse_to(session, &format!("/{}/{path}", lang.code())).await
+}
+
+async fn refuse_to(session: &BrowserSession, path: &str) -> Result<Response, StatusCode> {
     session
         .set(FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!("/{}/{path}", lang.code())))
+    Ok(redirect(path))
 }
 
 const DEVICE_REVOKED: SessionKey<bool> = SessionKey::new("native_device_revoked");

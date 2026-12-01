@@ -261,8 +261,10 @@ fn configured_guard_with_permissions(
     let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
         crate::rbac::GamePermissionFlags {
-            enabled: permissions == [Permission::GameWorldRead]
-                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
+            enabled: matches!(
+                permissions,
+                [Permission::GameWorldRead | Permission::GameSanctionRead]
+            ) && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
             deploy: false,
         },
     );
@@ -743,6 +745,10 @@ pub struct AccountReadStatus {
     pub configured: bool,
 }
 
+/// Installed by the application only when the season publisher is mounted.
+#[derive(Clone, Copy, Debug)]
+pub struct SeasonPassPublisher;
+
 #[derive(Template)]
 #[template(path = "admin/roles.html", config = "src/web_askama.toml")]
 struct Page {
@@ -755,6 +761,7 @@ struct Page {
     mail_link: Option<String>,
     client_build_link: Option<String>,
     world_daily_link: Option<String>,
+    season_pass_link: Option<String>,
     character_cases_link: Option<String>,
     projections_link: Option<String>,
     native_login_link: Option<String>,
@@ -850,7 +857,10 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
-    navigation: Option<Extension<PortalNavigation>>,
+    (navigation, season_pass): (
+        Option<Extension<PortalNavigation>>,
+        Option<Extension<SeasonPassPublisher>>,
+    ),
     (account_reads, grant_flag): (
         Option<Extension<AccountReadStatus>>,
         Option<Extension<PrivilegedGrantsEnabled>>,
@@ -1114,6 +1124,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         },
         None => Vec::new(),
     };
+    let can_publish_pass = season_pass.is_some()
+        && s.auth
+            .check(context, Permission::PublishEvents)
+            .await
+            .is_ok();
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1140,6 +1155,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         errors_label,
         client_build_link,
         world_daily_link,
+        season_pass_link: can_publish_pass.then(|| tr("season-pass-publisher")),
         character_cases_link: support.then(|| text(lang, "character-case-title")),
         projections_link,
         operations_link,

@@ -11,7 +11,7 @@
 <body class="op-theme" data-theme="dark">
 <main class="op-container op-stack">
   <h1>{{ title }}</h1>
-  {% if show_operator %}<p><a href="/{{ lang }}/pass/operator">{{ self.t("operations") }}</a></p>{% endif %}
+  {% if show_operator %}<p><a href="/admin/pass/{{ lang }}/operator">{{ self.t("operations") }}</a></p>{% endif %}
   {% match overview %}
   {% when Some with (view) %}
   <p>{{ end_label }}: {{ view.ends_at }}</p>

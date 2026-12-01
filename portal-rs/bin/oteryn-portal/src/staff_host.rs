@@ -7,15 +7,8 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use oteryn_admin::web::PanelConfig;
-use oteryn_web::{
-    Language,
-    chrome::Shell,
-    csrf::CsrfConfig,
-    session::{BrowserSession, SessionKey},
-};
+use oteryn_web::{Language, chrome::Shell, csrf::CsrfConfig};
 use serde::Deserialize;
-
-const RETURN: SessionKey<Option<String>> = SessionKey::new("identity.staff_return");
 
 #[derive(Clone)]
 pub(crate) struct StaffHost {
@@ -26,6 +19,16 @@ pub(crate) struct StaffHost {
 #[derive(Deserialize)]
 struct LoginQuery {
     next: String,
+}
+
+pub(crate) fn mount_pass(app: Router, pool: sqlx::PgPool) -> Router {
+    let (routes, publisher_mounted) = oteryn_minigames::pass::web::configured_router(pool);
+    let app = app.merge(routes);
+    if publisher_mounted {
+        app.layer(axum::Extension(oteryn_admin::web::SeasonPassPublisher))
+    } else {
+        app
+    }
 }
 
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
@@ -63,18 +66,11 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path) {
-        let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
-            })
-        } else {
-            None
-        };
+        let destination = login_path(path)
+            .then(|| request.uri().query())
+            .flatten()
+            .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
+            .and_then(|input| oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned));
         request.extensions_mut().insert(StaffHost {
             origin: config.csrf_origin(),
             destination,
@@ -144,51 +140,24 @@ pub(crate) async fn shell(
 }
 
 impl StaffHost {
-    pub(crate) async fn remember_return(&self, session: &BrowserSession) -> Result<(), StatusCode> {
-        if self.destination.is_some() {
-            session
-                .set(RETURN, &self.destination)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        }
-        Ok(())
+    pub(crate) fn destination(&self) -> &str {
+        self.destination.as_deref().unwrap_or("/admin")
     }
 }
 
-/// Carry the staff-only target across the rotation that starts an MFA challenge.
-pub(crate) async fn pending_return(
-    session: &BrowserSession,
-) -> Result<Option<String>, sqlx::Error> {
-    Ok(session.get(RETURN).await?.flatten())
+/// The form action carries its own target. Reading another tab's login page
+/// cannot change which destination its password submission selects.
+pub(crate) fn login_path_for(staff: Option<&StaffHost>) -> String {
+    if let Some(target) = staff.and_then(|staff| staff.destination.as_deref())
+        && let Ok(query) = serde_urlencoded::to_string([("next", target)])
+    {
+        return format!("/login?{query}");
+    }
+    "/login".into()
 }
 
-pub(crate) async fn keep_return(
-    session: &BrowserSession,
-    target: Option<String>,
-) -> Result<(), sqlx::Error> {
-    if target.is_some() {
-        session.set(RETURN, &target).await?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
-    let target = pending_return(session)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if target.is_some() {
-        session
-            .set(RETURN, &None)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
-    Ok(Redirect::to(
-        target
-            .as_deref()
-            .and_then(oteryn_admin::web::admin_return_path)
-            .unwrap_or("/admin"),
-    )
-    .into_response())
+pub(crate) fn return_after_login(target: &str) -> Response {
+    Redirect::to(oteryn_admin::web::admin_return_path(target).unwrap_or("/admin")).into_response()
 }
 
 pub(crate) fn title(language: Language) -> String {
@@ -196,4 +165,4 @@ pub(crate) fn title(language: Language) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

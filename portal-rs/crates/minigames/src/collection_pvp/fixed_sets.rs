@@ -137,15 +137,21 @@ pub(super) async fn store_grants(tx: &mut Transaction<'_, Postgres>, purchase: U
 
 /// Mount under the admin guard with `Permission::ActivateStoreCatalog` for
 /// staff host and CSRF enforcement. Accepts an offer with explicit card quantities.
-pub fn configured_operator_routes(pool: PgPool) -> Option<Router> {
-    let flags = http::configured_flags();
+pub fn configured_operator_routes(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<Router> {
+    let flags = Flags {
+        sets: lookup("OTERYN_COLLECTION_SETS_ENABLED").as_deref() == Some("true"),
+        pvp: false,
+    };
     if !flags.sets
-        || !oteryn_world::configured_world_enabled()
-        || std::env::var("OTERYN_ADMIN_PANEL").as_deref() != Ok("true")
+        || !oteryn_world::configured_world_enabled_from(lookup)
+        || lookup("OTERYN_ADMIN_PANEL").as_deref() != Some("true")
     {
         return None;
     }
-    let mfa = Mfa::configured(pool.clone()).ok()?;
+    let mfa = Mfa::configured_from(pool.clone(), lookup).ok()?;
     let world =
         oteryn_world::WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true });
     let progress = oteryn_playerdata::progress::ProgressStore::new(

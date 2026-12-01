@@ -26,7 +26,20 @@ OTERYN_ADMIN_PANEL=true cargo run -p oteryn-portal -- first-admin --email '<acco
 
 Bootstrap grants `platform_admin` and records a system audit event in the same
 transaction. An existing staff role assignment or a recorded bootstrap closes
-the command. After a successful grant, sign in again with MFA.
+first-administrator enrollment. After a successful grant, sign in again with MFA.
+
+When that administrator is still the only role manager, use the operator
+console to enroll the first independent approver. Use a different active,
+verified account with confirmed TOTP and no pending closure.
+
+```sh
+OTERYN_ADMIN_PANEL=true OTERYN_ADMIN_PRIVILEGED_GRANTS=true cargo run -p oteryn-portal -- first-admin --add-approver --email '<approver email>'
+```
+
+This grants the built-in `security_admin` role once and records the bootstrap
+administrator and recipient in the audit log. The recipient signs in again
+with MFA. Subsequent protected grants use the request and independent approval
+actions in the roles panel.
 
 When `OTERYN_ADMIN_PANEL=true`, the dedicated `OTERYN_ADMIN_HOST` (for example
 `staff.example.test`) redirects browser home requests to `/admin` with HTTP 303.

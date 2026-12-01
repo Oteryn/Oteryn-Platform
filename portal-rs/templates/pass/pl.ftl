@@ -39,3 +39,5 @@ conflict = Operacja koliduje z istniejącym żądaniem lub sezonem.
 invalid = Sprawdź dane przepustki sezonowej i spróbuj ponownie.
 denied = Nie masz dostępu do tej operacji przepustki sezonowej.
 claim-reference = Identyfikator odbioru
+
+staff-panel = Panel administracyjny

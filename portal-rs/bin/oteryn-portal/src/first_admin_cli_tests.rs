@@ -139,8 +139,8 @@ async fn concurrent_bootstraps_commit_one_grant_and_system_audit() -> TestResult
         }
     });
     let (a, b, released) = tokio::join!(
-        bootstrap(&db.pool, first),
-        bootstrap(&db.pool, second),
+        bootstrap(&db.pool, first, Mode::Administrator),
+        bootstrap(&db.pool, second, Mode::Administrator),
         release
     );
     released??;
@@ -150,11 +150,11 @@ async fn concurrent_bootstraps_commit_one_grant_and_system_audit() -> TestResult
         outcomes => return Err(format!("expected one bootstrap success, got {outcomes:?}").into()),
     };
     assert!(matches!(
-        bootstrap(&db.pool, first).await,
+        bootstrap(&db.pool, first, Mode::Administrator).await,
         Err(Error::AlreadyBootstrapped)
     ));
     assert!(matches!(
-        bootstrap(&db.pool, second).await,
+        bootstrap(&db.pool, second, Mode::Administrator).await,
         Err(Error::AlreadyBootstrapped)
     ));
     assert_eq!(db.counts().await?, (1, 1));
@@ -184,7 +184,7 @@ async fn concurrent_bootstraps_commit_one_grant_and_system_audit() -> TestResult
         .execute(&db.pool)
         .await?;
     assert!(matches!(
-        bootstrap(&db.pool, first).await,
+        bootstrap(&db.pool, first, Mode::Administrator).await,
         Err(Error::AlreadyBootstrapped)
     ));
     assert_eq!(db.counts().await?, (0, 1));
@@ -200,11 +200,11 @@ async fn bootstrap_refuses_unconfirmed_accounts_and_existing_staff_assignments()
     let email = "operator@example.invalid";
     let account = db.account(email, false).await?;
     assert!(matches!(
-        bootstrap(&db.pool, "unknown@example.invalid").await,
+        bootstrap(&db.pool, "unknown@example.invalid", Mode::Administrator).await,
         Err(Error::IneligibleAccount)
     ));
     assert!(matches!(
-        bootstrap(&db.pool, email).await,
+        bootstrap(&db.pool, email, Mode::Administrator).await,
         Err(Error::IneligibleAccount)
     ));
     let closing = "closing@example.invalid";
@@ -217,7 +217,7 @@ async fn bootstrap_refuses_unconfirmed_accounts_and_existing_staff_assignments()
     .execute(&db.pool)
     .await?;
     assert!(matches!(
-        bootstrap(&db.pool, closing).await,
+        bootstrap(&db.pool, closing, Mode::Administrator).await,
         Err(Error::IneligibleAccount)
     ));
     assert_eq!(db.counts().await?, (0, 0));
@@ -232,7 +232,7 @@ async fn bootstrap_refuses_unconfirmed_accounts_and_existing_staff_assignments()
     .execute(&db.pool)
     .await?;
     assert!(matches!(
-        bootstrap(&db.pool, confirmed).await,
+        bootstrap(&db.pool, confirmed, Mode::Administrator).await,
         Err(Error::AlreadyBootstrapped)
     ));
     assert_eq!(db.counts().await?, (1, 0));
@@ -254,14 +254,243 @@ async fn audit_failure_rolls_back_the_grant() -> TestResult {
     .execute(&db.pool)
     .await?;
     assert!(matches!(
-        bootstrap(&db.pool, email).await,
+        bootstrap(&db.pool, email, Mode::Administrator).await,
         Err(Error::Audit(_))
     ));
     assert_eq!(db.counts().await?, (0, 0));
     sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_first_admin")
         .execute(&db.pool)
         .await?;
-    bootstrap(&db.pool, email).await?;
+    bootstrap(&db.pool, email, Mode::Administrator).await?;
     assert_eq!(db.counts().await?, (1, 1));
+    db.close().await
+}
+
+#[test]
+fn parses_only_the_scoped_approver_command() {
+    assert_eq!(
+        command_args(["--add-approver", "--email", " Approver@Example.INVALID "]),
+        Some((Mode::Approver, "approver@example.invalid".into())),
+    );
+    assert_eq!(command_args(["--add-approver", "--email"]), None);
+    assert_eq!(
+        command_args([
+            "--add-approver",
+            "--email",
+            "approver@example.invalid",
+            "--role",
+            "platform_admin"
+        ]),
+        None,
+    );
+}
+
+#[tokio::test]
+async fn postgres_first_approver_bootstrap_enables_independent_panel_approval() -> TestResult {
+    use crate::staff_host::tests::{TestStaff, staff_case};
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    if !staff_case(
+        "postgres_first_approver_bootstrap_enables_independent_panel_approval",
+        &[("OTERYN_ADMIN_PRIVILEGED_GRANTS", "true")],
+    )? {
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let first_email = "first@example.invalid";
+    let approver_email = "approver@example.invalid";
+    let other_email = "other@example.invalid";
+    let first = db.account(first_email, true).await?;
+    let approver = db.account(approver_email, true).await?;
+    let other = db.account(other_email, true).await?;
+    let unconfirmed = "unconfirmed@example.invalid";
+    db.account(unconfirmed, false).await?;
+
+    assert!(matches!(
+        bootstrap(&db.pool, approver_email, Mode::Approver).await,
+        Err(Error::ApproverBootstrapClosed)
+    ));
+    bootstrap(&db.pool, first_email, Mode::Administrator).await?;
+    assert!(matches!(
+        bootstrap(&db.pool, first_email, Mode::Approver).await,
+        Err(Error::ApproverBootstrapClosed)
+    ));
+    assert!(matches!(
+        bootstrap(&db.pool, unconfirmed, Mode::Approver).await,
+        Err(Error::IneligibleAccount)
+    ));
+
+    let first_session = TestStaff::session(&db.pool, first).await?;
+    let old_approver_session = TestStaff::session(&db.pool, approver).await?;
+    let app = oteryn_admin::web::configured_router(db.pool.clone())?;
+    let role_id = |role| {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM roles WHERE key=$1")
+            .bind(role)
+            .fetch_one(&db.pool)
+    };
+    let platform = role_id("platform_admin").await?;
+    let security = role_id("security_admin").await?;
+    let post = |staff: &TestStaff, data: String| {
+        staff.post(
+            "/admin/roles",
+            "staff.example.test",
+            format!("_csrf={}&{data}", staff.csrf),
+        )
+    };
+    let propose = |target, role| format!("action=request-grant&account={target}&role={role}");
+    let approve = |proposal| format!("action=approve-grant&grant_request={proposal}&version=1");
+    let pending = |target, role| {
+        sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM privileged_role_grants WHERE target=$1 AND role=$2 AND approved_by IS NULL",
+    ).bind(target).bind(role).fetch_one(&db.pool)
+    };
+
+    for role in [platform, security] {
+        assert_eq!(
+            app.clone()
+                .oneshot(post(
+                    &first_session,
+                    format!("action=grant&account={other}&role={role}")
+                )?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(post(&first_session, propose(approver, security))?)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let older = pending(approver, security).await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(post(&first_session, approve(older))?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT reject_approver_bootstrap CHECK (action <> 'rbac.first_admin.approver_bootstrapped')")
+        .execute(&db.pool).await?;
+    let (mode, email) =
+        command_args(["--add-approver", "--email", approver_email]).ok_or("bad CLI args")?;
+    assert!(matches!(
+        bootstrap(&db.pool, &email, mode).await,
+        Err(Error::Audit(_))
+    ));
+    assert_eq!(db.counts().await?, (1, 1));
+    let live: bool = sqlx::query_scalar(
+        "SELECT expires_at>clock_timestamp() FROM privileged_role_grants WHERE id=$1",
+    )
+    .bind(older)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(live);
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_approver_bootstrap")
+        .execute(&db.pool)
+        .await?;
+    let (a, b) = tokio::join!(
+        bootstrap(&db.pool, &email, mode),
+        bootstrap(&db.pool, &email, mode),
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(()), Err(Error::ApproverBootstrapClosed))
+            | (Err(Error::ApproverBootstrapClosed), Ok(()))
+    ));
+    let (winner, candidate) = (approver, other);
+    assert_eq!(db.counts().await?, (2, 2));
+    let log: Value = sqlx::query_scalar(
+        "SELECT after FROM audit_log WHERE actor IS NULL AND action=$1 AND target=$2",
+    )
+    .bind(APPROVER_ACTION)
+    .bind(winner.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        log,
+        json!({"assigned": true, "role": security, "first_administrator": first})
+    );
+    assert!(matches!(
+        bootstrap(&db.pool, &email, mode).await,
+        Err(Error::ApproverBootstrapClosed)
+    ));
+    {
+        let state: (bool, i64, i64) = sqlx::query_as(
+            "SELECT expires_at<=clock_timestamp(),
+                    (SELECT count(*) FROM web_sessions WHERE account_id=$2),
+                    (SELECT count(*) FROM account_mfa_tokens WHERE account_id=$2)
+             FROM privileged_role_grants WHERE id=$1",
+        )
+        .bind(older)
+        .bind(winner)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(state, (true, 0, 0));
+        assert_ne!(
+            app.clone()
+                .oneshot(old_approver_session.get("/admin/roles", "staff.example.test")?)
+                .await?
+                .status(),
+            StatusCode::OK,
+        );
+    }
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+        .bind(winner)
+        .bind(security)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        bootstrap(&db.pool, other_email, mode).await,
+        Err(Error::ApproverBootstrapClosed)
+    ));
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(winner)
+        .bind(security)
+        .execute(&db.pool)
+        .await?;
+    let approver_session = TestStaff::session(&db.pool, winner).await?;
+    for role in [platform, security] {
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&first_session, propose(candidate, role))?)
+                .await?
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        let proposal: Uuid = sqlx::query_scalar("SELECT id FROM privileged_role_grants WHERE target=$1 AND role=$2 AND approved_by IS NULL AND expires_at>clock_timestamp() ORDER BY id DESC LIMIT 1")
+            .bind(candidate).bind(role).fetch_one(&db.pool).await?;
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&first_session, approve(proposal))?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&approver_session, approve(proposal))?)
+                .await?
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&approver_session, approve(proposal))?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let durable: (Uuid, bool) = sqlx::query_as(
+            "SELECT approved_by, EXISTS(SELECT FROM account_roles WHERE account_id=$2 AND role_id=$3)
+             FROM privileged_role_grants WHERE id=$1",
+        ).bind(proposal).bind(candidate).bind(role).fetch_one(&db.pool).await?;
+        assert_eq!(durable, (winner, true));
+    }
     db.close().await
 }

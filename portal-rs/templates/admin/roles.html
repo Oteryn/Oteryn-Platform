@@ -17,6 +17,7 @@
 {% if let Some(label) = forum_label %}<a href="/admin/forum?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% for (href, label) in editorial_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
 {% if let Some(label) = client_build_link %}<a href="/admin/client-build">{{ label }}</a>{% endif %}
+{% if let Some(label) = season_pass_link %}<a href="/admin/pass/{{ lang }}/operator">{{ label }}</a>{% endif %}
 {% if let Some(label) = world_daily_link %}<a href="/admin/today?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = character_cases_link %}<a href="/admin/character-cases">{{ label }}</a>{% endif %}
 {% if let Some(label) = enforcement_link %}<a href="/admin/moderation/enforcement">{{ label }}</a>{% endif %}

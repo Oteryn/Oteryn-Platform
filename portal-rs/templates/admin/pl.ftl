@@ -634,3 +634,5 @@ hireling-status-intents = Nierozstrzygnięte zlecenia platformy
 hireling-status-dispatch = Zlecenia z zadaniem przerwanym lub bez zadania w kolejce
 hireling-status-note = Zlecenie platformy ani stan kolejki nie rozstrzygają wyniku w grze.
 hireling-status-ledger-unavailable = Niedostępne
+
+season-pass-publisher = Publikacja przepustki sezonowej

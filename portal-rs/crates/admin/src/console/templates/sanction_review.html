@@ -76,7 +76,7 @@
       </section>
     {% endif %}
     {% if (can_write || can_ban) && !confirmed && (!targets.is_empty() || detail) %}
-      <p><a href="/{{ lang }}/account/sudo">{{ self.text("sanctions-confirm") }}</a></p>
+      <p><a href="{{ confirmation }}">{{ self.text("sanctions-confirm") }}</a></p>
     {% endif %}
     {% if detail %}
       {% for review in reviews %}
