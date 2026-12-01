@@ -8,9 +8,10 @@ use axum::{
     http::Request,
 };
 use oteryn_characters::{lcfa, overview};
-use oteryn_gameauth::{devices::PlatformAuthority, oauth};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use oteryn_gameauth::{devices::PlatformAuthority, oauth, tickets::ResultFuture};
+use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
 use std::{collections::BTreeSet, path::PathBuf};
+use tokio::{sync::Barrier, time::timeout};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -336,6 +337,148 @@ async fn pg_ticket_issuance_matches_native_oauth_ticket_fixture() -> TestResult 
     db.pool.close().await;
     run(&app, "ticket-database-unavailable").await;
     assert_eq!(covered, cases(&m, "ticket-"));
+    db.close().await
+}
+
+#[derive(Debug)]
+struct GatedIssuance {
+    authority: PlatformAuthority,
+    ready: Arc<Barrier>,
+}
+
+impl OAuthAuthority for GatedIssuance {
+    fn verify<'a>(
+        &'a self,
+        db: &'a mut PgConnection,
+        bearer: &'a str,
+        consume: bool,
+    ) -> ResultFuture<'a, Principal> {
+        Box::pin(async move {
+            if consume {
+                // The precheck and budget have passed. Rendezvous here so the
+                // other request or the expiry update can run before verification.
+                self.ready.wait().await;
+                self.ready.wait().await;
+            }
+            self.authority.verify(db, bearer, consume).await
+        })
+    }
+}
+
+fn gated_ticket_router(db: &Database, ready: Arc<Barrier>) -> Router {
+    router(Api {
+        tickets: Tickets::new(
+            db.pool.clone(),
+            Settings {
+                enabled: true,
+                nonproduction: true,
+            },
+            Arc::new(GatedIssuance {
+                authority: PlatformAuthority {
+                    oauth: db.config.clone(),
+                    projection_authority: String::new(),
+                },
+                ready,
+            }),
+        ),
+        projection: None,
+    })
+}
+
+#[tokio::test]
+async fn pg_concurrent_ticket_loser_matches_sequential_replay() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let m = manifest(TICKET_DIR);
+    let synthetic = text(&m, "synthetic_access_token");
+    db.bearer().await?;
+    let ready = Arc::new(Barrier::new(2));
+    let post_ticket = || {
+        let app = gated_ticket_router(&db, ready.clone());
+        let request = Request::post("/api/v1/game-auth/tickets")
+            .header(header::AUTHORIZATION, format!("Bearer {synthetic}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(file(TICKET_DIR, "ticket-request.json")))
+            .unwrap();
+        app.oneshot(request)
+    };
+    let (first, second) = timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(post_ticket(), post_ticket())
+    })
+    .await?;
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let (winner, loser) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(winner.status(), StatusCode::OK);
+    assert_eq!(loser.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(loser.headers()[header::CACHE_CONTROL], "no-store, private");
+    assert_eq!(loser.headers()[header::PRAGMA], "no-cache");
+    let raw = to_bytes(winner.into_body(), 2048).await?;
+    let issued: serde_json::Value = serde_json::from_slice(&raw)?;
+    let stored: Vec<bool> = sqlx::query_scalar(
+        "SELECT ticket_hash=sha256(convert_to($1,'UTF8')) FROM game_login_tickets",
+    )
+    .bind(text(&issued, "ticket"))
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(stored, [true]);
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT f.revoked_at IS NOT NULL FROM oauth_token_families f JOIN oauth_tokens t
+         ON t.family_id=f.id WHERE t.access_hash=sha256(convert_to($1,'UTF8'))",
+    )
+    .bind(synthetic)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(revoked);
+    let retry = drive(&db.api(true), TICKET_DIR, &m, "ticket-replay").await;
+    let concurrent = to_bytes(loser.into_body(), 2048).await?;
+    db.close().await?;
+    assert_eq!(
+        String::from_utf8_lossy(&concurrent),
+        String::from_utf8_lossy(&retry)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_ticket_expiring_after_precheck_is_unauthenticated() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let m = manifest(TICKET_DIR);
+    let synthetic = text(&m, "synthetic_access_token");
+    db.bearer().await?;
+    let ready = Arc::new(Barrier::new(2));
+    let app = gated_ticket_router(&db, ready.clone());
+    let expire = async {
+        ready.wait().await;
+        let result = sqlx::query(
+            "UPDATE oauth_tokens SET access_expires_at=clock_timestamp()
+             WHERE access_hash=sha256(convert_to($1,'UTF8'))",
+        )
+        .bind(synthetic)
+        .execute(&db.pool)
+        .await;
+        ready.wait().await;
+        result
+    };
+    let (_, updated) = timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(drive(&app, TICKET_DIR, &m, "ticket-replay"), expire)
+    })
+    .await?;
+    assert_eq!(updated?.rows_affected(), 1);
+    let (tickets, revoked): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM game_login_tickets),
+                (SELECT count(*) FROM oauth_token_families WHERE revoked_at IS NOT NULL)",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((tickets, revoked), (0, 0));
+    drive(&db.api(true), TICKET_DIR, &m, "ticket-replay").await;
     db.close().await
 }
 

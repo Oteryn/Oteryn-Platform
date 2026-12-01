@@ -83,11 +83,17 @@ fn bearer(headers: &HeaderMap) -> Result<&str, Error> {
     }
     Ok(token)
 }
-fn failure(error: Error, issuance: bool) -> Response {
+fn failure(error: Error) -> Response {
     match error {
-        Error::Unauthorized => (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": if issuance { "game_login_unavailable" } else { "unauthenticated" }}))).into_response(),
+        Error::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({"error": "unauthenticated"})),
+        )
+            .into_response(),
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")]).into_response(),
+        Error::RateLimited => {
+            (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")]).into_response()
+        }
     }
 }
 #[derive(Deserialize)]
@@ -98,16 +104,20 @@ struct TicketRequest {
 async fn issue(State(api): State<Api>, headers: HeaderMap, body: Bytes) -> Response {
     let token = match bearer(&headers) {
         Ok(token) => token,
-        Err(error) => return failure(error, false),
+        Err(error) => return failure(error),
     };
     if !api.tickets.available() {
-        return failure(Error::Unauthorized, true);
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({"error": "game_login_unavailable"})),
+        )
+            .into_response();
     }
     if let Err(error) = api.tickets.account(token).await {
-        return failure(error, false);
+        return failure(error);
     }
     if let Err(error) = api.tickets.budget(token, true).await {
-        return failure(error, true);
+        return failure(error);
     }
     let request = serde_json::from_slice::<TicketRequest>(&body);
     if !matches!(
@@ -124,7 +134,7 @@ async fn issue(State(api): State<Api>, headers: HeaderMap, body: Bytes) -> Respo
     }
     match api.tickets.issue(token).await {
         Ok(issued) => axum::Json(issued).into_response(),
-        Err(error) => failure(error, true),
+        Err(error) => failure(error),
     }
 }
 #[derive(Serialize)]
@@ -142,7 +152,7 @@ struct CharacterList {
 async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
     let token = match bearer(&headers) {
         Ok(token) => token,
-        Err(error) => return failure(error, false),
+        Err(error) => return failure(error),
     };
     let result = async {
         let principal = owner_principal(&api, token).await?;
@@ -153,7 +163,7 @@ async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
     .await;
     let characters = match result {
         Ok(characters) => characters,
-        Err(error) => return failure(error, false),
+        Err(error) => return failure(error),
     };
     let payload = CharacterList {
         protocol_version: 2,
@@ -174,7 +184,7 @@ async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
         Ok(body) if body.len() <= 16384 => {
             ([(header::CONTENT_TYPE, "application/json")], body).into_response()
         }
-        _ => failure(Error::Unavailable, false),
+        _ => failure(Error::Unavailable),
     }
 }
 
