@@ -2024,6 +2024,7 @@ mod flag_boundary {
                 "/admin/commerce",
                 "/admin/world",
                 "/admin/players",
+                "/admin/puzzles/publish",
                 "/admin/system",
                 "/console",
                 "/admin/console",
@@ -2037,6 +2038,16 @@ mod flag_boundary {
             flags: &["OTERYN_REPORTS_ENABLED"],
             paths: &["/admin/moderation/reports"],
             registration_removed: false,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &[
+                "OTERYN_DAILY_PUZZLES_ENABLED",
+                "OTERYN_WORLD_ENABLED",
+                "PORTAL_WORLD_ENABLED",
+            ],
+            paths: &["/admin/puzzles/publish"],
+            registration_removed: true,
             disabled_status: None,
         },
         RoutePrerequisites {
