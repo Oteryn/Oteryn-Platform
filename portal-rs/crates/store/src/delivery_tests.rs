@@ -1174,6 +1174,145 @@ async fn populated_upgrade_reopens_premature_acknowledgement_until_store_receipt
 }
 
 #[tokio::test]
+async fn populated_upgrade_reconciles_restore_acknowledgements_from_all_participants() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::new_at(Some(20261201160000)).await.unwrap();
+    let (_, _, store_receipt) = db.seed(false).await;
+    db.delivery.receipt(&store_receipt).await.unwrap();
+    let store_event = Uuid::now_v7();
+    let mixed_event = Uuid::now_v7();
+    let pool = &db.pool;
+    let acknowledged = |event| async move {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1",
+        )
+        .bind(event)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
+         VALUES($1,'{}','00000000000000000008',1)",
+    )
+    .bind(store_event)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.delivery.reopen_in(&mut tx, store_event, 7, 8).await,
+        Ok(1)
+    );
+    tx.commit().await.unwrap();
+    let store_replacement = change(&store_receipt, "recovery_generation", text("8"));
+    db.delivery.receipt(&store_replacement).await.unwrap();
+
+    let character_operation = Uuid::now_v7();
+    let account = Uuid::now_v7();
+    let enforcement_operation = Uuid::now_v7();
+    let command = include_bytes!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/command-apply.json"
+    );
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+         VALUES($1,uuidv7(),'mixed-restore','CreateCharacter',$2,'{}','{}')",
+    )
+    .bind(character_operation)
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let publish_character = |generation| async move {
+        sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+            .bind(character_operation)
+            .bind(format!(
+                r#"{{"recovery_generation":"{generation}","outcome":"COMMITTED"}}"#
+            ))
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    publish_character(8).await;
+    sqlx::query(
+        "INSERT INTO support_enforcement_commands(
+            position,operation_id,sanction_stream_id,decision_revision,intent,profile,
+            account_id,character_id,command,command_digest)
+         VALUES(1,$1,uuidv7(),1,'APPLY','MUTE',$2,uuidv7(),$3,$4)",
+    )
+    .bind(enforcement_operation)
+    .bind(account)
+    .bind(command.as_slice())
+    .bind(format!("{:x}", Sha256::digest(command)))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "WITH notice AS (
+            INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
+            VALUES($1,'{}','00000000000000000009',2) RETURNING restore_event_id
+         ), enforcement AS (
+            INSERT INTO support_enforcement_restore_events(restore_event_id,restored_generation,new_generation)
+            SELECT restore_event_id,8,9 FROM notice RETURNING new_generation
+         ), reopen AS (
+            INSERT INTO support_enforcement_reopens(operation_id,new_generation)
+            SELECT $2,new_generation FROM enforcement
+         )
+         INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+         SELECT notice.restore_event_id,r.operation_id,r.id FROM notice,character_restore_receipts r
+         WHERE r.operation_id=$3",
+    )
+    .bind(mixed_event)
+    .bind(enforcement_operation)
+    .bind(character_operation)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE character_commands SET state='PENDING',receipt_json=NULL WHERE id=$1")
+        .bind(character_operation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    publish_character(9).await;
+    let pending_result = br#"{"recovery_generation":9,"state":"ACCEPTED_PENDING"}"#;
+    sqlx::query(
+        "INSERT INTO support_enforcement_replacement_results(
+            operation_id,result_epoch,receipt_revision,state,terminal,result,result_digest)
+         VALUES($1,9,1,'ACCEPTED_PENDING',false,$2,$3)",
+    )
+    .bind(enforcement_operation)
+    .bind(pending_result.as_slice())
+    .bind(format!("{:x}", Sha256::digest(pending_result)))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (
+            acknowledged(store_event).await,
+            acknowledged(mixed_event).await
+        ),
+        (false, true)
+    );
+    oteryn_db::migrate(&db.pool).await.unwrap();
+    assert_eq!(
+        db.delivery.receipt(&store_replacement).await.unwrap(),
+        ACCEPTED
+    );
+    assert_eq!(
+        (
+            acknowledged(store_event).await,
+            acknowledged(mixed_event).await
+        ),
+        (true, false)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_restore_refuses_v2_operations_outside_the_delivery_world()
 -> Result<(), Box<dyn std::error::Error>> {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
