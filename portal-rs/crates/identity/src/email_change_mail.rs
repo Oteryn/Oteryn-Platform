@@ -56,6 +56,16 @@ fn link_origin(link: &str) -> Option<String> {
     serialized_origin(&link[..HTTPS.len() + authority.len()])
 }
 
+#[derive(sqlx::FromRow)]
+struct QueuedMail {
+    id: Uuid,
+    recipient: String,
+    subject: String,
+    body: String,
+    owner_proposal: bool,
+    revert_hash: Option<Vec<u8>>,
+}
+
 /// T36's sender is reused; its current account-only recipient policy cannot
 /// deliver confirmation or old-address recovery mail. This owns that narrow seam.
 pub struct Worker {
@@ -126,9 +136,12 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
+        let row: Option<QueuedMail> = sqlx::query_as(
             "SELECT m.id,m.recipient,m.subject,m.body,
-                    c.initiated_by_staff AND c.owner_approved_at IS NULL
+                    c.initiated_by_staff AND c.owner_approved_at IS NULL AS owner_proposal,
+                    CASE WHEN c.kind='primary' AND c.confirmed_at IS NOT NULL
+                              AND m.recipient=c.old_email
+                         THEN c.revert_hash END AS revert_hash
              FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
              WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
                AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
@@ -139,7 +152,15 @@ impl Worker {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| "email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text, owner_proposal)) = row else {
+        let Some(QueuedMail {
+            id,
+            recipient,
+            subject,
+            body,
+            owner_proposal,
+            revert_hash,
+        }) = row
+        else {
             return Ok(false);
         };
         let link_origin: fn(&str) -> Option<String> = if owner_proposal {
@@ -150,7 +171,7 @@ impl Worker {
         if Instant::now() >= last_send {
             return Ok(false);
         }
-        let Some((message, url, origin)) = text
+        let Some((message, url, origin)) = body
             .rsplit_once("\n\n")
             .and_then(|(message, url)| Some((message, url, link_origin(url)?)))
         else {
@@ -170,9 +191,23 @@ impl Worker {
                 .map_err(|_| "email delivery unavailable".to_owned())?;
             return Ok(true);
         };
-        // Links queued before an origin configuration correction can still
-        // spell the same browser origin differently (for example with :443).
-        let sent = if origin == self.service.origin {
+        // A confirmed primary change may already have applied. Restore the
+        // old address's cancel/revert link using the configured origin, after
+        // checking that the queued token belongs to this very change.
+        let rebased = if origin != self.service.origin
+            && let Some(hash) = revert_hash
+            && let Some((_, token)) = url.split_once("/email-change/revert/")
+            && token_hash(token) == hash
+        {
+            Some(format!(
+                "{}/email-change/revert/{token}",
+                self.service.origin
+            ))
+        } else {
+            None
+        };
+        let sent = if origin == self.service.origin || rebased.is_some() {
+            let send_url = rebased.as_deref().unwrap_or(url);
             let escape = |value: &str| {
                 value
                     .replace('&', "&amp;")
@@ -180,7 +215,16 @@ impl Worker {
                     .replace('>', "&gt;")
                     .replace('"', "&quot;")
             };
-            let html = format!("<p><a href=\"{}\">{}</a></p>", escape(url), escape(message));
+            let html = format!(
+                "<p><a href=\"{}\">{}</a></p>",
+                escape(send_url),
+                escape(message)
+            );
+            let text = if let Some(url) = rebased {
+                format!("{message}\n\n{url}")
+            } else {
+                body
+            };
             let email = oteryn_notify::Email {
                 id,
                 recipient,
