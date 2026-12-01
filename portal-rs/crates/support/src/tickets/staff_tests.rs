@@ -68,7 +68,11 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?;
     let path = schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(if scenario == Some("appeals") { 8 } else { 1 })
+        .max_connections(if matches!(scenario, Some("appeals" | "appeal-race")) {
+            8
+        } else {
+            1
+        })
         .after_connect(move |c, _| {
             let path = path.clone();
             Box::pin(async move {
@@ -117,8 +121,10 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
-    if scenario == Some("appeals") {
-        browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
+    if matches!(scenario, Some("appeals" | "appeal-race")) {
+        if scenario == Some("appeals") {
+            browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
+        }
         appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
@@ -1023,6 +1029,11 @@ async fn postgres_ticket_preparation_and_player_note_share_account_order() -> Te
 #[tokio::test]
 async fn postgres_browser_appeals() -> TestResult {
     configured_staff_fixture("postgres_browser_appeals", Some("appeals")).await
+}
+
+#[tokio::test]
+async fn postgres_staff_appeal_decision_race() -> TestResult {
+    configured_staff_fixture("postgres_staff_appeal_decision_race", Some("appeal-race")).await
 }
 
 async fn browser_appeals(
