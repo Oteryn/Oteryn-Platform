@@ -1,14 +1,12 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
 import { login, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { cookie, expectSession, otherBrowser, seedAccount } from './auth-fixtures.mjs';
+import { cookie, expectSession, otherBrowser, seedAccount, sessionCookie } from './auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
 
-test('Chromium WebAuthn registers, signs in with, and removes a discoverable passkey', async ({ page, context, browser }, info) => {
-  const lang = info.project.metadata.locale;
-  const account = await seedAccount(lang);
-  const route = `/${lang}/account/passkeys`;
+async function addAuthenticator(context, page) {
   const cdp = await context.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
@@ -21,6 +19,17 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
       automaticPresenceSimulation: true,
     },
   });
+  return async () => {
+    await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId });
+    await cdp.detach();
+  };
+}
+
+test('Chromium WebAuthn registers, signs in with, and removes a discoverable passkey', async ({ page, context, browser }, info) => {
+  const lang = info.project.metadata.locale;
+  const account = await seedAccount(lang);
+  const route = `/${lang}/account/passkeys`;
+  const removeAuthenticator = await addAuthenticator(context, page);
 
   async function checkCsrf(endpoint, values = {}) {
     const response = await page.request.post(route + endpoint, {
@@ -115,7 +124,74 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
     expect((await query('SELECT id FROM account_passkeys WHERE account_id=$1', [account.id])).length).toBe(0);
     await expectSession(authenticated);
   } finally {
-    await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId });
-    await cdp.detach();
+    await removeAuthenticator();
+  }
+});
+
+test('first-use native passkey sign-in completes with only an attempt cookie', async ({ page, context }, info) => {
+  const lang = info.project.metadata.locale;
+  const account = await seedAccount(lang);
+  const route = `/${lang}/account/passkeys`;
+  const removeAuthenticator = await addAuthenticator(context, page);
+  const options = {
+    response_type: 'code', client_id: 'e2e-local', scope: 'game:ticket',
+    redirect_uri: 'https://localhost:18443/__oauth/callback', state: randomUUID(),
+    code_challenge: createHash('sha256').update(randomBytes(32).toString('base64url')).digest('base64url'),
+    code_challenge_method: 'S256',
+  };
+  const target = `/oauth/authorize?${new URLSearchParams(options)}`;
+  try {
+    await waitForLoginBudget(5);
+    await login(page, lang, account);
+    expect((await page.goto(route)).status()).toBe(200);
+    await page.locator('#passkey-password').fill(account.password);
+    await page.locator('[data-passkey=register]').click();
+    await expect(page).toHaveURL(`/${lang}/login`);
+    await context.clearCookies();
+
+    expect((await page.goto(target)).status()).toBe(200);
+    const loginUrl = new URL(page.url());
+    expect(loginUrl.pathname).toBe(`/${lang}/login`);
+    const selector = loginUrl.searchParams.get('native_login');
+    expect(selector).toBeTruthy();
+    const attempt = await cookie(context, `__Host-oteryn_native_${selector}`);
+    await expectSession(attempt, null);
+    await page.locator(`main a[href="${route}${loginUrl.search}"]`).click();
+    expect((await context.cookies()).some(entry => entry.name === sessionCookie)).toBe(false);
+
+    const csrf = await page.locator('#passkeys').getAttribute('data-csrf');
+    expect(Boolean(csrf)).toBe(true);
+    const startPath = `${route}/authenticate/start`;
+    const finishPath = `${route}/authenticate/finish`;
+    const post = (path, data, token) => page.request.post(path, {
+      data, headers: { origin: loginUrl.origin, 'x-csrf-token': token }, maxRedirects: 0,
+    });
+    expect((await post(`${startPath}?native_login=${randomUUID()}`, {}, csrf)).status()).toBe(403);
+    expect((await post(startPath + loginUrl.search, {}, 'wrong')).status()).toBe(403);
+
+    let completed;
+    page.on('response', response => {
+      if (response.request().method() === 'POST' && new URL(response.url()).pathname === finishPath) completed = response;
+    });
+    const [started] = await Promise.all([
+      page.waitForResponse(response => response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === startPath),
+      page.locator('[data-passkey=authenticate]').click(),
+    ]);
+    expect(started.status(), 'native attempt start reaches WebAuthn').toBe(200);
+    expect(new URL(started.url()).search).toBe(loginUrl.search);
+    await expect.poll(() => completed?.status(), { message: 'native attempt finish accepts the assertion' }).toBe(200);
+    const finish = completed.request();
+    await expect(page).toHaveURL(target);
+    expect(new URL(finish.url()).search).toBe(loginUrl.search);
+    expect((await finish.headerValue('x-csrf-token')) === csrf).toBe(true);
+
+    const authenticated = await cookie(context);
+    await expectSession(attempt);
+    await expectSession(authenticated, account.id);
+    expect((await post(finishPath + loginUrl.search, finish.postDataJSON(), csrf)).status()).toBe(403);
+    await expectSession(authenticated, account.id);
+  } finally {
+    await removeAuthenticator();
   }
 });
