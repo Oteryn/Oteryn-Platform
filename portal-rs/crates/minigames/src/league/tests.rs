@@ -1383,6 +1383,110 @@ async fn postgres_league_lock_contention_has_a_deadline_and_releases_pool() -> T
     db.close().await
 }
 
+async fn block_publication(db: &Db) -> Result<Transaction<'_, Postgres>> {
+    let mut writer = db.admin.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1::regclass::oid::int, 94000003)")
+        .bind(format!("{}.league_subjects", db.schema))
+        .execute(&mut *writer)
+        .await?;
+    Ok(writer)
+}
+
+async fn wait_for_league_readers(writer: &mut Transaction<'_, Postgres>, count: i64) -> TestResult {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+                 AND mode='ShareLock' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut **writer)
+            .await?;
+            if waiting == count {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_league_browser_waits_for_brief_publication() -> TestResult {
+    use axum::{body::Body, http::Request, http::StatusCode};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new().await?.ok_or("PostgreSQL required")?;
+    let app = web::router(frozen_league(
+        db.pool.clone(),
+        Trusted {
+            generation: 1,
+            complete: NOW,
+        },
+    ));
+    let mut writer = block_publication(&db).await?;
+    let release = async {
+        let waiting = wait_for_league_readers(&mut writer, 1).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        writer.rollback().await?;
+        waiting
+    };
+    let request = Request::get("/en/league").body(Body::empty())?;
+    let (response, released) = tokio::join!(app.oneshot(request), release);
+    released?;
+    db.close().await?;
+    assert_eq!(response?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_league_browser_waits_for_read_slot() -> TestResult {
+    use axum::{body::Body, http::Request, http::StatusCode};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new().await?.ok_or("PostgreSQL required")?;
+    let app = web::router(
+        frozen_league(
+            db.pool.clone(),
+            Trusted {
+                generation: 1,
+                complete: NOW,
+            },
+        )
+        // Keep the four active requests waiting while we exercise admission.
+        .with_read_lock_timeout("1500ms"),
+    );
+    let request = || Request::get("/en/league").body(Body::empty());
+    let mut writer = block_publication(&db).await?;
+    let mut active = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        active.spawn(app.clone().oneshot(request()?));
+    }
+    wait_for_league_readers(&mut writer, 4).await?;
+    let saturated =
+        tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(request()?)).await??;
+    assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        writer.rollback().await
+    };
+    let (queued, released) = tokio::join!(app.oneshot(request()?), release);
+    released?;
+    while let Some(response) = active.join_next().await {
+        assert_eq!(response??.status(), StatusCode::OK);
+    }
+    db.close().await?;
+    assert_eq!(queued?.status(), StatusCode::OK);
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_league_watermark_expires_while_waiting_for_projection_lock() -> TestResult {
     use axum::{body::Body, http::Request, http::StatusCode};

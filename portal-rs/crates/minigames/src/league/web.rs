@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 
 // The portal pool has 16 connections. Leave capacity for other routes.
 const MAX_CONCURRENT_READS: usize = 4;
+const READ_SLOT_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Template)]
 #[template(
@@ -337,7 +338,8 @@ async fn page<A: Authority>(
     let Ok(now) = u64::try_from((state.clock)()) else {
         return Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let Ok(_slot) = state.read_slots.try_acquire() else {
+    let Ok(Ok(_slot)) = tokio::time::timeout(READ_SLOT_WAIT, state.read_slots.acquire()).await
+    else {
         return Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE);
     };
     let session = signed_in.map(|Extension(value)| value);
