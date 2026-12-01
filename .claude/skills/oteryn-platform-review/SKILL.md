@@ -103,9 +103,10 @@ round then finds the sibling case next to it, round after round. So:
 - A fix packet fixes the whole class it was given, with a test per sibling
   path it changed (`oteryn-platform-coding`, *Whole flow, flags and both
   locales*), not only the reported line.
-- A reviewer or fix result that says the workspace failed (no checkout,
-  connector failure) or that ends without a push is not a result: resubmit
-  it; never count it as clean.
+- A review or fix result that says the workspace failed (no checkout,
+  connector failure) is not a result: resubmit it; never count it as
+  clean. A fix run that ends without a push is not done either. A
+  read-only review never pushes; its result is its verdict.
 
 ## 3. Check every item for every file
 
