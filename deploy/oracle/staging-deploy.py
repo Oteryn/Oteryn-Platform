@@ -552,24 +552,43 @@ def install_tls(directory, smtp_password):
         compose(directory, 'run', '--rm', '--no-deps', '-T', 'tls-install', data=payload.getvalue())
 
 
-def ready():
+def ready(directory):
     connection = http.client.HTTPConnection('127.0.0.1', 18080, timeout=2)
     try:
         connection.request('GET', '/readyz')
-        return connection.getresponse().status == 200
+        if connection.getresponse().status != 200:
+            return False
     except (OSError, http.client.HTTPException):
         return False
     finally:
         connection.close()
 
+    try:
+        worker = compose(directory, 'ps', '--all', '--quiet', '--no-trunc', 'worker',
+                         output=True, timeout=2).strip()
+        if not re.fullmatch(r'[a-f0-9]{64}', worker):
+            return False
+        inspect = ['docker', 'inspect', '--type', 'container', '--format',
+                   '{{if and .State.Running (not .State.Restarting)}}{{.State.StartedAt}}{{end}}',
+                   worker]
+        # A heartbeat written by a previous worker incarnation cannot qualify this one.
+        started = run(inspect, output=True, timeout=2).strip()
+        if not started:
+            return False
+        run(['docker', 'exec', worker, '/app/oteryn-portal', 'check-readiness',
+             'worker', started], timeout=3)
+        return run(inspect, output=True, timeout=2).strip() == started
+    except (OSError, subprocess.SubprocessError):
+        return False
 
-def wait_ready(timeout=90):
+
+def wait_ready(directory, timeout=90):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if ready():
+        if ready(directory):
             return
         time.sleep(1)
-    raise Refusal('portal readiness deadline expired')
+    raise Refusal('portal or worker readiness deadline expired')
 
 
 def seed_accounts(directory, accounts):
@@ -622,7 +641,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
                 'cloudflared', env=tunnel)
     else:
         compose(directory, 'up', '-d', *services)
-    wait_ready()
+    wait_ready(directory)
 
 
 # Use the CI launcher on a disposable PostgreSQL cluster in the browser's
@@ -997,7 +1016,8 @@ def observe(command, sha=None):
         return 2
     if command == 'status':
         active = pointer('current')
-        print(json.dumps({'current_sha': active, 'ready': bool(active and ready())}))
+        print(json.dumps({'current_sha': active,
+                          'ready': bool(active and ready(ROOT / 'run' / active))}))
         print(status, end='')
     else:
         print((directory / 'progress.log').read_text(), end='')

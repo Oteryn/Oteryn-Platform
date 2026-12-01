@@ -541,7 +541,7 @@ class StagingDeploy(unittest.TestCase):
             'oteryn-staging_browser_tls',
         ])
         self.assertEqual(staging.pointer('current'), SHA)
-        ready.assert_called_once()
+        ready.assert_called_once_with(directory)
         self.assert_isolated(commands)
 
     def test_stack_pulls_connector_before_replacement_and_enables_it_with_trust_mode(self):
@@ -575,12 +575,44 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         with patch.object(staging, 'ready', side_effect=[False, True]) as probe, \
                 patch.object(staging.time, 'sleep'):
-            staging.wait_ready()
+            staging.wait_ready(self.root)
         self.assertEqual(probe.call_count, 2)
         with patch.object(staging, 'ready', return_value=False), \
                 patch.object(staging.time, 'monotonic', side_effect=[0, 0, 2]), \
                 patch.object(staging.time, 'sleep'), self.assertRaisesRegex(ValueError, 'deadline'):
-            staging.wait_ready(1)
+            staging.wait_ready(self.root, 1)
+
+    def test_staging_readiness_requires_progress_from_the_running_worker(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        staging.write(directory.parent / 'current', SHA + '\n')
+        worker = 'a' * 64
+        started = '2026-11-29T00:00:00Z'
+        restarted = '2026-11-29T00:00:01Z'
+        stale = subprocess.CalledProcessError(1, ['check-readiness', 'worker'])
+        timeout = subprocess.TimeoutExpired(['check-readiness', 'worker'], 3)
+        for states, expected in [
+            ([''], False),
+            ([started, stale], False),
+            ([started, timeout], False),
+            ([started, None, restarted], False),
+            ([started, None, started], True),
+        ]:
+            with self.subTest(states=states), \
+                    patch.object(staging.http.client, 'HTTPConnection') as http, \
+                    patch.object(staging, 'compose', return_value=worker + '\n') as compose, \
+                    patch.object(staging, 'run', side_effect=states) as run, \
+                    patch('sys.stdout', new=io.StringIO()) as output:
+                http.return_value.getresponse.return_value.status = 200
+                self.assertEqual(staging.observe('status', SHA), 0)
+                self.assertIs(json.loads(output.getvalue().splitlines()[0])['ready'], expected)
+                compose.assert_called_once_with(directory, 'ps', '--all', '--quiet',
+                                                '--no-trunc', 'worker', output=True, timeout=2)
+                if len(states) > 1:
+                    run.assert_any_call(['docker', 'exec', worker, '/app/oteryn-portal',
+                                         'check-readiness', 'worker', started], timeout=3)
 
     def test_playwright_keeps_no_failure_artifacts_in_the_bounded_tmp(self):
         for option in ("trace: 'off'", "screenshot: 'off'", "video: 'off'"):

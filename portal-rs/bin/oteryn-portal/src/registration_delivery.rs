@@ -428,8 +428,11 @@ mod account_exists_tests {
 /// Freeze delivery readiness at startup, before registration body/session work.
 /// Serve and worker use the identical validated configuration.
 pub fn admission(app: axum::Router, pool: PgPool) -> axum::Router {
-    let ready = mail_configured() && register(&mut Registry::default(), pool).is_ok();
-    admission_with_readiness(app, ready)
+    admission_with_readiness(app, ready(pool))
+}
+
+pub fn ready(pool: PgPool) -> bool {
+    mail_configured() && register(&mut Registry::default(), pool).is_ok()
 }
 fn admission_with_readiness(app: axum::Router, ready: bool) -> axum::Router {
     app.layer(axum::middleware::from_fn(
