@@ -568,6 +568,7 @@ pub(crate) struct Page {
     pub audit_rows: Option<super::audit::Rows>,
     pub source: String,
     pub sections: Vec<Section>,
+    pub next_page_label: String,
     pub players: String,
     pub audit: String,
     pub access: String,
@@ -595,6 +596,7 @@ pub(crate) struct Page {
 pub(crate) struct Section {
     pub title: String,
     pub lines: Vec<String>,
+    pub next_query: Option<String>,
 }
 impl Page {
     pub fn new(lang: &'static str, title: &str) -> Self {
@@ -607,6 +609,7 @@ impl Page {
             audit_rows: None,
             source: tr(lang, "source"),
             sections: vec![],
+            next_page_label: tr(lang, "next-page"),
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),
@@ -636,6 +639,14 @@ impl Page {
         }
     }
     pub fn section(&mut self, title: &str, lines: Option<Vec<String>>) {
+        self.paged_section(title, lines, None);
+    }
+    pub fn paged_section(
+        &mut self,
+        title: &str,
+        lines: Option<Vec<String>>,
+        next_query: Option<String>,
+    ) {
         self.sections.push(Section {
             title: tr(self.lang, title),
             lines: match lines {
@@ -643,6 +654,7 @@ impl Page {
                 Some(lines) if lines.is_empty() => vec![tr(self.lang, "empty")],
                 Some(lines) => lines,
             },
+            next_query,
         });
     }
     pub fn response(self) -> Result<Response, Error> {

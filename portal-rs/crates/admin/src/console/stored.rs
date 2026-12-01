@@ -429,7 +429,7 @@ impl StoredChannel {
         agent: &control::Agent,
         operation: &str,
         target: &control::Target,
-        params: &Value,
+        params: Option<&Value>,
         request_id: Option<Uuid>,
     ) -> Result<Option<control::Request>, Error> {
         let owns: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM admin_control_agents WHERE agent_id<>$1 AND owner_epoch>=$2 AND ($3::text=ANY(served_worlds) OR $4::text=ANY(served_nodes)))")
@@ -448,7 +448,8 @@ impl StoredChannel {
                  AND g.last_seen_at<=clock_timestamp()
                  AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds))
                  AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes))
-             WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
+             WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3
+                 AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
                  AND (r.operation<>'player.search' OR r.target->>'world_id' IS NOT NULL
                       OR (a.target=g.agent_id AND a.after->>'owner_epoch'=g.owner_epoch::text))
@@ -572,7 +573,7 @@ impl StoredChannel {
         operation: &str,
         permission: &str,
         input: Option<&super::players::Input>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Option<(Uuid, String, Value)>, Error> {
         let world = input.and_then(|input| input.world.as_deref());
         let agent = self.owner(None, operation, None).await?;
@@ -592,8 +593,43 @@ impl StoredChannel {
                 ..Default::default()
             }
         };
+        if let Some(source) = input.and_then(|input| input.page_source(operation)) {
+            // The browser supplies a request ID. Only a verified result for this
+            // actor, operation and target can supply the cursor for the next read.
+            let prior = self
+                .authorized_request(
+                    actor.account,
+                    &agent,
+                    operation,
+                    &target,
+                    None,
+                    Some(source),
+                )
+                .await?
+                .filter(|request| request.status == control::Status::Succeeded)
+                .ok_or(Error::Read(GameReadError::InvalidTarget))?;
+            let result = self
+                .verified_result(&agent, Some(&prior))
+                .await?
+                .ok_or(Error::Read(GameReadError::InvalidTarget))?;
+            let cursor = result.result.0["next_cursor"]
+                .as_str()
+                .ok_or(Error::Read(GameReadError::InvalidTarget))?;
+            params = prior.params;
+            params
+                .as_object_mut()
+                .ok_or(Error::Unavailable)?
+                .insert("cursor".into(), json!(cursor));
+        }
         let request = self
-            .authorized_request(actor.account, &agent, operation, &target, &params, None)
+            .authorized_request(
+                actor.account,
+                &agent,
+                operation,
+                &target,
+                Some(&params),
+                None,
+            )
             .await?;
         let result = self.verified_result(&agent, request.as_ref()).await?;
         if let Some((request, result)) = request.zip(result)
@@ -666,7 +702,7 @@ impl Channel for StoredChannel {
                 &owner,
                 operation.name(),
                 &scope,
-                &Self::ops_params(operation),
+                Some(&Self::ops_params(operation)),
                 request,
             )
             .await?;

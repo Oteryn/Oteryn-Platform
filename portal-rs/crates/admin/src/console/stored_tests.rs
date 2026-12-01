@@ -292,13 +292,16 @@ async fn exercise_reads(
     );
     let requests = poll(internal).await?;
     assert_eq!(requests.len(), 2);
+    let mut page_sources = Vec::new();
     for request in requests {
         let value = match request.operation.as_str() {
             "player.inventory.get" => {
-                json!({"items":[{"instance_id":"verified-item","type_id":42,"parent_id":null,"location":"bag","count":"2"}],"stash_balances":[{"type_id":99,"count":"9007199254740993"}],"next_cursor":null})
+                page_sources.push(("inventory_after", request.request_id, "inventory-cursor"));
+                json!({"items":[{"instance_id":"verified-item","type_id":42,"parent_id":null,"location":"bag","count":"2"}],"stash_balances":[{"type_id":99,"count":"9007199254740993"}],"next_cursor":"inventory-cursor"})
             }
             "sanction.list" => {
-                json!({"sanctions":[{"sanction_id":"verified-sanction","account_ref":null,"character_id":"c-1","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z","expires_at":null}],"next_cursor":null})
+                page_sources.push(("sanctions_after", request.request_id, "sanctions-cursor"));
+                json!({"sanctions":[{"sanction_id":"verified-sanction","account_ref":null,"character_id":"c-1","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z","expires_at":null}],"next_cursor":"sanctions-cursor"})
             }
             _ => return Err(missing().into()),
         };
@@ -308,6 +311,56 @@ async fn exercise_reads(
     assert!(html.contains("verified-item") && html.contains("verified-sanction"));
     assert!(html.contains("Stash · 99 · 9007199254740993"));
     if check_correlation {
+        let path = "/admin/console/players?lang=en&character=c-4";
+        browser_get(&reads, cookie, path).await?;
+        let mut requests = poll(internal).await?;
+        assert_eq!(requests.len(), 1);
+        let request = requests.pop().ok_or_else(missing)?;
+        assert_eq!(request.operation, "player.character.get");
+        answer(internal,agent_key,request,json!({"character_id":"c-4","world_id":"world-a","name":"Inventory Refusal Knight","level":42,"vocation":"knight","skills":[],"position":{"x":1,"y":2,"z":3},"online":false,"premium":true,"guild":null,"house":null,"bank_balance":"123","last_logins":[],"sanctions":[]})).await?;
+        browser_get(&reads, cookie, path).await?;
+        let requests = poll(internal).await?;
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            if request.operation == "player.inventory.get" {
+                let mut result = signed_result(agent_key, &request, Value::Null)?;
+                result.status = signer::Status::Rejected;
+                result.error = Some(signer::ResultError {
+                    code: "ADM_PRECONDITION_FAILED".into(),
+                    message: "private inventory refusal detail".into(),
+                    retryable: false,
+                });
+                result.signature = URL_SAFE_NO_PAD.encode(
+                    agent_key
+                        .sign(&signer::adm_x1_signing_bytes(&result)?)
+                        .to_bytes(),
+                );
+                let response = internal
+                    .clone()
+                    .oneshot(agent_request("results", serde_json::to_value(result)?)?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+            } else {
+                assert_eq!(request.operation, "sanction.list");
+                answer(internal,agent_key,request,json!({"sanctions":[{"sanction_id":"sanction-after-refusal","character_id":"c-4","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z"}]})).await?;
+            }
+        }
+        let body = browser_get(&reads, cookie, path).await?;
+        assert!(body.contains("Inventory Refusal Knight"));
+        assert!(body.contains("sanction-after-refusal"));
+        assert!(body.contains("The character must be offline."));
+        assert!(!body.contains("private inventory refusal detail"));
+        let audits: Vec<String> = sqlx::query_scalar("SELECT operation FROM audit_log WHERE actor=$1 AND admin_control_target->>'character_id'='c-4' AND risk_class='R1' AND action=operation AND outcome='succeeded' ORDER BY operation")
+            .bind(actor).fetch_all(&pool).await?;
+        assert_eq!(
+            audits,
+            [
+                "player.character.get",
+                "player.character.get",
+                "sanction.list"
+            ]
+        );
+
         for (character, code, status, message) in [
             (
                 "c-2",
@@ -351,6 +404,63 @@ async fn exercise_reads(
             assert!(body.contains(message));
             assert!(!body.contains("agent detail"));
         }
+    }
+    for (field, source, cursor) in page_sources {
+        let continuation = format!("/admin/console/players?lang=en&character=c-1&{field}={source}");
+        assert!(
+            html.replace("&#38;", "&")
+                .contains(&format!("href=\"{continuation}\"")),
+            "missing next page link for {field}"
+        );
+        assert!(
+            !html.contains(cursor),
+            "the opaque Game cursor must stay server-side"
+        );
+        let other_field = if field == "inventory_after" {
+            "sanctions_after"
+        } else {
+            "inventory_after"
+        };
+        for bad in [
+            format!("lang=en&character=c-1&{other_field}={source}"),
+            format!("lang=en&character=c-1&{field}={}", Uuid::now_v7()),
+            format!("lang=en&character=c-1&world=world-b&{field}={source}"),
+        ] {
+            assert_eq!(
+                browser_response(&reads, cookie, &format!("/admin/console/players?{bad}"))
+                    .await?
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert!(poll(internal).await?.is_empty());
+        }
+        browser_get(&reads, cookie, &continuation).await?;
+        let mut requests = poll(internal).await?;
+        assert_eq!(requests.len(), 1);
+        let request = requests.pop().ok_or_else(missing)?;
+        assert_eq!(request.target.character_id.as_deref(), Some("c-1"));
+        assert_eq!(request.target.world_id.as_deref(), Some("world-a"));
+        assert_eq!(request.params.0, json!({"cursor":cursor,"limit":100}));
+        let (value, row) = if field == "inventory_after" {
+            assert_eq!(request.operation, "player.inventory.get");
+            (
+                json!({"items":[{"instance_id":"page-two-item","type_id":42,"location":"bag","count":"1"}],"stash_balances":[],"next_cursor":null}),
+                "page-two-item",
+            )
+        } else {
+            assert_eq!(request.operation, "sanction.list");
+            (
+                json!({"sanctions":[{"sanction_id":"page-two-sanction","character_id":"c-1","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z"}],"next_cursor":null}),
+                "page-two-sanction",
+            )
+        };
+        answer(internal, agent_key, request, value).await?;
+        assert!(
+            browser_get(&reads, cookie, &continuation)
+                .await?
+                .contains(row)
+        );
+        assert!(poll(internal).await?.is_empty());
     }
     browser_get(&reads, cookie, "/admin/console/access?lang=en").await?;
     browser_get(&reads, cookie, "/admin/console/audit?lang=en").await?;
