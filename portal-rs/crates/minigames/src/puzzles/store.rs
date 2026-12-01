@@ -106,6 +106,7 @@ impl Puzzles {
         definition: &Definition,
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
+        definition.validate_publication()?;
         self.visible_locked(tx, definition).await?;
         match (&media, definition.kind) {
             (None, Kind::Quiz) => {}

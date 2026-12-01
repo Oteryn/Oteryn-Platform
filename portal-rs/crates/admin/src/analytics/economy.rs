@@ -50,21 +50,9 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
         }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let mut tx = match s.pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    if sqlx::query("SET LOCAL statement_timeout = '3s'")
-        .execute(&mut *tx)
-        .await
-        .is_err()
-        || !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(71140001)")
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap_or(false)
-    {
+    let Ok(mut tx) = read_transaction(&s.pool).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
+    };
     let now = super::super::now();
     let start = selection.start.unwrap_or_default();
     let end = selection.end.unwrap_or_default();
@@ -100,7 +88,7 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
             && end.checked_add(86400).is_some_and(|release| release <= now)
             && let Some(world) = selection.world
         {
-            let evidence = sqlx::query("SELECT b.epoch::text,b.revision::text,b.observed::text,w.observed::text AS watermark,b.generation FROM admin_analytics.subjects b JOIN admin_analytics.fence f ON f.authority=b.authority AND f.epoch=b.epoch AND f.active_generation=b.generation JOIN admin_analytics.generations g ON g.id=b.generation AND g.accepted_at IS NOT NULL AND g.epoch=f.epoch JOIN admin_analytics.watermarks w ON w.authority=b.authority AND w.family=b.family AND w.world=b.world AND w.epoch=f.epoch WHERE b.authority=$1 AND b.family=$2 AND b.world=$3 AND b.bucket_start=$4::text::numeric AND b.bucket_end=$5::text::numeric AND b.privacy=$6 AND f.privacy_floor=$6 AND w.privacy=$6 AND NOT w.conflict AND NOT b.conflict AND NOT b.erased AND w.observed >= $7::text::numeric-120 AND w.observed <= $7::text::numeric+2 AND w.cut <= w.observed AND w.cut >= b.bucket_end AND w.cut >= g.baseline_cut AND b.bucket_end+86400 <= $7::text::numeric")
+            let evidence = sqlx::query("SELECT b.epoch::text,b.revision::text,b.observed::text,w.observed::text AS watermark,b.generation FROM admin_analytics.subjects b JOIN admin_analytics.fence f ON f.authority=b.authority AND f.epoch=b.epoch AND f.active_generation=b.generation JOIN admin_analytics.generations g ON g.id=b.generation AND g.accepted_at IS NOT NULL AND g.epoch=f.epoch JOIN admin_analytics.watermarks w ON w.authority=b.authority AND w.family=b.family AND w.world=b.world AND w.epoch=f.epoch WHERE b.authority=$1 AND b.family=$2 AND b.world=$3 AND b.bucket_start=$4::text::numeric AND b.bucket_end=$5::text::numeric AND b.privacy=$6 AND f.privacy_floor=$6 AND w.privacy=$6 AND NOT w.conflict AND NOT b.conflict AND NOT b.erased AND w.observed >= $7::text::numeric-120 AND w.observed <= $7::text::numeric+2 AND w.cut <= w.observed AND w.cut >= b.bucket_end AND w.cut >= b.observed AND w.cut >= g.baseline_cut AND b.bucket_end+86400 <= $7::text::numeric")
                 .bind(&s.config.authority).bind(family).bind(world).bind(start.to_string()).bind(end.to_string()).bind(&s.config.privacy).bind(now.to_string()).fetch_optional(&mut *tx).await;
             let evidence = match evidence {
                 Ok(v) => v,
@@ -183,25 +171,9 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
     }
     groups.push(purchased);
     let metadata = json!({"world":selection.world,"start":start,"end":end,"privacy_policy_revision":s.config.privacy,"sources":groups.iter().map(|g|json!({"family":g.family,"state":g.state,"epoch":g.epoch,"revision":g.revision,"cut":g.cut,"age_seconds":g.age})).collect::<Vec<_>>()});
-    if audit::append(
-        &mut tx,
-        Entry {
-            context,
-            action: "admin.analytics.read",
-            target: request.uri().path(),
-            before: Value::Null,
-            after: metadata,
-        },
-    )
-    .await
-    .is_err()
-        || tx.commit().await.is_err()
-    {
+    let Ok(request) = audit_read(tx, request, context, metadata).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    if let Some(attempt) = request.extensions().get::<Attempt>() {
-        attempt.recorded.store(true, Ordering::SeqCst);
-    }
+    };
     if request.uri().path().ends_with("/data") {
         return axum::Json(json!({"state":if expired {"expired"} else if groups.iter().all(|g|g.state=="unavailable") {"unavailable"} else {"available"},"groups":groups})).into_response();
     }

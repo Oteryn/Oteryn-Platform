@@ -975,6 +975,7 @@ mod browser_configuration_tests {
             .ok_or("missing listener boundary")?;
         assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
         let routes = include_str!("operator_routes.rs");
+        assert!(routes.contains("mount(app, pool, puzzles, fixed_sets, lookup)"));
         for (factory, permission) in [
             ("puzzles::publication_router", "Permission::PublishWiki"),
             (

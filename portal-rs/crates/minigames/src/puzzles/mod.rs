@@ -145,6 +145,22 @@ impl Definition {
         }
         Ok(())
     }
+
+    // Historical definitions remain playable. Use canonical entity kinds for
+    // new publications so aliases cannot create multiple answers for one entity.
+    fn validate_publication(&self) -> Result<(), Error> {
+        self.validate()?;
+        for (index, choice) in self.choices.iter().enumerate() {
+            if self.choices[..index].iter().any(|other| {
+                other.source.key == choice.source.key
+                    && oteryn_world::canonical_kind(&other.source.kind)
+                        == oteryn_world::canonical_kind(&choice.source.kind)
+            }) {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
