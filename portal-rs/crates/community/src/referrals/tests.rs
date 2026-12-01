@@ -188,14 +188,15 @@ impl Database {
         )
     }
     fn purchases(&self) -> Purchases {
-        self.purchases_for_kind("ITEM")
+        self.purchases_for_kind("ITEM", false)
     }
-    fn purchases_for_kind(&self, kind: &str) -> Purchases {
+    fn purchases_for_kind(&self, kind: &str, premium_snapshot_available: bool) -> Purchases {
         purchase::Purchases::new(
             self.pool.clone(),
             purchase::Settings {
                 purchase_enabled: true,
                 delivery_enabled: true,
+                premium_snapshot_available,
                 environment: "testing".into(),
                 source_authority: "referral-tests".into(),
                 peer_identity: "referral.test".into(),
@@ -556,8 +557,21 @@ async fn referrals_buddy_premium_5_and_10_days_within_90() {
             sqlx::query("UPDATE referral_campaign_invitations SET created_at=clock_timestamp()-interval '90 days 1 second' WHERE invitee_id=$1").bind(buddy).execute(&db.pool).await.unwrap();
         }
         db.fund(buddy).await;
+        let raw_without_snapshot =
+            db.offer_request(buddy, paid_days / 30, Uuid::now_v7(), "premium-30d", "250");
+        let refused = db
+            .purchases_for_kind("PREMIUM_TIME", false)
+            .purchase(&raw_without_snapshot)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused).unwrap()["result"],
+            "PURCHASE_DISABLED"
+        );
+        assert_eq!(db.wallet().balance(buddy).await.unwrap().available, 10000);
+
         let raw = db.offer_request(buddy, paid_days / 30, Uuid::now_v7(), "premium-30d", "250");
-        let purchases = db.purchases_for_kind("PREMIUM_TIME");
+        let purchases = db.purchases_for_kind("PREMIUM_TIME", true);
         let answer = purchases.purchase(&raw).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&answer).unwrap()["result"],
