@@ -611,13 +611,17 @@ def seed(directory, entity, args, *, output=False):
                    'seed', entity, '-', data=json.dumps(args).encode(), output=output)
 
 
-def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
+def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepared):
     tunnel = tunnel_environment()
     if tunnel:
-        compose(directory, 'pull', 'cloudflared', env=tunnel)
+        compose(prepared, 'pull', 'cloudflared', env=tunnel)
+    production_idle()
+    qualify(sha)
     # Include cloudflared in teardown even when the operator removed the token.
-    compose(directory, 'down', '--remove-orphans', '--timeout', '15',
+    compose(prepared, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel'})
+    for path in prepared.iterdir():
+        path.replace(directory / path.name)
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
@@ -969,8 +973,12 @@ def deploy(directory, sha, spec, crates, lock):
         production_idle()
         # Read the verified Git blob, avoiding host filesystem traversal through checkout links.
         sample_sql = git(checkout, 'show', f'{sha}:{SAMPLE_SQL}').encode()
-        smtp_password, test_password, accounts, sensitive = configure(directory, sha)
-        replace_stack(directory, sha, smtp_password, accounts, sample_sql)
+        # A replay of the current SHA must preserve its configuration until
+        # replacement is authorized, even if the branch moves during preparation.
+        with tempfile.TemporaryDirectory(prefix='.prepare-', dir=directory) as temporary:
+            prepared = Path(temporary)
+            smtp_password, test_password, accounts, sensitive = configure(prepared, sha)
+            replace_stack(directory, sha, smtp_password, accounts, sample_sql, prepared=prepared)
         outcome = 'passed'
         if spec == DEPLOY_ONLY:
             summary.append('Deployed without test runs')

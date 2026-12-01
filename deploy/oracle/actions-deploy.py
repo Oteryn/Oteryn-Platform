@@ -38,6 +38,7 @@ SHA = r'[0-9a-f]{40}'
 IMAGE_ZIP_LIMIT = 1 << 30
 IMAGE_TAR_LIMIT = 3 << 30
 CHUNK = 1 << 20
+GITHUB_REQUESTS_PER_AUTHORIZATION = 4
 
 
 def parse(component, command):
@@ -65,20 +66,36 @@ def run(args, *, output=False, env=None, cwd=None, timeout=1800, umask=-1):
         return result.stdout
 
 
-def api(path):
-    request = urllib.request.Request('https://api.github.com/repos/Oteryn/' + path,
-                                     headers={'User-Agent': 'oteryn-oracle-deploy',
-                                              'Accept': 'application/vnd.github+json'})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+def github_json(path, *, deadline=None):
+    timeout = 30 if deadline is None else remaining(deadline)
+    return json.loads(run(['curl', '--disable', '--fail', '--silent', '--show-error',
+                           '--max-time', str(timeout), '--user-agent', 'oteryn-oracle-deploy',
+                           '--header', 'Accept: application/vnd.github+json',
+                           '--header', 'Cache-Control: no-cache',
+                           'https://api.github.com/' + path], output=True, timeout=timeout))
 
 
-def qualify(component, sha):
-    repo = REPOS[component]
-    branch = api(repo + '/branches/main')
+def api(path, *, deadline=None):
+    return github_json('repos/Oteryn/' + path, deadline=deadline)
+
+
+def require_api_capacity(authorizations):
+    # GitHub's /rate_limit endpoint does not count against the primary quota.
+    # The remaining quota is shared by address and can still fall during deploy.
+    available = github_json('rate_limit')['resources']['core']['remaining']
+    if type(available) is not int or available < authorizations * GITHUB_REQUESTS_PER_AUTHORIZATION:
+        raise ValueError('insufficient GitHub API quota to start deployment')
+
+
+def qualify_main(repo, sha, *, deadline=None):
+    branch = api(repo + '/branches/main', deadline=deadline)
     if branch.get('protected') is not True or branch['commit']['sha'] != sha:
         raise ValueError('source must equal current protected main')
-    checks = api(repo + '/commits/' + sha + '/check-runs?per_page=100')['check_runs']
+
+
+def qualify_gate(component, sha, *, deadline=None):
+    repo = REPOS[component]
+    checks = api(repo + '/commits/' + sha + '/check-runs?per_page=100', deadline=deadline)['check_runs']
     gate = component + '-gate'
     # Latest matching check, bound to GitHub Actions and this exact commit.
     matches = [c for c in checks if c['name'] == gate and c['head_sha'] == sha
@@ -87,9 +104,14 @@ def qualify(component, sha):
         raise ValueError('protected-main aggregate gate has not passed')
 
 
-def qualify_workflow(component, sha, run_id, attempt):
+def qualify(component, sha):
+    qualify_main(REPOS[component], sha)
+    qualify_gate(component, sha)
+
+
+def qualify_workflow(component, sha, run_id, attempt, *, deadline=None):
     repo = REPOS[component]
-    workflow = api(repo + '/actions/runs/' + str(run_id))
+    workflow = api(repo + '/actions/runs/' + str(run_id), deadline=deadline)
     expected = {'head_sha': sha, 'head_branch': 'main', 'event': 'workflow_dispatch',
                 'path': '.github/workflows/oracle-operations.yml', 'status': 'in_progress',
                 'run_attempt': attempt, 'display_title': 'Oracle deploy ' + sha}
@@ -97,7 +119,8 @@ def qualify_workflow(component, sha, run_id, attempt):
         raise ValueError('deployment requires its exact active protected workflow request')
     if workflow['repository']['full_name'] != 'Oteryn/' + repo or workflow['head_repository']['full_name'] != 'Oteryn/' + repo:
         raise ValueError('workflow repository differs')
-    jobs = api(repo + '/actions/runs/' + str(run_id) + '/attempts/' + str(attempt) + '/jobs')['jobs']
+    jobs = api(repo + '/actions/runs/' + str(run_id) + '/attempts/' + str(attempt) + '/jobs',
+               deadline=deadline)['jobs']
     # A job is in progress on this runner only after GitHub's deployment
     # environment protections have released it. Status jobs cannot authorize deploy.
     if not any(job['name'] == 'operate' and job['status'] == 'in_progress'
@@ -142,9 +165,11 @@ def durable_replace(source, path):
         os.close(parent)
 
 
-def reauthorize(component, sha, run_id, attempt):
-    qualify(component, sha)
-    qualify_workflow(component, sha, run_id, attempt)
+def reauthorize(component, sha, run_id, attempt, *, deadline=None):
+    qualify_gate(component, sha, deadline=deadline)
+    qualify_workflow(component, sha, run_id, attempt, deadline=deadline)
+    # SHA-scoped evidence can all be valid for a commit main has moved past.
+    qualify_main(REPOS[component], sha, deadline=deadline)
 
 
 def journal(component, sha, phase, **facts):
@@ -400,9 +425,9 @@ def platform_status(allow_pending, deadline=None, *, image_id=None, with_worker=
     return platform_sample(roles)
 
 
-def wait_platform(image_id, *, predecessor=False, with_worker=True):
+def wait_platform(image_id, *, predecessor=False, with_worker=True, authorize=None, deadline=None):
     # Each maintenance phase gets one deadline for two stable samples.
-    deadline = time.monotonic() + RELEASE_TIMEOUT
+    deadline = time.monotonic() + RELEASE_TIMEOUT if deadline is None else deadline
     previous = None
     last_error = None
     while time.monotonic() < deadline:
@@ -413,7 +438,7 @@ def wait_platform(image_id, *, predecessor=False, with_worker=True):
                 sample = platform_status(True, deadline, image_id=image_id, with_worker=with_worker)
             remaining(deadline)
             if sample == previous:
-                return
+                break
             previous = sample
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             previous = None
@@ -421,7 +446,16 @@ def wait_platform(image_id, *, predecessor=False, with_worker=True):
         delay = min(2, deadline - time.monotonic())
         if delay > 0:
             time.sleep(delay)
-    raise ValueError('deployment readiness deadline exceeded') from last_error
+    else:
+        raise ValueError('deployment readiness deadline exceeded') from last_error
+
+    if authorize is not None:
+        # Authorization is a single decision under this phase's deadline. Its
+        # latency cannot turn the preceding samples into the cutover proof.
+        authorize(deadline)
+        if platform_status(True, deadline, image_id=image_id) != sample:
+            raise ValueError('Portal roles changed during cutover authorization')
+        remaining(deadline)
 
 
 def stop_platform(compose):
@@ -509,6 +543,8 @@ def platform_deploy(directory, sha, run_id, attempt):
     if migration_container():
         raise ValueError('retained migration container requires reconciliation')
     reauthorize('platform', sha, run_id, attempt)
+    # After backup, before worker startup, and at activation.
+    require_api_capacity(3)
     if not maintenance.window_open():
         raise ValueError('Platform maintenance window closed before deployment could start')
 
@@ -539,10 +575,11 @@ def platform_deploy(directory, sha, run_id, attempt):
         wait_platform(info['Id'], with_worker=False)
         reauthorize('platform', sha, run_id, attempt)
         run(up + ['portal-worker'], timeout=120)
-        wait_platform(info['Id'])
-        # Startup can outlast eligibility. Recheck while rollback is still safe.
-        reauthorize('platform', sha, run_id, attempt)
+        deadline = time.monotonic() + RELEASE_TIMEOUT
+        wait_platform(info['Id'], authorize=lambda deadline: reauthorize(
+            'platform', sha, run_id, attempt, deadline=deadline), deadline=deadline)
         journal('platform', sha, 'activating')
+        remaining(deadline)
     except BaseException:
         rollback_platform(sha, current, texts, previous_image, database,
                           backup if restore_required else None)
@@ -659,6 +696,8 @@ def game_deploy(sha, run_id, attempt, artifact_id, stream):
     atomic(override, json.dumps({'services': {'migrate': {'image': image}}}))
     run(['systemctl', 'start', 'oteryn-game-backup.service'])
     reauthorize('game', sha, run_id, attempt)
+    # Before migration and at launch.
+    require_api_capacity(2)
     previous = json.loads((ROOT / 'state/game-controller/current.json').read_text())
     journal('game', sha, 'prepared', image=info['Id'], previous_cycle=previous['cycle'])
     run(['systemctl', 'stop', 'oteryn-game.service'])
@@ -675,8 +714,15 @@ def game_deploy(sha, run_id, attempt, artifact_id, stream):
     journal('game', sha, 'schema_unknown')
     game_migrate(override)
     journal('game', sha, 'schema_known')
+    deadline = time.monotonic() + RELEASE_TIMEOUT
+    reauthorize('game', sha, run_id, attempt, deadline=deadline)
     atomic(path, changed)
-    run(['systemctl', 'start', 'oteryn-game.service'])
+    # systemd can start the supervisor independently after a reboot. Only a
+    # fresh authorization in this boot may admit a pending candidate.
+    journal('game', sha, 'launching', launch_boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            launch_deadline=deadline)
+    remaining(deadline)
+    run(['systemctl', 'start', 'oteryn-game.service'], timeout=deadline - time.monotonic())
     return {'oteryn-oracle-runtime-game-1': info['Id']}
 
 

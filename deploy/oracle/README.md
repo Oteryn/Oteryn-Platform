@@ -282,8 +282,16 @@ rechecks after build, builds native ARM64, backs up, preserves root-owned privat
 configuration and migrates through the existing owner connection. Platform keeps
 all three Oracle overrides, including the canonical migrated storage volume.
 Game keeps deployed World/content and routes every restart through the durable
-controller. Platform uses the verified pre-migration restore point described below. Game
-failures remain closed for operator reconciliation.
+controller. The runner checks the shared GitHub API budget before stopping
+either component. If the budget is too low, retry after it resets. GitHub can
+still reject later calls if other clients use the same quota. The host wrapper
+uses `curl` for bounded GitHub requests.
+Platform uses the verified pre-migration restore point described below. Game
+checks the aggregate gate, exact workflow and protected main again after
+migration. A refusal leaves the migrated database and pending journal fenced
+for operator reconciliation. Install the updated supervisor with the wrapper.
+The supervisor refuses launches during a pending Game deployment until the
+wrapper authorizes a launch in the same boot within the recorded deadline.
 The runner never installs or upgrades the root wrapper/controller itself.
 
 Before enabling these runners, disable the retired Synology runtime workflows,
@@ -676,9 +684,11 @@ image, and a completed worker cycle newer than its Docker start time and less
 than 60 seconds old. The progress check assumes one worker and synchronized
 Oracle/PostgreSQL clocks. Each readiness phase requires two passing samples with
 stable container IDs, start times and restart counts under one 60-second
-deadline. Public `/healthz` and Gateway `/health` report liveness. The runner
-then records activation intent, removes the marker and records the ready release
-and receipt.
+deadline. For cutover, the runner checks the exact GitHub gate and workflow,
+reads protected main last, then samples the same running roles again under the
+same deadline. Public `/healthz` and Gateway `/health` report liveness. The
+runner records activation intent, removes the marker and records the ready
+release and receipt.
 
 On a migration, start or readiness failure, the runner removes any remaining
 migration container and stops application roles again. It stops PostgreSQL,
@@ -702,10 +712,17 @@ to the recorded PostgreSQL container and verifying the resulting primary
 before starting the predecessor. If interrupted during the data-directory
 swap, inspect `.portal-restore.*` and `.portal-displaced.*` while PostgreSQL is
 stopped. Use the recorded verified backup to resolve any ambiguous state.
-For `activating` or `ready`, reconcile forward after checking what Caddy
-served. Live traffic may already have written to the candidate database.
-Finish the current record and receipt as appropriate, verify the running
-release and probes, then archive the pending journal and clear the edge marker.
+For `activating`, check whether the original edge marker continuously fenced
+traffic. If it did and the maintenance-time writer fences held, keep maintenance
+enabled and follow the restore procedure above. Clear maintenance only after
+verifying the restored predecessor. Archive the pending journal before retrying
+through a newly authorized deployment. If the marker was removed or the traffic
+history is uncertain, preserve the candidate database and reconcile forward.
+For either forward reconciliation or a `ready` journal, check what Caddy served
+and verify the running release and probes before finishing the current record
+and receipt. If traffic is still fenced and prior admission cannot be proven,
+keep the fence in place pending operator reconciliation of the candidate's
+current eligibility.
 Before the first runner-managed release, `status` has no current record to
 compare with.
 
@@ -914,6 +931,9 @@ and staging-specific cache IDs.
 The CLI refuses a held production deployment lock or a pending production
 deployment when it starts, before building, and before replacing staging.
 Each check releases its shared read lock immediately.
+The deploy worker checks the remote branch heads again after configuration
+preparation and any Cloudflared pull, immediately before taking down the
+serving stack. A refusal preserves the serving stack and its configuration.
 
 ```sh
 python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --deploy-only

@@ -171,6 +171,20 @@ def wait_registration(state):
     fail('registered receipt deadline exceeded; reconcile before another launch')
 
 
+def require_release_launch():
+    try:
+        pending = json.loads((ROOT.parent / 'actions/game-pending.json').read_text())
+    except FileNotFoundError:
+        return
+    if pending['phase'] == 'ready':
+        return
+    if pending['phase'] == 'launching':
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        if pending['launch_boot'] == boot and time.monotonic() < pending['launch_deadline']:
+            return
+    raise RuntimeError('pending Game deployment requires explicit reconciliation')
+
+
 def start(state, baseline):
     os.environ['OTERYN_GAME_CYCLE'] = state['cycle']
     if state['phase'] == 'authorizing':
@@ -197,6 +211,7 @@ def start(state, baseline):
     if state['phase'] == 'starting':
         current = inspect()
         if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
+            require_release_launch()
             # Game reads the switch once per process, so the marker applies per incarnation.
             os.environ[STEP_WAIT_ENV] = step_wait_receipts()
             print('oracle_game_step_wait_receipts=' + os.environ[STEP_WAIT_ENV], flush=True)
@@ -236,6 +251,7 @@ def start(state, baseline):
 def supervise():
     if (ROOT / 'reconciliation-required').exists():
         raise RuntimeError('retained operation requires explicit reconciliation')
+    require_release_launch()
     baseline = json.loads((ROOT / 'migration-baseline.json').read_text())
     node = tomllib.loads(NODE.read_text())
     if any(not re.fullmatch(UUID, baseline[k]) for k in ['previous', 'world_id', 'channel_id']):
