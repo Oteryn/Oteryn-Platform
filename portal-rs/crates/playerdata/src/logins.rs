@@ -36,6 +36,25 @@ pub struct Flags {
     pub progress_read_enabled: bool,
     pub game_login_history_enabled: bool,
 }
+impl Flags {
+    pub(crate) fn read_flags(get: &impl Fn(&str) -> Option<String>) -> Self {
+        let on = |key| get(key).as_deref() == Some("true");
+        Self {
+            progress_read_enabled: on("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED"),
+            game_login_history_enabled: on("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reads_enabled(self) -> bool {
+        self.progress_read_enabled && self.game_login_history_enabled
+    }
+
+    pub(crate) fn history_visible(self, source: &str) -> bool {
+        self.reads_enabled() && !source.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EndReason {
@@ -307,7 +326,7 @@ impl Logins {
     /// Authenticate the actor in Identity before calling; there is deliberately
     /// no requested account parameter. Recheck accepted authority per subject.
     pub async fn history(&self, actor: Uuid) -> Result<Vec<Entry>> {
-        if !self.flags.progress_read_enabled || !self.flags.game_login_history_enabled {
+        if !self.flags.reads_enabled() {
             return Err(Error::Unavailable);
         }
         let mut tx = self.pool.begin().await?;

@@ -380,13 +380,22 @@ where
 }
 
 impl Filter {
+    const MAX_OFFSET: i64 = 10_000;
+
+    fn next_offset(&self, page_size: i64, has_more: bool) -> Option<i64> {
+        let offset = self.offset.unwrap_or_default() + page_size;
+        (has_more && offset <= Self::MAX_OFFSET).then_some(offset)
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         if self.character.is_some_and(|id| !v7(id))
             || self.place.as_ref().is_some_and(|p| !key(p))
             || self.from.is_some_and(|n| !(1..=253402300799).contains(&n))
             || self.until.is_some_and(|n| !(1..=253402300799).contains(&n))
             || matches!((self.from, self.until), (Some(a), Some(b)) if a >= b)
-            || self.offset.is_some_and(|n| !(0..=10000).contains(&n))
+            || self
+                .offset
+                .is_some_and(|n| !(0..=Self::MAX_OFFSET).contains(&n))
         {
             return Err(Error::Invalid);
         }

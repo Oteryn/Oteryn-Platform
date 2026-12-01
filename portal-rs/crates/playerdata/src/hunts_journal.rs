@@ -263,6 +263,8 @@ fn merge(id: Uuid, character: Uuid, records: Vec<Record>) -> Result<Hunt, Error>
 }
 
 impl Journal {
+    const PAGE_SIZE: i64 = 20;
+
     pub async fn read(
         &self,
         account: Uuid,
@@ -270,6 +272,28 @@ impl Journal {
         filter: &Filter,
         ids: &[Uuid],
     ) -> Result<Vec<Hunt>, Error> {
+        self.read_window(account, now, filter, ids, false)
+            .await
+            .map(|(hunts, _)| hunts)
+    }
+
+    pub(super) async fn page(
+        &self,
+        account: Uuid,
+        now: i64,
+        filter: &Filter,
+    ) -> Result<(Vec<Hunt>, Option<i64>), Error> {
+        self.read_window(account, now, filter, &[], true).await
+    }
+
+    async fn read_window(
+        &self,
+        account: Uuid,
+        now: i64,
+        filter: &Filter,
+        ids: &[Uuid],
+        paginated: bool,
+    ) -> Result<(Vec<Hunt>, Option<i64>), Error> {
         filter.validate()?;
         if ids.len() > 8
             || ids.iter().any(|id| !v7(*id))
@@ -309,14 +333,18 @@ impl Journal {
                AND ($9::bigint IS NULL OR min((r.record->>'started_at')::bigint) < $9)
                AND ($10::boolean IS NULL OR bool_or(r.record->'party' <> 'null'::jsonb) = $10)
             ORDER BY max((r.record->>'ended_at')::bigint) DESC, r.session_id
-            LIMIT 20 OFFSET $11
+            LIMIT $12 OFFSET $11
         "#)
             .bind(&self.source).bind(account).bind(generation).bind(now).bind(ids)
             .bind(filter.character).bind(&filter.place).bind(filter.from).bind(filter.until)
             .bind(filter.party).bind(filter.offset.unwrap_or_default())
+            .bind(Self::PAGE_SIZE + i64::from(paginated))
             .fetch_all(&mut *tx).await.map_err(unavailable)?;
+        // Offset counts SQL candidates. Ownership and record checks can hide
+        // cards from this window, so the rendered count cannot advance it.
+        let next = filter.next_offset(Self::PAGE_SIZE, sessions.len() > Self::PAGE_SIZE as usize);
         let mut hunts = Vec::new();
-        for (id, character) in sessions {
+        for (id, character) in sessions.into_iter().take(Self::PAGE_SIZE as usize) {
             let Ok(authority::Ownership::Owner(cut)) =
                 authority::ownership(&mut tx, account, character).await
             else {
@@ -358,7 +386,7 @@ impl Journal {
             }
             hunts.sort_by_key(|hunt| ids.iter().position(|id| *id == hunt.session.session_id));
         }
-        Ok(hunts)
+        Ok((hunts, next))
     }
 
     async fn current_generation(

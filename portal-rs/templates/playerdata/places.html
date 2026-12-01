@@ -9,7 +9,7 @@
 </head>
 <body>
 <main class="op-stack journal-places">
-  <a href="/{{ lang }}/atlas">{{ back }}</a>
+  {% if let Some(url) = atlas_link %}<a href="{{ url }}">{{ back }}</a>{% endif %}
   <h1>{{ title }}</h1>
   <p>{{ help }}</p>
   <p>{{ privacy }}</p>

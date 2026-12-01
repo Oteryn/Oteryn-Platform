@@ -3,7 +3,11 @@ use oteryn_ui::{Group, Registry};
 
 /// Register sections using the existing process enable/mount decisions.
 pub fn register(registry: &mut Registry) {
-    let on = |key| std::env::var(key).as_deref() == Ok("true");
+    register_from(registry, |key| std::env::var(key).ok());
+}
+
+pub(crate) fn register_from(registry: &mut Registry, get: impl Fn(&str) -> Option<String>) {
+    let on = |key| get(key).as_deref() == Some("true");
     registry.section(
         on("OTERYN_PLAYERDATA_HUNTS_READ"),
         "hunts",
@@ -21,8 +25,8 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        on("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED")
-            && on("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
+        crate::logins::Flags::read_flags(&get)
+            .history_visible(&get(crate::journal::PROGRESS_SOURCE).unwrap_or_default()),
         "logins",
         "shell-logins",
         "account/game-logins",
@@ -69,4 +73,35 @@ pub fn register(registry: &mut Registry) {
         Group::Account,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_login_history_requires_both_read_flags_and_configured_source() {
+        for progress in [false, true] {
+            for logins in [false, true] {
+                for source in ["", "journal.test"] {
+                    let mut registry = Registry::default();
+                    register_from(&mut registry, |key| match key {
+                        "OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED" => Some(progress.to_string()),
+                        "OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED" => Some(logins.to_string()),
+                        crate::journal::PROGRESS_SOURCE => Some(source.to_owned()),
+                        _ => None,
+                    });
+                    for lang in ["en", "pl"] {
+                        let chrome = registry.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+                        let link = chrome.link("logins");
+                        assert_eq!(link.is_some(), progress && logins && !source.is_empty());
+                        if let Some(link) = link {
+                            assert_eq!(link.url, format!("/{lang}/account/game-logins"));
+                        }
+                        assert!(chrome.link("player-journal").is_some());
+                    }
+                }
+            }
+        }
+    }
 }

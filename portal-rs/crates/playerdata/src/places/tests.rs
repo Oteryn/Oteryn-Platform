@@ -498,6 +498,57 @@ async fn postgres_http_owner_form_csrf_and_localization() {
     assert!(html.contains("name=\"participating\""));
     assert!(html.contains("Hunting-place data is unavailable."));
     assert!(!html.contains("place:cave"));
+    for atlas_mounted in [false, true] {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.section(
+            atlas_mounted,
+            "atlas",
+            "shell-atlas",
+            "atlas",
+            oteryn_ui::Group::World,
+            false,
+        );
+        let with_shell = app.clone().layer(middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry,
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
+        for lang in ["en", "pl"] {
+            let atlas = format!("/{lang}/atlas");
+            let page = with_shell
+                .clone()
+                .oneshot(
+                    Request::get(format!("{atlas}/places"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            let body = to_bytes(page.into_body(), 100_000).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            let (_, content) = html
+                .split_once(r#"class="op-stack journal-places""#)
+                .unwrap();
+            let (content, _) = content.split_once("</main>").unwrap();
+            assert_eq!(
+                content.contains(&format!(r#"href="{atlas}">Atlas</a>"#)),
+                atlas_mounted
+            );
+            assert!(content.contains(r#"name="participating""#));
+            if !atlas_mounted {
+                let destination = with_shell
+                    .clone()
+                    .oneshot(Request::get(atlas).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(destination.status(), StatusCode::NOT_FOUND);
+            }
+        }
+    }
     source.revoked.store(true, Ordering::SeqCst);
     let unavailable = app
         .oneshot(

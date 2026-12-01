@@ -18,28 +18,24 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let enabled = |name| std::env::var(name).is_ok_and(|v| v == "true");
+    configured_router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
     let service = Logins {
         pool: pool.clone(),
-        flags: Flags {
-            progress_ingest_enabled: false,
-            progress_read_enabled: enabled("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED"),
-            game_login_history_enabled: enabled("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
-        },
+        flags: Flags::read_flags(&get),
         // T72's ownership and watermark-baseline adapter, only for a configured
         // G-11 source; journal telemetry alone is never authority.
-        authority: match std::env::var(crate::journal::PROGRESS_SOURCE) {
-            Ok(source) if !source.is_empty() => {
+        authority: match get(crate::journal::PROGRESS_SOURCE) {
+            Some(source) if !source.is_empty() => {
                 Arc::new(crate::authority::JournalLoginAuthority { source })
             }
             _ => Arc::new(UnavailableAuthority),
         },
     };
     let mut layer = SessionLayer::new(pool);
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .into_iter()
-        .collect();
+    layer.csrf.trusted_origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
     router(service, layer)
 }
 pub fn router(service: Logins, layer: SessionLayer) -> Router {

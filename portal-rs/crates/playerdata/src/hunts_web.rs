@@ -92,7 +92,11 @@ fn mount(
 }
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let settings = crate::sessions::Settings::from_lookup(|key| std::env::var(key).ok());
+    configured_router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
+    let settings = crate::sessions::Settings::from_lookup(&get);
     mount(
         Journal {
             pool,
@@ -100,52 +104,57 @@ pub fn configured_router(pool: PgPool) -> Router {
         },
         None,
         Flags {
-            read: std::env::var("OTERYN_PLAYERDATA_HUNTS_READ").is_ok_and(|v| v == "true"),
+            read: get("OTERYN_PLAYERDATA_HUNTS_READ").as_deref() == Some("true"),
             party: crate::sessions::party_privacy_accepted(),
         },
         Arc::new(Unpriced),
     )
 }
 impl Web {
-    async fn read(
+    async fn page(
         &self,
         account: Uuid,
         now: i64,
         filter: &Filter,
-        ids: &[Uuid],
-    ) -> Result<Vec<Hunt>, Error> {
-        let Some(projected) = &self.projected else {
-            return self.journal.read(account, now, filter, ids).await;
-        };
-        let sessions = if ids.is_empty() {
-            projected.list(account, now, filter).await?
+    ) -> Result<(Vec<Hunt>, Option<i64>), Error> {
+        if let Some(projected) = &self.projected {
+            let (sessions, next) = projected.page(account, now, filter).await?;
+            Ok((sessions.into_iter().map(projected_hunt).collect(), next))
         } else {
-            let mut sessions = Vec::new();
-            for id in ids {
-                sessions.push(projected.detail(account, now, *id).await?);
-            }
-            sessions
+            self.journal.page(account, now, filter).await
+        }
+    }
+
+    async fn read_by_id(&self, account: Uuid, now: i64, ids: &[Uuid]) -> Result<Vec<Hunt>, Error> {
+        let Some(projected) = &self.projected else {
+            return self
+                .journal
+                .read(account, now, &Filter::default(), ids)
+                .await;
         };
-        Ok(sessions
-            .into_iter()
-            .map(|session| {
-                let parties = session
-                    .party
-                    .iter()
-                    .map(|party| PartySegment {
-                        started_at: session.started_at,
-                        ended_at: session.ended_at,
-                        ledger: party.clone(),
-                    })
-                    .collect();
-                Hunt {
-                    session,
-                    catalogue: None,
-                    parties,
-                    drops: None,
-                }
-            })
-            .collect())
+        let mut hunts = Vec::new();
+        for id in ids {
+            hunts.push(projected_hunt(projected.detail(account, now, *id).await?));
+        }
+        Ok(hunts)
+    }
+}
+
+fn projected_hunt(session: Session) -> Hunt {
+    let parties = session
+        .party
+        .iter()
+        .map(|party| PartySegment {
+            started_at: session.started_at,
+            ended_at: session.ended_at,
+            ledger: party.clone(),
+        })
+        .collect();
+    Hunt {
+        session,
+        catalogue: None,
+        parties,
+        drops: None,
     }
 }
 async fn private_headers(request: axum::extract::Request, next: Next) -> Response {
@@ -250,6 +259,9 @@ struct Page {
     unavailable: String,
     character: String,
     offset: String,
+    next_page: Option<String>,
+    next_label: String,
+    max_offset: i64,
     place: String,
     from: String,
     until: String,
@@ -263,7 +275,14 @@ struct Page {
     split: String,
     cards: Vec<Card>,
 }
-fn page(lang: &str, cards: Vec<Card>, list: bool, state: &str, price_amounts: String) -> Response {
+fn page(
+    lang: &str,
+    cards: Vec<Card>,
+    list: bool,
+    state: &str,
+    price_amounts: String,
+    next_page: Option<String>,
+) -> Response {
     let page = Page {
         lang: lang.to_owned(),
         title: text(lang, "title"),
@@ -281,6 +300,9 @@ fn page(lang: &str, cards: Vec<Card>, list: bool, state: &str, price_amounts: St
         unavailable: text(lang, "derived"),
         character: text(lang, "character"),
         offset: text(lang, "offset"),
+        next_page,
+        next_label: text(lang, "next-page"),
+        max_offset: Filter::MAX_OFFSET,
         place: text(lang, "place"),
         from: text(lang, "from"),
         until: text(lang, "until"),
@@ -445,7 +467,7 @@ fn card(lang: &str, hunt: &Hunt, prices: &dyn Pricing, flags: Flags, full: bool)
 }
 
 fn unavailable_page(lang: &str, list: bool) -> Response {
-    page(lang, Vec::new(), list, "unavailable", String::new())
+    page(lang, Vec::new(), list, "unavailable", String::new(), None)
 }
 
 async fn index(
@@ -466,8 +488,8 @@ async fn index(
         Ok(n) => n,
         Err(e) => return e.into_response(),
     };
-    match state.read(account, now, &filter, &[]).await {
-        Ok(hunts) => page(
+    match state.page(account, now, &filter).await {
+        Ok((hunts, next)) => page(
             &lang,
             hunts
                 .iter()
@@ -480,10 +502,28 @@ async fn index(
                 "applied-prefix"
             },
             String::new(),
+            next.map(|offset| page_query(&filter, offset)),
         ),
         Err(Error::Unavailable) => unavailable_page(&lang, true),
         Err(error) => status(error).into_response(),
     }
+}
+
+fn page_query(filter: &Filter, offset: i64) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("offset", &offset.to_string());
+    for (key, value) in [
+        ("character", filter.character.map(|id| id.to_string())),
+        ("place", filter.place.clone()),
+        ("from", filter.from.map(|time| time.to_string())),
+        ("until", filter.until.map(|time| time.to_string())),
+        ("party", filter.party.map(|party| party.to_string())),
+    ] {
+        if let Some(value) = value {
+            query.append_pair(key, &value);
+        }
+    }
+    query.finish()
 }
 
 async fn drop_journal(
@@ -551,7 +591,7 @@ async fn detail(
         Ok(n) => n,
         Err(e) => return e.into_response(),
     };
-    match state.read(account, now, &Filter::default(), &[id]).await {
+    match state.read_by_id(account, now, &[id]).await {
         Ok(mut hunts) => {
             let [hunt] = hunts.as_mut_slice() else {
                 return StatusCode::NOT_FOUND.into_response();
@@ -577,6 +617,7 @@ async fn detail(
                 false,
                 "applied-prefix",
                 raw,
+                None,
             )
         }
         Err(error) => status(error).into_response(),
@@ -624,7 +665,7 @@ async fn comparison(
         Ok(n) => n,
         Err(e) => return e.into_response(),
     };
-    let hunts = match state.read(account, now, &Filter::default(), &ids).await {
+    let hunts = match state.read_by_id(account, now, &ids).await {
         Ok(hunts) => hunts,
         Err(error) => return status(error).into_response(),
     };
@@ -641,6 +682,7 @@ async fn comparison(
         false,
         "comparison-results",
         String::new(),
+        None,
     )
 }
 
@@ -660,7 +702,7 @@ async fn private_link(
     if state.projected.is_some() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    match state.read(account, now, &Filter::default(), &[id]).await {
+    match state.read_by_id(account, now, &[id]).await {
         Ok(_) => {
             axum::response::Redirect::to(&format!("/{lang}/account/hunts/{id}")).into_response()
         }
@@ -757,7 +799,7 @@ mod tests {
                     },
                 ],
             }];
-            let response = page(lang, cards, true, "applied-prefix", String::new());
+            let response = page(lang, cards, true, "applied-prefix", String::new(), None);
             let html = String::from_utf8(
                 axum::body::to_bytes(response.into_body(), 1024 * 1024)
                     .await?

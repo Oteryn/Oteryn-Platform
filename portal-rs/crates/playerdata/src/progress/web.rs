@@ -29,8 +29,7 @@ use observations::{Section, sections};
 struct Journal {
     pool: PgPool,
     settings: Settings,
-    read_enabled: bool,
-    login_enabled: bool,
+    login_flags: crate::logins::Flags,
     peer_configured: bool,
     mfa: Option<Mfa>,
 }
@@ -46,25 +45,25 @@ impl Journal {
     }
 
     fn read_family(&self, family: &str) -> bool {
-        self.read_enabled && self.settings.families.contains(family)
+        self.login_flags.progress_read_enabled && self.settings.families.contains(family)
     }
 }
 
 pub fn router(pool: PgPool) -> Router {
-    let on = |key| std::env::var(key).as_deref() == Ok("true");
+    router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn router_from(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Router {
+    let login_flags = crate::logins::Flags::read_flags(&lookup);
     let state = Journal {
-        settings: Settings::from_lookup(|key| std::env::var(key).ok()),
-        read_enabled: on("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED"),
-        login_enabled: on("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
-        peer_configured: std::env::var(PROGRESS_IDENTITY).is_ok_and(|s| !s.trim().is_empty()),
+        settings: Settings::from_lookup(&lookup),
+        login_flags,
+        peer_configured: lookup(PROGRESS_IDENTITY).is_some_and(|s| !s.trim().is_empty()),
         mfa: Mfa::configured(pool.clone()).ok(),
         pool: pool.clone(),
     };
     let mut layer = SessionLayer::new(pool);
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .into_iter()
-        .collect();
+    layer.csrf.trusted_origins = lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
     let routes = Router::new()
         .route("/{lang}/account/journal", get(show).post(create))
         .route("/{lang}/account/journal/goals/{goal}", post(change))
@@ -131,6 +130,7 @@ struct Page {
     characters: Vec<(Uuid, String)>,
     sections: Vec<Section>,
     operator: bool,
+    login_history: bool,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +163,9 @@ async fn show(
         characters,
         sections,
         operator,
+        login_history: journal
+            .login_flags
+            .history_visible(&journal.settings.sources.progress),
     };
     page.render().map(Html).map_err(unavailable)
 }
@@ -297,7 +300,7 @@ async fn status(
             } else if family == "premium_end" {
                 "journal-commercial-pending"
             } else if !journal.read_family(family)
-                || (family == "game_login" && !journal.login_enabled)
+                || (family == "game_login" && !journal.login_flags.game_login_history_enabled)
             {
                 "journal-read-disabled"
             } else if published.contains(family) {
@@ -312,7 +315,7 @@ async fn status(
         locale,
         families,
         ingest: journal.settings.progress_ingest,
-        read: journal.read_enabled,
+        read: journal.login_flags.progress_read_enabled,
         source_configured: journal.source().is_some(),
         peer_configured: journal.peer_configured,
     }

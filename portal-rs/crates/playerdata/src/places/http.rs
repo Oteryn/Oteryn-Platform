@@ -131,6 +131,7 @@ struct Page {
     profit: String,
     count: String,
     empty: String,
+    atlas_link: Option<String>,
     back: String,
     participation: String,
     provenance: String,
@@ -194,6 +195,7 @@ async fn update(
 }
 async fn page(
     State(store): State<PlacesStore>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
     Extension(session): Extension<BrowserSession>,
@@ -235,6 +237,8 @@ async fn page(
         profit: locale.text("profit"),
         count: locale.text("count"),
         empty: locale.text("empty"),
+        atlas_link: chrome
+            .and_then(|Extension(chrome)| chrome.link("atlas").map(|link| link.url.clone())),
         back: locale.text("back"),
         participation: locale.text("participation"),
         provenance: locale.text("provenance"),

@@ -78,20 +78,17 @@ async fn drops_panel_reads_only_qualified_owner_history() -> TestResult {
         return Ok(());
     };
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let schema = format!("drops_panel_{}", Uuid::now_v7().simple());
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()?
+        .options([("search_path", &schema)]);
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
-        .connect(&url)
+        .connect_with(options)
         .await?;
-    let schema = format!("drops_panel_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await?;
-    exec(
-        &pool,
-        "SELECT set_config('search_path',$1,false)",
-        &[&schema],
-    )
-    .await?;
     oteryn_db::migrate(&pool).await?;
     let result = exercise_panel(&pool).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

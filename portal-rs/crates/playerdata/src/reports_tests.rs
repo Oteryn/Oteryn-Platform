@@ -582,6 +582,65 @@ async fn postgres_email_week_real_account_adapter_one_connection() -> TestResult
 }
 
 #[tokio::test]
+async fn postgres_weekly_note_reports_link_matches_destination_on_get_and_invalid_post()
+-> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    for enabled in [false, true] {
+        let (mut service, _) = db.service();
+        service.flags.enabled = enabled;
+        let app = http::router(service);
+        for lang in ["en", "pl"] {
+            let report = format!("/{lang}/account/journal/reports");
+            let note = format!("{report}/weekly-note?week={START}");
+            let request = |method, path: &str| {
+                Request::builder().method(method).uri(path).header(
+                    header::COOKIE,
+                    format!("__Host-oteryn_session={}", "a".repeat(64)),
+                )
+            };
+            let destination = app
+                .clone()
+                .oneshot(request("GET", &format!("{report}?week={START}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(
+                destination.status(),
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            for (method, form, status) in [
+                ("GET", String::new(), StatusCode::OK),
+                (
+                    "POST",
+                    format!("_csrf={}&body={}", "c".repeat(64), "x".repeat(4001)),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        request(method, &note)
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(form))?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), status);
+                let html = to_bytes(response.into_body(), 65536).await?;
+                let html = std::str::from_utf8(&html)?;
+                assert_eq!(html.contains(r#"href="../reports""#), enabled);
+                assert!(html.contains(r#"name="body""#));
+                assert!(html.contains(r#"href="weekly-note/export?format=json""#));
+            }
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_weekly_note_browser_round_trip() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());

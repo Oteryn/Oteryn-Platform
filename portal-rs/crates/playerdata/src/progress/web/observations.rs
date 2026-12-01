@@ -145,7 +145,10 @@ pub(super) async fn sections(
             rows: Vec::new(),
         })
         .collect();
-    let Some(source) = journal.source().filter(|_| journal.read_enabled) else {
+    let Some(source) = journal
+        .source()
+        .filter(|_| journal.login_flags.progress_read_enabled)
+    else {
         return if selected.is_some() {
             Err(StatusCode::NOT_FOUND)
         } else {

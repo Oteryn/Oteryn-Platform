@@ -3411,6 +3411,236 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
     db.close().await;
 }
 
+async fn browser_cookie(db: &Db, account: &str) -> String {
+    use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
+
+    let actor = id(account);
+    let response = Router::new()
+        .route(
+            "/login",
+            axum::routing::get(
+                move |axum::Extension(session): axum::Extension<BrowserSession>| async move {
+                    session::rotate(&session, PrivilegeChange::Login(actor))
+                        .await
+                        .unwrap();
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            SessionLayer::new(db.pool.clone()),
+            session::middleware,
+        ))
+        .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+async fn browser_get(app: &Router, path: &str, cookie: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn postgres_configured_hunt_continuation_keeps_filters_and_owner_boundary() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let owner = browser_cookie(&db, SELLER).await;
+    let other = browser_cookie(&db, BUYER).await;
+    let (ingest, segment) = session_fixture(&db, 9).await;
+    db.exec(
+        "INSERT INTO pd_g9_catalogue_keys VALUES('game.test','fixture.v1','place:other')",
+        &[],
+    )
+    .await;
+    let mut ids = Vec::new();
+    for revision in 1..=22 {
+        let session = Uuid::now_v7();
+        assert_eq!(
+            publish_segment(
+                &ingest,
+                &segment
+                    .replace(
+                        r#""source_revision":"1""#,
+                        &format!(r#""source_revision":"{revision}""#)
+                    )
+                    .replace("019a5000-0000-7000-8000-000000000003", &session.to_string())
+                    .replace(
+                        "019a5000-0000-7000-8000-000000000004",
+                        &Uuid::now_v7().to_string()
+                    )
+                    .replace(r#""rare_drop_count":1"#, r#""rare_drop_count":0"#)
+                    // One non-matching place makes a lost filter observable on page two.
+                    .replace(
+                        "place:cave",
+                        if revision == 22 {
+                            "place:other"
+                        } else {
+                            "place:cave"
+                        }
+                    )
+            )
+            .await,
+            StatusCode::OK
+        );
+        ids.push(session);
+    }
+    ids.sort_unstable();
+    let make_app = |enabled: bool| {
+        crate::hunts::web::configured_router_from(db.pool.clone(), |key| match key {
+            "OTERYN_PLAYERDATA_HUNTS_READ" => Some(enabled.to_string()),
+            "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+            _ => None,
+        })
+    };
+    let app = make_app(true);
+    for (lang, next_label) in [("en", "Next page"), ("pl", "Następna strona")] {
+        let path = format!("/{lang}/account/hunts");
+        let filters = format!(
+            "character={CHARACTER}&place=place%3Acave&from=1&until=253402300799&party=false"
+        );
+        let (status, body) = browser_get(&app, &format!("{path}?{filters}"), &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        let next = body.split(r#"rel="next" href=""#).nth(1).unwrap();
+        let (query, label) = next.split_once('"').unwrap();
+        assert!(label.starts_with(&format!(">{next_label}</a>")));
+        let query = query.replace("&#38;", "&").replace("&amp;", "&");
+        assert_eq!(query, format!("?offset=20&{filters}"));
+        let (status, second) = browser_get(&app, &format!("{path}{query}"), &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!second.contains(r#"rel="next""#));
+        assert_eq!(
+            browser_get(&make_app(true), &format!("{path}{query}"), &owner).await,
+            (StatusCode::OK, second.clone())
+        );
+        let (_, all) = browser_get(&app, &path, &owner).await;
+        let first_ids: Vec<_> = ids
+            .iter()
+            .filter(|id| body.contains(&id.to_string()))
+            .collect();
+        let second_ids: Vec<_> = ids
+            .iter()
+            .filter(|id| second.contains(&id.to_string()))
+            .collect();
+        assert_eq!(first_ids.len(), 20);
+        assert_eq!(second_ids.len(), 1);
+        assert!(!first_ids.contains(&second_ids[0]));
+        assert!(all.contains(r#"rel="next""#));
+        let (status, outsider) = browser_get(&app, &format!("{path}{query}"), &other).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!outsider.contains(&second_ids[0].to_string()));
+        assert!(!outsider.contains(r#"rel="next""#));
+        assert_eq!(
+            browser_get(&app, &format!("{path}?offset=10001"), &owner)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(browser_get(&app, &path, "").await.0, StatusCode::SEE_OTHER);
+        assert_eq!(
+            browser_get(&make_app(false), &path, &owner).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_journal_login_link_matches_configured_destination() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    db.exec(
+        "UPDATE accounts SET email_verified_at=now() WHERE id=$1::uuid",
+        &[SELLER],
+    )
+    .await;
+    let now = db_now(&db).await;
+    let ingest = app(&db, Arc::new(DbClock::new(db.pool.clone())), true);
+    let login = login_record(
+        SELLER,
+        CHARACTER,
+        ["12", "9"],
+        1,
+        Uuid::now_v7(),
+        now - 1000,
+    );
+    assert_eq!(record(&ingest, &login).await.0, StatusCode::OK);
+    login_watermark(&ingest, &db, SELLER, 1).await;
+    let cookie = browser_cookie(&db, SELLER).await;
+    for (progress, logins, source) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let config = |key: &str| match key {
+            "OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED" => Some(progress.to_string()),
+            "OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED" => Some(logins.to_string()),
+            PROGRESS_SOURCE if source => Some(PROGRESS_AUTHORITY.into()),
+            _ => None,
+        };
+        let app = crate::progress::web::router_from(db.pool.clone(), config).merge(
+            crate::logins::web::configured_router_from(db.pool.clone(), config),
+        );
+        for (lang, label) in [
+            ("en", "Game login history"),
+            ("pl", "Historia logowań do gry"),
+        ] {
+            let journal = format!("/{lang}/account/journal");
+            let destination = format!("/{lang}/account/game-logins");
+            let visible = progress && logins && source;
+            let (status, body) = browser_get(&app, &journal, &cookie).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body.contains(&format!(r#"href="{destination}">{label}</a>"#)),
+                visible
+            );
+            assert_eq!(
+                browser_get(&app, &journal, "").await.0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                browser_get(&app, &destination, "").await.0,
+                StatusCode::FORBIDDEN
+            );
+            let (status, body) = browser_get(&app, &destination, &cookie).await;
+            assert_eq!(
+                status,
+                if visible {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            if visible {
+                assert!(body.contains(CHARACTER));
+            }
+        }
+    }
+    db.close().await;
+}
+
 #[tokio::test]
 async fn hunt_journal_reads_only_the_complete_owner_prefix() {
     use crate::hunts::{Error as HuntError, Filter, journal::Journal};

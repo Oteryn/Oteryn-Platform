@@ -129,14 +129,14 @@ async fn isolated_database() -> Result<Option<(sqlx::PgPool, String)>, Box<dyn s
     };
     // SQL identifiers use only this generated prefix and UUID hexadecimal digits.
     let schema = format!("t73_{}", Uuid::now_v7().simple());
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()?
+        .options([("search_path", &schema)]);
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
-        .connect(&url)
+        .connect_with(options)
         .await?;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&pool)
-        .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await?;
     Ok(Some((pool, schema)))
@@ -441,6 +441,55 @@ async fn postgres_http_owner_details_comparison_and_bad_query()
         assert!(
             html.contains("Hunt session analyzer") || html.contains("Analizator sesji polowania")
         );
+    }
+    let mut ids = vec![a.session_id, b.session_id];
+    for _ in 0..49 {
+        let mut next = a.clone();
+        next.session_id = Uuid::now_v7();
+        repo.project(&permit, &next, current + 60).await?;
+        ids.push(next.session_id);
+    }
+    ids.sort_unstable();
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/account/hunts");
+        let get = |uri: String| {
+            Ok::<_, axum::http::Error>(
+                router.clone().oneshot(
+                    Request::get(uri)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                ),
+            )
+        };
+        let first = get(path.clone())?.await?;
+        assert_eq!(first.status(), StatusCode::OK);
+        let html = to_bytes(first.into_body(), 1024 * 1024).await?;
+        let html = std::str::from_utf8(&html)?;
+        let next = html
+            .split(r#"rel="next" href=""#)
+            .nth(1)
+            .and_then(|suffix| suffix.split('"').next())
+            .ok_or("missing continuation")?;
+        assert_eq!(next, "?offset=50");
+        assert_eq!(
+            ids.iter()
+                .filter(|id| html.contains(&id.to_string()))
+                .count(),
+            50
+        );
+        assert!(!html.contains(&ids[50].to_string()));
+        let second = get(format!("{path}{next}"))?.await?;
+        assert_eq!(second.status(), StatusCode::OK);
+        let html = to_bytes(second.into_body(), 1024 * 1024).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert_eq!(
+            ids.iter()
+                .filter(|id| html.contains(&id.to_string()))
+                .count(),
+            1
+        );
+        assert!(html.contains(&ids[50].to_string()));
+        assert!(!html.contains(r#"rel="next""#));
     }
     for path in [
         format!("/en/account/hunts/{}", a.session_id),

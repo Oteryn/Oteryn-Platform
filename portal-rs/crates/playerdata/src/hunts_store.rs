@@ -84,12 +84,35 @@ impl Repository {
         Ok(())
     }
 
+    const PAGE_SIZE: i64 = 50;
+
     pub async fn list(
         &self,
         account: Uuid,
         now: i64,
         filter: &Filter,
     ) -> Result<Vec<Session>, Error> {
+        self.list_window(account, now, filter, false)
+            .await
+            .map(|(sessions, _)| sessions)
+    }
+
+    pub(super) async fn page(
+        &self,
+        account: Uuid,
+        now: i64,
+        filter: &Filter,
+    ) -> Result<(Vec<Session>, Option<i64>), Error> {
+        self.list_window(account, now, filter, true).await
+    }
+
+    async fn list_window(
+        &self,
+        account: Uuid,
+        now: i64,
+        filter: &Filter,
+        paginated: bool,
+    ) -> Result<(Vec<Session>, Option<i64>), Error> {
         if !self.flags.read {
             return Err(Error::Unavailable);
         }
@@ -97,11 +120,15 @@ impl Repository {
         if !super::v7(account) || now <= 0 {
             return Err(Error::Invalid);
         }
-        let rows = sqlx::query("SELECT s.facts FROM pd_hunt_sessions s JOIN pd_hunt_access a USING (account_id, session_id) WHERE s.account_id=$1 AND a.allowed AND a.complete AND a.stream_generation=s.stream_generation AND a.character_revision=s.character_revision AND s.expires_at>$2 AND s.ended_at<=$2 AND ($3::uuid IS NULL OR s.character_id=$3) AND ($4::text IS NULL OR s.facts->'places' ? $4) AND ($5::bigint IS NULL OR s.started_at >= $5) AND ($6::bigint IS NULL OR s.started_at < $6) AND ($7::boolean IS NULL OR s.has_party=$7) AND ($8 OR NOT s.has_party) ORDER BY s.ended_at DESC, s.session_id LIMIT 50 OFFSET $9")
+        let rows = sqlx::query("SELECT s.facts FROM pd_hunt_sessions s JOIN pd_hunt_access a USING (account_id, session_id) WHERE s.account_id=$1 AND a.allowed AND a.complete AND a.stream_generation=s.stream_generation AND a.character_revision=s.character_revision AND s.expires_at>$2 AND s.ended_at<=$2 AND ($3::uuid IS NULL OR s.character_id=$3) AND ($4::text IS NULL OR s.facts->'places' ? $4) AND ($5::bigint IS NULL OR s.started_at >= $5) AND ($6::bigint IS NULL OR s.started_at < $6) AND ($7::boolean IS NULL OR s.has_party=$7) AND ($8 OR NOT s.has_party) ORDER BY s.ended_at DESC, s.session_id LIMIT $10 OFFSET $9")
             .bind(account).bind(now).bind(filter.character).bind(&filter.place)
             .bind(filter.from).bind(filter.until).bind(filter.party).bind(self.flags.party)
-            .bind(filter.offset.unwrap_or(0)).fetch_all(&self.pool).await.map_err(|_| Error::Storage)?;
-        rows.into_iter()
+            .bind(filter.offset.unwrap_or(0)).bind(Self::PAGE_SIZE + i64::from(paginated))
+            .fetch_all(&self.pool).await.map_err(|_| Error::Storage)?;
+        let next = filter.next_offset(Self::PAGE_SIZE, rows.len() > Self::PAGE_SIZE as usize);
+        let sessions = rows
+            .into_iter()
+            .take(Self::PAGE_SIZE as usize)
             .map(|row| {
                 let facts: serde_json::Value = row.try_get("facts").map_err(|_| Error::Storage)?;
                 let session: Session =
@@ -109,7 +136,8 @@ impl Repository {
                 session.validate().map_err(|_| Error::Unavailable)?;
                 Ok(session)
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((sessions, next))
     }
 
     pub async fn detail(&self, account: Uuid, now: i64, id: Uuid) -> Result<Session, Error> {

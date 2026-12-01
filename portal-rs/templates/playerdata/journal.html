@@ -82,7 +82,9 @@
       {% endfor %}
     </section>
     {% endfor %}
+    {% if login_history %}
     <p><a href="/{{ locale.code }}/account/game-logins">{{ locale.label("game_login") }}</a></p>
+    {% endif %}
   </section>
 </main>
 </body>

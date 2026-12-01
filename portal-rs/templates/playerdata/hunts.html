@@ -8,7 +8,7 @@
 <p><label for="from">{{ from }}</label><input id="from" name="from" type="number" min="1" class="op-input"></p>
 <p><label for="until">{{ until }}</label><input id="until" name="until" type="number" min="1" class="op-input"></p>
 <p><label for="party">{{ party }}</label><select class="op-input" id="party" name="party"><option value="">{{ all }}</option><option value="false">{{ no }}</option><option value="true">{{ yes }}</option></select></p>
-<p><label for="offset">{{ offset }}</label><input class="op-input" id="offset" name="offset" type="number" min="0" max="10000" step="50"></p>
+<p><label for="offset">{{ offset }}</label><input class="op-input" id="offset" name="offset" type="number" min="0" max="{{ max_offset }}"></p>
 <button class="op-button" type="submit">{{ apply }}</button> <a href="/{{ lang }}/account/hunts">{{ all }}</a>
 </form>
 {% if cards.len() > 1 %}
@@ -45,4 +45,5 @@
 <p>{{ split }}</p>
 {% endif %}
 </article>{% endfor %}</section>
+{% if let Some(query) = next_page %}<p><a rel="next" href="?{{ query }}">{{ next_label }}</a></p>{% endif %}
 </main></body></html>
