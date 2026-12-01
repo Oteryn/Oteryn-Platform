@@ -47,6 +47,10 @@ class BackupError(Exception):
     pass
 
 
+class BackupInterrupted(Exception):
+    pass
+
+
 class Group(NamedTuple):
     cluster: str
     kind: str
@@ -189,16 +193,19 @@ def spool(volume):
     return path
 
 
-def spools():
+def cluster_spool(cluster):
+    if cluster == 'game':
+        return spool('oteryn-oracle-game_game_backup')
     platform = 'oteryn-oracle_postgres_backup'
     if (CONFIG / 'platform-volume').exists():
         platform = config_value('platform-volume')
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', platform):
             raise BackupError('invalid Platform spool volume name')
-    return {
-        'platform': spool(platform),
-        'game': spool('oteryn-oracle-game_game_backup'),
-    }
+    return spool(platform)
+
+
+def spools():
+    return {cluster: cluster_spool(cluster) for cluster in CLUSTERS}
 
 
 def wal_groups(cluster, root):
@@ -385,6 +392,21 @@ def retention(inventory, now):
                 yield item
 
 
+def local_groups(cluster):
+    root = cluster_spool(cluster)
+    groups = {}
+    for kind, candidates in (
+        ('wal', wal_groups(cluster, root)),
+        ('base', backup_groups(cluster, root, 'base')),
+        ('dump', backup_groups(cluster, root, 'dump')),
+    ):
+        completed = {group.identity: group for group in candidates}
+        if not completed:
+            raise BackupError(f'no completed {cluster} {kind} backups found')
+        groups.update(completed)
+    return groups
+
+
 def sync(scratch, receipts, result):
     remote = Remote()
     recipient = config_value('age-recipient')
@@ -395,24 +417,23 @@ def sync(scratch, receipts, result):
     inventory = remote.inventory()
     now = dt.datetime.now(UTC)
     groups = {}
-    for cluster, root in spools().items():
-        for kind, candidates in (
-            ('wal', wal_groups(cluster, root)),
-            ('base', backup_groups(cluster, root, 'base')),
-            ('dump', backup_groups(cluster, root, 'dump')),
-        ):
-            completed = {group.identity: group for group in candidates}
-            if not completed:
-                raise BackupError(f'no completed {cluster} {kind} backups found')
-            groups.update(completed)
+    inventory_errors = {}
+    for cluster in CLUSTERS:
+        try:
+            groups.update(local_groups(cluster))
+        except BackupError as error:
+            inventory_errors[cluster] = str(error)
+        except (OSError, ValueError, OverflowError) as error:
+            inventory_errors[cluster] = f'{cluster} spool inventory failed ({type(error).__name__})'
+    if inventory_errors:
+        result['inventory_errors'] = inventory_errors
     projected = {
         identity: RemoteObject(identity, group.stamp, '', '')
         for identity, group in groups.items()
     }
     projected.update(inventory)
     expired = {item.identity for item in retention(projected, now)}
-    uploads = result['uploaded'] = {}
-    uploads.update(dict.fromkeys(CLUSTERS, 0))
+    uploads = result['uploaded'] = dict.fromkeys(CLUSTERS, 0)
     for group in groups.values():
         if group.identity in expired:
             continue
@@ -425,6 +446,9 @@ def sync(scratch, receipts, result):
         else:
             inventory[group.identity] = publish(group, plain, receipts, remote, scratch)
             uploads[group.cluster] += 1
+    # Keep remote retention fail-closed when any local inventory is incomplete.
+    if inventory_errors:
+        raise BackupError('; '.join(inventory_errors.values()))
     deletions = list(retention(inventory, now))
     for item in deletions:
         receipts.verify(item.identity, item.plain, inventory)
@@ -435,7 +459,7 @@ def sync(scratch, receipts, result):
 
 
 def interrupted(_signal, _frame):
-    raise BackupError('backup job interrupted')
+    raise BackupInterrupted('backup job interrupted')
 
 
 def run_job(name, operation):
@@ -450,7 +474,7 @@ def run_job(name, operation):
                 with contextlib.closing(sqlite3.connect(STATE / 'receipts.sqlite3')) as db:
                     operation(Path(directory), Receipts(db), result)
         result['ok'] = True
-    except BackupError as error:
+    except (BackupError, BackupInterrupted) as error:
         result['error'] = str(error)
     except (Exception, KeyboardInterrupt) as error:
         result['error'] = f'job failed ({type(error).__name__})'
