@@ -971,6 +971,66 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
     .await
     .unwrap();
     assert_eq!(generation, "7");
+    // Publish enforcement receipts while enabled, then restart with the flag off.
+    // The highest revision survives both cuts, even though a late lower revision
+    // is at the same generation as the Store receipt.
+    let command = include_str!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/command-apply.json"
+    );
+    sqlx::query(
+        "INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,character_id,command,command_digest)
+         SELECT 1,operation_id,sanction_stream_id,decision_revision,intent,profile,
+                account_id,character_id,convert_to($1,'UTF8'),$2
+         FROM jsonb_to_record($1::text::jsonb) AS c(operation_id uuid,sanction_stream_id uuid,
+             decision_revision bigint,intent text,profile text,account_id uuid,character_id uuid)",
+    )
+    .bind(command)
+    .bind(enforcement::digest(command.as_bytes()))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let results_peer = "enforcement-results.oteryn.internal";
+    let result = include_str!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+    );
+    let terminal = result.replace("\"receipt_revision\":1", "\"receipt_revision\":2");
+    let pending = result
+        .replace("\"state\":\"APPLIED\"", "\"state\":\"ACCEPTED_PENDING\"")
+        .replace(
+            "\"result_code\":\"OK\"",
+            "\"result_code\":\"PENDING_RUNTIME\"",
+        )
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":7");
+    let mut enforcement_values = values.clone();
+    enforcement_values.extend([
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED".into(), "true".into()),
+        (
+            "PORTAL_GAME_ENFORCEMENT_PROFILES".into(),
+            r#"["MUTE"]"#.into(),
+        ),
+        (
+            enforcement::READER_IDENTITY.into(),
+            "enforcement-reader.oteryn.internal".into(),
+        ),
+        (enforcement::RESULTS_IDENTITY.into(), results_peer.into()),
+    ]);
+    let enforcement_app = db.app(&enforcement_values).await;
+    for body in [terminal.as_bytes(), pending.as_bytes()] {
+        assert_eq!(
+            call(
+                &enforcement_app,
+                results_peer,
+                enforcement::RESULTS_PATH,
+                body
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    drop(enforcement_app);
+    values.insert("PORTAL_GAME_ENFORCEMENT_ENABLED".into(), "false".into());
+    values.insert(enforcement::RESULTS_IDENTITY.into(), results_peer.into());
     values.insert("PORTAL_GAME_RESTORE_NOTICE_ENABLED".into(), "true".into());
     values.insert(RESTORE_IDENTITY.into(), "restore.oteryn.internal".into());
     assert!(Configuration::new(values.clone()).is_err());
@@ -988,6 +1048,17 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
     );
     Configuration::new(values.clone()).unwrap();
     let app = db.app(&values).await;
+    assert_eq!(
+        call(
+            &app,
+            results_peer,
+            enforcement::RESULTS_PATH,
+            terminal.as_bytes()
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     let notice = include_bytes!("../../../crates/characters/src/restore/fixtures/notice.json");
     let (status, _) = call(
         &app,
@@ -1096,10 +1167,10 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         );
     // Seed a character receipt through the real history writer. Its replacement
     // will settle before Store receives a replacement.
-    let intent = include_str!(
+    let character_intent = include_str!(
         "../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
     );
-    let value = decode(intent.as_bytes());
+    let value = decode(character_intent.as_bytes());
     let field = |key| {
         Uuid::parse_str(oteryn_internal_api::playerdata::text(value.get(key).unwrap()).unwrap())
             .unwrap()
@@ -1109,7 +1180,7 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
          VALUES ($1,$2,'mixed-restore','CreateCharacter',$3,'{}',$4)",
     )
-    .bind(command).bind(field("issuer_decision_id")).bind(field("account_id")).bind(intent)
+    .bind(command).bind(field("issuer_decision_id")).bind(field("account_id")).bind(character_intent)
     .execute(&db.pool).await.unwrap();
     let character_receipt = |generation: u64| {
         serde_json::json!({"recovery_generation":generation.to_string(),"outcome":"COMMITTED"})
@@ -1140,6 +1211,86 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
             .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let blocked = notice.replace(
+        r#""restored_generation":"7""#,
+        r#""restored_generation":"1""#,
+    );
+    assert_eq!(
+        call(
+            &app,
+            "restore.oteryn.internal",
+            restore::PATH,
+            blocked.as_bytes()
+        )
+        .await,
+        (StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_notices")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_commands WHERE state='TERMINAL'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_operations WHERE state='COMMITTED'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_queue WHERE reason='character_authority.restore_notice_exchange_unavailable'").await,
+        1
+    );
+    let pending_page = canonical::encode(&fixture("pending-request.valid.json")).unwrap();
+    let mut reconcile = fixture("reconcile-request.valid.json");
+    set(&mut reconcile, "after_source_revision", text("0"));
+    set(&mut reconcile, "after_operation_id", text(Uuid::nil()));
+    let reconcile = canonical::encode(&reconcile).unwrap();
+    let mut read = fixture("read-request.valid.json");
+    set(&mut read, "operation_kind", text("DELIVER"));
+    let operation_id = intent_value.get("operation_id").unwrap();
+    set(&mut read, "operation_id", operation_id.clone());
+    let read = canonical::encode(&read).unwrap();
+    let operation_id = oteryn_internal_api::playerdata::text(operation_id).unwrap();
+    let shop = oteryn_store::web::configured_router_with_topups_from(
+        db.pool.clone(),
+        None,
+        purchase::Settings::default(),
+        |key| (key == "OTERYN_SHOP_ENABLED").then(|| "true".into()),
+    );
+    let mut sessions = Vec::new();
+    for account in [ACCOUNT, MODERATOR] {
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(token.clone())
+        .bind(Uuid::parse_str(account).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sessions.push(format!("{}={token}", oteryn_web::session::COOKIE_NAME));
+    }
+    let history = async |lang: &str, cookie: &str| {
+        let request = axum::http::Request::get(format!("/{lang}/shop/history"))
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = shop.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
     for outstanding in [2, 1] {
         if outstanding == 1 {
             sqlx::query(
@@ -1170,6 +1321,34 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         assert_eq!(observed["status"], "RECONCILING");
         assert_eq!(observed["reopened"], 2);
         assert_eq!(observed["outstanding"], outstanding);
+        if outstanding == 2 {
+            let (status, body) =
+                call(&app, STORE, delivery::http::PENDING_PATH, &pending_page).await;
+            assert_eq!(status, StatusCode::OK);
+            let observed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                observed["pending"][0]["operation_id"].as_str(),
+                Some(operation_id)
+            );
+            let (status, body) =
+                call(&app, STORE, delivery::http::RECONCILE_PATH, &reconcile).await;
+            assert_eq!(status, StatusCode::OK);
+            let observed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(observed["operations"][0]["state"], "REOPENED");
+            assert_eq!(
+                call(&app, STORE, delivery::http::READ_PATH, &read).await,
+                (StatusCode::OK, intent.clone())
+            );
+            for (lang, message) in [
+                ("en", "Awaiting Game reconciliation after restore"),
+                ("pl", "Oczekuje na ponowne uzgodnienie po odtworzeniu gry"),
+            ] {
+                let owner = history(lang, &sessions[0]).await;
+                assert!(owner.contains(message));
+                assert!(owner.contains(operation_id));
+                assert!(!history(lang, &sessions[1]).await.contains(operation_id));
+            }
+        }
     }
     let (status, _) = call(
         &app,
@@ -1204,12 +1383,35 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
     let observed: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(observed["status"], "ACKNOWLEDGED");
     assert_eq!(observed["outstanding"], 0);
+    let (status, body) = call(&app, STORE, delivery::http::RECONCILE_PATH, &reconcile).await;
+    assert_eq!(status, StatusCode::OK);
+    let observed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(observed["operations"][0]["state"], "COMMITTED");
+    assert_eq!(observed["operations"][0]["recovery_generation"], "10");
+    assert_eq!(observed["operations"][1]["operation_kind"], "CLAIM");
+    assert_eq!(observed["operations"][1]["state"], "PENDING");
+    for (lang, message) in [
+        ("en", "Awaiting Game claim"),
+        ("pl", "Oczekuje na odbiór w grze"),
+    ] {
+        assert!(history(lang, &sessions[0]).await.contains(message));
+    }
     assert_eq!(
         db.count(
             "SELECT count(*) FROM character_restore_notices WHERE acknowledged_at IS NOT NULL"
         )
         .await,
         2
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM support_enforcement_results WHERE superseded_by_restore_event_id IS NULL")
+            .await,
+        2
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM support_enforcement_reopens")
+            .await,
+        0
     );
     db.finish().await;
     eprintln!(

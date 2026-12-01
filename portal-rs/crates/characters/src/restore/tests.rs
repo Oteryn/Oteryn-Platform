@@ -53,7 +53,7 @@ fn identities(command: bool) -> Arc<IdentityMap> {
     }
     Arc::new(IdentityMap::new(bindings).unwrap())
 }
-async fn response(
+pub(super) async fn response(
     app: axum::Router,
     path: &str,
     raw: &str,
@@ -81,7 +81,7 @@ async fn response(
         String::from_utf8(to_bytes(response.into_body(), 8192).await.unwrap().to_vec()).unwrap(),
     )
 }
-fn app(pool: PgPool) -> axum::Router {
+pub(super) fn app(pool: PgPool) -> axum::Router {
     router(
         Restore::new(pool, settings()),
         command_settings(),

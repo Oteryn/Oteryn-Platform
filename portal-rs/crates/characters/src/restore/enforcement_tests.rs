@@ -92,6 +92,11 @@ async fn enforcement_evidence_without_adapter_cannot_acknowledge_new_notice() ->
     };
     let (pool, admin, schema) = database(url.parse()?).await?;
     let restore = Restore::new(pool.clone(), settings());
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"
+    ))
+    .execute(&pool)
+    .await?;
     let acknowledged = restore.notice(NOTICE.as_bytes()).await?;
     seed_result(&pool, 4).await?;
     let next = NOTICE
@@ -120,6 +125,87 @@ async fn enforcement_evidence_without_adapter_cannot_acknowledge_new_notice() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn disabled_enforcement_does_not_block_replay_of_character_restore() -> TestResult {
+    use super::tests::{app, response};
+    use axum::http::StatusCode;
+
+    let (pool, admin, schema) =
+        database(std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?).await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"
+    ))
+    .execute(&pool)
+    .await?;
+    seed_character(&pool).await?;
+    let event = super::wire::decode(NOTICE.as_bytes())?.id;
+    let expected = (StatusCode::OK, super::wire::status(event, 1, 1));
+    assert_eq!(
+        response(app(pool.clone()), super::PATH, NOTICE, Some(1)).await,
+        expected
+    );
+
+    // The result arrived after the notice, while enforcement was enabled.
+    // Replaying the character notice after disabling it cannot reopen that result.
+    seed_result(&pool, 4).await?;
+    let restarted = app(pool.clone());
+    assert_eq!(
+        response(restarted.clone(), super::PATH, NOTICE, Some(3))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        response(restarted.clone(), super::PATH, "{}", Some(1))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (replay, concurrent_replay) = tokio::join!(
+        response(restarted.clone(), super::PATH, NOTICE, Some(1)),
+        response(restarted.clone(), super::PATH, NOTICE, Some(1)),
+    );
+    assert_eq!(replay, expected);
+    assert_eq!(concurrent_replay, expected);
+    let replacement = CHARACTER_RECEIPT
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1")
+        .replace(
+            "\"recovery_generation\":\"3\"",
+            "\"recovery_generation\":\"4\"",
+        );
+    assert_eq!(
+        response(
+            restarted.clone(),
+            "/internal/v1/game-auth/character-commands/receipt",
+            &replacement,
+            Some(2),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        response(restarted, super::PATH, NOTICE, Some(1)).await,
+        (StatusCode::OK, super::wire::status(event, 1, 0))
+    );
+    let durable: (i64, bool, i64) = sqlx::query_as(
+        "SELECT reopened_count, acknowledged_at IS NOT NULL,
+                (SELECT count(*) FROM support_enforcement_reopens)
+         FROM character_restore_notices WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(durable, (1, true, 0));
+    assert!(
+        Restore::new(pool.clone(), settings())
+            .queue()
+            .await?
+            .is_empty()
+    );
+    cleanup(pool, admin, schema).await
+}
+
 #[derive(Debug)]
 struct EnforcementLedger {
     fail_outstanding: bool,
@@ -138,11 +224,20 @@ impl super::EnforcementReconciliation for EnforcementLedger {
                 serde_json::from_slice(RESULT).map_err(|_| Error::Unavailable)?;
             assert_eq!(Some(restored), result["recovery_generation"].as_u64());
             let generation = i64::try_from(generation).map_err(|_| Error::Unavailable)?;
-            // An ordinary INSERT makes an unexpected second reopen fail the retry.
-            Ok(sqlx::query(
-                "INSERT INTO enforcement_test_reopens(event,required_generation) VALUES ($1,$2)",
+            // Ordinary INSERTs make an unexpected second reopen fail the retry.
+            sqlx::query(
+                "INSERT INTO support_enforcement_restore_events
+                    (restore_event_id,restored_generation,new_generation) VALUES ($1,$2,$3)",
             )
             .bind(event)
+            .bind(i64::try_from(restored).map_err(|_| Error::Unavailable)?)
+            .bind(generation)
+            .execute(&mut **tx)
+            .await?;
+            Ok(sqlx::query(
+                "INSERT INTO support_enforcement_reopens(operation_id,new_generation)
+                 SELECT operation_id,$1 FROM support_enforcement_commands",
+            )
             .bind(generation)
             .execute(&mut **tx)
             .await?
@@ -160,8 +255,8 @@ impl super::EnforcementReconciliation for EnforcementLedger {
                 return Err(Error::Unavailable);
             }
             let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM enforcement_test_reopens
-                 WHERE event=$1 AND replacement_generation IS NULL",
+                "SELECT count(*) FROM support_enforcement_outstanding_restore_operations
+                 WHERE restore_event_id=$1",
             )
             .bind(event)
             .fetch_one(&mut **tx)
@@ -211,20 +306,16 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
     let (pool, admin, schema) = database(url.parse()?).await?;
     seed_result(&pool, 1).await?;
     seed_character(&pool).await?;
-    sqlx::query(
-        "CREATE TABLE enforcement_test_reopens (
-             event uuid PRIMARY KEY REFERENCES character_restore_notices(restore_event_id),
-             required_generation bigint NOT NULL,
-             replacement_generation bigint CHECK (replacement_generation >= required_generation)
-         )",
-    )
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"),
+        include_str!("../../../../migrations/20261204111001_restore_enforcement_acknowledgements.sql")
+    ))
     .execute(&pool)
     .await?;
     let notice = NOTICE.replace(
         "\"restored_generation\":\"3\"",
         "\"restored_generation\":\"1\"",
     );
-    let event = super::wire::decode(notice.as_bytes())?.id;
     let restore = Restore::new(pool.clone(), settings());
 
     let unavailable = restore
@@ -269,10 +360,18 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
 
     let mut replacement = pool.begin().await?;
     super::storage::lock(&mut replacement, false).await?;
-    sqlx::query("UPDATE enforcement_test_reopens SET replacement_generation=4 WHERE event=$1")
-        .bind(event)
-        .execute(&mut *replacement)
-        .await?;
+    let result = std::str::from_utf8(RESULT)?
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":4");
+    sqlx::query(
+        "INSERT INTO support_enforcement_replacement_results
+             (operation_id,receipt_revision,state,terminal,result,result_digest,result_epoch)
+         SELECT operation_id,1,'APPLIED',true,$1,$2,4 FROM support_enforcement_reopens
+         WHERE new_generation=4",
+    )
+    .bind(result.as_bytes())
+    .bind(format!("{:x}", Sha256::digest(result.as_bytes())))
+    .execute(&mut *replacement)
+    .await?;
     replacement.commit().await?;
 
     let acknowledged = include_str!("fixtures/acknowledged.json");
@@ -408,11 +507,11 @@ async fn restore_replay_refuses_premature_acknowledgement_until_enforcement_is_r
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    let acknowledged = async || -> TestResult<bool> {
+    let acknowledged = async |event| -> TestResult<bool> {
         Ok(sqlx::query_scalar("SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1")
             .bind(event).fetch_one(&pool).await?)
     };
-    assert!(!acknowledged().await?);
+    assert!(!acknowledged(event).await?);
 
     // Exercise the replay guard as well as the repair. Even an acknowledged
     // row cannot substitute for the missing receipt.
@@ -431,6 +530,24 @@ async fn restore_replay_refuses_premature_acknowledgement_until_enforcement_is_r
     assert!(matches!(
         restore.notice(changed.as_bytes()).await,
         Err(Error::Conflict)
+    ));
+    let later = |restored: u64, new: u64| {
+        NOTICE
+            .replace(
+                "\"restored_generation\":\"3\"",
+                &format!("\"restored_generation\":\"{restored}\""),
+            )
+            .replace(
+                "\"new_recovery_generation\":\"4\"",
+                &format!("\"new_recovery_generation\":\"{new}\""),
+            )
+            .replace(&event.to_string(), &uuid::Uuid::now_v7().to_string())
+    };
+    let above_all = later(5, 6);
+    // A higher cut still needs the exchange while it would carry open work.
+    assert!(matches!(
+        restore.notice(above_all.as_bytes()).await,
+        Err(Error::Unavailable)
     ));
 
     sqlx::query(
@@ -454,7 +571,25 @@ async fn restore_replay_refuses_premature_acknowledgement_until_enforcement_is_r
         restore.notice(NOTICE.as_bytes()).await?,
         super::wire::status(event, 1, 0)
     );
-    assert!(acknowledged().await?);
+    assert!(acknowledged(event).await?);
+    // The replacement, even though it is in a different table, is current
+    // evidence and is affected by an inclusive cut at its generation.
+    assert!(matches!(
+        restore.notice(later(4, 5).as_bytes()).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_restore_notices")
+            .fetch_one(&pool)
+            .await?,
+        1
+    );
+    let later_event = super::wire::decode(above_all.as_bytes())?.id;
+    assert_eq!(
+        restore.notice(above_all.as_bytes()).await?,
+        super::wire::status(later_event, 0, 0)
+    );
+    assert!(acknowledged(later_event).await?);
     cleanup(pool, admin, schema).await
 }
 

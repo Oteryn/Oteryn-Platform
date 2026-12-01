@@ -61,7 +61,7 @@ impl Restore {
             sqlx::query_scalar("SELECT to_regclass('store_operations') IS NOT NULL")
                 .fetch_one(&mut *tx)
                 .await?;
-        if let Some(row) = sqlx::query(
+        let new_notice = if let Some(row) = sqlx::query(
             "SELECT notice_json,reopened_count,acknowledged_at IS NOT NULL AS acknowledged FROM character_restore_notices WHERE restore_event_id=$1",
         )
         .bind(notice.id)
@@ -94,6 +94,7 @@ impl Restore {
                 tx.commit().await?;
                 return Ok(response);
             }
+            false
         } else {
             // Game can have lost either closure operation at the restored generation.
             let closure_installed: bool =
@@ -195,7 +196,8 @@ impl Restore {
             .bind(reopened)
             .execute(&mut *tx)
             .await?;
-        }
+            true
+        };
         let row=sqlx::query("SELECT reopened_count,(SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1 AND new_receipt_id IS NULL) AS outstanding FROM character_restore_notices WHERE restore_event_id=$1").bind(notice.id).fetch_one(&mut *tx).await?;
         let mut outstanding: i64 = row.try_get("outstanding")?;
         if outstanding > 0 && unservable_create(&mut tx, notice.id).await? {
@@ -227,16 +229,18 @@ impl Restore {
                     .await;
             }
             outstanding = add_count(outstanding, pending)?;
-        } else if enforcement_outstanding(&mut tx, Some(notice.id)).await?
-            || (enforcement_results_exist(&mut tx).await?
-                && !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT FROM support_enforcement_restore_events WHERE restore_event_id=$1)",
-                ).bind(notice.id).fetch_one(&mut *tx).await?)
-        {
-            // Historical results cannot be qualified without the participant.
-            return self
-                .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
-                .await;
+        } else {
+            // Replays keep the original set of reopened operations.
+            let needs_exchange = if new_notice {
+                enforcement_needs_exchange(&mut tx, &notice.restored).await?
+            } else {
+                enforcement_outstanding(&mut tx, Some(notice.id)).await?
+            };
+            if needs_exchange {
+                return self
+                    .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                    .await;
+            }
         }
         if outstanding == 0 {
             sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1 AND acknowledged_at IS NULL").bind(notice.id).execute(&mut *tx).await?;
@@ -304,7 +308,10 @@ async fn store_outstanding(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> R
     .await?)
 }
 
-async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
+async fn enforcement_needs_exchange(
+    tx: &mut Transaction<'_, Postgres>,
+    restored: &str,
+) -> Result<bool, Error> {
     let installed: bool =
         sqlx::query_scalar("SELECT to_regclass('support_enforcement_results') IS NOT NULL")
             .fetch_one(&mut **tx)
@@ -312,11 +319,24 @@ async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result
     if !installed {
         return Ok(false);
     }
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM support_enforcement_results)")
-            .fetch_one(&mut **tx)
-            .await?,
+    if enforcement_outstanding(tx, None).await? {
+        return Ok(true);
+    }
+    // Match Support's reopen selection. Only the highest current revision
+    // defines the operation's state, including results from replacement epochs.
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT FROM support_enforcement_current_results candidate
+           WHERE candidate.recovery_generation >= $1::text::numeric AND NOT EXISTS (
+               SELECT FROM support_enforcement_current_results later
+               WHERE later.operation_id=candidate.operation_id
+                 AND later.receipt_revision>candidate.receipt_revision
+           )
+        )",
     )
+    .bind(restored)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 pub(crate) async fn enforcement_outstanding(
