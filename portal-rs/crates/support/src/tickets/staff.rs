@@ -74,8 +74,7 @@ impl StaffSupport {
                     pending_limit,
                     unjustified_limit,
                 },
-            )
-            .with_enforcement_profiles(enforcement_profiles),
+            ),
             sanctions: crate::sanctions::Service::new(
                 pool.clone(),
                 crate::sanctions::Features {
@@ -255,7 +254,7 @@ impl Backend for StaffSupport {
             accounts.push(*target);
         }
         let linked_sanction = if let Command::LinkSanction { sanction, .. } = command {
-            let decision = self.reports.report_sanction(tx, *sanction).await?;
+            let decision = crate::reports::Reports::report_sanction(tx, *sanction).await?;
             accounts.push(decision.account_id);
             Some((*sanction, decision))
         } else {
@@ -361,7 +360,7 @@ impl Backend for StaffSupport {
                 "SELECT assigned_to,NULL::uuid,false FROM tickets WHERE id=$1 AND lock_version=$2"
             }
             Area::Reports => {
-                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id),p.verified_target_account_id,q.report_type='player'
+                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id,p.registered_sanction_id),p.verified_target_account_id,q.report_type='player'
                  FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
                  WHERE q.id=$1 AND q.lock_version=$2"
             }

@@ -5,7 +5,9 @@
 //! sanction in the same transaction, revoke Platform enforcement on acceptance,
 //! and write staff audit and notification outbox entries before committing.
 //! This module never issues game commands. See the enforcement command contract.
+use crate::sanctions::persisted::Source;
 use sqlx::{PgConnection, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod player;
@@ -405,6 +407,102 @@ macro_rules! active_sanction {
     };
 }
 
+// Legacy links in the alternate panel have always submitted the workflow version.
+fn panel_version(source: Source, revision: i64, workflow: i64) -> Result<i64, Error> {
+    match source {
+        Source::Legacy => Ok(workflow),
+        _ => display_version(revision, workflow),
+    }
+}
+
+fn display_version(revision: i64, workflow: i64) -> Result<i64, Error> {
+    revision.checked_add(workflow - 1).ok_or(Error::Conflict)
+}
+
+#[derive(sqlx::FromRow)]
+struct PlayerSanction {
+    source: Source,
+    revision: i64,
+    acknowledged_at: Option<OffsetDateTime>,
+    active: bool,
+}
+
+async fn lock_player_sanction(
+    db: &mut PgConnection,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<PlayerSanction, Error> {
+    let source: Source = sqlx::query_scalar(
+        "SELECT source FROM support_platform_sanctions
+         WHERE id=$1 AND account_id=$2 AND confirmed AND NOT ambiguous",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(Error::NotFound)?;
+    source
+        .lock(db, id, owner, true)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::RowNotFound => Error::NotFound,
+            error => Error::Database(error),
+        })?;
+    if source == Source::Registered {
+        // The workflow lock precedes the N009 publication lock, as on the staff path.
+        sqlx::query(
+            "SELECT position FROM support_sanction_export_counter WHERE singleton FOR SHARE",
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    sqlx::query_as(concat!(
+        "SELECT source, revision, acknowledged_at, (",
+        active_sanction!(),
+        ") AS active FROM support_platform_sanctions s
+         WHERE id=$1 AND account_id=$2 AND source=$3 AND confirmed AND NOT ambiguous"
+    ))
+    .bind(id)
+    .bind(owner)
+    .bind(source)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error::NotFound)
+}
+
+async fn lock_player_workflow(
+    db: &mut PgConnection,
+    owner: Uuid,
+    id: Uuid,
+    sanction: &PlayerSanction,
+) -> Result<History, Error> {
+    let typed = sanction.source == Source::Typed;
+    if sanction.source != Source::Registered {
+        // Older decisions can exist without an appeal row. Initialize on the first write.
+        sqlx::query(
+            "INSERT INTO support_appeal_workflows (sanction_id, owner_id, acknowledged_at, typed_enforcement)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (sanction_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(sanction.acknowledged_at)
+        .bind(typed)
+        .execute(&mut *db)
+        .await?;
+    }
+    let row = sqlx::query(
+        "SELECT * FROM support_appeal_workflows
+         WHERE sanction_id=$1 AND owner_id=$2 AND typed_enforcement=$3 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(typed)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error::NotFound)?;
+    decode(&row)
+}
+
 async fn player_entries(
     pool: &sqlx::PgPool,
     actor: Uuid,
@@ -414,13 +512,16 @@ async fn player_entries(
     // A completed or pending appeal stays visible when the sanction ends.
     let query = concat!(
         "SELECT s.id, s.public_reason, coalesce(a.status, 'none') AS status,
-                a.message, a.outcome, coalesce(a.version, 1) AS version,
+                a.message, a.outcome,
+                CASE WHEN s.source='legacy' THEN coalesce(a.version, 1)
+                     ELSE s.revision + (coalesce(a.version, 1) - 1) END AS version,
                 (",
         active_sanction!(),
         " AND coalesce(a.status, 'none') = ANY($4)) AS can_submit
-         FROM sanctions s
+         FROM support_platform_sanctions s
          LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
-         WHERE s.account_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
+         WHERE s.account_id = $1 AND s.confirmed AND NOT s.ambiguous
+           AND ($2::uuid IS NULL OR s.id = $2)
            AND ((",
         active_sanction!(),
         ") OR a.status <> 'none')
@@ -492,45 +593,18 @@ async fn submit_player(
         return Err(Error::SessionRevoked);
     }
     oteryn_db::mutation_budget(&mut tx).await?;
-    let query = concat!(
-        "WITH locked AS MATERIALIZED (
-            SELECT status, effective_at, expires_at FROM sanctions
-            WHERE id = $1 AND account_id = $2 FOR UPDATE
-         )
-         SELECT (",
-        active_sanction!(),
-        ") FROM locked s"
-    );
-    let active: bool = sqlx::query_scalar(query)
-        .bind(id)
-        .bind(actor)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::NotFound)?;
-    if !active {
+    let sanction = lock_player_sanction(&mut tx, actor, id).await?;
+    if !sanction.active {
         return Err(Error::SanctionInactive);
     }
     oteryn_db::mutation_budget(&mut tx).await?;
-    let state: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM support_appeal_workflows WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
-    )
-    .bind(id)
-    .bind(actor)
-    .fetch_optional(&mut *tx)
-    .await?;
-    oteryn_db::mutation_budget(&mut tx).await?;
-    let appeals = Appeals { enabled: true };
-    let prior = state
-        .as_deref()
-        .map(Status::parse)
-        .transpose()?
-        .unwrap_or(Status::None);
-    if state.is_none() {
-        appeals.register(&mut tx, id, actor).await?;
+    let prior = lock_player_workflow(&mut tx, actor, id, &sanction).await?;
+    if panel_version(sanction.source, sanction.revision, prior.version)? != version {
+        return Err(Error::Conflict);
     }
     oteryn_db::mutation_budget(&mut tx).await?;
-    let history = appeals
-        .change(&mut tx, actor, id, version, Action::Submit(message))
+    let history = Appeals { enabled: true }
+        .change(&mut tx, actor, id, prior.version, Action::Submit(message))
         .await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     audit::append(
@@ -542,8 +616,8 @@ async fn submit_player(
             },
             action: "support.enforcement_appeal_submitted",
             target: &id.to_string(),
-            before: json!({"status": prior.wire(), "version": version}),
-            after: json!({"status": history.status.wire(), "version": history.version}),
+            before: json!({"status": prior.status.wire(), "version": version}),
+            after: json!({"status": history.status.wire(), "version": panel_version(sanction.source, sanction.revision, history.version)?}),
         },
     )
     .await

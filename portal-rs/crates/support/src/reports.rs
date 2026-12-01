@@ -6,7 +6,7 @@
 //! unjustified reports. T33 is absent from the base; this module needs only the
 //! public account and browser-session APIs, not ticket internals.
 
-use crate::sanctions::enforcement::{Profile, Profiles};
+use crate::sanctions::persisted::Source;
 use oteryn_admin::support::Error as StaffError;
 use oteryn_identity::AccountId;
 use serde::Deserialize;
@@ -158,19 +158,10 @@ pub enum Error {
 pub struct Reports {
     pool: PgPool,
     policy: Policy,
-    enforcement_profiles: Profiles,
 }
 impl Reports {
     pub fn new(pool: PgPool, policy: Policy) -> Self {
-        Self {
-            pool,
-            policy,
-            enforcement_profiles: Profiles::default(),
-        }
-    }
-    pub(crate) fn with_enforcement_profiles(mut self, profiles: Profiles) -> Self {
-        self.enforcement_profiles = profiles;
-        self
+        Self { pool, policy }
     }
     fn available(&self) -> Result<(), Error> {
         if !self.policy.enabled || !self.policy.valid() {
@@ -366,23 +357,29 @@ mod tests;
 #[derive(sqlx::FromRow)]
 pub(crate) struct ReportSanction {
     pub(crate) account_id: Uuid,
-    required_game_profile: Option<String>,
     pending: bool,
-    typed: bool,
+    source: Source,
+    ambiguous: bool,
 }
 
 impl ReportSanction {
     pub(crate) async fn lock(&self, db: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
-        let query = if self.typed {
-            "SELECT id FROM support_enforcement_decisions WHERE id=$1 AND account_id=$2 FOR SHARE"
-        } else {
-            "SELECT id FROM sanctions WHERE id=$1 AND account_id=$2 FOR SHARE"
-        };
-        sqlx::query(query)
-            .bind(id)
-            .bind(self.account_id)
-            .fetch_one(db)
-            .await?;
+        self.source.lock(db, id, self.account_id, false).await?;
+        // The source selected before acquiring account locks must still be authoritative.
+        let still_bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM support_platform_sanctions
+                 WHERE id=$1 AND account_id=$2 AND source=$3 AND NOT ambiguous
+             )",
+        )
+        .bind(id)
+        .bind(self.account_id)
+        .bind(self.source)
+        .fetch_one(db)
+        .await?;
+        if !still_bound {
+            return Err(sqlx::Error::RowNotFound);
+        }
         Ok(())
     }
 }
@@ -419,31 +416,20 @@ impl ModerationRecord {
 
 impl Reports {
     pub(crate) async fn report_sanction(
-        &self,
         db: &mut PgConnection,
         id: Uuid,
     ) -> Result<ReportSanction, StaffError> {
-        // Only Game-backed typed decisions require an enabled Game profile to link.
-        let mut matches: Vec<ReportSanction> = sqlx::query_as(
-            "SELECT account_id, NULL::text AS required_game_profile, status='pending' AS pending, false AS typed
-             FROM sanctions WHERE id=$1
-             UNION ALL
-             SELECT account_id, CASE WHEN NOT local_only THEN profile END, false, true
-             FROM support_enforcement_decisions WHERE id=$1",
+        let sanction: ReportSanction = sqlx::query_as(
+            "SELECT account_id, source, status='pending' AS pending, ambiguous
+             FROM support_platform_sanctions WHERE id=$1 LIMIT 1",
         )
         .bind(id)
-        .fetch_all(db)
+        .fetch_optional(db)
         .await
-        .map_err(|_| StaffError::Unavailable)?;
-        let sanction = matches.pop().ok_or(StaffError::NotFound)?;
-        if !matches.is_empty() {
+        .map_err(|_| StaffError::Unavailable)?
+        .ok_or(StaffError::NotFound)?;
+        if sanction.ambiguous {
             return Err(StaffError::Conflict);
-        }
-        if let Some(profile) = sanction.required_game_profile.as_deref()
-            && !Profile::parse(profile)
-                .is_some_and(|profile| self.enforcement_profiles.enabled(profile))
-        {
-            return Err(StaffError::NotFound);
         }
         Ok(sanction)
     }
@@ -486,7 +472,7 @@ impl Reports {
         // The adapter locks the underlying report in prepare before authorization.
         let lookup = "SELECT q.status,q.lock_version,q.report_type,q.target_reference,
             coalesce(p.assigned_to,a.assigned_to) AS assigned_to,
-            coalesce(p.sanction_id,p.enforcement_decision_id) AS sanction_id,p.verified_target_account_id,
+            coalesce(p.sanction_id,p.enforcement_decision_id,p.registered_sanction_id) AS sanction_id,p.verified_target_account_id,
             q.public_outcome,q.moderator_notes FROM support_report_queue q
             LEFT JOIN player_reports p ON q.report_type<>'atlas' AND p.id=q.id
             LEFT JOIN atlas_map_reports a ON q.report_type='atlas' AND a.id=q.id WHERE q.id=$1";
@@ -553,26 +539,27 @@ impl Reports {
             } => ("actioned", public_outcome.as_str(), None, Some(*sanction)),
             _ => return Err(StaffError::Invalid),
         };
-        let (legacy_sanction, enforcement_decision) = if let Some(id) = linked {
+        let (legacy_sanction, enforcement_decision, registered_sanction) = if let Some(id) = linked
+        {
             if before.report_type != "player" {
                 return Err(StaffError::Invalid);
             }
             // Preparation holds a share lock on the selected decision and an
             // update lock on this report. Re-read the decision under those locks.
-            let sanction = self.report_sanction(tx, id).await?;
+            let sanction = Self::report_sanction(tx, id).await?;
             if sanction.pending {
                 return Err(StaffError::NotFound);
             }
             if before.verified_target_account_id != Some(sanction.account_id) {
                 return Err(StaffError::Invalid);
             }
-            if sanction.typed {
-                (None, Some(id))
-            } else {
-                (Some(id), None)
+            match sanction.source {
+                Source::Legacy => (Some(id), None, None),
+                Source::Typed => (None, Some(id), None),
+                Source::Registered => (None, None, Some(id)),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
         let report_type = before.report_type.as_str();
         let update = if report_type == "atlas" {
@@ -588,8 +575,9 @@ impl Reports {
                 status=$2,public_outcome=nullif(btrim($3),''),
                 moderator_notes=CASE WHEN $4::text IS NULL THEN moderator_notes ELSE nullif(btrim($4),'') END,
                 assigned_to=$5,
-                sanction_id=CASE WHEN $7::uuid IS NULL THEN coalesce($6,sanction_id) END,
-                enforcement_decision_id=CASE WHEN $6::uuid IS NULL THEN coalesce($7,enforcement_decision_id) END,
+                sanction_id=CASE WHEN $7::uuid IS NULL AND $8::uuid IS NULL THEN coalesce($6,sanction_id) END,
+                enforcement_decision_id=CASE WHEN $6::uuid IS NULL AND $8::uuid IS NULL THEN coalesce($7,enforcement_decision_id) END,
+                registered_sanction_id=CASE WHEN $6::uuid IS NULL AND $7::uuid IS NULL THEN coalesce($8,registered_sanction_id) END,
                 lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
@@ -604,7 +592,10 @@ impl Reports {
         let query = if report_type == "atlas" {
             query
         } else {
-            query.bind(legacy_sanction).bind(enforcement_decision)
+            query
+                .bind(legacy_sanction)
+                .bind(enforcement_decision)
+                .bind(registered_sanction)
         };
         let updated = query
             .execute(&mut **tx)

@@ -498,7 +498,7 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     let rows = sqlx::query_as::<_, QueueAppeal>(
         "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
          FROM support_appeal_workflows a
-         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
+         JOIN support_platform_sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id AND NOT s.ambiguous
          WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
          ORDER BY a.created_at DESC, a.sanction_id DESC
          LIMIT $1 OFFSET $2",

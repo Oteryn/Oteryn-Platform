@@ -1,5 +1,7 @@
 //! Owner-scoped history for confirmed Platform sanctions.
-use super::{Action, Appeals, Error, Status};
+use super::{
+    Action, Appeals, Error, Status, display_version, lock_player_sanction, lock_player_workflow,
+};
 use crate::sanctions::valid_id;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -32,10 +34,10 @@ const HISTORY: &str = "
         END AS state,
         COALESCE(a.acknowledged_at, s.acknowledged_at) AS acknowledged_at,
         COALESCE(a.status, 'none') AS appeal_status, a.message, a.outcome,
-        s.lock_version + (COALESCE(a.version, 1) - 1) AS version
-    FROM sanctions s
+        s.revision + (COALESCE(a.version, 1) - 1) AS version
+    FROM support_platform_sanctions s
     LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
-    WHERE s.account_id = $1 AND s.status <> 'pending' AND (s.expires_at IS NOT NULL OR s.approved_by IS NOT NULL) AND ($2::uuid IS NULL OR s.id = $2)
+    WHERE s.account_id = $1 AND s.confirmed AND NOT s.ambiguous AND ($2::uuid IS NULL OR s.id = $2)
     ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4";
 
 impl Sanction {
@@ -99,42 +101,15 @@ pub(super) async fn change(
     oteryn_db::mutation_budget(&mut tx).await?;
     // Use the same account, sanction, workflow lock order as staff enforcement.
     require_account(&mut tx, owner).await?;
-    let (sanction_version, acknowledged_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
-        "SELECT lock_version, acknowledged_at FROM sanctions
-         WHERE id = $1 AND account_id = $2 AND status <> 'pending' FOR UPDATE",
-    )
-    .bind(id)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::NotFound)?;
-
-    // Older decisions can exist without an appeal row. Initialize on the first write.
-    sqlx::query(
-        "INSERT INTO support_appeal_workflows (sanction_id, owner_id, acknowledged_at)
-         VALUES ($1, $2, $3) ON CONFLICT (sanction_id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(acknowledged_at)
-    .execute(&mut *tx)
-    .await?;
-    let (workflow_version, workflow_acknowledged): (i64, bool) = sqlx::query_as(
-        "SELECT version, acknowledged FROM support_appeal_workflows
-         WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
-    )
-    .bind(id)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::NotFound)?;
+    let sanction = lock_player_sanction(&mut tx, owner, id).await?;
+    let workflow = lock_player_workflow(&mut tx, owner, id, &sanction).await?;
     if matches!(action, PlayerAction::Acknowledge)
-        && (workflow_acknowledged || acknowledged_at.is_some())
+        && (workflow.acknowledged || sanction.acknowledged_at.is_some())
     {
         tx.rollback().await?;
         return Ok(());
     }
-    if sanction_version.checked_add(workflow_version - 1) != Some(expected) {
+    if display_version(sanction.revision, workflow.version)? != expected {
         return Err(Error::Conflict);
     }
     Appeals { enabled: true }
@@ -142,7 +117,7 @@ pub(super) async fn change(
             &mut tx,
             owner,
             id,
-            workflow_version,
+            workflow.version,
             match action {
                 PlayerAction::Acknowledge => Action::Acknowledge,
                 PlayerAction::Appeal(message) => Action::Submit(message),

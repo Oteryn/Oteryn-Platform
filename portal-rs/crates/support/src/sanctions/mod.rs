@@ -4,6 +4,7 @@
 //! trusted authenticated staff context, never actor/MFA values from request bodies.
 //! Times at this boundary are Unix milliseconds.
 mod access;
+pub(crate) mod persisted;
 pub(crate) mod store;
 
 pub use access::{

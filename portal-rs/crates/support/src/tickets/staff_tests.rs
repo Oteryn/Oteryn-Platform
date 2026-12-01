@@ -5,6 +5,12 @@ use axum::{
     http::{Request, StatusCode},
 };
 use tower::ServiceExt;
+
+mod linked_sanctions;
+use linked_sanctions::{
+    check_character_appeal_handoff, check_registered_sanction_links,
+    check_staff_character_appeal_queue, stored_typed_sanction,
+};
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 #[tokio::test]
@@ -17,6 +23,42 @@ async fn postgres_report_links_sanctions_to_verified_target() -> TestResult {
     configured_staff_fixture(
         "postgres_report_links_sanctions_to_verified_target",
         Some("report_link"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_registered_sanctions_link_by_stable_id() -> TestResult {
+    configured_staff_fixture(
+        "postgres_registered_sanctions_link_by_stable_id",
+        Some("registered_link"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_linked_typed_sanctions_in_player_handoff() -> TestResult {
+    configured_staff_fixture(
+        "postgres_linked_typed_sanctions_in_player_handoff",
+        Some("typed_handoff"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_character_sanctions_in_alternate_appeal_panel() -> TestResult {
+    configured_staff_fixture(
+        "postgres_character_sanctions_in_alternate_appeal_panel",
+        Some("character_panel"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_staff_appeal_queue_lists_character_sanctions() -> TestResult {
+    configured_staff_fixture(
+        "postgres_staff_appeal_queue_lists_character_sanctions",
+        Some("character_staff_queue"),
     )
     .await
 }
@@ -86,7 +128,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?;
     let path = schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(if scenario == Some("appeals") { 8 } else { 1 })
+        .max_connections(if matches!(scenario, Some("appeals" | "typed_handoff" | "registered_link")) { 8 } else { 1 })
         .after_connect(move |c, _| {
             let path = path.clone();
             Box::pin(async move {
@@ -99,7 +141,11 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         })
         .connect(&url)
         .await?;
-    oteryn_db::migrate(&pool).await?;
+    if scenario == Some("registered_link") {
+        oteryn_db::MIGRATOR.run_to(20261207100890, &pool).await?;
+    } else {
+        oteryn_db::migrate(&pool).await?;
+    }
     let staff = Uuid::now_v7();
     let owner = Uuid::now_v7();
     for id in [staff, owner] {
@@ -154,6 +200,31 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?;
         check_stored_platform_sanction_links(&pool, &lookup, &cookie, &csrf, owner, sanction)
             .await?;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return Ok(());
+    }
+    if matches!(
+        scenario,
+        Some("registered_link" | "typed_handoff" | "character_panel" | "character_staff_queue")
+    ) {
+        if scenario == Some("registered_link") {
+            check_registered_sanction_links(&pool, &lookup, &cookie, &csrf, owner).await?;
+        } else if scenario == Some("character_staff_queue") {
+            check_staff_character_appeal_queue(&pool, &app, &cookie, &csrf, owner, staff).await?;
+        } else {
+            check_character_appeal_handoff(
+                &pool,
+                &lookup,
+                &cookie,
+                &csrf,
+                owner,
+                scenario == Some("character_panel"),
+            )
+            .await?;
+        }
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&root)
@@ -1034,6 +1105,7 @@ async fn check_report_sanction_links(
         StatusCode::SEE_OTHER
     );
     for (app, id, version, expected) in [
+        (disabled, unrelated, 1, StatusCode::CONFLICT),
         (
             enabled.clone(),
             decision,
@@ -1041,10 +1113,14 @@ async fn check_report_sanction_links(
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (enabled.clone(), decision, 1, StatusCode::CONFLICT),
-        (enabled.clone(), disabled_profile, 2, StatusCode::NOT_FOUND),
+        (
+            enabled.clone(),
+            disabled_profile,
+            2,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         (enabled.clone(), pending, 2, StatusCode::NOT_FOUND),
         (enabled.clone(), Uuid::now_v7(), 2, StatusCode::NOT_FOUND),
-        (disabled, unrelated, 2, StatusCode::NOT_FOUND),
     ] {
         assert_eq!(post(app, other_report, link(id, version)).await?, expected);
     }
@@ -1117,6 +1193,7 @@ async fn check_stored_platform_sanction_links(
     .bind(character)
     .fetch_one(pool)
     .await?;
+    let game_decision = stored_typed_sanction(pool, owner, "MUTE", false, 3).await?;
     let game_writes = || {
         sqlx::query_as::<_, (i64, i64)>(
             "SELECT (SELECT count(*) FROM support_enforcement_commands),
@@ -1161,6 +1238,7 @@ async fn check_stored_platform_sanction_links(
             for (id, links) in [
                 (mute, (Some(mute), None)),
                 (local_decision, (None, Some(local_decision))),
+                (game_decision, (None, Some(game_decision))),
             ] {
                 let report: Uuid = sqlx::query_scalar(
                     "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,
