@@ -458,6 +458,19 @@ pub(in crate::commerce) async fn record_review(
         || Ok((vec![payer], (hash, version))),
         |conn, (hash, version)| Box::pin(async move {
             lock_evidence(conn, id, payer).await?;
+            // The payer lock serializes reviews for this intent. A committed
+            // request acknowledges its original evidence version on replay.
+            let replay: Option<bool> = sqlx::query_scalar(
+                "SELECT (actor_id=$2 AND target_id=$3 AND reason_sha256=$4
+                           AND command->>'kind'='reconcile'
+                           AND result->>'resolution_code'='reviewed_no_payment_state_change'
+                           AND result->>'review_version'=$5) IS TRUE
+                 FROM commerce_operations WHERE id=$1"
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(&version)
+                .fetch_optional(&mut *conn).await?;
+            if let Some(replay) = replay {
+                return if replay { Ok(None) } else { Err(Error::Conflict) };
+            }
             let observed: Payment = sqlx::query_as(PAYMENTS)
                 .bind(id).bind(payer).bind(false).bind(None::<Uuid>)
                 .fetch_optional(&mut *conn).await?.ok_or(Error::Conflict)?;
@@ -474,13 +487,7 @@ pub(in crate::commerce) async fn record_review(
             ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version)
                 .execute(&mut *conn).await?.rows_affected();
             if inserted == 0 {
-                let replay: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM commerce_operations
-                     WHERE id=$1 AND actor_id=$2 AND target_id=$3 AND reason_sha256=$4
-                       AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
-                       AND result->>'review_version'=$5)"
-                ).bind(request_id).bind(actor.account).bind(id).bind(hash).bind(version).fetch_one(&mut *conn).await?;
-                return if replay { Ok(None) } else { Err(Error::Conflict) };
+                return Err(Error::Conflict);
             }
             Ok(Some(CommerceAudit::PaymentReview { id: request_id, intent: id, state }.into()))
         }),

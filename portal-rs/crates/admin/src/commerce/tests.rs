@@ -696,6 +696,334 @@ async fn postgres_native_refund_review_rejects_stale_disposition_evidence() {
 }
 
 #[tokio::test]
+async fn postgres_payment_review_replays_committed_version_after_worker_changes_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let (intent, order) = paid_coin_purchase(&h).await?;
+    let dispatch = native_refund_dispatch(&h).ok_or("coin refund fixture must be enabled")?;
+    let mut tx = h.pool.begin().await?;
+    dispatch
+        .queue_in(
+            &mut tx,
+            intent,
+            Uuid::now_v7(),
+            Some(40),
+            h.actor,
+            Some(h.target),
+        )
+        .await?;
+    tx.commit().await?;
+    sqlx::query("UPDATE outbox SET max_attempts=1 WHERE idempotency_key=$1")
+        .bind(order.to_string())
+        .execute(&h.pool)
+        .await?;
+    let jobs = oteryn_db::outbox::claim(&h.pool, 1, 60).await?;
+    assert_eq!(jobs[0].kind, "payments.coin_refund");
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(jobs[0].id)
+        .execute(&h.pool)
+        .await?;
+
+    let mut older = request(intent, Command::Reconcile);
+    older.reason = "evidence_reviewed".into();
+    h.service()
+        .submit(context(&h.pool, h.actor).await, older.clone())
+        .await?;
+
+    let app = |pool: &PgPool, actor| {
+        let config = crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        };
+        router(
+            pool.clone(),
+            config.clone(),
+            Session(actor, pool.clone()),
+            Authority(pool.clone()),
+            PendingEffects,
+            flags(),
+        )
+        .merge(crate::web::guarded(
+            panels::payments::routes(pool.clone()),
+            pool.clone(),
+            config,
+            Session(actor, pool.clone()),
+            Authority(pool.clone()),
+            rbac::Permission::ReconcilePayments,
+        ))
+    };
+    let legacy = "/admin/commerce/reconcile?lang=en";
+    let panel = "/admin/payment-review?lang=pl";
+    let get = |path: String| {
+        HttpRequest::get(path)
+            .header("host", "staff.test")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let list = |path| format!("{path}&queue=true");
+    let detail = |path| format!("{path}&id={intent}");
+    let browser = app(&h.pool, h.actor);
+    let response = browser.clone().oneshot(get(detail(legacy))).await?;
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = payment_review_html(response).await;
+    fn field<'a>(html: &'a str, name: &str) -> &'a str {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+    }
+    assert!(html.contains("Flagged for review."));
+    let committed = Uuid::parse_str(field(&html, "request_id")).unwrap();
+    let version = field(&html, "version");
+    let csrf = field(&html, "_csrf");
+    let post = |path: &str, request: Uuid, version: &str, token: &str, cookie: &str| {
+        HttpRequest::post(path)
+        .header("host", "staff.test").header("origin", "https://staff.test")
+        .header("cookie", cookie).header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("_csrf={token}&request_id={request}&id={intent}&version={version}&reason=evidence_reviewed")))
+        .unwrap()
+    };
+    let response = browser
+        .clone()
+        .oneshot(post(legacy, committed, version, csrf, &cookie))
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    drop(response);
+    let reviewed = payment_review_html(browser.clone().oneshot(get(list(legacy))).await?).await;
+    assert!(!reviewed.contains(&intent.to_string()));
+    drop(browser);
+
+    // The worker's independent connection retires the expired final claim.
+    let connect = || {
+        PgPoolOptions::new().max_connections(2).connect_with(
+            h.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", h.schema.as_str())]),
+        )
+    };
+    let worker = connect().await?;
+    h.pool.close().await;
+    assert!(oteryn_db::outbox::claim(&worker, 1, 60).await?.is_empty());
+    let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
+        .bind(jobs[0].id)
+        .fetch_one(&worker)
+        .await?;
+    assert_eq!(state, "dead");
+    worker.close().await;
+
+    let reopened = connect().await?;
+    let browser = app(&reopened, h.actor);
+    let mut statuses = Vec::new();
+    for (path, lang) in [(legacy, "en"), (panel, "pl")] {
+        let response = browser
+            .clone()
+            .oneshot(post(path, committed, version, csrf, &cookie))
+            .await?;
+        statuses.push((
+            response.status(),
+            response.headers().get("location").cloned(),
+        ));
+        let queue = payment_review_html(browser.clone().oneshot(get(list(path))).await?).await;
+        assert!(queue.contains(&format!("href=\"?lang={lang}&amp;id={intent}\"")));
+    }
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|(status, _)| *status)
+            .collect::<Vec<_>>(),
+        [StatusCode::SEE_OTHER; 2]
+    );
+    for ((_, location), path) in statuses.into_iter().zip([legacy, panel]) {
+        assert_eq!(location.unwrap().to_str().unwrap(), detail(path));
+    }
+    let english = payment_review_html(browser.clone().oneshot(get(detail(legacy))).await?).await;
+    assert!(english.contains("Flagged for review."));
+    assert!(english.contains("Last review recorded"));
+    let fresh = payment_review_html(browser.clone().oneshot(get(detail(panel))).await?).await;
+    assert!(fresh.contains("Oznaczono do weryfikacji."));
+    assert!(fresh.contains("Ostatnia zapisana weryfikacja"));
+    let current = field(&fresh, "version");
+    assert_ne!(version, current);
+    let fresh_id = Uuid::parse_str(field(&fresh, "request_id")).unwrap();
+    for (id, version, token, expected) in [
+        (fresh_id, version, csrf, StatusCode::CONFLICT),
+        (committed, current, csrf, StatusCode::CONFLICT),
+        (older.request_id, current, csrf, StatusCode::CONFLICT),
+        (
+            committed,
+            "bad-version",
+            csrf,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (committed, version, "invalid", StatusCode::FORBIDDEN),
+        (fresh_id, current, csrf, StatusCode::SEE_OTHER),
+        (committed, version, csrf, StatusCode::SEE_OTHER),
+    ] {
+        assert_eq!(
+            browser
+                .clone()
+                .oneshot(post(panel, id, version, token, &cookie))
+                .await?
+                .status(),
+            expected
+        );
+    }
+    for path in [legacy, panel] {
+        let queue = payment_review_html(browser.clone().oneshot(get(list(path))).await?).await;
+        assert!(!queue.contains(&intent.to_string()));
+    }
+    let reviews: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT op.id,op.result->>'review_version',count(a.id)
+         FROM commerce_operations op LEFT JOIN audit_log a ON a.request_id=op.id
+           AND a.action='commerce.payment.reviewed' AND a.actor=op.actor_id
+           AND a.target=op.target_id::text
+         WHERE op.target_id=$1 AND op.result ? 'review_version' GROUP BY op.id ORDER BY op.created_at",
+    ).bind(intent).fetch_all(&reopened).await?;
+    assert_eq!(
+        reviews,
+        vec![
+            (committed, version.to_owned(), 1),
+            (fresh_id, current.to_owned(), 1)
+        ]
+    );
+
+    for (actor, expected) in [
+        (h.second, StatusCode::CONFLICT),
+        (h.target, StatusCode::FORBIDDEN),
+    ] {
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(&reopened, actor).await?;
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .fetch_one(&reopened)
+                .await?;
+        assert_eq!(
+            app(&reopened, actor)
+                .oneshot(post(panel, committed, version, &csrf, &cookie))
+                .await?
+                .status(),
+            expected
+        );
+    }
+    reopened.close().await;
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_payment_review_flags_gate_routes_and_navigation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let panel_enabled = std::env::var("OTERYN_PANEL_PAYMENTS_ENABLED").as_deref() == Ok("true");
+    let config = crate::web::PanelConfig {
+        admin_panel: true,
+        host: "staff.test".into(),
+    };
+    let app = crate::web::router(
+        h.pool.clone(),
+        config.clone(),
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+    )
+    .merge(panels::configured(h.pool.clone()).unwrap())
+    .merge(router(
+        h.pool.clone(),
+        config,
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        PendingEffects,
+        Flags {
+            payments: false,
+            ..flags()
+        },
+    ));
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&h.pool, h.actor).await?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&h.pool)
+        .await?;
+    let get = |path| {
+        app.clone().oneshot(
+            HttpRequest::get(path)
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let home = payment_review_html(get("/admin").await?).await;
+    assert_eq!(
+        home.contains("href=\"/admin/payment-review?lang="),
+        panel_enabled
+    );
+    let panel = get("/admin/payment-review").await?;
+    assert_eq!(
+        panel.status(),
+        if panel_enabled {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        }
+    );
+    let panel_post = app
+        .clone()
+        .oneshot(
+            HttpRequest::post("/admin/payment-review")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))
+                .unwrap(),
+        )
+        .await?;
+    let expected = if panel_enabled {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    assert_eq!(panel_post.status(), expected);
+    let commerce = payment_review_html(get("/admin/commerce").await?).await;
+    assert!(!commerce.contains("action=\"/admin/commerce/reconcile\""));
+    assert!(commerce.contains("action=\"/admin/commerce/wallet\""));
+    assert_eq!(
+        get("/admin/commerce/reconcile").await?.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let response = app
+        .oneshot(
+            HttpRequest::post("/admin/commerce/reconcile")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&request_id={}&target={}&reason=evidence_reviewed",
+                    Uuid::now_v7(),
+                    h.target
+                )))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(h.count("commerce_operations").await, 0);
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_payments_review_and_refund_queue_without_forged_settlement() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(h) = Harness::new().await else {
