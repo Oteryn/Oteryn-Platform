@@ -8,6 +8,39 @@ use axum::{
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn registration_challenge_only_parses_one_valid_native_selector() -> TestResult {
+    let id = Uuid::now_v7();
+    for path in [
+        "/register/abuse/challenge",
+        "/en/register/abuse/challenge",
+        "/pl/register/abuse/challenge",
+    ] {
+        let uri = format!("{path}?native_login={id}").parse()?;
+        assert_eq!(NativeLoginSelector::from_uri(&uri), Some(id));
+        for query in [
+            String::new(),
+            "?native_login=invalid".into(),
+            format!("?native_login={id}&native_login={id}"),
+        ] {
+            assert_eq!(
+                NativeLoginSelector::from_uri(&format!("{path}{query}").parse()?),
+                None
+            );
+        }
+    }
+    for path in [
+        "/en/register/abuse/challenge/extra",
+        "/register/abuse.js",
+        "/de/register/abuse/challenge",
+        "/en/register/check-inbox",
+    ] {
+        let uri = format!("{path}?native_login={id}").parse()?;
+        assert_eq!(NativeLoginSelector::from_uri(&uri), None);
+    }
+    Ok(())
+}
+
 pub(crate) struct Database {
     pub(crate) pool: PgPool,
     admin: PgPool,

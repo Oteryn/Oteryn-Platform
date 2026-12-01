@@ -117,15 +117,29 @@ pub fn router_with_portal_entry_points(state: AppState, static_dir: &str) -> Rou
 }
 
 fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_pages: bool) -> Router {
+    router_with_oauth(
+        state,
+        static_dir,
+        module_entry_pages,
+        oteryn_identity::login::enabled(),
+        oteryn_gameauth::oauth::Config::from_env(),
+    )
+}
+
+fn router_with_oauth(
+    state: AppState,
+    static_dir: &str,
+    module_entry_pages: bool,
+    login_enabled: bool,
+    oauth_config: oteryn_gameauth::oauth::Config,
+) -> Router {
     let device_routes = oteryn_gameauth::devices::routes(state.db.clone());
     let shared_limiter = ratelimit::RateLimiter::new(state.db.clone());
     let session_layer =
         public_sessions(state.db.clone(), std::env::var("OTERYN_PUBLIC_ORIGIN").ok());
     let oauth_sessions = session_layer.clone();
-    let login_enabled = oteryn_identity::login::enabled();
     // Web MFA proof for OAuth authorize: absent when MFA is not configured.
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
-    let oauth_config = oteryn_gameauth::oauth::Config::from_env();
     let oauth_challenge = oteryn_gameauth::oauth::challenge::ChallengeConfig::from_env();
     let oauth_flags = (
         state.db.clone(),

@@ -1000,6 +1000,7 @@ impl NativeLoginSelector {
             "login"
                 | "mfa/login"
                 | "register"
+                | "register/abuse/challenge"
                 | "account/passkeys"
                 | "account/passkeys/authenticate/start"
                 | "account/passkeys/authenticate/finish"
