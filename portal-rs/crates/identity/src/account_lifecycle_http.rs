@@ -2,7 +2,7 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State},
+    extract::{ConnectInfo, FromRequest, Multipart, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -139,19 +139,23 @@ pub fn configured_router(pool: PgPool, termination: termination::Terminations) -
         pool,
         termination,
         oteryn_identity::navigation::game_closure_enabled(),
+        oteryn_notify::Unsubscribe::configured().ok(),
     )
 }
 
-fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bool) -> Router {
-    let notifications = oteryn_notify::Unsubscribe::configured()
-        .ok()
-        .map(|unsubscribe| {
-            Arc::new(oteryn_notify::Notifications {
-                pool: pool.clone(),
-                accounts: Arc::new(AccountState(pool.clone())),
-                unsubscribe,
-            })
-        });
+fn router(
+    pool: PgPool,
+    termination: termination::Terminations,
+    game_enabled: bool,
+    signer: Option<oteryn_notify::Unsubscribe>,
+) -> Router {
+    let notifications = signer.map(|unsubscribe| {
+        Arc::new(oteryn_notify::Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(AccountState(pool.clone())),
+            unsubscribe,
+        })
+    });
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -185,7 +189,7 @@ fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bo
     if notifications.is_some() {
         routes = routes.merge(Router::new().route(
             "/{lang}/unsubscribe",
-            axum::routing::post(one_click_unsubscribe),
+            axum::routing::post(one_click_unsubscribe).options(probe_unsubscribe),
         ));
     }
     let routes = routes
@@ -543,6 +547,30 @@ async fn one_click(request: Request, multipart: bool) -> Result<(), StatusCode> 
         return Err(invalid);
     }
     Ok(())
+}
+
+// Verify the same token as the public handlers without creating a browser
+// session, consuming browser rate-limit quota, or mutating consent.
+async fn probe_unsubscribe(
+    State(st): State<Services>,
+    Path(lang): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !matches!(lang.as_str(), "pl" | "en") {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let token = headers
+        .get(oteryn_notify::UNSUBSCRIBE_PROBE_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    unsubscribe_target(&st, token)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [
+            (header::CACHE_CONTROL.as_str(), "no-store"),
+            (oteryn_notify::UNSUBSCRIBE_PROBE_READY, "1"),
+        ],
+    ))
 }
 
 async fn one_click_unsubscribe(
@@ -1075,7 +1103,7 @@ mod deletion_tests {
             ("confirmation", "TERMINATE"),
         ])?;
         let peer: SocketAddr = "127.0.0.1:12345".parse()?;
-        let response = router(pool.clone(), test_game_terminations(pool)?, true)
+        let response = router(pool.clone(), test_game_terminations(pool)?, true, None)
             .layer(Extension(Language::En))
             .layer(Extension(ConnectInfo(peer)))
             .oneshot(
@@ -1129,3 +1157,7 @@ mod proof_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "account_lifecycle_unsubscribe_tests.rs"]
+mod unsubscribe_tests;

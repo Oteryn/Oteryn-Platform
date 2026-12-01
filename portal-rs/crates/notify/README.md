@@ -33,8 +33,14 @@ requires a signed-in browser session and CSRF validation.
 
 The router mounts unsubscribe routes only when `Unsubscribe::configured` accepts
 `OTERYN_NOTIFY_UNSUBSCRIBE_KEY` and `OTERYN_NOTIFY_UNSUBSCRIBE_URL`. Use an
-application-managed random key of at least 32 bytes and an HTTPS endpoint URL.
-Keep the key stable for the 30-day link lifetime. `GET /{lang}/unsubscribe` shows
+application-managed random key of at least 32 bytes and an HTTPS public endpoint
+URL ending in `/unsubscribe`, `/en/unsubscribe`, or `/pl/unsubscribe`. New News
+emails use the recipient's localized route. The SMTP worker uses the configured
+URL to restrict the origin and makes a fresh HTTPS OPTIONS request to verify each
+stored News token with the serving portal before SMTP. Unavailable routes,
+rejected tokens and unusable older links fall under the normal outbox retry
+limit. Keep the key consistent across serving replicas and stable for the
+30-day link lifetime. `GET /{lang}/unsubscribe` shows
 a confirmation page for a valid link. The browser form submits with CSRF protection
 to `POST /{lang}/unsubscribe/confirm`. Mail clients use `POST /{lang}/unsubscribe`
 for one-click unsubscribe. Both POST routes use the signed token to disable optional email

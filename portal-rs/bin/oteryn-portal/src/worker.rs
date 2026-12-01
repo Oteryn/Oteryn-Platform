@@ -831,8 +831,7 @@ pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
 impl Handler for oteryn_notify::Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move {
-            self.notifications
-                .deliver(job, self.sender.as_ref())
+            oteryn_notify::Delivery::deliver(self, job)
                 .await
                 .map_err(|_| "email delivery failed".to_owned())
         })

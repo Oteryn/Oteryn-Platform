@@ -151,6 +151,14 @@ async fn exercise(pool: &PgPool) -> TestResult {
         counts,
         vec![("News".into(), 1), ("Wieści".into(), BATCH_SIZE as i64 + 1)]
     );
+    let localized_links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM email_outbox
+         WHERE (subject='Wieści' AND unsubscribe_url LIKE 'https://example.invalid/pl/unsubscribe?token=%')
+            OR (subject='News' AND unsubscribe_url LIKE 'https://example.invalid/en/unsubscribe?token=%')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(localized_links, BATCH_SIZE as i64 + 2);
     let audit: Vec<String> =
         sqlx::query_scalar("SELECT action FROM audit_log WHERE target = $1 ORDER BY id")
             .bind(id.to_string())

@@ -1,3 +1,4 @@
+use crate::news_endpoint::{InvalidLink, NewsEndpoint, Unavailable};
 use askama::Template;
 use hmac::{Hmac, Mac};
 use lettre::{
@@ -243,10 +244,14 @@ impl Unsubscribe {
         Ok(Self { key, base })
     }
     pub fn configured() -> Result<Self> {
-        Self::new(
-            std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")?.into_bytes(),
-            std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL")?,
-        )
+        let key = std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")?.into_bytes();
+        let base = std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL")?;
+        Self::for_portal(key, base)
+    }
+
+    pub fn for_portal(key: Vec<u8>, base: String) -> Result<Self> {
+        Self::route_base(&base)?;
+        Self::new(key, base)
     }
 
     pub fn operational_ready(&self) -> bool {
@@ -254,23 +259,38 @@ impl Unsubscribe {
     }
 
     pub(crate) fn operational_base(&self, locale: Locale) -> Result<url::Url> {
-        let mut base = url::Url::parse(&self.base)?;
-        if base.scheme() != "https"
-            || base.host().is_none()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || !matches!(
-                base.path(),
-                "/unsubscribe" | "/en/unsubscribe" | "/pl/unsubscribe"
-            )
-        {
-            return Err(invalid());
-        }
+        let mut base = Self::route_base(&self.base)?;
         base.set_path(match locale {
             Locale::Pl => "/pl/unsubscribe",
             Locale::En => "/en/unsubscribe",
         });
         Ok(base)
+    }
+
+    pub(crate) fn route_base(value: &str) -> Result<url::Url> {
+        let (authority, path) = value
+            .strip_prefix("https://")
+            .and_then(|url| url.split_once('/'))
+            .ok_or_else(invalid)?;
+        if authority.is_empty()
+            || authority.contains(['@', '?', '#'])
+            || value.chars().any(char::is_control)
+            || value.contains(['<', '>', ' ', '\\'])
+            || !matches!(path, "unsubscribe" | "en/unsubscribe" | "pl/unsubscribe")
+        {
+            return Err(invalid());
+        }
+        let base = url::Url::parse(value)?;
+        if base.host().is_none() {
+            return Err(invalid());
+        }
+        Ok(base)
+    }
+
+    fn news_link(&self, account: Uuid, locale: Locale, now: i64) -> Result<String> {
+        let base = self.operational_base(locale)?;
+        let token = self.token(account, Category::News, now + 30 * 86_400)?;
+        Ok(format!("{base}?token={token}"))
     }
 
     pub fn token(&self, account: Uuid, category: Category, expires: i64) -> Result<String> {
@@ -313,22 +333,50 @@ impl Unsubscribe {
         }
         Ok((Uuid::parse_str(parts[1])?, category))
     }
+}
 
-    fn queued_news_link_is_current(link: &str, account: Uuid, now: i64) -> bool {
-        // The producer already signed this stored link. The shared mail worker
-        // only checks dispatch eligibility; the unsubscribe endpoint verifies the MAC.
-        let Some((_, token)) = link.split_once("?token=") else {
-            return false;
+#[derive(Clone, Copy)]
+enum NewsVerifier<'a> {
+    Local(&'a Unsubscribe),
+    Serving(Option<&'a NewsEndpoint>),
+}
+
+impl NewsVerifier<'_> {
+    async fn accepts(self, link: Option<&str>, account: Uuid, now: i64) -> Result<bool> {
+        let Some((base, token)) = link.and_then(|link| link.split_once("?token=")) else {
+            return Ok(false);
         };
+        let Ok(base) = Unsubscribe::route_base(base) else {
+            return Ok(false);
+        };
+        if base.path() == "/unsubscribe" || token.len() > 256 {
+            return Ok(false);
+        }
         let Some((payload, signature)) = token.rsplit_once(':') else {
-            return false;
+            return Ok(false);
         };
-        token.len() <= 256
-            && signature.len() == 64
-            && signature.bytes().all(|b| b.is_ascii_hexdigit())
-            && matches!(Self::parse_payload(payload, now), Ok(target) if target == (account, Category::News))
+        if signature.len() != 64
+            || !signature.bytes().all(|b| b.is_ascii_hexdigit())
+            || !matches!(Unsubscribe::parse_payload(payload, now), Ok(target) if target == (account, Category::News))
+        {
+            return Ok(false);
+        }
+        match self {
+            Self::Local(signer) => Ok(base.origin()
+                == Unsubscribe::route_base(&signer.base)?.origin()
+                && signer.verify(token, now).is_ok()),
+            Self::Serving(endpoint) => {
+                let endpoint = endpoint.ok_or(Unavailable)?;
+                if base.origin() != endpoint.base.origin() {
+                    return Ok(false);
+                }
+                endpoint.check(base, token).await?;
+                Ok(true)
+            }
+        }
     }
 }
+
 #[derive(Debug, Clone)]
 pub struct Email {
     pub id: Uuid,
@@ -463,13 +511,18 @@ impl Notifications {
             return Ok(None);
         }
         let now = OffsetDateTime::now_utc();
-        let unsubscribe = if email && category != Category::Security {
-            Some(
-                self.unsubscribe
-                    .link(account, category, now.unix_timestamp())?,
-            )
-        } else {
-            None
+        let unsubscribe = match (email, category) {
+            (false, _) | (true, Category::Security) => None,
+            (true, Category::News) => Some(self.unsubscribe.news_link(
+                account,
+                state.locale,
+                now.unix_timestamp(),
+            )?),
+            (true, category) => Some(self.unsubscribe.link(
+                account,
+                category,
+                now.unix_timestamp(),
+            )?),
         };
         let rendered = template.render_for_delivery(state.locale, unsubscribe.as_deref())?;
         if portal && !email_only {
@@ -594,6 +647,16 @@ impl Notifications {
 
     /// Called by a lease-renewing worker. SMTP is at least once after a process crash.
     pub async fn deliver(&self, job: &outbox::Job, sender: &dyn EmailSender) -> Result<()> {
+        self.deliver_checked(job, sender, NewsVerifier::Local(&self.unsubscribe))
+            .await
+    }
+
+    async fn deliver_checked(
+        &self,
+        job: &outbox::Job,
+        sender: &dyn EmailSender,
+        news: NewsVerifier<'_>,
+    ) -> Result<()> {
         if job.kind != EMAIL_JOB {
             return Err(invalid());
         }
@@ -645,32 +708,37 @@ impl Notifications {
         {
             return self.suppress_reminder(id).await;
         }
-        let state = self
-            .accounts
-            .recipient(account, category)
+        if !self
+            .recipient_accepts_email(account, category, &email.recipient)
             .await?
-            .ok_or_else(invalid)?;
-        if state.email != email.recipient {
-            return Err(invalid());
+        {
+            if reminder.is_some() {
+                return self.suppress_reminder(id).await;
+            }
+            return Ok(());
         }
-        if category != Category::Security {
-            let enabled: Option<bool> = outbox::query_scalar("SELECT email_enabled FROM account_notification_prefs WHERE account_id=$1 AND category=$2").bind(account).bind(category.as_str()).fetch_optional(&self.pool).await?;
-            if enabled != Some(true) {
-                if reminder.is_some() {
-                    return self.suppress_reminder(id).await;
-                }
+        if category == Category::News {
+            if !news
+                .accepts(
+                    email.unsubscribe.as_deref(),
+                    account,
+                    OffsetDateTime::now_utc().unix_timestamp(),
+                )
+                .await?
+            {
+                return match news {
+                    NewsVerifier::Local(_) => Ok(()),
+                    NewsVerifier::Serving(_) => Err(InvalidLink.into()),
+                };
+            }
+            // Consent or the address can change while the HTTPS check is in flight.
+            if matches!(news, NewsVerifier::Serving(_))
+                && !self
+                    .recipient_accepts_email(account, category, &email.recipient)
+                    .await?
+            {
                 return Ok(());
             }
-        }
-        if category == Category::News
-            && let Some(link) = email.unsubscribe.as_deref()
-            && !Unsubscribe::queued_news_link_is_current(
-                link,
-                account,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-        {
-            return Ok(());
         }
         sender.send(&email).await?;
         outbox::query("UPDATE email_outbox SET delivered_at=now(),updated_at=now() WHERE id=$1")
@@ -678,6 +746,32 @@ impl Notifications {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+    async fn recipient_accepts_email(
+        &self,
+        account: Uuid,
+        category: Category,
+        address: &str,
+    ) -> Result<bool> {
+        let state = self
+            .accounts
+            .recipient(account, category)
+            .await?
+            .ok_or_else(invalid)?;
+        if state.email != address {
+            return Err(invalid());
+        }
+        if category == Category::Security {
+            return Ok(true);
+        }
+        let enabled: Option<bool> = outbox::query_scalar(
+            "SELECT email_enabled FROM account_notification_prefs WHERE account_id=$1 AND category=$2",
+        )
+        .bind(account)
+        .bind(category.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(enabled == Some(true))
     }
 }
 #[derive(Debug)]
@@ -691,8 +785,33 @@ pub struct Notification {
 /// Adapter state for worker registration, with an explicit account-state provider.
 #[derive(Debug)]
 pub struct Delivery {
-    pub notifications: Notifications,
+    notifications: Notifications,
     pub sender: Arc<dyn EmailSender>,
+    news_endpoint: Option<NewsEndpoint>,
+}
+
+impl Delivery {
+    pub fn new(
+        notifications: Notifications,
+        sender: Arc<dyn EmailSender>,
+        unsubscribe_url: Option<&str>,
+    ) -> Self {
+        Self {
+            notifications,
+            sender,
+            news_endpoint: unsubscribe_url.and_then(|url| NewsEndpoint::new(url).ok()),
+        }
+    }
+
+    pub async fn deliver(&self, job: &outbox::Job) -> Result<()> {
+        self.notifications
+            .deliver_checked(
+                job,
+                self.sender.as_ref(),
+                NewsVerifier::Serving(self.news_endpoint.as_ref()),
+            )
+            .await
+    }
 }
 
 pub(crate) fn translate(locale: Locale, key: &str) -> Result<String> {
@@ -1096,6 +1215,51 @@ mod reminder_tests {
     }
 
     #[tokio::test]
+    async fn news_links_require_a_localized_route_and_expected_signed_target() -> Result<()> {
+        let account = Uuid::now_v7();
+        let signer =
+            Unsubscribe::new(vec![42; 32], "https://portal.example/en/unsubscribe".into())?;
+        let rotated =
+            Unsubscribe::new(vec![11; 32], "https://portal.example/en/unsubscribe".into())?;
+        let valid = signer.news_link(account, Locale::Pl, 100)?;
+        let other_category = format!(
+            "https://portal.example/pl/unsubscribe?token={}",
+            signer.token(account, Category::Support, 101)?,
+        );
+        let cases = [
+            (valid.clone(), true),
+            (valid.replace("/pl/unsubscribe", "/unsubscribe"), false),
+            (valid.replace("portal.example", "elsewhere.example"), false),
+            (valid.replace("https://", "http://"), false),
+            (
+                valid.replace("/pl/unsubscribe", "/old/../pl/unsubscribe"),
+                false,
+            ),
+            (other_category, false),
+            (signer.news_link(Uuid::now_v7(), Locale::En, 100)?, false),
+            (rotated.news_link(account, Locale::En, 100)?, false),
+            (
+                signer.news_link(account, Locale::En, 100 - 30 * 86_400)?,
+                false,
+            ),
+        ];
+        for (link, expected) in cases {
+            assert_eq!(
+                NewsVerifier::Local(&signer)
+                    .accepts(Some(&link), account, 100)
+                    .await?,
+                expected,
+            );
+        }
+        assert!(
+            !NewsVerifier::Local(&signer)
+                .accepts(None, account, 100)
+                .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn newsletter_delivery_suppresses_expired_unsubscribe_links() -> Result<()> {
         with_database(async |pool| {
             let account = Uuid::now_v7();
@@ -1124,7 +1288,7 @@ mod reminder_tests {
                 .await?
                 .ok_or("missing expired mail")?;
             let old = OffsetDateTime::now_utc().unix_timestamp() - 31 * 86_400;
-            let old_link = service.unsubscribe.link(account, Category::News, old)?;
+            let old_link = service.unsubscribe.news_link(account, Locale::En, old)?;
             let old_copy = template.render_for_delivery(Locale::En, Some(&old_link))?;
             outbox::query(
                 "UPDATE email_outbox SET unsubscribe_url=$2,text_body=$3,html_body=$4 WHERE id=$1",
@@ -1153,6 +1317,7 @@ mod reminder_tests {
                 .unsubscribe
                 .as_deref()
                 .ok_or("missing unsubscribe link")?;
+            assert_eq!(url::Url::parse(link)?.path(), "/en/unsubscribe");
             let (_, token) = link
                 .split_once("?token=")
                 .ok_or("missing unsubscribe token")?;
