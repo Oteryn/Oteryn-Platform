@@ -1342,6 +1342,13 @@ async fn first_use_native_mfa_flow(
             assert!(!response.headers().contains_key(header::SET_COOKIE));
         }
         for lang in ["en", "pl"] {
+            let continuation = format!("/oauth/authorize?native_consent={}", uuid::Uuid::now_v7());
+            assert_eq!(
+                send(&app, &continuation, lang, "", Some(""))
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
             let path = format!("/{lang}/login");
             let page = send(&app, &path, lang, "", None).await?;
             assert_eq!(page.status(), StatusCode::OK);
@@ -1353,40 +1360,47 @@ async fn first_use_native_mfa_flow(
     }
 
     let mfa = Mfa::new(pool.clone(), [7; 32]);
-    let account: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
-         VALUES('native-tabs@example.test',$1,'active','en',now()) RETURNING id",
-    )
-    .bind(oteryn_identity::password::hash("test password")?)
-    .fetch_one(pool)
-    .await?;
-    let enrollment = mfa
-        .enroll(account, "test password")
-        .await?
-        .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
-    let codes = mfa
-        .confirm(account, "test password", &code)
-        .await?
-        .ok_or("confirmation")?;
+    let emails = ["native-tabs-en@example.test", "native-tabs-pl@example.test"];
+    let mut accounts = Vec::new();
+    for email in emails {
+        let account: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'active','en',now()) RETURNING id",
+        )
+        .bind(email)
+        .bind(oteryn_identity::password::hash("test password")?)
+        .fetch_one(pool)
+        .await?;
+        let enrollment = mfa
+            .enroll(account, "test password")
+            .await?
+            .ok_or("enrollment")?;
+        let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+        let code =
+            totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+        let codes = mfa
+            .confirm(account, "test password", &code)
+            .await?
+            .ok_or("confirmation")?;
+        accounts.push((account, codes));
+    }
 
     assert_eq!(en.status(), StatusCode::SEE_OTHER);
     assert_eq!(pl.status(), StatusCode::SEE_OTHER);
     let auth_cookies = [native_mfa_cookie(&en)?, native_mfa_cookie(&pl)?];
     let login_jar = auth_cookies.join("; ");
     let mut pending_responses = Vec::new();
-    for (response, lang) in [(en, "en"), (pl, "pl")] {
+    for ((response, lang), email) in [(en, "en"), (pl, "pl")].into_iter().zip(emails) {
         let path = response.headers()[header::LOCATION].to_str()?;
         let login = send(&app, path, lang, &login_jar, None).await?;
         assert_eq!(login.status(), StatusCode::OK);
         let html = native_mfa_html(login).await?;
         assert!(html.contains(&format!("action=\"{path}\"")));
-        let form = format!(
-            "_csrf={}&email=native-tabs%40example.test&password=test+password",
-            native_mfa_csrf(&html)?,
-        );
+        let form = serde_urlencoded::to_string([
+            ("_csrf", native_mfa_csrf(&html)?),
+            ("email", email),
+            ("password", "test password"),
+        ])?;
         let pending = send(&app, path, lang, &login_jar, Some(&form)).await?;
         assert_eq!(pending.status(), StatusCode::FOUND);
         pending_responses.push((path.to_owned(), pending));
@@ -1423,6 +1437,7 @@ async fn first_use_native_mfa_flow(
     drop(app);
     app = first_use_native_mfa_app(pool).await?;
     let mut jar = pending_cookies.join("; ");
+    let mut consents = Vec::new();
     for (index, lang) in ["en", "pl"].into_iter().enumerate() {
         let path = &challenges[index];
         let email = path.replace("/mfa/challenge", "/mfa/email");
@@ -1470,49 +1485,147 @@ async fn first_use_native_mfa_flow(
         let retry_html = native_mfa_html(retry_page).await?;
         assert!(retry_html.contains("id=\"mfa-error\""));
 
-        let form = format!("_csrf={csrf}&code={}", codes[index]);
+        let form = format!("_csrf={csrf}&code={}", accounts[index].1[0]);
         let complete = send(&app, path, lang, &jar, Some(&form)).await?;
         assert_eq!(complete.status(), StatusCode::FOUND);
+        let consent_path = complete.headers()[header::LOCATION].to_str()?;
+        let attempt = path.split_once("?native_login=").ok_or("attempt")?.1;
         assert_eq!(
-            complete.headers()[header::LOCATION],
-            targets[index].as_str()
+            consent_path,
+            format!("/oauth/authorize?native_consent={attempt}")
         );
         let main = native_mfa_cookie(&complete)?;
         assert!(main.starts_with(&format!("{}=", session::COOKIE_NAME)));
+        let scoped_name = format!("__Host-oteryn_native_{attempt}=");
+        let scoped_cookie = complete
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|cookie| cookie.starts_with(&scoped_name))
+            .and_then(|cookie| cookie.split(';').next())
+            .ok_or("rotated consent cookie")?;
+        assert_ne!(scoped_cookie, pending_cookies[index]);
+        pending_cookies[index] = scoped_cookie.to_owned();
         jar = format!("{}; {main}", pending_cookies.join("; "));
         assert_eq!(
             send(&app, path, lang, &jar, Some(&form)).await?.status(),
             StatusCode::BAD_REQUEST
         );
 
-        let consent = send(&app, &targets[index], lang, &jar, None).await?;
+        let consent = send(&app, consent_path, lang, &jar, None).await?;
         assert_eq!(consent.status(), StatusCode::OK);
         let html = native_mfa_html(consent).await?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains("<form class=\"op-stack\" method=\"post\">"));
         let query = targets[index].split_once('?').ok_or("authorize query")?.1;
-        let approval = format!("{query}&_csrf={}&decision=approve", native_mfa_csrf(&html)?);
-        let callback = send(&app, "/oauth/authorize", lang, &jar, Some(&approval)).await?;
+        let csrf = native_mfa_csrf(&html)?.to_owned();
+        let approval = format!("{query}&_csrf={csrf}&decision=approve");
+        consents.push((consent_path.to_owned(), approval, csrf, main));
+    }
+
+    // The second login changed the shared cookie. A fresh router must still
+    // open A's consent for A and accept the form A rendered before the switch.
+    drop(app);
+    let app = first_use_native_mfa_app(pool).await?;
+    let (path_a, approval_a, csrf_a, _) = &consents[0];
+    let (path_b, _, csrf_b, main_b) = &consents[1];
+    let reopened = send(&app, path_a, "en", &jar, None).await?;
+    assert_eq!(native_mfa_csrf(&native_mfa_html(reopened).await?)?, csrf_a);
+    assert_ne!(csrf_a, csrf_b);
+    assert_eq!(
+        send(&app, path_a, "en", main_b, None).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let wrong_csrf = approval_a.replace(csrf_a, csrf_b);
+    assert_eq!(
+        send(&app, path_a, "en", &jar, Some(&wrong_csrf))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, path_b, "pl", &jar, Some(&wrong_csrf))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let duplicate = format!("{path_a}&native_consent={}", uuid::Uuid::now_v7());
+    assert_eq!(
+        send(&app, &duplicate, "en", &jar, None).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    for (index, (path, approval, _, _)) in consents.iter().enumerate() {
+        let lang = ["en", "pl"][index];
+        let callback = send(&app, path, lang, &jar, Some(approval)).await?;
         assert_eq!(callback.status(), StatusCode::FOUND);
         let location = callback.headers()[header::LOCATION].to_str()?;
         assert!(location.starts_with(&format!("{NATIVE_MFA_CALLBACK}?code=")));
-        assert!(location.ends_with(if index == 0 {
-            "&state=english-native-state"
-        } else {
-            "&state=polish-native-state"
-        }));
+        let query: std::collections::BTreeMap<String, String> =
+            serde_urlencoded::from_str(location.split_once('?').ok_or("callback query")?.1)?;
+        assert_eq!(
+            query["state"],
+            ["english-native-state", "polish-native-state"][index]
+        );
+        let code = &query["code"];
+        let issued_to: uuid::Uuid = sqlx::query_scalar(
+            "SELECT account_id FROM oauth_authorization_codes WHERE code_hash=$1",
+        )
+        .bind(oteryn_identity::mfa::digest(code))
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(issued_to, accounts[index].0);
+        let exchange = serde_urlencoded::to_string([
+            ("grant_type", "authorization_code"),
+            ("client_id", "native-test"),
+            ("redirect_uri", NATIVE_MFA_CALLBACK),
+            ("code", code),
+            (
+                "code_verifier",
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            ),
+        ])?;
+        assert_eq!(
+            send(&app, "/oauth/token", lang, "", Some(&exchange))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, "/oauth/token", lang, "", Some(&exchange))
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     assert_eq!(sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM web_sessions WHERE account_id=$1 AND data ? 'mfa_grant' AND NOT (data ? 'mfa_pending')"
-    ).bind(account).fetch_one(pool).await?, 2);
+        "SELECT count(*) FROM web_sessions WHERE account_id IS NOT NULL AND data ? 'mfa_grant' AND NOT (data ? 'mfa_pending')"
+    ).fetch_one(pool).await?, 2);
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM oauth_authorization_codes WHERE account_id=$1"
+            "SELECT count(*) FROM oauth_authorization_codes WHERE used_at IS NOT NULL"
         )
-        .bind(account)
         .fetch_one(pool)
         .await?,
         2
     );
+
+    // A stale scoped cookie cannot fall through to B. A preexisting ordinary
+    // session without the new JSON field still works with the main cookie.
+    sqlx::query("UPDATE web_sessions SET data=jsonb_set(data,'{native_consent,expires_at}',to_jsonb(clock_timestamp()-interval '1 second')) WHERE account_id=$1")
+        .bind(accounts[0].0).execute(pool).await?;
+    assert_eq!(
+        send(&app, path_a, "en", &jar, None).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    sqlx::query("UPDATE web_sessions SET data=data-'native_consent' WHERE account_id=$1")
+        .bind(accounts[1].0)
+        .execute(pool)
+        .await?;
+    let plain = send(&app, &targets[1], "pl", main_b, None).await?;
+    assert_eq!(native_mfa_csrf(&native_mfa_html(plain).await?)?, csrf_b);
     Ok(())
 }
 

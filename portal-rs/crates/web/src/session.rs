@@ -19,6 +19,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub const COOKIE_NAME: &str = "__Host-oteryn_session";
+const AUTHORIZE_PATH: &str = "/oauth/authorize";
 
 fn native_cookie_name(id: Uuid) -> String {
     format!("__Host-oteryn_native_{id}")
@@ -130,6 +131,7 @@ struct Record {
 struct Inner {
     record: Option<Record>,
     cookie: Option<String>,
+    consent: Option<(Uuid, String)>,
 }
 /// Request extension shared with the response middleware. Debug omits all bearer material.
 #[derive(Clone)]
@@ -165,6 +167,7 @@ impl BrowserSession {
             inner: Arc::new(Mutex::new(Inner {
                 record: None,
                 cookie: None,
+                consent: None,
             })),
         }
     }
@@ -531,6 +534,7 @@ pub struct CommittedRotation {
     id: String,
     csrf: String,
     account: Option<Uuid>,
+    consent: Option<(Uuid, String)>,
 }
 impl CommittedRotation {
     pub fn identity_hash(&self) -> Vec<u8> {
@@ -568,7 +572,9 @@ pub async fn finish_mfa_in(
         .ok_or(sqlx::Error::RowNotFound)?;
     let id = random_token()?;
     let csrf = random_token()?;
-    let data = sqlx::query_scalar(
+    // Keep the authorize target and its selector on the same committed row as
+    // the rotated credential and MFA grant.
+    let data: serde_json::Value = sqlx::query_scalar(
         "WITH previous AS (
              SELECT data FROM web_sessions
              WHERE id_hash=$1 AND account_id IS NULL AND data->>'mfa_pending'=$2
@@ -578,7 +584,13 @@ pub async fn finish_mfa_in(
          UPDATE web_sessions SET id_hash=$3, csrf_token=$4, account_id=$5,
              authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$5),
              sudo_until=NULL, data=(previous.data-'mfa_pending'-'identity.staff_return'-'mfa_native_return'-'native_mfa_attempt')
-                 || jsonb_build_object('mfa_grant',$6::text),
+                 || jsonb_build_object('mfa_grant',$6::text)
+                 || CASE WHEN $9::uuid IS NOT NULL
+                            AND starts_with(previous.data->>'mfa_native_return','/oauth/authorize?')
+                         THEN jsonb_build_object('native_consent',jsonb_build_object(
+                             'id',$9::uuid,'target',previous.data->>'mfa_native_return',
+                             'expires_at',clock_timestamp()+interval '5 minutes'))
+                         ELSE '{}'::jsonb END,
              updated_at=clock_timestamp(), ip=$7::text::inet, user_agent_summary=$8
          FROM previous WHERE id_hash=$1 RETURNING previous.data",
     )
@@ -590,14 +602,26 @@ pub async fn finish_mfa_in(
     .bind(grant)
     .bind(session.ip.map(|ip| ip.to_string()))
     .bind(&session.agent)
+    .bind(session.native_cookie_attempt)
     .fetch_one(connection)
     .await?;
+    let consent = session.native_cookie_attempt.zip(
+        data["mfa_native_return"]
+            .as_str()
+            .filter(|target| {
+                target
+                    .split_once('?')
+                    .is_some_and(|(path, _)| path == AUTHORIZE_PATH)
+            })
+            .map(str::to_owned),
+    );
     Ok((
         CommittedRotation {
             session_id: record.session_id,
             id,
             csrf,
             account: Some(account),
+            consent,
         },
         data,
     ))
@@ -623,11 +647,13 @@ pub async fn rotate_in_transaction(
         id,
         csrf,
         account: Some(account),
+        consent: None,
     })
 }
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
     let mut inner = session.inner.lock().await;
     inner.cookie = Some(cookie(&rotation.id));
+    inner.consent = rotation.consent;
     inner.record = Some(Record {
         session_id: rotation.session_id,
         id: rotation.id,
@@ -885,6 +911,9 @@ async fn with_session(
             if let Err(status) = crate::csrf::verify(&layer.csrf, &session, &mut request).await {
                 return status.into_response();
             }
+            if let Err(status) = verify_native_consent(&mut request).await {
+                return status.into_response();
+            }
             let mut response = next.run(request).await;
             let mut inner = session.inner.lock().await;
             let failed_authentication = (response.status().is_client_error()
@@ -898,6 +927,23 @@ async fn with_session(
                 && let Ok(value) = HeaderValue::from_str(&cookie)
             {
                 response.headers_mut().append(header::SET_COOKIE, value);
+            }
+            // The main cookie still signs the browser into the portal. Consent
+            // gets the same rotated credential under its attempt's cookie name.
+            if !failed_authentication
+                && let Some((attempt, target)) = inner.consent.take()
+                && let Some(record) = &inner.record
+                && response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some(target.as_str())
+                && let Ok(location) =
+                    HeaderValue::from_str(&format!("{AUTHORIZE_PATH}?native_consent={attempt}"))
+                && let Ok(cookie) = HeaderValue::from_str(&native_cookie(attempt, &record.id))
+            {
+                response.headers_mut().insert(header::LOCATION, location);
+                response.headers_mut().append(header::SET_COOKIE, cookie);
             }
             response
         }
@@ -925,21 +971,33 @@ async fn run(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let mut session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
+    let main_cookie = cookie_id(request.headers())?;
     let uri = request.uri();
+    if uri.path() == AUTHORIZE_PATH
+        && let Some(query) = uri.query()
+    {
+        let selector: NativeConsentSelector =
+            serde_urlencoded::from_str(query).map_err(|_| invalid_native_selector())?;
+        if let Some(attempt) = selector.native_consent {
+            if query != format!("native_consent={attempt}") {
+                return Err(invalid_native_selector());
+            }
+            return load_native_consent(layer, session, request, attempt).await;
+        }
+    }
     let challenge_attempt = if matches!(session_path(uri), "mfa/challenge" | "mfa/email") {
         NativeLoginSelector::parse(uri)
-            .map_err(|_| invalid_native_mfa_selector())?
+            .map_err(|_| invalid_native_selector())?
             .native_login
     } else {
         None
     };
-    let main_cookie = cookie_id(request.headers())?;
     // A selected challenge must use its own browser proof, even when another
     // tab has since established a main session.
     let id = match challenge_attempt {
         Some(attempt) => Some(
             named_cookie(request.headers(), &native_cookie_name(attempt))?
-                .ok_or_else(invalid_native_mfa_selector)?,
+                .ok_or_else(invalid_native_selector)?,
         ),
         None => main_cookie,
     };
@@ -985,7 +1043,7 @@ async fn run(
                 return Ok(session);
             }
         } else if challenge_attempt.is_some() {
-            return Err(invalid_native_mfa_selector());
+            return Err(invalid_native_selector());
         } else if refresh {
             session.retired = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens retired
@@ -1029,7 +1087,81 @@ async fn run(
     Ok(session)
 }
 
-fn invalid_native_mfa_selector() -> sqlx::Error {
+/// Authorize and CSRF both use the session that completed this attempt's MFA.
+async fn load_native_consent(
+    layer: &SessionLayer,
+    session: BrowserSession,
+    request: &mut Request,
+    attempt: Uuid,
+) -> Result<BrowserSession, sqlx::Error> {
+    let raw = named_cookie(request.headers(), &native_cookie_name(attempt))?
+        .ok_or_else(invalid_native_selector)?;
+    let (session_id, csrf, account_id, target): (Uuid, String, Uuid, String) = sqlx::query_as(
+        "SELECT s.session_id,s.csrf_token,s.account_id,s.data->'native_consent'->>'target'
+         FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+         WHERE s.id_hash=$1 AND s.data->'native_consent'->>'id'=$2
+           AND (s.data->'native_consent'->>'expires_at')::timestamptz>clock_timestamp()
+           AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()
+           AND s.authorization_generation=a.native_security_generation",
+    )
+    .bind(hash(raw))
+    .bind(attempt.to_string())
+    .fetch_optional(&layer.pool)
+    .await?
+    .ok_or_else(invalid_native_selector)?;
+    session.inner.lock().await.record = Some(Record {
+        session_id,
+        id: raw.to_owned(),
+        csrf,
+        account_id: Some(account_id),
+    });
+    let target: axum::http::Uri = target.parse().map_err(|_| invalid_native_selector())?;
+    if target.path() != AUTHORIZE_PATH || target.authority().is_some() || target.scheme().is_some()
+    {
+        return Err(invalid_native_selector());
+    }
+    // The browser stays on the selector URL. OAuth reads the original, validated
+    // authorization request, and the form posts back to the browser's URL.
+    *request.uri_mut() = target.clone();
+    request.extensions_mut().insert(NativeConsentTarget(target));
+    Ok(session)
+}
+
+#[derive(Clone)]
+struct NativeConsentTarget(axum::http::Uri);
+
+#[derive(serde::Deserialize)]
+struct NativeConsentSelector {
+    native_consent: Option<Uuid>,
+}
+
+async fn verify_native_consent(request: &mut Request) -> Result<(), StatusCode> {
+    let Some(target) = request.extensions().get::<NativeConsentTarget>() else {
+        return Ok(());
+    };
+    if request.method() != axum::http::Method::POST {
+        return Ok(());
+    }
+    let mut expected: Vec<(String, String)> =
+        serde_urlencoded::from_str(target.0.query().unwrap_or_default())
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let body = std::mem::replace(request.body_mut(), axum::body::Body::empty());
+    let bytes = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let mut fields: Vec<(String, String)> =
+        serde_urlencoded::from_bytes(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    *request.body_mut() = axum::body::Body::from(bytes);
+    fields.retain(|(key, _)| key != "_csrf" && key != "decision");
+    expected.sort_unstable();
+    fields.sort_unstable();
+    if fields != expected {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+fn invalid_native_selector() -> sqlx::Error {
     sqlx::Error::Protocol("invalid session cookie".into())
 }
 

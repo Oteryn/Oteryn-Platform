@@ -15,7 +15,7 @@ export async function authorize(page, lang, scope = 'game:ticket', clientId = 'e
   await waitForLoginBudget(3);
   expect((await page.goto(`/oauth/authorize?${new URLSearchParams(params)}`)).status()).toBe(200);
   await expect(page.locator('html')).toHaveAttribute('lang', lang);
-  const approve = 'main form[action="/oauth/authorize"]';
+  const approve = 'main form[method="post"]:not([action])';
   await expect(page.locator(`${approve} button[value=approve]`)).toHaveText(
     text(lang, 'Allow', 'Zezwól'));
   const response = await formPost(page, approve, { decision: 'approve' });
