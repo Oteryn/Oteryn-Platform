@@ -1060,17 +1060,20 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     };
 
     source.unavailable.store(true, Ordering::SeqCst);
-    assert_eq!(worker.deliver(&job).await, Err(Error::Unavailable));
+    assert_eq!(
+        worker.deliver(&job).await,
+        Ok(weekly::Delivery::SourceUnavailable)
+    );
     source.unavailable.store(false, Ordering::SeqCst);
     job.attempts += 1;
     source.deny.store(true, Ordering::SeqCst);
-    worker.deliver(&job).await?;
+    assert_eq!(worker.deliver(&job).await?, weekly::Delivery::Complete);
     source.deny.store(false, Ordering::SeqCst);
     sqlx::query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1")
         .bind(id(1))
         .execute(&db.pool)
         .await?;
-    worker.deliver(&job).await?;
+    assert_eq!(worker.deliver(&job).await?, weekly::Delivery::Complete);
     assert!(
         sender
             .0
@@ -1083,7 +1086,7 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .bind(id(1))
         .execute(&db.pool)
         .await?;
-    worker.deliver(&job).await?;
+    assert_eq!(worker.deliver(&job).await?, weekly::Delivery::Complete);
     let emails = sender
         .0
         .lock()

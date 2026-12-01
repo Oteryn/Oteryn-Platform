@@ -10,6 +10,12 @@ pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Complete,
+    SourceUnavailable,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
@@ -141,9 +147,9 @@ impl WeeklyEmail {
         Ok(())
     }
 
-    pub async fn deliver(&self, job: &Job) -> Result<()> {
+    pub async fn deliver(&self, job: &Job) -> Result<Delivery> {
         if !self.enabled() {
-            return Ok(());
+            return Ok(Delivery::Complete);
         }
         if job.kind != DELIVERY_JOB {
             return Err(Error::Invalid);
@@ -151,26 +157,35 @@ impl WeeklyEmail {
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        match self
+        let source_unavailable = match self
             .reports
             .weekly(reference.account_id, reference.week_start, now)
             .await
         {
-            Ok(_) => {}
-            Err(Error::Unavailable) => return Err(Error::Unavailable),
-            Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(()),
-        }
+            Ok(_) => false,
+            Err(Error::Unavailable) => true,
+            Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
+        };
         // Resolve the current verified address and both consents after the source
         // check, immediately before rendering/sending. Queue payloads carry neither.
-        let Some((address, locale)) = recipient(
+        let Some((address, locale, source_retry_open)) = recipient(
             &self.reports.pool,
             reference.account_id,
             Some(reference.week_start),
         )
         .await?
         else {
-            return Ok(());
+            return Ok(Delivery::Complete);
         };
+        // Give the source 24 hours from enqueue to recover. After that,
+        // persistent outages use the ordinary failure budget.
+        if source_unavailable {
+            return if source_retry_open {
+                Ok(Delivery::SourceUnavailable)
+            } else {
+                Err(Error::Unavailable)
+            };
+        }
         let (locale, notify_locale) = match locale.as_str() {
             "en" => (Locale::En, oteryn_notify::Locale::En),
             "pl" => (Locale::Pl, oteryn_notify::Locale::Pl),
@@ -202,6 +217,7 @@ impl WeeklyEmail {
                 unsubscribe: Some(unsubscribe),
             })
             .await
+            .map(|()| Delivery::Complete)
             .map_err(|_| Error::Unavailable)
     }
 }
@@ -216,16 +232,17 @@ async fn recipient<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     account: Uuid,
     queued_week: Option<i64>,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(String, String, bool)>> {
     Ok(sqlx::query_as(
-        "SELECT a.email,coalesce(a.mail_locale,a.locale) FROM accounts a
+        "SELECT a.email,coalesce(a.mail_locale,a.locale),
+                coalesce(d.created_at>statement_timestamp()-interval '24 hours',false)
+         FROM accounts a
          JOIN pd_report_preferences r ON r.account_id=a.id
          JOIN account_notification_prefs n ON n.account_id=a.id
+         LEFT JOIN pd_report_deliveries d ON d.account_id=a.id AND d.week_start=$2
          WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
            AND r.email_enabled AND n.category='news' AND n.email_enabled
-           AND ($2::bigint IS NULL OR EXISTS (
-               SELECT 1 FROM pd_report_deliveries d WHERE d.account_id=a.id AND d.week_start=$2
-           ))
+           AND ($2::bigint IS NULL OR d.account_id IS NOT NULL)
          FOR SHARE OF a,r,n",
     )
     .bind(account)

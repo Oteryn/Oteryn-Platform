@@ -2268,6 +2268,8 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
 #[derive(Debug)]
 struct WeeklyTestSource {
     unavailable: Vec<Uuid>,
+    interrupted: Uuid,
+    outage: AtomicBool,
 }
 
 impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
@@ -2278,7 +2280,9 @@ impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
     ) -> oteryn_playerdata::reports::SourceFuture<'_, oteryn_playerdata::reports::Snapshot> {
         use oteryn_playerdata::reports::{Error, Session, Snapshot};
         Box::pin(async move {
-            if self.unavailable.contains(&account) {
+            if self.unavailable.contains(&account)
+                || (account == self.interrupted && self.outage.load(Ordering::Relaxed))
+            {
                 return Err(Error::Unavailable);
             }
             Ok(Snapshot {
@@ -2353,11 +2357,14 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
 
     let origin = "https://portal.example.test";
     let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let source = Arc::new(WeeklyTestSource {
+        unavailable: vec![accounts["unavailable"]],
+        interrupted: accounts["send"],
+        outage: AtomicBool::new(false),
+    });
     let reports = Reports {
         pool: db.pool.clone(),
-        source: Arc::new(WeeklyTestSource {
-            unavailable: vec![accounts["unavailable"]],
-        }),
+        source: source.clone(),
         flags: Flags {
             enabled: true,
             weekly_email: false,
@@ -2457,11 +2464,57 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
         .await?;
     assert_eq!(disabled.batch(&db.pool).await?, 0);
     registry.disabled.clear();
+    let delivery_id: Uuid = query_scalar("SELECT id FROM outbox WHERE kind=$1 AND idempotency_key=$2")
+        .bind(weekly::DELIVERY_JOB)
+        .bind(format!("{}:{week}", accounts["send"]))
+        .fetch_one(&db.pool).await?;
+    source.outage.store(true, Ordering::Relaxed);
     assert_eq!(registry.batch(&db.pool).await?, 4);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 5);
+    // Advance the due time directly instead of sleeping through the retry window.
+    for _ in 0..5 {
+        let state: (String, i32, bool, bool) = outbox::query_as(
+            "SELECT state,attempts,run_after>now(),leased_until IS NULL FROM outbox WHERE id=$1",
+        )
+        .bind(delivery_id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(state, ("pending".into(), 0, true, true));
+        query("UPDATE outbox SET run_after=now() WHERE id=$1")
+            .bind(delivery_id)
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+    }
+    assert!(capture.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    query("UPDATE pd_report_deliveries SET created_at=now()-interval '25 hours' WHERE account_id=$1 AND week_start=$2")
+        .bind(accounts["send"])
+        .bind(week)
+        .execute(&db.pool)
+        .await?;
+    query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(delivery_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert_eq!(
+        query_scalar::<_, i32>("SELECT attempts FROM outbox WHERE id=$1")
+            .bind(delivery_id)
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    source.outage.store(false, Ordering::Relaxed);
+    query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(delivery_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
     assert_eq!(outbox::counts(&db.pool).await?.done, 6);
     {
         let emails = capture.emails.lock().map_err(|e| e.to_string())?;
         assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].id, delivery_id);
         assert_eq!(emails[0].recipient, "send@example.test");
         assert_eq!(
             emails[0].text.trim(),
