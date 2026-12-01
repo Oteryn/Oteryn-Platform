@@ -33,6 +33,13 @@ struct Fixture {
 }
 impl Fixture {
     async fn open(size: u32) -> TestResult<Self> {
+        let db = Self::unmigrated(size).await?;
+        oteryn_db::migrate(&db.pool).await?;
+        db.grant_platform_admin().await?;
+        Ok(db)
+    }
+
+    async fn unmigrated(size: u32) -> TestResult<Self> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let root = PgPoolOptions::new()
             .max_connections(5)
@@ -58,20 +65,22 @@ impl Fixture {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
         let actor = CheckContext {
             account: Uuid::now_v7(),
             require_staff_mfa: true,
             mfa_verified: true,
             session_proof: None,
         };
-        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor.account).execute(&pool).await?;
         Ok(Self {
             pool,
             root,
             schema,
             actor,
         })
+    }
+    async fn grant_platform_admin(&self) -> TestResult {
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(self.actor.account).execute(&self.pool).await?;
+        Ok(())
     }
     async fn add_verified_platform_admin(&self) -> TestResult {
         sqlx::query("WITH survivor AS (
@@ -107,6 +116,7 @@ fn form(version: Uuid) -> ChangeForm {
         allowed: Some("true".into()),
         pl: None,
         en: None,
+        row_revision: Some("absent".into()),
     }
 }
 async fn prepare(db: &Fixture) -> TestResult<Uuid> {
@@ -166,12 +176,17 @@ async fn world_two_queued_mutations_complete_with_two_connections() -> TestResul
         }
     }).await??;
     blocker.commit().await?;
+    let mut results = Vec::new();
     for task in tasks {
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), task).await??,
-            Ok(())
-        );
+        results.push(tokio::time::timeout(std::time::Duration::from_secs(3), task).await??);
     }
+    assert!(results.contains(&Ok(())));
+    assert!(results.contains(&Err(StatusCode::CONFLICT)));
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='world.visibility'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(audited, 1);
     db.close().await?;
     eprintln!(
         "world_two_queued_mutations_complete_with_two_connections: {:?}",
@@ -359,6 +374,212 @@ impl oteryn_admin::web::StaffSession for AliasStaff {
         })
     }
 }
+
+#[tokio::test]
+async fn postgres_world_forms_refuse_intervening_edits_and_replays() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::unmigrated(3).await?;
+    // Seed both editable rows on the round-3 schema before the upgrade.
+    oteryn_db::MIGRATOR.run_to(20261206103040, &db.pool).await?;
+    let version = prepare(&db).await?;
+    let app = |enabled| {
+        super::router(
+            db.pool.clone(),
+            oteryn_admin::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            crate::WorldOptions { enabled },
+            AliasStaff(db.actor.account),
+            Active,
+        )
+    };
+    let get = |lang| {
+        Request::get(format!("/admin/world?version={version}"))
+            .header("host", "staff.test")
+            .header("accept-language", lang)
+            .body(Body::empty())
+    };
+    let read_tab = |lang: &'static str| async move {
+        let response = app(true).oneshot(get(lang)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing cookie")?
+            .to_owned();
+        let html = String::from_utf8(to_bytes(response.into_body(), 200_000).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((cookie, html))
+    };
+    let submit = |enabled, cookie: String, body: String| async move {
+        let response = app(enabled)
+            .oneshot(
+                Request::post("/admin/world")
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            )
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(response.status())
+    };
+    let form = |html: &str, action: &str| -> TestResult<String> {
+        let action_field = format!("name=\"action\" value=\"{action}\"");
+        let form = html
+            .split("<form")
+            .filter_map(|part| part.split_once("</form>"))
+            .map(|(form, _)| form)
+            .find(|form| form.contains(&action_field))
+            .ok_or("missing edit form")?;
+        assert!(form.contains("method=\"post\" action=\"/admin/world\""));
+        let mut fields = url::form_urlencoded::Serializer::new(String::new());
+        for input in form.split("<input type=\"hidden\" name=\"").skip(1) {
+            let (name, rest) = input
+                .split_once("\" value=\"")
+                .ok_or("missing field name")?;
+            let (value, _) = rest.split_once('"').ok_or("missing field value")?;
+            fields.append_pair(name, value);
+        }
+        Ok(fields.finish())
+    };
+
+    let store = crate::WorldStore::new(db.pool.clone(), crate::WorldOptions { enabled: true });
+    store.allow("monster", "dragon").await?;
+    sqlx::query(
+        "INSERT INTO world_admin_names(kind,key,pl,en) VALUES('monster','dragon','Smok','Dragon')",
+    )
+    .execute(&db.pool)
+    .await?;
+    oteryn_db::migrate(&db.pool).await?;
+    db.grant_platform_admin().await?;
+    let (stale_cookie, stale_html) = read_tab("en").await?;
+    let (fresh_cookie, fresh_html) = read_tab("pl").await?;
+    let withdraw = format!("{}&allowed=false", form(&fresh_html, "visibility")?);
+    let rename = format!(
+        "{}&pl=Smok+kr%C3%B3lewski&en=Royal+dragon",
+        form(&fresh_html, "names")?
+    );
+    assert_eq!(
+        app(false).oneshot(get("pl")?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        submit(false, fresh_cookie.clone(), withdraw.clone()).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert!(store.get_entity("monster", "dragon").await?.is_some());
+    assert_eq!(
+        submit(true, fresh_cookie.clone(), withdraw.clone()).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        submit(true, fresh_cookie.clone(), rename.clone()).await?,
+        StatusCode::SEE_OTHER
+    );
+
+    let stale_visibility = format!("{}&allowed=true", form(&stale_html, "visibility")?);
+    let stale_names = format!("{}&pl=Smok&en=Dragon", form(&stale_html, "names")?);
+    let visibility_status = submit(true, stale_cookie.clone(), stale_visibility).await?;
+    let names_status = submit(true, stale_cookie, stale_names).await?;
+    assert_eq!(
+        (visibility_status, names_status),
+        (StatusCode::CONFLICT, StatusCode::CONFLICT)
+    );
+    assert_eq!(
+        submit(true, fresh_cookie.clone(), withdraw).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        submit(true, fresh_cookie, rename).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.active_version_id().await?, Some(version));
+    assert!(store.get_entity("monster", "dragon").await?.is_none());
+    assert!(store.list_by_kind("monster", None, 10).await?.is_empty());
+    assert_eq!(
+        store
+            .public_snapshot(&["monster"])
+            .await?
+            .map(|(id, rows)| (id, rows.len())),
+        Some((version, 0))
+    );
+    let names: (String, String) =
+        sqlx::query_as("SELECT pl,en FROM world_admin_names WHERE kind='monster' AND key='dragon'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(names, ("Smok królewski".into(), "Royal dragon".into()));
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action IN ('world.visibility','world.names')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(audit_count, 2);
+    for lang in ["pl", "en"] {
+        let (_, html) = read_tab(lang).await?;
+        assert!(html.contains("value=\"false\" selected"));
+        assert!(html.contains("value=\"Smok królewski\""));
+        assert!(html.contains("value=\"Royal dragon\""));
+    }
+    let (cookie, html) = read_tab("en").await?;
+    let reviewed = form(&html, "visibility")?;
+    let without_revision = reviewed
+        .split('&')
+        .filter(|field| !field.starts_with("row_revision="))
+        .collect::<Vec<_>>()
+        .join("&");
+    for suffix in ["", "&row_revision=malformed"] {
+        assert_eq!(
+            submit(
+                true,
+                cookie.clone(),
+                format!("{without_revision}&allowed=true{suffix}")
+            )
+            .await?,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let without_csrf = reviewed
+        .split('&')
+        .filter(|field| !field.starts_with("_csrf="))
+        .collect::<Vec<_>>()
+        .join("&");
+    assert_eq!(
+        submit(true, cookie.clone(), format!("{without_csrf}&allowed=true")).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert!(store.get_entity("monster", "dragon").await?.is_none());
+
+    // A store writer can edit visibility outside the admin route. Even a
+    // write that keeps the same value invalidates the previously reviewed row.
+    let worker_pool = db
+        .pool
+        .options()
+        .clone()
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let worker = crate::WorldStore::new(worker_pool.clone(), crate::WorldOptions { enabled: true });
+    worker.deny("monster", "dragon").await?;
+    worker_pool.close().await;
+    assert_eq!(
+        submit(true, cookie, format!("{reviewed}&allowed=true")).await?,
+        StatusCode::CONFLICT
+    );
+    let (cookie, html) = read_tab("pl").await?;
+    let request = format!("{}&allowed=true", form(&html, "visibility")?);
+    assert_eq!(submit(true, cookie, request).await?, StatusCode::SEE_OTHER);
+    assert!(store.get_entity("monster", "dragon").await?.is_some());
+    db.close().await
+}
+
 #[tokio::test]
 async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -406,9 +627,16 @@ async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -
         .nth(1)
         .and_then(|s| s.split('"').next())
         .ok_or("missing csrf")?;
+    let canonical_revision: Uuid = sqlx::query_scalar(
+        "SELECT revision FROM world_visibility WHERE kind='Creature' AND key='rat'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
     for fields in [
-        "action=visibility&kind=creatures&key=rat&allowed=false",
-        "action=names&kind=creatures&key=rat&pl=Szczur&en=Rat",
+        format!(
+            "action=visibility&kind=creatures&key=rat&allowed=false&row_revision={canonical_revision}"
+        ),
+        "action=names&kind=creatures&key=rat&pl=Szczur&en=Rat&row_revision=absent".into(),
     ] {
         let response = app
             .clone()

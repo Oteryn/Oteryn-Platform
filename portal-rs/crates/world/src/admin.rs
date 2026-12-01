@@ -171,6 +171,8 @@ struct Row {
     publishable: bool,
     pl: String,
     en: String,
+    visibility_revision: String,
+    names_revision: String,
 }
 #[derive(sqlx::FromRow)]
 struct Difference {
@@ -496,7 +498,22 @@ async fn load_page<A: AccountStateReader>(
         import_ready = diagnostic.status == crate::VersionStatus::Ready;
         report = serde_json::to_string_pretty(&diagnostic)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        rows = sqlx::query_as("SELECT e.kind,e.key,COALESCE(v.allowed,false) AS allowed,e.publishable,COALESCE(n.pl,'') AS pl,COALESCE(n.en,'') AS en FROM world_entities e LEFT JOIN world_visibility v USING(kind,key) LEFT JOIN world_admin_names n USING(kind,key) WHERE e.version_id=$1 AND e.kind=world_canonical_kind(e.kind) ORDER BY e.kind,e.key LIMIT 200 OFFSET $2").bind(id).bind(offset).fetch_all(&s.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+        rows = sqlx::query_as(
+            "SELECT e.kind,e.key,COALESCE(v.allowed,false) AS allowed,e.publishable,
+                    COALESCE(n.pl,'') AS pl,COALESCE(n.en,'') AS en,
+                    COALESCE(v.revision::text,'absent') AS visibility_revision,
+                    COALESCE(n.revision::text,'absent') AS names_revision
+             FROM world_entities e
+             LEFT JOIN world_visibility v USING(kind,key)
+             LEFT JOIN world_admin_names n USING(kind,key)
+             WHERE e.version_id=$1 AND e.kind=world_canonical_kind(e.kind)
+             ORDER BY e.kind,e.key LIMIT 200 OFFSET $2",
+        )
+        .bind(id)
+        .bind(offset)
+        .fetch_all(&s.pool)
+        .await
+        .map_err(unavailable)?;
         if let Some(other) = q.compare {
             let comparison = store
                 .import_report(other)
@@ -637,7 +654,19 @@ struct ChangeForm {
     allowed: Option<String>,
     pl: Option<String>,
     en: Option<String>,
+    row_revision: Option<String>,
 }
+
+fn reviewed_revision(value: Option<&str>) -> Result<Option<Uuid>, StatusCode> {
+    match value {
+        Some("absent") => Ok(None),
+        Some(value) => Uuid::parse_str(value)
+            .map(Some)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY),
+        None => Err(StatusCode::UNPROCESSABLE_ENTITY),
+    }
+}
+
 async fn change<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
     Extension(context): Extension<CheckContext>,
@@ -936,6 +965,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         let Some(publishable) = publishable else {
             return Err(StatusCode::NOT_FOUND);
         };
+        let revision = reviewed_revision(form.row_revision.as_deref())?;
         let (before, after) = if form.action == "visibility" {
             let allowed = match form.allowed.as_deref() {
                 Some("true") => true,
@@ -945,15 +975,34 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             if allowed && !publishable {
                 return Err(StatusCode::FORBIDDEN);
             }
-            let before: Option<bool> =
-                sqlx::query_scalar("SELECT allowed FROM world_visibility WHERE kind=$1 AND key=$2")
-                    .bind(kind)
-                    .bind(key)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(unavailable)?;
-            sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES($1,$2,$3) ON CONFLICT(kind,key) DO UPDATE SET allowed=EXCLUDED.allowed,updated_at=now()").bind(kind).bind(key).bind(allowed).execute(&mut *tx).await.map_err(unavailable)?;
-            (json!(before), json!(allowed))
+            let before: Option<(Uuid, bool)> = sqlx::query_as(
+                "SELECT revision,allowed FROM world_visibility WHERE kind=$1 AND key=$2 FOR UPDATE",
+            )
+            .bind(kind)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if before.map(|(revision, _)| revision) != revision {
+                return Err(StatusCode::CONFLICT);
+            }
+            // A missing row cannot be locked. Refuse a concurrent first insert.
+            let result = sqlx::query(
+                "INSERT INTO world_visibility(kind,key,allowed) VALUES($1,$2,$3)
+                 ON CONFLICT(kind,key) DO UPDATE SET allowed=EXCLUDED.allowed,updated_at=now()
+                 WHERE world_visibility.revision=$4",
+            )
+            .bind(kind)
+            .bind(key)
+            .bind(allowed)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if result.rows_affected() == 0 {
+                return Err(StatusCode::CONFLICT);
+            }
+            (json!(before.map(|(_, allowed)| allowed)), json!(allowed))
         } else {
             let pl = form.pl.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
             let en = form.en.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
@@ -964,15 +1013,37 @@ async fn mutate_with_rollback<A: AccountStateReader>(
                     return Err(StatusCode::UNPROCESSABLE_ENTITY);
                 }
             }
-            let before: Option<(String, String)> =
-                sqlx::query_as("SELECT pl,en FROM world_admin_names WHERE kind=$1 AND key=$2")
-                    .bind(kind)
-                    .bind(key)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(unavailable)?;
-            sqlx::query("INSERT INTO world_admin_names(kind,key,pl,en) VALUES($1,$2,$3,$4) ON CONFLICT(kind,key) DO UPDATE SET pl=EXCLUDED.pl,en=EXCLUDED.en,updated_at=now()").bind(kind).bind(key).bind(pl).bind(en).execute(&mut *tx).await.map_err(unavailable)?;
-            (json!(before), json!({"pl":pl,"en":en}))
+            let before: Option<(Uuid, String, String)> = sqlx::query_as(
+                "SELECT revision,pl,en FROM world_admin_names WHERE kind=$1 AND key=$2 FOR UPDATE",
+            )
+            .bind(kind)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if before.as_ref().map(|(revision, _, _)| *revision) != revision {
+                return Err(StatusCode::CONFLICT);
+            }
+            let result = sqlx::query(
+                "INSERT INTO world_admin_names(kind,key,pl,en) VALUES($1,$2,$3,$4)
+                 ON CONFLICT(kind,key) DO UPDATE SET pl=EXCLUDED.pl,en=EXCLUDED.en,updated_at=now()
+                 WHERE world_admin_names.revision=$5",
+            )
+            .bind(kind)
+            .bind(key)
+            .bind(pl)
+            .bind(en)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if result.rows_affected() == 0 {
+                return Err(StatusCode::CONFLICT);
+            }
+            (
+                json!(before.map(|(_, pl, en)| (pl, en))),
+                json!({"pl":pl,"en":en}),
+            )
         };
         (
             form.version.to_string(),

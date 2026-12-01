@@ -134,6 +134,7 @@ async fn postgres_last_wait_grant_expiry_rolls_back_world() -> TestResult {
                 allowed: None,
                 pl: None,
                 en: None,
+                row_revision: None,
             },
         )
         .await
