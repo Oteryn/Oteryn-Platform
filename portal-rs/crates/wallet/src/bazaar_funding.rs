@@ -1,6 +1,6 @@
-//! Lot accounting for the mature-only Bazaar coin rail.
+//! Wallet accounting for Bazaar coin holds and reserved payouts.
 use crate::{
-    Error, Refusal, ledger,
+    Balance, Error, MAX_BALANCE, Refusal, ledger,
     maturity::{ReturnedLot, Spend, allocate, clock, return_lots, snapshot},
 };
 use sqlx::PgConnection;
@@ -97,8 +97,88 @@ pub async fn dispose_in(
     snapshot(db, operation, account, Some(as_of)).await
 }
 
-/// Credit settled proceeds and retain directly funded seller tranches for
-/// reversal. The inherited lots use the ordinary wallet remainder machinery.
+/// Verify the exact reservation before an irreversible Game handoff. The
+/// caller holds the seller's Wallet lock and the listing's settlement fence.
+pub async fn check_sale_capacity_in(
+    db: &mut PgConnection,
+    sale: Uuid,
+    seller: Uuid,
+    net: i64,
+) -> Result<(), Error> {
+    let matched: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2 AND amount=$3)",
+    )
+    .bind(sale)
+    .bind(seller)
+    .bind(net)
+    .fetch_one(&mut *db)
+    .await?;
+    if !matched {
+        return Err(Refusal::ReservationMissing.into());
+    }
+    let balance = ledger::balance(db, seller).await?;
+    check_explicit_capacity(db, seller, balance).await
+}
+
+/// Consume the exact sale reservation and credit proceeds under the caller's
+/// Wallet lock. The caller commits this with the capture and delivery state.
+pub async fn credit_reserved_sale_in(
+    db: &mut PgConnection,
+    capture: Uuid,
+    sale: Uuid,
+    seller: Uuid,
+    net: i64,
+) -> Result<(), Error> {
+    let as_of = crate::maturity::clock_if(db, crate::coin_maturity_enabled()).await?;
+    post_reserved_sale_in(db, capture, sale, seller, net).await?;
+    snapshot(db, capture, seller, as_of).await
+}
+
+async fn post_reserved_sale_in(
+    db: &mut PgConnection,
+    capture: Uuid,
+    sale: Uuid,
+    seller: Uuid,
+    net: i64,
+) -> Result<i64, Error> {
+    let reservation = sqlx::query(
+        "DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2 AND amount=$3",
+    )
+    .bind(sale)
+    .bind(seller)
+    .bind(net)
+    .execute(&mut *db)
+    .await?;
+    if reservation.rows_affected() != 1 {
+        return Err(Refusal::ReservationMissing.into());
+    }
+
+    let (after, repaid) = ledger::post_credit_deltas(db, capture, seller, net, 0).await?;
+    check_explicit_capacity(db, seller, after).await?;
+    Ok(repaid)
+}
+
+async fn check_explicit_capacity(
+    db: &mut PgConnection,
+    seller: Uuid,
+    balance: Balance,
+) -> Result<(), Error> {
+    // Legacy browser promises can overcommit projected capacity. Honor
+    // the matched sale while keeping the actual ceiling and room for
+    // every other explicit payout.
+    let incoming = ledger::explicit_incoming_capacity_in(db, seller).await?;
+    if balance
+        .available
+        .checked_add(balance.reserved)
+        .and_then(|total| total.checked_add(incoming))
+        .is_none_or(|total| total > MAX_BALANCE)
+    {
+        return Err(Refusal::Overflow.into());
+    }
+    Ok(())
+}
+
+/// Credit unreserved sale proceeds and retain directly funded seller tranches.
 pub async fn credit_sale_in(
     db: &mut PgConnection,
     capture: Uuid,
@@ -107,8 +187,36 @@ pub async fn credit_sale_in(
     gross: i64,
     net: i64,
 ) -> Result<(), Error> {
+    credit_tracked_sale_in(db, capture, sale, seller, gross, net, false).await
+}
+
+/// Settle a matched sale reservation and retain the inherited lots for reversal.
+pub async fn credit_reserved_tracked_sale_in(
+    db: &mut PgConnection,
+    capture: Uuid,
+    sale: Uuid,
+    seller: Uuid,
+    gross: i64,
+    net: i64,
+) -> Result<(), Error> {
+    credit_tracked_sale_in(db, capture, sale, seller, gross, net, true).await
+}
+
+async fn credit_tracked_sale_in(
+    db: &mut PgConnection,
+    capture: Uuid,
+    sale: Uuid,
+    seller: Uuid,
+    gross: i64,
+    net: i64,
+    reserved: bool,
+) -> Result<(), Error> {
     let as_of = clock(db).await?;
-    let mut debt = ledger::credit_deltas(db, capture, seller, net, 0).await?;
+    let mut debt = if reserved {
+        post_reserved_sale_in(db, capture, sale, seller, net).await?
+    } else {
+        ledger::credit_deltas(db, capture, seller, net, 0).await?
+    };
     let lots: Vec<(i64, Option<Uuid>, i64)> = sqlx::query_as(
         "SELECT a.position,CASE WHEN inherited.id IS NULL THEN a.purchase_id END,a.coins
          FROM wallet_lot_allocations a

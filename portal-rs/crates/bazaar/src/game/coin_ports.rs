@@ -127,28 +127,9 @@ impl CoinReservations {
                 return Err(Error::Denied);
             }
         }
-        let promised: Option<i64> = sqlx::query_scalar(
-            "SELECT amount FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2",
-        )
-        .bind(s.id)
-        .bind(s.seller)
-        .fetch_optional(&mut *db)
-        .await?;
-        if promised != Some(s.seller_net) {
-            return Err(Error::Denied);
-        }
-        let total: i64 = sqlx::query_scalar("SELECT COALESCE(sum(available_delta::numeric+reserved_delta),0)::bigint FROM wallet_entries WHERE account_id=$1")
-            .bind(s.seller).fetch_one(&mut *db).await?;
-        let incoming = oteryn_wallet::incoming_capacity_in(db, s.seller)
+        oteryn_wallet::bazaar_funding::check_sale_capacity_in(db, s.id, s.seller, s.seller_net)
             .await
-            .map_err(wallet_error)?;
-        if total
-            .checked_add(incoming)
-            .is_none_or(|n| n > oteryn_wallet::MAX_BALANCE)
-        {
-            return Err(Error::Overflow);
-        }
-        Ok(())
+            .map_err(wallet_error)
     }
 
     // Share the issuer/restore fence with evidence before taking any Wallet
@@ -600,13 +581,6 @@ impl Reservations for CoinReservations {
         } else {
             Self::entry(db, op, s.buyer, excess, -held).await?;
         }
-        // Consume only our promise under both wallet locks, in the payout
-        // transaction; every other pending sale retains its capacity.
-        sqlx::query("DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2")
-            .bind(s.id)
-            .bind(s.seller)
-            .execute(&mut *db)
-            .await?;
         // Proceeds are a credit: they repay the seller's coin debt first.
         let character: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1 AND kind='character')",
@@ -615,7 +589,7 @@ impl Reservations for CoinReservations {
         .fetch_one(&mut *db)
         .await?;
         if tracked && character {
-            oteryn_wallet::bazaar_funding::credit_sale_in(
+            oteryn_wallet::bazaar_funding::credit_reserved_tracked_sale_in(
                 db,
                 op,
                 s.id,
@@ -626,9 +600,15 @@ impl Reservations for CoinReservations {
             .await
             .map_err(wallet_error)?;
         } else {
-            oteryn_wallet::credit_in(db, op, s.seller, s.seller_net)
-                .await
-                .map_err(wallet_error)?;
+            oteryn_wallet::bazaar_funding::credit_reserved_sale_in(
+                db,
+                op,
+                s.id,
+                s.seller,
+                s.seller_net,
+            )
+            .await
+            .map_err(wallet_error)?;
         }
         sqlx::query(
             "UPDATE bazaar_coin_holds SET amount=0,completed=true WHERE id=$1 AND account_id=$2",

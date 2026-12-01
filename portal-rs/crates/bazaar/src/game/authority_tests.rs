@@ -3900,6 +3900,10 @@ async fn commit_character_lock(
     committed_fact(a, tx, &lock, &data, now).await;
 }
 async fn settling_character_fixture(currency: &str) -> BrowserFixture {
+    settling_character_with_funding(currency, false).await
+}
+
+async fn settling_character_with_funding(currency: &str, tracked: bool) -> BrowserFixture {
     use crate::{Currency, Reservation, Reservations, Settlement};
     let mut db = BrowserFixture::new().await;
     let config = std::sync::Arc::make_mut(&mut db.runtime.config);
@@ -3929,6 +3933,20 @@ async fn settling_character_fixture(currency: &str) -> BrowserFixture {
         oteryn_wallet::credit_in(&mut tx, op, uid("13"), 100)
             .await
             .unwrap();
+        if tracked {
+            // Exercise a legacy wire sale whose hold was funded from a retained lot.
+            sqlx::query(
+                "INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,
+                     provider,capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,
+                     policy_revision,credited,remaining)
+                 VALUES($1,$2,$1,'fixture',$1::text,'fixture:card',true,now(),now(),0,'fixture',100,100)",
+            )
+            .bind(op)
+            .bind(uid("13"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
         funds
             .reserve(
                 &mut tx,
@@ -5170,6 +5188,27 @@ async fn r7_held_delivery_captures() {
     db.runtime.tick().await.unwrap();
     let delivery = newest_intent(&db, uid("20"), Command::Deliver).await;
     sqlx::query("INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason) VALUES($1,1,$2,'staff suspended sale')").bind(uid("20")).bind(uid("11")).execute(&db.pool).await.unwrap();
+    record_item_delivery(&db, &delivery).await;
+    db.runtime.tick().await.unwrap();
+    let state: crate::State = sqlx::query_scalar("SELECT state FROM bazaar_listings WHERE id=$1")
+        .bind(uid("20"))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, crate::State::Completed);
+    db.runtime.tick().await.unwrap();
+    let balance: i64 = sqlx::query_scalar(
+        "SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
+    )
+    .bind(uid("11"))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(balance, 9001);
+    db.end().await;
+}
+
+async fn record_item_delivery(db: &BrowserFixture, delivery: &PreparedIntent) {
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
     let receipt = vector("delivery_receipt")
@@ -5189,7 +5228,7 @@ async fn r7_held_delivery_captures() {
         .await
         .unwrap();
     assert_eq!(
-        audit(authority, &mut tx, &delivery, &receipt, now).await,
+        audit(authority, &mut tx, delivery, &receipt, now).await,
         ReceiptResult::Stored
     );
     let status = vector("delivered_status")
@@ -5213,24 +5252,10 @@ async fn r7_held_delivery_captures() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    db.runtime.tick().await.unwrap();
-    let state: crate::State = sqlx::query_scalar("SELECT state FROM bazaar_listings WHERE id=$1")
-        .bind(uid("20"))
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert_eq!(state, crate::State::Completed);
-    db.runtime.tick().await.unwrap();
-    let balance: i64 = sqlx::query_scalar(
-        "SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
-    )
-    .bind(uid("11"))
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(balance, 9001);
-    db.end().await;
 }
+
+#[path = "reserved_sale_tests.rs"]
+mod reserved_sale_tests;
 
 #[tokio::test]
 async fn r7_auction_maximum_uses_offer_hold() {
@@ -5862,6 +5887,18 @@ async fn character_handoff(
     status: &str,
     revision: &str,
 ) {
+    record_character_handoff(db, listing, hash, parties, status, revision).await;
+    db.runtime.tick().await.unwrap();
+}
+
+async fn record_character_handoff(
+    db: &BrowserFixture,
+    listing: Uuid,
+    hash: &str,
+    parties: (Uuid, Uuid),
+    status: &str,
+    revision: &str,
+) {
     db.runtime.tick().await.unwrap();
     let bind = newest_intent(db, listing, Command::Bind).await;
     let character = id(text(&bind.value, "character_id").unwrap()).unwrap();
@@ -5891,7 +5928,6 @@ async fn character_handoff(
     )
     .await;
     tx.commit().await.unwrap();
-    db.runtime.tick().await.unwrap();
 }
 
 #[tokio::test]

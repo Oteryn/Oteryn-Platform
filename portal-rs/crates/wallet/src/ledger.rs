@@ -492,13 +492,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             // This credit consumes its own paid promise. Other browser promises
             // can predate capacity enforcement, so keep the actual ceiling and
             // protect explicit payout reservations while draining that backlog.
-            let payouts: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1",
-            )
-            .bind(account)
-            .fetch_one(&mut **tx)
-            .await?;
-            after.apply(payouts, 0)?;
+            after.apply(explicit_incoming_capacity_in(tx, account).await?, 0)?;
             after
         } else {
             credit(tx, key, account, amount).await?;
@@ -962,7 +956,7 @@ pub(crate) async fn credit_deltas(
     Ok(repaid)
 }
 
-async fn post_credit_deltas(
+pub(crate) async fn post_credit_deltas(
     tx: &mut PgConnection,
     key: Uuid,
     account: Uuid,
@@ -1731,6 +1725,18 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         tx.commit().await?;
         result
     }
+}
+
+pub(crate) async fn explicit_incoming_capacity_in(
+    db: &mut PgConnection,
+    account: Uuid,
+) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(db)
+    .await?)
 }
 
 /// Capacity promised to incoming payouts and paid, undelivered top-ups.
