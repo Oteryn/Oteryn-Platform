@@ -67,9 +67,6 @@ impl GameAuthority {
         {
             return Err(Error::Unavailable);
         }
-        if serving && !r.try_get::<bool, _>("ready")? {
-            return Err(Error::Unavailable);
-        }
         let events = u64::try_from(r.try_get::<i64, _>("event_complete")?)
             .map_err(|_| Error::Unavailable)?;
         let seasons = u64::try_from(r.try_get::<i64, _>("season_complete")?)
@@ -79,16 +76,25 @@ impl GameAuthority {
             recovery_generation: schema::number(&recovery.recovery_generation, false)?,
             complete_through: events.min(seasons),
         };
-        if serving
-            && [events, seasons].into_iter().any(|complete_through| {
-                !Fence {
-                    complete_through,
-                    ..f
-                }
-                .valid(clock)
-            })
-        {
-            return Err(Error::Unavailable);
+        if serving {
+            let ready = r.try_get::<bool, _>("ready")?;
+            if [events, seasons].into_iter().any(|complete_through| {
+                complete_through != 0
+                    && !Fence {
+                        complete_through,
+                        ..f
+                    }
+                    .valid(clock)
+            }) {
+                return Err(Error::Unavailable);
+            }
+            // Initialization leaves unpublished family watermarks at zero.
+            if !ready && f.complete_through == 0 {
+                return Err(Error::MissingGameData);
+            }
+            if !ready || f.complete_through == 0 {
+                return Err(Error::Unavailable);
+            }
         }
         Ok((f, [events, seasons]))
     }

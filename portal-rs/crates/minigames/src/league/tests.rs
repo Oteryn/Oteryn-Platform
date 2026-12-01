@@ -717,6 +717,38 @@ async fn unavailable_defaults_and_http() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn league_navigation_follows_the_feature_flag() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_LEAGUE_NAVIGATION";
+    if let Ok(flag) = std::env::var(CHILD) {
+        let mut registry = oteryn_ui::Registry::default();
+        crate::navigation::register(&mut registry);
+        for lang in ["pl", "en"] {
+            let chrome = registry.chrome(lang, &format!("/{lang}"), oteryn_ui::Account::Anonymous);
+            assert_eq!(chrome.link("league").is_some(), flag == "true");
+        }
+        return Ok(());
+    }
+    for flag in ["false", "true"] {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "league::tests::league_navigation_follows_the_feature_flag",
+                "--exact",
+            ])
+            .env(CHILD, flag)
+            .env("OTERYN_LEAGUE_ENABLED", flag)
+            .output()?;
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "League navigation with flag {flag}: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn invalid_owner_policy_is_not_marked_as_missing_game_data() -> TestResult {
     use axum::{
@@ -878,6 +910,201 @@ fn publication(
 async fn enqueue_publication(db: &Db, c: &config::Config, p: &Publication) -> Result<bool> {
     runtime::receive(&db.pool, c, p.path, &p.body, &p.meta, &p.signature).await
 }
+
+#[tokio::test]
+async fn database_league_worker_marks_unpublished_family_watermarks() -> TestResult {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+        middleware::from_fn_with_state,
+    };
+    use oteryn_web::{chrome, session};
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    for families in [
+        ["world_event_outcome", "guild_season"],
+        ["guild_season", "world_event_outcome"],
+    ] {
+        let db = Db::new()
+            .await?
+            .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+        let dir = tempfile::tempdir()?;
+        let c = real_config(dir.path());
+        write_recovery(&c, "1")?;
+        let token = "a".repeat(64);
+        sqlx::query(
+            "WITH player AS (
+                INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+                VALUES('reader@example.invalid','unused','active',now(),'en') RETURNING id
+            ) INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                       user_agent_summary,csrf_token)
+              SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','test',repeat('b',64)
+              FROM player",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .execute(&db.pool)
+        .await?;
+        let cookie = format!("{}={token}", session::COOKIE_NAME);
+        let app = |flags| {
+            web::router(League::new(
+                db.pool.clone(),
+                flags,
+                runtime::GameAuthority::new(c.clone()),
+            ))
+            .layer(from_fn_with_state(
+                chrome::Shell {
+                    registry: oteryn_ui::Registry::default(),
+                    sessions: session::SessionLayer::new(db.pool.clone()),
+                },
+                chrome::middleware,
+            ))
+        };
+        let assert_page = async |app: &Router, status: StatusCode, marked: bool| -> TestResult {
+            for (lang, heading, message) in [
+                (
+                    "pl",
+                    "Wydarzenia świata i sezony gildii",
+                    "Autorytatywne wyniki są obecnie niedostępne.",
+                ),
+                (
+                    "en",
+                    "World events and guild seasons",
+                    "Authoritative results are currently unavailable.",
+                ),
+            ] {
+                for cookie in [None, Some(&cookie)] {
+                    let mut request =
+                        Request::get(format!("/{lang}/league")).header(header::ACCEPT, "text/html");
+                    if let Some(cookie) = cookie {
+                        request = request.header(header::COOKIE, cookie);
+                    }
+                    let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+                    assert_eq!(response.status(), status, "{lang}, {families:?}");
+                    assert_eq!(
+                        response.headers().get("x-oteryn-game-data"),
+                        marked
+                            .then_some(axum::http::HeaderValue::from_static("unavailable"))
+                            .as_ref(),
+                        "{lang}, {families:?}"
+                    );
+                    if status != StatusCode::NOT_FOUND {
+                        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    }
+                    if status == StatusCode::OK {
+                        let body = to_bytes(response.into_body(), 100_000).await?;
+                        assert!(std::str::from_utf8(&body)?.contains("data-event="));
+                    } else if marked {
+                        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+                        assert!(
+                            response.headers()[header::CONTENT_TYPE]
+                                .to_str()?
+                                .starts_with("text/html")
+                        );
+                        let body = to_bytes(response.into_body(), 100_000).await?;
+                        let html = std::str::from_utf8(&body)?;
+                        assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+                        let (_, main) = html
+                            .split_once("<main id=\"main\"")
+                            .ok_or("missing main landmark")?;
+                        let (main, _) =
+                            main.split_once("</main>").ok_or("unclosed main landmark")?;
+                        assert!(main.contains(&format!("<h1>{heading}</h1>")));
+                        assert!(main.contains(&format!("<p role=\"status\">{message}</p>")));
+                        assert!(!main.contains("<form"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        let enabled = app(flags());
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        assert_page(&enabled, unavailable, true).await?;
+
+        let worker_pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                db.pool
+                    .connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("search_path", format!("{},pg_catalog", db.schema))]),
+            )
+            .await?;
+        let worker = runtime::FeedJob {
+            pool: worker_pool.clone(),
+        };
+        worker.run_config(c.clone()).await?;
+        let state: (bool, i64, i64) = sqlx::query_as(
+            "SELECT ready,event_complete,season_complete FROM league_feed_state WHERE authority=$1",
+        )
+        .bind(&c.authority)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(state, (false, 0, 0));
+        assert_page(&enabled, unavailable, true).await?;
+        assert_page(&app(Flags::default()), StatusCode::NOT_FOUND, false).await?;
+
+        let mut writer = db.pool.begin().await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)",
+        )
+        .execute(&mut *writer)
+        .await?;
+        assert_page(&enabled, unavailable, false).await?;
+        writer.rollback().await?;
+        let snapshot = publication(&c, admission::EVENT, current_settlement()?)?;
+        assert!(!enqueue_publication(&db, &c, &snapshot).await?);
+        assert_page(&enabled, unavailable, true).await?;
+
+        for (i, family) in families.into_iter().enumerate() {
+            let clock = runtime::now()?.to_string();
+            let watermark = admission::Watermark {
+                contract_version: 1,
+                operation: "PublishLeagueWatermarkV1".into(),
+                source_authority: c.authority.clone(),
+                family: family.into(),
+                projection_epoch: "3".into(),
+                complete_through: clock.clone(),
+                observed_at: clock,
+            };
+            let p = publication(&c, admission::WATERMARK, serde_json::to_vec(&watermark)?)?;
+            assert!(!enqueue_publication(&db, &c, &p).await?);
+            assert!(!enqueue_publication(&db, &c, &p).await?);
+            runtime::FeedJob {
+                pool: worker_pool.clone(),
+            }
+            .run_config(c.clone())
+            .await?;
+            assert!(enqueue_publication(&db, &c, &p).await?);
+            let restarted = app(flags());
+            if i == 0 {
+                assert_page(&restarted, unavailable, true).await?;
+                write_recovery(&c, "2")?;
+                assert_page(&restarted, unavailable, false).await?;
+                write_recovery(&c, "1")?;
+            } else {
+                assert!(enqueue_publication(&db, &c, &snapshot).await?);
+                assert_page(&restarted, StatusCode::OK, false).await?;
+            }
+        }
+        // A restored partial row with an expired watermark is an operational refusal.
+        sqlx::query("UPDATE league_feed_state SET ready=false,event_complete=$1,season_complete=0")
+            .bind(i64::try_from(runtime::now()?.saturating_sub(30))?)
+            .execute(&db.pool)
+            .await?;
+        assert_page(&enabled, unavailable, false).await?;
+        sqlx::query("UPDATE league_feed_state SET conflicted=true,event_complete=0")
+            .execute(&db.pool)
+            .await?;
+        assert_page(&enabled, unavailable, false).await?;
+        worker_pool.close().await;
+        db.close().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn real_authority_worker_enumeration_replay_and_restore() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
