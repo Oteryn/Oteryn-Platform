@@ -17,7 +17,7 @@ pub struct Pending {
     pub target: String,
     pub expires_at: String,
     pub preview_digest: String,
-    pub preview: Vec<String>,
+    pub effects: Option<Vec<String>>,
 }
 pub(crate) async fn page<B: Backend>(
     State(state): State<Arc<Console<B>>>,
@@ -33,10 +33,16 @@ pub(crate) async fn page<B: Backend>(
     let lines = if let Some(rows) = pending {
         let mut lines = Vec::new();
         for row in rows.into_iter().take(100) {
-            let preview = if state.backend.advertised(&row.operation).await {
-                format!("{} · {}", row.preview_digest, row.preview.join(" · "))
-            } else {
-                tr(lang, "unavailable")
+            let preview = match row.effects {
+                Some(effects) if state.backend.advertised(&row.operation).await => {
+                    format!("{} · {}", row.preview_digest, effects.join(" · "))
+                }
+                Some(_) => tr(lang, "unavailable"),
+                None => format!(
+                    "{} · {}",
+                    row.preview_digest,
+                    tr(lang, "effects-unavailable")
+                ),
             };
             lines.push(format!(
                 "R4 · {} · {} · {} · {} · {} · {}",

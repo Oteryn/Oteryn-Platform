@@ -491,7 +491,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 target: super::projection::target(&target)?,
                 expires_at: row.try_get("expires_at")?,
                 preview_digest: row.try_get("preview_digest")?,
-                preview: super::projection::preview(
+                effects: super::projection::preview(
                     &row.try_get::<serde_json::Value, _>("preview")?,
                 )?,
             });
