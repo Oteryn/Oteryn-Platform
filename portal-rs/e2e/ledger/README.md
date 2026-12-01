@@ -6,7 +6,7 @@ From the repository root, use the disposable PostgreSQL setup in the [browser qu
 CARGO_BUILD_JOBS=2 portal-rs/e2e/ledger/llvm-cov.sh
 ```
 
-This entry point rebuilds the route and form inventories, runs all four Playwright projects against the same instrumented portal, and refreshes the request, form and LLVM reports. Pass `--gate` to also fail on every unhit request or form row. Playwright failures retain their usual nonzero exit status. Commit the regenerated inventories and aggregate reports when refreshing the baseline.
+This entry point rebuilds the route and form inventories and runs all four Playwright projects against the same instrumented portal. A successful suite with valid request evidence refreshes the request, form and LLVM reports in the checkout. Pass `--gate` to also fail on every unhit request or form row. Playwright failures retain their usual nonzero exit status. Commit the regenerated inventories and aggregate reports when refreshing the baseline.
 
 Raw Playwright results, traces, per-worker JSONL and LLVM profiles stay in the private run directory printed by the command. The JSONL files are isolated per run and separate from the Playwright output directory that gets cleared at startup.
 

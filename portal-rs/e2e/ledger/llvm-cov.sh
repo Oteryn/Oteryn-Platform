@@ -80,6 +80,12 @@ suite_status=0
 stop_launcher
 ledger_status=0
 node "$e2e/ledger/report.mjs" "$@" || ledger_status=$?
+# An unmet --gate still writes both reports. Invalid evidence must stop here.
+if [[ ! -s "$run_dir/LEDGER.md" || ! -s "$run_dir/ledger.json" ]]; then
+    echo 'Request and form reports are missing. See the run directory.' >&2
+    if (( suite_status != 0 )); then exit "$suite_status"; fi
+    exit 1
+fi
 
 shopt -s nullglob
 serve_profiles=("$run_dir"/profiles/serve-*.profraw)
@@ -449,10 +455,6 @@ if any(counts["not_run"] or counts["interrupted"] for counts in project_results.
 if stats["skipped"]:
     sys.exit("Playwright reported skipped tests")
 PYTHON
-if [[ ! -s "$run_dir/LEDGER.md" || ! -s "$run_dir/ledger.json" ]]; then
-    echo 'Request and form reports are missing. See the run directory.' >&2
-    exit 1
-fi
-cp "$run_dir"/{LEDGER.md,ledger.json,LLVMCOV.md,llvmcov-summary.json} "$e2e/ledger/"
 if (( suite_status != 0 )); then exit "$suite_status"; fi
+cp "$run_dir"/{LEDGER.md,ledger.json,LLVMCOV.md,llvmcov-summary.json} "$e2e/ledger/"
 exit "$ledger_status"

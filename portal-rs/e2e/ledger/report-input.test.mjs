@@ -36,11 +36,11 @@ function fixture(t) {
   delete env.PORTAL_E2E_LEDGER_HITS;
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
   return {
-    directory, env, capture,
+    directory, env, capture, hit, results,
     run: () => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs')], { env, encoding: 'utf8' }),
     saveResults: file => writeFileSync(file, JSON.stringify(results)),
-    saveHits: () => writeFileSync(join(directory, 'test-results/ledger/requests.jsonl'),
-      [200, 403].map(status => JSON.stringify({ ...hit, status })).join('\n') + '\n'),
+    saveHits: (hits = [200, 403].map(status => ({ ...hit, status })), file = 'requests.jsonl') =>
+      writeFileSync(join(directory, 'test-results/ledger', file), hits.map(row => JSON.stringify(row)).join('\n') + '\n'),
   };
 }
 
@@ -81,4 +81,74 @@ test('ledger reporter refuses missing Playwright results or request evidence', t
   assert.ok(report.stderr.includes(`No Playwright ledger evidence in ${join(directory, 'test-results/ledger')}`), report.stderr);
   assert.equal(existsSync(join(directory, 'ledger.json')), false);
   assert.equal(existsSync(join(directory, 'LEDGER.md')), false);
+});
+
+test('ledger reporter credits only matching passed retries and preserves intentional HTTP refusals', t => {
+  const { directory, hit, results, run, saveResults, saveHits } = fixture(t);
+  const spec = results.suites[0].specs[0];
+  const attempt = (status, workerIndex, retry) => ({ status, workerIndex, retry });
+  spec.tests[0].results = [attempt('failed', 0, 0), attempt('passed', 1, 1)];
+  spec.tests.push({ projectName: 'en-390', expectedStatus: 'passed', results: [attempt('passed', 2, 0)] });
+  results.suites[0].specs.push({ ...spec, title: 'expected to fail', tests: [{
+    projectName: hit.project, expectedStatus: 'failed', results: [attempt('passed', 3, 0)],
+  }] });
+  saveResults(join(directory, 'test-results/results.json'));
+
+  const form_action = { action: '/search', buttons: [null] };
+  const response = { ...hit, form_action, status: 200 };
+  saveHits([response], 'pl-1440-0.jsonl');
+  saveHits([
+    { ...response, worker: 1, retry: 1, status: 201 },
+    { ...response, worker: 1, retry: 0, status: 202 },
+    { ...response, worker: 1, retry: 1, status: null },
+  ], 'pl-1440-1.jsonl');
+  saveHits([
+    { ...response, project: 'en-390', worker: 2, status: 403 },
+    { ...response, worker: 2, status: 401 },
+  ], 'en-390-2.jsonl');
+  saveHits([{ ...response, test: 'expected to fail', worker: 3, status: 422 }], 'pl-1440-3.jsonl');
+
+  const report = run();
+  assert.equal(report.status, 0, report.stderr);
+  const json = readFileSync(join(directory, 'ledger.json'), 'utf8');
+  const markdown = readFileSync(join(directory, 'LEDGER.md'), 'utf8');
+  const search = JSON.parse(json).rows.filter(row => row.route === '/search' && row.method === 'GET');
+  assert.deepEqual(search.map(row => row.id[0]).sort(), ['F', 'R']);
+  for (const row of search) {
+    assert.deepEqual(row.evidence.map(({ status, projects }) => [status, projects]), [[201, ['pl-1440']], [403, ['en-390']]]);
+    assert.ok(markdown.includes(`| ${row.id} | GET \`/search\` | ${row.action ? 'Unnamed' : '—'} | anonymous [none] 201, anonymous [none] 403 | Yes | Yes |`));
+  }
+
+  const replay = run();
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.equal(readFileSync(join(directory, 'ledger.json'), 'utf8'), json);
+  assert.equal(readFileSync(join(directory, 'LEDGER.md'), 'utf8'), markdown);
+});
+
+test('ledger reporter refuses invalid saved captures before writing reports', async t => {
+  for (const [name, invalid, diagnostic] of [
+    ['other run without a response', ({ capture }) => ({ status: null, capture: { ...capture, runId: '20000000-0000-4000-8000-000000000000' } }), 'Ledger captures do not match'],
+    ['other revision', ({ capture }) => ({ capture: { ...capture, revision: 'b'.repeat(40) } }), 'Ledger captures do not match'],
+    ['other inventory', ({ capture }) => ({ capture: { ...capture, inventory: '0'.repeat(64) } }), 'Ledger captures do not match'],
+    ['dirty capture', ({ capture }) => ({ capture: { ...capture, clean: false } }), 'Ledger captures do not match'],
+    ['missing capture', () => ({ capture: undefined }), 'Ledger captures do not match'],
+    ['outdated evidence', () => ({ credential: undefined }), 'outdated evidence rules'],
+    ['missing HTTP status', () => ({ status: undefined }), 'invalid HTTP status'],
+    ['recorder error', () => ({ recorder_errors: ['session actor lookup'], status: undefined, worker: 1 }), 'Ledger capture failed'],
+  ]) {
+    await t.test(name, t => {
+      const input = fixture(t);
+      const { directory, env, hit, run, saveResults, saveHits } = input;
+      env.PLAYWRIGHT_JSON_OUTPUT_FILE = join(directory, 'playwright.json');
+      env.PORTAL_E2E_LEDGER_HITS = join(directory, 'test-results/ledger');
+      saveResults(env.PLAYWRIGHT_JSON_OUTPUT_FILE);
+      saveHits([{ ...hit, status: 200 }, { ...hit, status: 403, ...invalid(input) }]);
+
+      const report = run();
+      assert.equal(report.status, 1, report.stderr);
+      assert.ok(report.stderr.includes(diagnostic), report.stderr);
+      assert.equal(existsSync(join(directory, 'ledger.json')), false);
+      assert.equal(existsSync(join(directory, 'LEDGER.md')), false);
+    });
+  }
 });
