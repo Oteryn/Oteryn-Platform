@@ -13,6 +13,15 @@ async fn postgres_configured_staff_support_domain_actions() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_report_links_sanctions_to_verified_target() -> TestResult {
+    configured_staff_fixture(
+        "postgres_report_links_sanctions_to_verified_target",
+        Some("report_link"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_applies_duration_and_lifts_without_rewriting_reason() -> TestResult {
     configured_staff_fixture(
         "postgres_staff_applies_duration_and_lifts_without_rewriting_reason",
@@ -126,6 +135,29 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if scenario == Some("report_link") {
+        let enforcement_lookup = |key: &str| match key {
+            "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
+            "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE"]"#.into()),
+            _ => lookup(key),
+        };
+        let enabled_app = configured_staff_router_from(pool.clone(), &enforcement_lookup)
+            .map_err(|error| error.to_string())?;
+        check_report_sanction_links(
+            &pool,
+            enabled_app,
+            app,
+            &cookie,
+            &csrf,
+            (report, owner, sanction),
+        )
+        .await?;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return Ok(());
+    }
     if scenario == Some("appeals") {
         browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
         appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
@@ -905,6 +937,149 @@ async fn check_timed_sanction(
             "support.enforcement_sanction_revoked"
         ]
     );
+    Ok(())
+}
+
+async fn check_report_sanction_links(
+    pool: &PgPool,
+    enabled: Router,
+    disabled: Router,
+    cookie: &str,
+    csrf: &str,
+    (report, owner, legacy): (Uuid, Uuid, Uuid),
+) -> TestResult {
+    let target: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale)
+         VALUES('report-target@example.invalid','synthetic-hash','active','en') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let decision = Uuid::now_v7();
+    let unrelated = Uuid::now_v7();
+    let disabled_profile = Uuid::now_v7();
+    for (id, account, profile) in [
+        (decision, target, "MUTE"),
+        (unrelated, owner, "MUTE"),
+        (disabled_profile, target, "JAIL"),
+    ] {
+        sqlx::query(
+            "INSERT INTO support_enforcement_decisions
+                (id,account_id,character_id,profile,revision,command_revision,local_only,revoked,
+                 effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+             VALUES($1,$2,$3,$4,1,1,false,false,1794000000000,1894000000000,1,7,'Reviewed conduct')",
+        )
+        .bind(id)
+        .bind(account)
+        .bind(Uuid::now_v7())
+        .bind(profile)
+        .execute(pool)
+        .await?;
+    }
+    let post = |app, report, form: String| async move {
+        staff_post(
+            app,
+            "staff.test",
+            cookie,
+            csrf,
+            "moderation/reports",
+            report,
+            &form,
+        )
+        .await
+    };
+    let verify = |account| {
+        format!(
+            "action=verify_report_target&lock_version=1&target={account}&reason=Reviewed+identity"
+        )
+    };
+    let link = |id, version| {
+        format!(
+            "action=link_sanction&sanction={id}&lock_version={version}&reason=Reviewed+decision&public_outcome=Action+taken"
+        )
+    };
+    assert_eq!(
+        post(enabled.clone(), report, verify(target)).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(enabled.clone(), report, link(decision, 2)).await?,
+        StatusCode::SEE_OTHER,
+        "a typed decision for the verified target must link"
+    );
+
+    let other_report: Uuid = sqlx::query_scalar(
+        "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference)
+         VALUES($1,$2,'player','conduct','Second report') RETURNING id",
+    )
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .fetch_one(pool)
+    .await?;
+    let pending: Uuid = sqlx::query_scalar(
+        "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,created_by)
+         SELECT account_id,'suspension','pending','Pending review',now(),created_by
+         FROM sanctions WHERE id=$1 RETURNING id",
+    )
+    .bind(legacy)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        post(enabled.clone(), other_report, link(unrelated, 1)).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post(enabled.clone(), other_report, verify(owner)).await?,
+        StatusCode::SEE_OTHER
+    );
+    for (app, id, version, expected) in [
+        (
+            enabled.clone(),
+            decision,
+            2,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (enabled.clone(), decision, 1, StatusCode::CONFLICT),
+        (enabled.clone(), disabled_profile, 2, StatusCode::NOT_FOUND),
+        (enabled.clone(), pending, 2, StatusCode::NOT_FOUND),
+        (enabled.clone(), Uuid::now_v7(), 2, StatusCode::NOT_FOUND),
+        (disabled, unrelated, 2, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(post(app, other_report, link(id, version)).await?, expected);
+    }
+    let audit = |report: Uuid| {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT after FROM audit_log WHERE target=$1 AND action='support.report_sanction_linked'",
+        )
+        .bind(report.to_string())
+        .fetch_optional(pool)
+    };
+    assert!(audit(other_report).await?.is_none());
+    assert_eq!(
+        post(enabled.clone(), other_report, link(legacy, 2)).await?,
+        StatusCode::SEE_OTHER
+    );
+    for (report, id, account) in [(report, decision, target), (other_report, legacy, owner)] {
+        let after = audit(report).await?.ok_or("link audit missing")?;
+        assert_eq!(after["sanction_id"], serde_json::json!(id));
+        assert_eq!(
+            after["verified_target_account_id"],
+            serde_json::json!(account)
+        );
+        assert_eq!(after["status"], "actioned");
+        assert_eq!(after["lock_version"], 3);
+        let response = enabled
+            .clone()
+            .oneshot(
+                Request::get(format!("/admin/moderation/reports/{report}"))
+                    .header("host", "staff.test")
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = String::from_utf8(to_bytes(response.into_body(), 512 * 1024).await?.to_vec())?;
+        assert!(page.contains(&format!("<code>{id}</code>")));
+    }
     Ok(())
 }
 

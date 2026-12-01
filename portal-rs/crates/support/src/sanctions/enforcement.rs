@@ -89,7 +89,7 @@ pub enum Profile {
     Jail,
 }
 impl Profile {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "MUTE" => Some(Self::Mute),
             "JAIL" => Some(Self::Jail),
