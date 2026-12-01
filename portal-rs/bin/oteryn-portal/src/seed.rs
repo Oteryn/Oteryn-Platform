@@ -259,8 +259,11 @@ impl<'a> Args<'a> {
             None => Ok(()),
         }
     }
+    pub(crate) fn value(&self, key: &str) -> Option<&'a Value> {
+        self.0.get(key)
+    }
     pub(crate) fn text(&self, key: &str) -> Result<Option<&'a str>, SeedError> {
-        match self.0.get(key) {
+        match self.value(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(value)) => Ok(Some(value)),
             Some(_) => Err(bad(format!("{key} must be a string"))),
@@ -434,7 +437,6 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         .uuid("worldId", true)?
         .ok_or_else(|| bad("worldId is required"))?;
     let name = args.required("name")?;
-    bounded("name", name, 96)?;
     let region = args.text("region")?.unwrap_or("local");
     bounded("region", region, 96)?;
     let mut tx = pool.begin().await?;
@@ -466,6 +468,8 @@ pub(crate) async fn ensure_world(
     name: &str,
     region: &str,
 ) -> Result<bool, SeedError> {
+    bounded("name", name, 96)?;
+    display_label("name", name, 96)?;
     let done = sqlx::query("INSERT INTO world_status (id, name, location) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET name=excluded.name, location=excluded.location, updated_at=now() WHERE (world_status.name, world_status.location) IS DISTINCT FROM (excluded.name, excluded.location)")
         .bind(id)
         .bind(name)
@@ -553,9 +557,9 @@ async fn channel(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     Ok(tagged("channel", record))
 }
 
-type DirectoryMetadata<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+pub(crate) type DirectoryMetadata<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
 
-fn directory_metadata<'a>(args: &Args<'a>) -> Result<DirectoryMetadata<'a>, SeedError> {
+pub(crate) fn directory_metadata<'a>(args: &Args<'a>) -> Result<DirectoryMetadata<'a>, SeedError> {
     if ["name", "pvpType", "region"]
         .iter()
         .all(|key| args.0.get(*key) == Some(&Value::Null))
@@ -566,17 +570,21 @@ fn directory_metadata<'a>(args: &Args<'a>) -> Result<DirectoryMetadata<'a>, Seed
     let name = args.required("name")?;
     let pvp_type = args.required("pvpType")?;
     let region = args.required("region")?;
-    for (key, value, max) in [("name", name, 96), ("region", region, 32)] {
-        if !(1..=max).contains(&value.len()) || value.chars().any(char::is_control) {
-            return Err(bad(format!(
-                "{key} must be 1..={max} bytes with no control characters"
-            )));
-        }
-    }
+    display_label("name", name, 96)?;
+    display_label("region", region, 32)?;
     if !matches!(pvp_type, "OPTIONAL_PVP" | "OPEN_PVP") {
         return Err(bad("pvpType must be OPTIONAL_PVP or OPEN_PVP"));
     }
     Ok((Some(name), Some(pvp_type), Some(region)))
+}
+
+fn display_label(key: &str, value: &str, max: usize) -> Result<(), SeedError> {
+    if !(1..=max).contains(&value.len()) || value.chars().any(char::is_control) {
+        return Err(bad(format!(
+            "{key} must be 1..={max} bytes with no control characters"
+        )));
+    }
+    Ok(())
 }
 
 async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
@@ -590,6 +598,26 @@ async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, Seed
         .bind(channel)
         .fetch_one(&mut *tx)
         .await?;
+    write_channel_directory(&mut tx, world, channel, (name, pvp_type, region)).await?;
+    tx.commit().await?;
+    Ok(tagged(
+        "channelDirectory",
+        json!({
+            "worldId": world.to_string(),
+            "channelId": channel.to_string(),
+            "name": name,
+            "pvpType": pvp_type,
+            "region": region,
+        }),
+    ))
+}
+
+pub(crate) async fn write_channel_directory(
+    tx: &mut sqlx::PgConnection,
+    world: Uuid,
+    channel: Uuid,
+    (name, pvp_type, region): DirectoryMetadata<'_>,
+) -> Result<(), SeedError> {
     sqlx::query(
         "UPDATE game_channels \
          SET directory_name=$3, directory_pvp_type=$4, directory_region=$5 \
@@ -604,17 +632,7 @@ async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, Seed
     .bind(region)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
-    Ok(tagged(
-        "channelDirectory",
-        json!({
-            "worldId": world.to_string(),
-            "channelId": channel.to_string(),
-            "name": name,
-            "pvpType": pvp_type,
-            "region": region,
-        }),
-    ))
+    Ok(())
 }
 
 async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
