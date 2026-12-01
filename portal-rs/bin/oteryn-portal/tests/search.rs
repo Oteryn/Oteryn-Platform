@@ -171,6 +171,9 @@ async fn postgres_search_uses_native_catalogue_and_readiness()
 #[path = "../src/operator_routes.rs"]
 mod operator_routes;
 
+#[path = "../../../test-support/clock.rs"]
+mod test_clock;
+
 #[tokio::test]
 async fn postgres_operator_contributions_require_staff_guards()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -180,8 +183,13 @@ async fn postgres_operator_contributions_require_staff_guards()
         http::{Request, header},
         routing::post,
     };
-    use oteryn_admin::rbac::{MutationAuthorization, Permission};
+    use oteryn_admin::{
+        console::access,
+        rbac::{MutationAuthorization, Permission},
+        web::{PanelConfig, PortalIdentity},
+    };
     use oteryn_identity::mfa::{digest, random_token};
+    use oteryn_minigames::puzzles;
     use tower::ServiceExt;
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -191,11 +199,12 @@ async fn postgres_operator_contributions_require_staff_guards()
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&root)
         .await?;
+    let search_path = format!("{schema},pg_catalog");
     let pool = PgPool::connect_with(
         root.connect_options()
             .as_ref()
             .clone()
-            .options([("search_path", schema.as_str())]),
+            .options([("search_path", search_path.as_str())]),
     )
     .await?;
     let result = async {
@@ -312,7 +321,7 @@ async fn postgres_operator_contributions_require_staff_guards()
                 authorization_generation=a.native_security_generation
              FROM accounts a WHERE s.id_hash=$2 AND a.id=s.account_id",
         )
-        .bind(grant)
+        .bind(&grant)
         .bind(digest(&bearer))
         .execute(&pool)
         .await?;
@@ -354,7 +363,7 @@ async fn postgres_operator_contributions_require_staff_guards()
             _ => lookup(key),
         };
         let publication_app =
-            operator_routes::mount_configured(Router::new(), pool.clone(), &publication_config)?;
+            operator_routes::mount_configured(public.clone(), pool.clone(), &publication_config)?;
         let publish = async |app: Router, host: &str, token: &str, payload: String| {
             let request = Request::post("/admin/puzzles/publish")
                 .header(header::HOST, host)
@@ -405,10 +414,17 @@ async fn postgres_operator_contributions_require_staff_guards()
         let submit = |token, body| publish(publication_app.clone(), staff_host, token, body);
         for flag in ["OTERYN_DAILY_PUZZLES_ENABLED", "OTERYN_WORLD_ENABLED"] {
             let off = |key: &str| if key == flag { None } else { publication_config(key) };
-            let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &off)?;
+            let disabled = operator_routes::mount_configured(public.clone(), pool.clone(), &off)?;
             assert_eq!(
-                publish(disabled, staff_host, &csrf, payload.clone()).await?.status(),
+                publish(disabled.clone(), staff_host, &csrf, payload.clone()).await?.status(),
                 StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                disabled
+                    .oneshot(request(public_path, "public.example.invalid", "", "")?)
+                    .await?
+                    .status(),
+                StatusCode::NO_CONTENT
             );
         }
         assert_eq!(
@@ -418,9 +434,9 @@ async fn postgres_operator_contributions_require_staff_guards()
         );
         // The fixture continues to have only event/catalog grants here.
         assert_eq!(submit(&csrf, payload.clone()).await?.status(), StatusCode::FORBIDDEN);
-        sqlx::query("INSERT INTO role_permissions (role_id,permission) VALUES ($1,$2)")
+        sqlx::query("INSERT INTO role_permissions (role_id,permission) SELECT $1,unnest($2::text[])")
             .bind(role)
-            .bind(Permission::PublishWiki.as_str())
+            .bind([Permission::PublishWiki.as_str(), Permission::ViewAudit.as_str()])
             .execute(&pool)
             .await?;
         assert_eq!(submit("", payload.clone()).await?.status(), StatusCode::FORBIDDEN);
@@ -428,7 +444,7 @@ async fn postgres_operator_contributions_require_staff_guards()
             submit(&csrf, payload.replace(&day.to_string(), "not-a-date")).await?.status(),
             StatusCode::BAD_REQUEST
         );
-        let mut duplicate_choice = document;
+        let mut duplicate_choice = document.clone();
         duplicate_choice["definition"]["choices"][1]["source"] =
             serde_json::json!({"kind":"items","key":"ore"});
         assert_eq!(
@@ -442,26 +458,202 @@ async fn postgres_operator_contributions_require_staff_guards()
             StatusCode::SERVICE_UNAVAILABLE
         );
         held.rollback().await?;
-        let response = submit(&csrf, payload.clone()).await?;
+
+        // Use the database clock to expire the actual grant during the audit
+        // insert. The sequence survives rollback and rules out an early denial.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE puzzle_audit_waits;
+             CREATE FUNCTION wait_for_puzzle_grant_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE remaining interval;
+             BEGIN
+                 SELECT expires_at - clock_timestamp() INTO STRICT remaining
+                 FROM account_mfa_tokens WHERE account_id=NEW.actor AND purpose='grant';
+                 IF remaining <= interval '0' THEN
+                     RAISE EXCEPTION 'MFA grant already expired on audit insert';
+                 END IF;
+                 PERFORM pg_sleep_for(remaining + interval '10 milliseconds');
+                 PERFORM nextval('puzzle_audit_waits');
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER wait_for_puzzle_grant_expiry AFTER INSERT ON audit_log
+             FOR EACH ROW WHEN (NEW.action='puzzles.daily.published')
+             EXECUTE FUNCTION wait_for_puzzle_grant_expiry()",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '1.2 seconds'
+             WHERE token_hash=$1",
+        )
+        .bind(digest(&grant))
+        .execute(&pool)
+        .await?;
+        let expired = submit(&csrf, payload.clone()).await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT is_called FROM puzzle_audit_waits")
+                .fetch_one(&pool)
+                .await?
+        );
+        let writes: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM puzzles_daily),
+                    (SELECT count(*) FROM audit_log WHERE action='puzzles.daily.published')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            expired.status(),
+            StatusCode::FORBIDDEN,
+            "durable puzzle and audit row counts: {writes:?}"
+        );
+        assert_eq!(writes, (0, 0));
+        assert_eq!(
+            submit(&csrf, payload.clone()).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        sqlx::query("DROP TRIGGER wait_for_puzzle_grant_expiry ON audit_log")
+            .execute(&pool)
+            .await?;
+        // Keep the renewed fixture grant valid when the reader clock advances.
+        let renewed_grant = random_token()?;
+        sqlx::query(
+            "WITH renewed AS (
+                INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+                SELECT $1,account_id,generation,credential_hash,purpose,clock_timestamp()+interval '3 days'
+                FROM account_mfa_tokens WHERE token_hash=$2 RETURNING account_id
+             )
+             UPDATE web_sessions s SET data=jsonb_build_object('mfa_grant',$3::text)
+             FROM renewed WHERE s.id_hash=$4 AND s.account_id=renewed.account_id",
+        )
+        .bind(digest(&renewed_grant))
+        .bind(digest(&grant))
+        .bind(renewed_grant)
+        .bind(digest(&bearer))
+        .execute(&pool)
+        .await?;
+        let restarted = operator_routes::mount_configured(public, pool.clone(), &publication_config)?;
+        let response = publish(restarted.clone(), staff_host, &csrf, payload.clone()).await?;
         assert_eq!(response.status(), StatusCode::CREATED);
         let json: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
         let id: uuid::Uuid = serde_json::from_value(json["id"].clone())?;
-        assert_eq!(submit(&csrf, payload).await?.status(), StatusCode::CONFLICT);
-        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM puzzles_daily")
-            .fetch_all(&pool)
-            .await?;
-        assert_eq!(ids, [id]);
-        let (audit_actor, fields): (uuid::Uuid, serde_json::Value) = sqlx::query_as(
-            "SELECT actor,after FROM audit_log WHERE action='puzzles.daily.published' AND target=$1",
+        assert_eq!(
+            publish(restarted, staff_host, &csrf, payload).await?.status(),
+            StatusCode::CONFLICT
+        );
+        let puzzles: Vec<(uuid::Uuid, serde_json::Value)> =
+            sqlx::query_as("SELECT id,definition FROM puzzles_daily")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(puzzles, [(id, document["definition"].clone())]);
+        let audit: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT actor,target,after FROM audit_log WHERE action='puzzles.daily.published'",
         )
-        .bind(id.to_string())
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            audit,
+            [(actor, id.to_string(), serde_json::json!({
+                "day": day.to_string(), "kind": "quiz", "world_version": world,
+            }))]
+        );
+
+        let identity = PortalIdentity::configured_from(pool.clone(), &publication_config);
+        let console_flags = access::Flags { console: true };
+        let panel_config = PanelConfig {
+            admin_panel: true,
+            host: staff_host.into(),
+        };
+        let audit_app = access::router(
+            pool.clone(),
+            console_flags,
+            panel_config.clone(),
+            identity.clone(),
+            identity.clone(),
+            access::StoredMetadata::new(
+                pool.clone(), console_flags, identity.clone(), Default::default(),
+            ),
+        );
+        let get = async |app: Router, host: &str, path: String| {
+            let request = Request::get(path)
+                .header(header::HOST, host)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?;
+            let response = app.oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 64 * 1024).await?.to_vec(),
+            )?)
+        };
+        for lang in ["en", "pl"] {
+            let path = format!("/admin/console/audit?lang={lang}");
+            let html = get(audit_app.clone(), staff_host, path).await?;
+            assert!(html.contains(&format!("puzzles.daily.published · {id}")));
+        }
+
+        // A future publication becomes visible when its UTC day arrives.
+        let midnight = day.midnight().assume_utc();
+        sqlx::query(
+            "UPDATE web_sessions SET idle_expires_at=$1, absolute_expires_at=$1 WHERE id_hash=$2",
+        )
+        .bind(midnight + time::Duration::days(2))
+        .bind(digest(&bearer))
+        .execute(&pool)
+        .await?;
+        test_clock::install(&pool, midnight - time::Duration::seconds(1)).await?;
+        // Prepare reader statements after the fixture clock is on the search path.
+        let reader_pool = PgPool::connect_with(pool.connect_options().as_ref().clone()).await?;
+        let player_app = puzzles::router(
+            reader_pool.clone(),
+            oteryn_world::WorldStore::new(
+                reader_pool.clone(), oteryn_world::WorldOptions { enabled: true },
+            ),
+            puzzles::Flags { daily_puzzles: true },
+            Default::default(),
+        );
+        let public_host = "public.example.invalid";
+        let html = get(player_app.clone(), public_host, "/en/puzzles".into()).await?;
+        assert!(!html.contains(&id.to_string()));
+        test_clock::set(&pool, midnight).await?;
+        for lang in ["en", "pl"] {
+            let html = get(player_app.clone(), public_host, format!("/{lang}/puzzles")).await?;
+            let question = document["definition"]["question"][lang]
+                .as_str()
+                .ok_or("missing localized question")?;
+            assert!(html.contains(question));
+            assert!(html.contains(&format!("/{lang}/puzzles/{id}/answer")));
+        }
+
+        let audit_day: time::Date = sqlx::query_scalar(
+            "SELECT evidence_day FROM audit_log WHERE action='puzzles.daily.published'",
+        )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(audit_actor, actor);
-        assert_eq!(fields, serde_json::json!({
-            "day": day.to_string(), "kind": "quiz", "world_version": world,
-        }));
+        let closed_day = audit_day.next_day().ok_or("invalid audit day")?;
+        test_clock::set(&pool, closed_day.midnight().assume_utc()).await?;
+        let identity = PortalIdentity::configured_from(reader_pool.clone(), &publication_config);
+        let export_app = oteryn_admin::web::router(
+            reader_pool.clone(), panel_config, identity.clone(), identity,
+        );
+        let request = Request::post("/admin/audit-evidence")
+            .header(header::HOST, staff_host)
+            .header(header::ORIGIN, "https://staff.example.invalid")
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", &csrf)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("day={audit_day}")))?;
+        let export = export_app.oneshot(request).await?;
+        assert_eq!(export.status(), StatusCode::OK);
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(export.into_body(), 64 * 1024).await?)?;
+        let entries = evidence["entries"].as_array().ok_or("missing audit export entries")?;
+        let published_targets: Vec<_> = entries.iter()
+            .map(|entry| &entry["record"])
+            .filter(|record| record["action"] == "puzzles.daily.published")
+            .map(|record| &record["target"])
+            .collect();
+        assert_eq!(published_targets, [&serde_json::json!(id)]);
+        reader_pool.close().await;
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
