@@ -286,6 +286,12 @@ pub fn configured_router_with_topups_from(
             enabled("OTERYN_PREMIUM_ENABLED"),
         )) as Arc<dyn Buy>
     });
+    let roster_authority = roster_authority.filter(|_| {
+        get("PORTAL_LCFA_INTERNAL_IDENTITY").is_some_and(|identity| {
+            !identity.trim().is_empty()
+                && oteryn_internal_api::guard::Identity::san(&identity).is_ok()
+        })
+    });
     let routes = router(
         pool.clone(),
         flags,
@@ -775,7 +781,7 @@ async fn offers(
     Path(lang): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let (_, l, mut p) = match page(&s, &session, &lang, "shop").await {
+    let (account, l, mut p) = match page(&s, &session, &lang, "shop").await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -793,12 +799,20 @@ async fn offers(
     match s.backend.catalog().await {
         Ok(Some(c)) => {
             p.revision = c.revision().into();
+            let can_purchase = s.flags.purchases
+                && c.offers()
+                    .iter()
+                    .any(|offer| query.matches(offer) && s.backend.can_purchase_offer(offer))
+                && s.backend
+                    .has_purchase_target(account)
+                    .await
+                    .unwrap_or(false);
             p.offers = c
                 .offers()
                 .iter()
                 .filter(|offer| query.matches(offer))
                 .map(|o| OfferView {
-                    can_purchase: s.flags.purchases && s.backend.can_purchase_offer(o),
+                    can_purchase: can_purchase && s.backend.can_purchase_offer(o),
                     offer_key: o.offer_key.clone(),
                     unit_price: o.unit_price.clone(),
                     max_quantity: o.max_quantity,
@@ -1342,7 +1356,7 @@ async fn buy(
         let required = match committed {
             // The repository compares the exact bytes before returning the stored answer.
             Ok(true) => None,
-            Ok(false) => match s.backend.grant_authorization(a, &form).await {
+            Ok(false) => match s.backend.grant_authorization(&s.pool, a, &form).await {
                 Ok(required) => required,
                 Err(error) => return failure(l, error),
             },
@@ -1400,6 +1414,8 @@ async fn buy(
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::Target as TestTarget;
 
 #[path = "web_checkout.rs"]
 mod checkout;

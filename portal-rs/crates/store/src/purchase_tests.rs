@@ -2049,7 +2049,10 @@ async fn store_wire_history_distinguishes_bazaar_coin_operations() {
         ("reserve", "Bazaar authority v1", -50, 50),
         ("release", "Bazaar authority v1", 10, -10),
         ("capture", "Bazaar authority v1", 0, -40),
+        ("reserve", "Bazaar authority v1", -20, 20),
+        ("release", "bazaar-funding-reversal", 20, -20),
         ("reserve", "gold-price:5", -5, 5),
+        ("release", "gold-price:5", 5, -5),
     ] {
         let id = Uuid::now_v7();
         sqlx::query("INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason) VALUES($1,$2,$3,$4,$5,$6)")
@@ -2073,6 +2076,9 @@ async fn store_wire_history_distinguishes_bazaar_coin_operations() {
         kinds,
         [
             "OTHER",
+            "OTHER",
+            "AUCTION_RELEASE",
+            "AUCTION_RESERVE",
             "AUCTION_SETTLE",
             "AUCTION_RELEASE",
             "AUCTION_RESERVE",
@@ -2176,6 +2182,118 @@ async fn package_credit_and_provider_reversal_history() {
     .unwrap();
     sqlx::query("INSERT INTO browser_topup_reversals(id,intent_id,receipt_id,payer,coins,debited) VALUES($1,$2,$3,$4,30,15)")
         .bind(browser_reversal).bind(browser_credit).bind(browser_invoice).bind(account).execute(&mut *tx).await.unwrap();
+    let capture = Uuid::now_v7();
+    let legacy_seller_debit = Uuid::now_v7();
+    let capture_seller_debit = Uuid::now_v7();
+    let refund = Uuid::now_v7();
+    let refused_refund = Uuid::now_v7();
+    let unrelated_debit = Uuid::now_v7();
+    let seller = Uuid::now_v7();
+    db.account(&seller.to_string(), "active").await;
+    for (operation, owner, delta) in [
+        (Uuid::now_v7(), seller, 20),
+        (capture, account, -2),
+        (legacy_seller_debit, seller, -2),
+        (capture_seller_debit, seller, -3),
+        (unrelated_debit, seller, -1),
+    ] {
+        db.wallet()
+            .adjust_in(&mut tx, operation, owner, delta, owner, "fixture")
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO stripe_events(event_id,body_sha256,outcome)
+                 VALUES($1,decode(repeat('00',32),'hex'),'applied')",
+    )
+    .bind(capture.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+                 VALUES($1,$2,$3,$4,'refund',5,5,3,2,false)")
+        .bind(capture).bind(partial_order).bind(capture.to_string()).bind(account)
+        .execute(&mut *tx).await.unwrap();
+
+    let listing = Uuid::now_v7();
+    let sale = Uuid::now_v7();
+    let allocation = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at)
+                 VALUES($1,$2,'character','auction','coins',10,false,now())",
+    )
+    .bind(listing)
+    .bind(seller)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
+                 VALUES($1,$2,$3,$4,'coins',10,1,9,$1,'test',now())")
+        .bind(sale).bind(listing).bind(account).bind(seller).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,coins,was_pending) VALUES($1,1,10,false)")
+        .bind(credit).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO wallet_bazaar_sale_allocations(id,sale_id,capture_operation_id,position,gross_before,gross,net)
+                 VALUES($1,$2,$3,1,0,10,9)")
+        .bind(allocation).bind(sale).bind(credit).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO bazaar_chargeback_allocations(id,reversal_id,sale_allocation_id,seller,gross,net,commission,debited,debit_operation_id)
+                 VALUES(uuidv7(),$1,$2,$3,2,2,0,2,$4)")
+        .bind(reversal).bind(allocation).bind(seller).bind(legacy_seller_debit)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO bazaar_capture_reversal_allocations(id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
+                 VALUES(uuidv7(),$1,$2,$3,3,3,3,$4)")
+        .bind(capture).bind(allocation).bind(seller).bind(capture_seller_debit)
+        .execute(&mut *tx).await.unwrap();
+
+    sqlx::query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+                 VALUES($1,$2,$3,'stripe','capture','card',true,now(),now(),0,'test',30,13)")
+        .bind(partial_order).bind(account).bind(browser_credit).execute(&mut *tx).await.unwrap();
+    for (operation, action) in [
+        (refund, "coin_purchase.refund_dispatched"),
+        (refused_refund, "coin_purchase.refund_refused"),
+    ] {
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+                     VALUES($1,'adjustment',$2,-1,$3,'coin-purchase-refund')",
+        )
+        .bind(operation)
+        .bind(account)
+        .bind(partial_order)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+                     VALUES(uuidv7(),$1,$2,-1,0)",
+        )
+        .bind(operation)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
+                     VALUES($1,1,$2,1,false)")
+            .bind(operation).bind(partial_order).execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO audit_log(action,target,before,after,request_id)
+                     VALUES($1,$2,'null','{\"coins\":1}',$3)",
+        )
+        .bind(action)
+        .bind(partial_order.to_string())
+        .bind(operation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    // Refund evidence bound to a different purchase cannot classify an operator debit.
+    sqlx::query(
+        "INSERT INTO audit_log(action,target,before,after,request_id)
+                 VALUES('coin_purchase.refund_dispatched',$1,'null','{\"coins\":1}',$2)",
+    )
+    .bind(partial_order.to_string())
+    .bind(unrelated_debit)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     let response = db
         .service(settings())
@@ -2190,12 +2308,34 @@ async fn package_credit_and_provider_reversal_history() {
     assert_eq!(
         kinds,
         [
+            "OPERATOR_ADJUSTMENT",
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_CREDIT",
             "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_CREDIT",
             "OPERATOR_ADJUSTMENT"
+        ]
+    );
+    let seller_response = db
+        .service(settings())
+        .read(&read_request(true, &seller.to_string(), "0", 32), true)
+        .await
+        .unwrap();
+    let seller_response = value(&seller_response);
+    let seller_kinds: Vec<_> = array(&seller_response, "entries")
+        .iter()
+        .map(|entry| string(entry, "kind"))
+        .collect();
+    assert_eq!(
+        seller_kinds,
+        [
+            "OPERATOR_ADJUSTMENT",
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL",
+            "OPERATOR_ADJUSTMENT",
         ]
     );
     db.finish().await;
@@ -2491,7 +2631,8 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
         TestAccounts,
         db.premium(true),
         true,
-    );
+    )
+    .with_browser_item_offers();
     let mut own_use_revision = None;
     for (units, expected) in cases {
         let mut offer = Catalog::parse(PRICE_LIST.as_bytes()).unwrap().offers()[0].clone();
@@ -2540,8 +2681,12 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             .await
             .unwrap();
     let raw = unique(&request(&db.revision));
+    let target = crate::web::TestTarget {
+        character: uuid(string(&value(&raw), "character_id")).unwrap(),
+        world: uuid(string(&value(&raw), "world_id")).unwrap(),
+    };
     assert_eq!(
-        service.purchase_browser(&raw).await,
+        service.purchase_browser(&raw, &target).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,
@@ -2551,12 +2696,12 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     );
     let larger = change(&raw, "quantity", number(4));
     assert_eq!(
-        service.purchase_browser(&larger).await,
+        service.purchase_browser(&larger, &target).await,
         Err(Error::Funding(oteryn_wallet::Refusal::InsufficientFunds)),
     );
     // With earned coins available, retrying the item purchase leaves the pending lot intact.
     db.fund(ACCOUNT, 250).await;
-    let answer = service.purchase_browser(&raw).await.unwrap();
+    let answer = service.purchase_browser(&raw, &target).await.unwrap();
     assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
     let balance = db
         .wallet()
@@ -2573,12 +2718,13 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
         TestAccounts,
         db.premium(true),
         false,
-    );
+    )
+    .with_browser_item_offers();
     let raw = unique(&request(&db.revision));
     let entries = db.count("wallet_entries").await;
     let operations = db.count("wallet_operations").await;
     assert_eq!(
-        flag_off.purchase_browser(&raw).await,
+        flag_off.purchase_browser(&raw, &target).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,

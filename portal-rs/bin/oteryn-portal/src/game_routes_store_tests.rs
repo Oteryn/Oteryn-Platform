@@ -111,6 +111,7 @@ async fn db_browser_store_refuses_fresh_checkout_without_effective_delivery() {
                     Some("true".into())
                 }
                 "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster.into()),
+                "PORTAL_LCFA_INTERNAL_IDENTITY" => Some("roster-fixture-peer".into()),
                 "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
                 _ => None,
             },

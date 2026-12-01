@@ -87,7 +87,16 @@ impl Access for Policy {
     fn active(&self, _: Uuid) -> FutureResult<'_, bool> {
         Box::pin(async { Ok(true) })
     }
-    fn target(&self, _: Uuid, _: Uuid, _: Uuid) -> FutureResult<'_, bool> {
+    fn target<'a>(
+        &'a self,
+        _: &'a mut sqlx::PgConnection,
+        _: Uuid,
+        _: Uuid,
+        _: Uuid,
+    ) -> FutureResult<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn has_purchase_target(&self, _: Uuid) -> FutureResult<'_, bool> {
         Box::pin(async { Ok(false) })
     }
 }
@@ -410,16 +419,25 @@ impl crate::purchase::Accounts for Policy {
         Ok(crate::purchase::AccountState::Active)
     }
 }
-struct Target {
-    character: Uuid,
-    world: Uuid,
+pub(crate) struct Target {
+    pub(crate) character: Uuid,
+    pub(crate) world: Uuid,
 }
 impl Access for Target {
     fn active(&self, _: Uuid) -> FutureResult<'_, bool> {
         Box::pin(async { Ok(true) })
     }
-    fn target(&self, _: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
+    fn target<'a>(
+        &'a self,
+        _: &'a mut sqlx::PgConnection,
+        _: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> FutureResult<'a, bool> {
         Box::pin(async move { Ok(self.character == character && self.world == world) })
+    }
+    fn has_purchase_target(&self, _: Uuid) -> FutureResult<'_, bool> {
+        Box::pin(async { Ok(true) })
     }
 }
 const CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"potion-pack-10","currency":"COINS","unit_price":"250","max_quantity":10,"purchasable":true,"units":[{"product_id":"oteryn.store.item_grant","product_version":"2","unit_kind":"ITEM","grant_key":"item:great_health_potion","grant_revision":"12","quantity":10}]}]}"#;
@@ -434,16 +452,46 @@ async fn catalog(
 
 #[tokio::test]
 async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
+    configured_purchase(CheckoutCase::Flags).await
+}
+
+#[tokio::test]
+async fn postgres_configured_purchase_refuses_game_only_offer() -> TestResult {
+    configured_purchase(CheckoutCase::Item).await
+}
+
+#[tokio::test]
+async fn postgres_configured_purchase_replays_after_roster_expires() -> TestResult {
+    configured_purchase(CheckoutCase::Replay).await
+}
+
+#[tokio::test]
+async fn postgres_configured_purchase_hides_buy_without_roster_publisher() -> TestResult {
+    configured_purchase(CheckoutCase::PublisherMissing).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckoutCase {
+    Flags,
+    Item,
+    Replay,
+    PublisherMissing,
+}
+
+async fn configured_purchase(case: CheckoutCase) -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
     let buyer = Uuid::now_v7();
+    let other = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
-         VALUES($1,'store-buyer@example.invalid',now(),'unused-test-hash','active','en')",
+         VALUES($1,'store-buyer@example.invalid',now(),'unused-test-hash','active','en'),
+               ($2,'store-other@example.invalid',now(),'unused-test-hash','active','en')",
     )
     .bind(buyer)
+    .bind(other)
     .execute(&db.pool)
     .await?;
     let domain = domain(db.pool.clone());
@@ -476,21 +524,31 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    for (purchase, delivery, kinds, premium, roster) in [
-        (false, true, true, true, true),
-        (true, false, true, true, true),
-        (true, true, false, true, true),
-        (true, true, true, false, true),
-        (true, true, true, true, false),
-        (true, true, true, true, true),
-    ] {
+    let configurations: &[_] = if case == CheckoutCase::Flags {
+        &[
+            (false, true, true, true, true),
+            (true, false, true, true, true),
+            (true, true, false, true, true),
+            (true, true, true, false, true),
+            (true, true, true, true, false),
+            (true, true, true, true, true),
+        ]
+    } else {
+        &[(true, true, true, true, true)]
+    };
+    let publisher = case != CheckoutCase::PublisherMissing;
+    for &(purchase, delivery, kinds, premium, roster) in configurations {
         let settings = crate::purchase::Settings {
             purchase_enabled: purchase,
             delivery_enabled: delivery,
             environment: "testing".into(),
             source_authority: "shop-test".into(),
             peer_identity: "shop-test-peer".into(),
-            enabled_unit_kinds: kinds.then(|| "PREMIUM_TIME".into()).into_iter().collect(),
+            enabled_unit_kinds: match (kinds, case) {
+                (true, CheckoutCase::Item) => vec!["PREMIUM_TIME".into(), "ITEM".into()],
+                (true, _) => vec!["PREMIUM_TIME".into()],
+                (false, _) => vec![],
+            },
             ..Default::default()
         };
         let app =
@@ -498,11 +556,12 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
                 "OTERYN_SHOP_ENABLED" => Some("true".into()),
                 "OTERYN_PREMIUM_ENABLED" => Some(premium.to_string()),
                 "OTERYN_LCFA_ENABLED" => Some(roster.to_string()),
+                "PORTAL_LCFA_INTERNAL_IDENTITY" => publisher.then(|| "roster-peer".into()),
                 "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster_source.into()),
                 "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
                 _ => None,
             });
-        let offered = purchase && delivery && kinds && premium && roster;
+        let offered = purchase && delivery && kinds && premium && roster && publisher;
         for lang in ["en", "pl"] {
             let response = app
                 .clone()
@@ -520,12 +579,13 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
                 offered
             );
         }
+        let operation = Uuid::now_v7();
         let form = format!(
-            "_csrf={csrf}&operation={}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1",
-            Uuid::now_v7(),
+            "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1",
         );
         let response = app
-            .oneshot(post_request("/en/shop", &cookie, form)?)
+            .clone()
+            .oneshot(post_request("/en/shop", &cookie, form.clone())?)
             .await?;
         assert_eq!(
             response.status(),
@@ -541,6 +601,88 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
             domain.wallet.balance(buyer).await?.available,
             if offered { 25 } else { 50 }
         );
+        if case == CheckoutCase::Item {
+            let item_revision = catalog(&domain).await?;
+            let item_operation = Uuid::now_v7();
+            let item = format!(
+                "_csrf={csrf}&operation={item_operation}&character={character}&world={world}&revision={item_revision}&offer=potion-pack-10&price=250&quantity=1",
+            );
+            domain
+                .wallet
+                .adjust(Uuid::now_v7(), buyer, 250, Uuid::now_v7(), "fixture")
+                .await?;
+            assert_eq!(
+                app.clone()
+                    .oneshot(post_request("/en/shop", &cookie, item)?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "a Game-enabled item quote must be refused on the browser channel",
+            );
+            assert_eq!(domain.wallet.balance(buyer).await?.available, 275);
+            let orders: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM store_orders WHERE purchase_request_id=$1",
+            )
+            .bind(item_operation)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(orders, 0);
+        }
+        if case == CheckoutCase::Replay {
+            sqlx::query(
+                "UPDATE account_character_feed SET complete_through=complete_through-60 WHERE id=1",
+            )
+            .execute(&db.pool)
+            .await?;
+            let (other_cookie, other_csrf) = session(&db.pool, other).await?;
+            for (actor_cookie, post, expected) in [
+                (&cookie, form.clone(), StatusCode::SEE_OTHER),
+                (
+                    &cookie,
+                    form.replace("price=25", "price=26"),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    &cookie,
+                    form.replace(&csrf, "invalid"),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    &cookie,
+                    form.replace(&operation.to_string(), &Uuid::now_v7().to_string()),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    &other_cookie,
+                    form.replace(&csrf, &other_csrf),
+                    StatusCode::FORBIDDEN,
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(post_request("/en/shop", actor_cookie, post)?)
+                    .await?;
+                assert_eq!(response.status(), expected);
+            }
+            for lang in ["en", "pl"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        HttpRequest::get(format!("/{lang}/shop"))
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                let html = body(response).await?;
+                assert!(html.contains("<h2>premium-time</h2>"));
+                assert!(!html.contains("name=\"offer\" value=\"premium-time\""));
+            }
+            let orders: i64 = sqlx::query_scalar("SELECT count(*) FROM store_orders")
+                .fetch_one(&db.pool)
+                .await?;
+            assert_eq!(orders, 1);
+            assert_eq!(domain.wallet.balance(buyer).await?.available, 25);
+        }
     }
     db.close().await
 }
@@ -560,25 +702,28 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
         .adjust(Uuid::now_v7(), buyer, 1000, Uuid::now_v7(), "fixture")
         .await?;
     d.access = Arc::new(Target { character, world });
-    d.purchases = Some(Arc::new(crate::purchase::Purchases::new(
-        db.pool.clone(),
-        crate::purchase::Settings {
-            purchase_enabled: true,
-            delivery_enabled: true,
-            environment: "testing".into(),
-            source_authority: "shop-test".into(),
-            peer_identity: "shop-test-peer".into(),
-            enabled_unit_kinds: vec!["ITEM".into()],
-            ..Default::default()
-        },
-        domain(db.pool.clone()).wallet,
-        Policy,
-        crate::premium::repository::Ledger::new(
+    d.purchases = Some(Arc::new(
+        crate::purchase::Purchases::new(
             db.pool.clone(),
-            std::sync::Arc::new(crate::loyalty::stream::http::DatabaseAccounts),
-            false,
-        ),
-    )));
+            crate::purchase::Settings {
+                purchase_enabled: true,
+                delivery_enabled: true,
+                environment: "testing".into(),
+                source_authority: "shop-test".into(),
+                peer_identity: "shop-test-peer".into(),
+                enabled_unit_kinds: vec!["ITEM".into()],
+                ..Default::default()
+            },
+            domain(db.pool.clone()).wallet,
+            Policy,
+            crate::premium::repository::Ledger::new(
+                db.pool.clone(),
+                std::sync::Arc::new(crate::loyalty::stream::http::DatabaseAccounts),
+                false,
+            ),
+        )
+        .with_browser_item_offers(),
+    ));
     let app = app(db.pool.clone(), Arc::new(d));
     let (cookie, csrf) = session(&db.pool, buyer).await?;
     let key = Uuid::now_v7();
@@ -1633,6 +1778,7 @@ async fn postgres_store_checkout_proof_is_bound_to_browser_channel() -> TestResu
                 false,
             ),
         )
+        .with_browser_item_offers()
     };
     let game = crate::purchase::http::router(purchases(), vec![]);
     d.purchases = Some(Arc::new(purchases()));
