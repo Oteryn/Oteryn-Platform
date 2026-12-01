@@ -3,7 +3,10 @@ import subprocess
 import sys
 import unittest
 
-from generate import TAG, attributes, inventory
+if __package__:
+    from .generate import TAG, attributes, inventory
+else:
+    from generate import TAG, attributes, inventory
 
 
 class InventoryTest(unittest.TestCase):
@@ -68,6 +71,33 @@ print(perf_counter() - started)
         for action in form["actionVariants"]:
             with self.subTest(action=action):
                 self.assertIn(("POST", action.replace("{{ context.language }}", "{lang}")), routes)
+
+
+    def test_support_forms_resolve_by_area(self):
+        generated = inventory()
+        routes = {(row["method"], row["route"]) for row in generated["routes"]}
+        by_action = {}
+        for form in generated["forms"]:
+            if not form["source"].startswith("crates/admin/src/support_web.rs:"):
+                continue
+            [action] = [item["value"] for item in form["submits"] if item.get("name") == "action"]
+            [path] = form["actionVariants"]
+            self.assertIn(("POST", path), routes)
+            by_action[action] = form
+
+        expected = {
+            "/admin/support/tickets/{id}": {"reply", "ticket_status", "assign_ticket"},
+            "/admin/moderation/reports/{id}": {"moderate", "verify_report_target", "link_sanction"},
+            "/admin/moderation/enforcement/{id}": {
+                "approve_sanction", "sanction", "character_sanction", "appeal", "issue_game_sanction",
+            },
+        }
+        self.assertEqual(set(by_action), set().union(*expected.values()))
+        for path, actions in expected.items():
+            self.assertEqual({op for op, form in by_action.items() if form["actionVariants"] == [path]}, actions)
+        self.assertIn({"name": "status", "value": "closed"}, by_action["moderate"]["submits"])
+        self.assertIn("character_id", by_action["character_sanction"]["fields"])
+        self.assertIn({"name": "profile", "value": "JAIL"}, by_action["issue_game_sanction"]["submits"])
 
 
 if __name__ == "__main__":

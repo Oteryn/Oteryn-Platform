@@ -73,7 +73,14 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/status/incidents/{id}/update` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/status/incidents/{id}/resolve` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/status/maintenance` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/moderation/enforcement/create` | admin | OTERYN_ADMIN_PANEL, OTERYN_SUPPORT_TICKETS, PORTAL_GAME_ENFORCEMENT_ENABLED, PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED | staff | pending | NOT_RUN |
+| `/admin/moderation/enforcement/create` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/moderation/enforcement/appeals` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/support/tickets` | admin | OTERYN_ADMIN_PANEL, OTERYN_SUPPORT_TICKETS | staff | pending | NOT_RUN |
+| `/admin/moderation/reports` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/moderation/enforcement` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/support/tickets/{id}` | admin | OTERYN_ADMIN_PANEL, OTERYN_SUPPORT_TICKETS | staff | pending | NOT_RUN |
+| `/admin/moderation/reports/{id}` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/moderation/enforcement/{id}` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/system` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/system/data` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin` | admin | OTERYN_ADMIN_ANALYTICS_PRESENT, OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED, OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, OTERYN_REPORTS_ENABLED, OTERYN_SUPPORT_TICKETS | staff | pending | NOT_RUN |
@@ -180,7 +187,10 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/announcements/{id}/revisions/{source}/restore` | content | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/announcements/{id}/preview/{lang}/{revision}` | content | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/announcements/{id}` | content | always mounted | anonymous/player | pending | NOT_RUN |
-| `/admin/discovery/{}/{id}` | content | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/discovery/pages/{id}` | content | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/discovery/news/{id}` | content | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/discovery/events/{id}` | content | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/discovery/announcements/{id}` | content | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/events/{slug}` | content | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/events/calendar/month` | content | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/events/upcoming.ics` | content | always mounted | anonymous/player | pending | NOT_RUN |
@@ -503,10 +513,6 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/api/v1/game-auth/device-sessions/tickets` | gameauth | always mounted | anonymous/player | pending | NOT_RUN |
 | `/api/v1/game-auth/device-sessions/revoke` | gameauth | always mounted | anonymous/player | pending | NOT_RUN |
 | `/api/v1/game-auth/device-sessions/{*rest}` | gameauth | always mounted | anonymous/player | pending | NOT_RUN |
-| `/admin/moderation/reports` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/moderation/reports/{id}` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/moderation/enforcement` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/moderation/enforcement/{id}` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/analytics/data` | admin | OTERYN_ADMIN_ANALYTICS_PRESENT, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/analytics/creatures/data` | admin | OTERYN_ADMIN_ANALYTICS_PRESENT, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/analytics/activity/data` | admin | OTERYN_ADMIN_ANALYTICS_PRESENT, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |

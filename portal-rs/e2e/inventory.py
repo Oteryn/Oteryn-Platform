@@ -3,6 +3,10 @@ from pathlib import Path
 import json
 import re
 
+from mutation.generate import (
+    CONSTANT, DISCOVERY_STAFF, SUPPORT_PANEL, discovery_paths, registrations, section, support_bases,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 
 def canonical(path):
@@ -17,6 +21,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
     source = re.sub(r'#\[cfg\(test\)\]\s*(?:#\[[^\]\n]*\]\s*)*mod \w+;', '', file.read_text())
     source = re.sub(r'(?ms)^#\[cfg\(test\)\]\nmod \w+ \{.*?^\}',
                     lambda match: '\n' * match[0].count('\n'), source)
+    source_path = file.relative_to(ROOT).as_posix()
     crate = file.relative_to(ROOT).parts[1]
     if crate in {'gateway', 'internal-api'} or str(file.relative_to(ROOT)) in {'crates/admin/src/control/http.rs', 'crates/gameauth/src/health.rs', 'crates/store/src/purchase_http.rs', 'crates/store/src/delivery_http.rs', 'crates/gameauth/src/runtime.rs', 'crates/support/src/sanctions/enforcement.rs'}:
         continue
@@ -32,6 +37,28 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
     localized_paths = dict(re.findall(
         r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(/\{lang\}/[^"\n]+)"\s*;', source
     ))
+    if source_path == SUPPORT_PANEL:
+        bases = support_bases(source)
+        ticket_flag = section(source, r'Area::Tickets => Some\("([^"]+)"\)')
+        constants = dict(CONSTANT.findall(source))
+        for position, expression, handler in registrations(source):
+            if expression == "base(area)":
+                selected = {"Tickets"} if "ticket_queue" in handler else bases.keys() - {"Tickets"}
+                paths = [path for area, path in bases.items() if area in selected]
+            elif expression == '&format!("{}/{{id}}", base(area))':
+                paths = [path + "/{id}" for path in bases.values()]
+            elif expression in constants:
+                paths = [constants[expression]]
+            else:
+                paths = [json.loads(expression)]
+            methods = ["GET", "POST"] if ".post(" in handler else ["GET"]
+            for path in paths:
+                rows[crate, path] = dict(
+                    route=path, crate=crate, methods=methods,
+                    flags=[ticket_flag] if path in {bases["Tickets"], bases["Tickets"] + "/{id}"} else [],
+                    sources=[f"{source_path}:{source.count(chr(10), 0, position) + 1}"],
+                )
+        continue
     matches = list(re.finditer(r'\.route\(\s*(?:(?:&format!\()?"([^"\n]+)"|([A-Z][A-Z0-9_]*)\s*,)', source))
     # Routes whose path variable comes from a literal array in the same router.
     if re.search(r'\.route\(\s*(?:path|&format!\("\{path\}/data")', source):
@@ -75,7 +102,9 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         if tail.lstrip().startswith(', badge_routes'):
             methods = ['GET', 'POST']
         patterns = [declared_path]
-        if file.name == 'web.rs' and file.parent.name == 'families' and path.endswith('/{}'):
+        if source_path == DISCOVERY_STAFF:
+            patterns = discovery_paths(source)
+        elif file.name == 'web.rs' and file.parent.name == 'families' and path.endswith('/{}'):
             patterns = [declared_path.removesuffix('{}') + family
                         for family in ('achievements', 'equipment', 'outfit')]
         for pattern in patterns:
@@ -91,7 +120,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
 extra = {
  'content': ['/{lang}/rules', '/{lang}/server-information', '/{lang}/legal/terms', '/{lang}/legal/privacy', '/{lang}/legal/cookies', '/{lang}/support/report-a-bug', '/{lang}/help', '/{lang}/support'],
  'gameauth': ['/api/v1/game-auth/device-sessions', '/api/v1/game-auth/device-sessions/native-characters', '/api/v1/game-auth/device-sessions/tickets', '/api/v1/game-auth/device-sessions/revoke', '/api/v1/game-auth/device-sessions/{*rest}'],
- 'admin': ['/admin/moderation/reports', '/admin/moderation/reports/{id}', '/admin/moderation/enforcement', '/admin/moderation/enforcement/{id}', '/admin/analytics', '/admin/analytics/creatures', '/admin/analytics/activity', '/admin/analytics/levels', '/admin/analytics/health', '/admin/analytics/economy'],
+ 'admin': ['/admin/analytics', '/admin/analytics/creatures', '/admin/analytics/activity', '/admin/analytics/levels', '/admin/analytics/health', '/admin/analytics/economy'],
 }
 for crate, paths in extra.items():
     for path in paths:

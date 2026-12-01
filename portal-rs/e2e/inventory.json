@@ -1012,17 +1012,110 @@
     {
       "route": "/admin/moderation/enforcement/create",
       "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_PANEL",
-        "OTERYN_SUPPORT_TICKETS",
-        "PORTAL_GAME_ENFORCEMENT_ENABLED",
-        "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED"
-      ],
       "methods": [
         "GET"
       ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
       "sources": [
         "crates/admin/src/support_web.rs:183"
+      ]
+    },
+    {
+      "route": "/admin/moderation/enforcement/appeals",
+      "crate": "admin",
+      "methods": [
+        "GET"
+      ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "sources": [
+        "crates/admin/src/support_web.rs:187"
+      ]
+    },
+    {
+      "route": "/admin/support/tickets",
+      "crate": "admin",
+      "methods": [
+        "GET"
+      ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_SUPPORT_TICKETS"
+      ],
+      "sources": [
+        "crates/admin/src/support_web.rs:192"
+      ]
+    },
+    {
+      "route": "/admin/moderation/reports",
+      "crate": "admin",
+      "methods": [
+        "GET"
+      ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "sources": [
+        "crates/admin/src/support_web.rs:194"
+      ]
+    },
+    {
+      "route": "/admin/moderation/enforcement",
+      "crate": "admin",
+      "methods": [
+        "GET"
+      ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "sources": [
+        "crates/admin/src/support_web.rs:194"
+      ]
+    },
+    {
+      "route": "/admin/support/tickets/{id}",
+      "crate": "admin",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_SUPPORT_TICKETS"
+      ],
+      "sources": [
+        "crates/admin/src/support_web.rs:197"
+      ]
+    },
+    {
+      "route": "/admin/moderation/reports/{id}",
+      "crate": "admin",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "sources": [
+        "crates/admin/src/support_web.rs:197"
+      ]
+    },
+    {
+      "route": "/admin/moderation/enforcement/{id}",
+      "crate": "admin",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "sources": [
+        "crates/admin/src/support_web.rs:197"
       ]
     },
     {
@@ -2541,7 +2634,49 @@
       ]
     },
     {
-      "route": "/admin/discovery/{}/{id}",
+      "route": "/admin/discovery/pages/{id}",
+      "crate": "content",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/content/src/discovery/staff.rs:83"
+      ]
+    },
+    {
+      "route": "/admin/discovery/news/{id}",
+      "crate": "content",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/content/src/discovery/staff.rs:83"
+      ]
+    },
+    {
+      "route": "/admin/discovery/events/{id}",
+      "crate": "content",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/content/src/discovery/staff.rs:83"
+      ]
+    },
+    {
+      "route": "/admin/discovery/announcements/{id}",
       "crate": "content",
       "flags": [
         "OTERYN_ADMIN_PANEL"
@@ -6919,58 +7054,6 @@
       "flags": [],
       "methods": [
         "POST"
-      ],
-      "sources": [
-        "literal-array router"
-      ]
-    },
-    {
-      "route": "/admin/moderation/reports",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "literal-array router"
-      ]
-    },
-    {
-      "route": "/admin/moderation/reports/{id}",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "literal-array router"
-      ]
-    },
-    {
-      "route": "/admin/moderation/enforcement",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "literal-array router"
-      ]
-    },
-    {
-      "route": "/admin/moderation/enforcement/{id}",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
       ],
       "sources": [
         "literal-array router"
