@@ -646,7 +646,9 @@ async fn unavailable_defaults_and_http() -> TestResult {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
+        middleware::from_fn_with_state,
     };
+    use oteryn_web::{chrome, session::SessionLayer};
     use tower::ServiceExt;
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
     let disabled = web::router(League::new(pool.clone(), Flags::default(), Unavailable));
@@ -658,28 +660,60 @@ async fn unavailable_defaults_and_http() -> TestResult {
         StatusCode::NOT_FOUND
     );
     let app = web::router(League::new(
-        pool,
+        pool.clone(),
         Flags {
             enabled: true,
             public: true,
             ..Flags::default()
         },
         Unavailable,
+    ))
+    .layer(from_fn_with_state(
+        chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool),
+        },
+        chrome::middleware,
     ));
-    for lang in ["pl", "en"] {
+    for (lang, heading, message) in [
+        (
+            "pl",
+            "Wydarzenia świata i sezony gildii",
+            "Autorytatywne wyniki są obecnie niedostępne.",
+        ),
+        (
+            "en",
+            "World events and guild seasons",
+            "Authoritative results are currently unavailable.",
+        ),
+    ] {
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!("/{lang}/league"))
+                    .header("accept", "text/html")
                     .body(Body::empty())?,
             )
             .await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["x-oteryn-game-data"], "unavailable");
         assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["content-language"], lang);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()?
+                .starts_with("text/html")
+        );
         let body = to_bytes(response.into_body(), 100000).await?;
-        assert!(String::from_utf8(body.to_vec())?.contains(&format!("lang=\"{lang}\"")));
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!("lang=\"{lang}\"")));
+        let (_, main) = html
+            .split_once("<main id=\"main\"")
+            .ok_or("missing main landmark")?;
+        let (main, _) = main.split_once("</main>").ok_or("unclosed main landmark")?;
+        assert!(main.contains(&format!("<h1>{heading}</h1>")));
+        assert!(main.contains(&format!("<p role=\"status\">{message}</p>")));
     }
     Ok(())
 }
@@ -702,6 +736,48 @@ async fn invalid_owner_policy_is_not_marked_as_missing_game_data() -> TestResult
     assert!(!response.headers().contains_key("x-oteryn-game-data"));
     assert_eq!(response.headers()["cache-control"], "no-store");
     Ok(())
+}
+
+#[tokio::test]
+async fn database_league_missing_feed_marks_only_expected_unavailability() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let app = web::router(League::new(
+        db.pool.clone(),
+        flags(),
+        runtime::GameAuthority::new(c.clone()),
+    ));
+    let request = || Request::get("/en/league").body(Body::empty());
+
+    let missing = app.clone().oneshot(request()?).await?;
+    assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(missing.headers()["x-oteryn-game-data"], "unavailable");
+    assert_eq!(missing.headers()["cache-control"], "no-store");
+
+    std::fs::write(&c.recovery_file, b"{")?;
+    let malformed = app.clone().oneshot(request()?).await?;
+    assert_eq!(malformed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!malformed.headers().contains_key("x-oteryn-game-data"));
+
+    write_recovery(&c, "1")?;
+    sqlx::query("ALTER TABLE league_feed_state RENAME TO unavailable_feed_state")
+        .execute(&db.pool)
+        .await?;
+    let failed = app.oneshot(request()?).await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed.headers().contains_key("x-oteryn-game-data"));
+    db.close().await
 }
 
 #[tokio::test]
