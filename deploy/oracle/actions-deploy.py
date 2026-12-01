@@ -540,6 +540,8 @@ def platform_deploy(directory, sha, run_id, attempt):
         reauthorize('platform', sha, run_id, attempt)
         run(up + ['portal-worker'], timeout=120)
         wait_platform(info['Id'])
+        # Startup can outlast eligibility. Recheck while rollback is still safe.
+        reauthorize('platform', sha, run_id, attempt)
         journal('platform', sha, 'activating')
     except BaseException:
         rollback_platform(sha, current, texts, previous_image, database,
