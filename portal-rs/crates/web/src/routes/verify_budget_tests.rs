@@ -526,6 +526,27 @@ async fn pending_signup_email_correction_shares_rate_limits_across_locales()
 #[tokio::test]
 async fn verification_carries_only_valid_anonymous_native_return()
 -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_NATIVE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "verification_carries_only_valid_anonymous_native_return",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;

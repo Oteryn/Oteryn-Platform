@@ -455,7 +455,29 @@ async fn passkey_login_consumes_oauth_return() {
 }
 
 #[tokio::test]
-async fn native_passkey_login_preserves_checkout_return() {
+async fn native_passkey_login_preserves_checkout_return() -> Result<(), Box<dyn std::error::Error>>
+{
+    const CHILD: &str = "OTERYN_R5_NATIVE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "native_passkey_login_preserves_checkout_return",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     let db = database::Database::open()
         .await
         .unwrap()
@@ -471,6 +493,7 @@ async fn native_passkey_login_preserves_checkout_return() {
             .unwrap();
     assert_eq!(stored, checkout);
     db.close().await.unwrap();
+    Ok(())
 }
 
 #[tokio::test]

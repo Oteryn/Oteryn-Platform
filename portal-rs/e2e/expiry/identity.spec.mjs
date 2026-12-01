@@ -1,4 +1,5 @@
 import { exportOptions, login, logout, submit, mailLink, password, seedPasswordRange, selectSignupCharacter, waitForLoginBudget } from '../helpers.mjs';
+import { currentSessionCookie } from '../security/auth-fixtures.mjs';
 import { enrollMfa, unique } from '../staff-rbac-helpers.mjs';
 import { after, before, digest, expect, formPost, one, redirected, sweep, test, text } from './fixtures.mjs';
 
@@ -8,7 +9,11 @@ async function cookieDigest(context, name) {
   return digest(cookie.value);
 }
 
-const sessionDigest = context => cookieDigest(context, '__Host-oteryn_session');
+async function sessionDigest(context) {
+  const cookie = currentSessionCookie(await context.cookies());
+  expect(Boolean(cookie), 'portal issued the expected session cookie').toBe(true);
+  return digest(cookie.value);
+}
 const loginTitle = lang => text(lang, 'Sign in', 'Zaloguj się');
 
 const sessionDeadlineUpdates = {

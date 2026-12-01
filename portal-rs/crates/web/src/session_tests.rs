@@ -313,7 +313,7 @@ async fn check_public_router_session_deadlines(expected_idle: i32) -> TestResult
         .next()
         .ok_or("missing session cookie")?;
     let (name, id) = cookie.split_once('=').ok_or("missing session ID")?;
-    assert_eq!(name, COOKIE_NAME);
+    assert!(name.starts_with(GUEST));
     let digest = hash(id);
     let deadlines = || async {
         sqlx::query_as::<_, (i32, OffsetDateTime, OffsetDateTime, OffsetDateTime)>(
@@ -444,9 +444,9 @@ async fn database_rotation_preserves_typed_data_and_revokes_old_id() -> TestResu
             .inner
             .lock()
             .await
-            .cookie
-            .as_ref()
-            .is_some_and(|v| v.contains("Max-Age=0"))
+            .clear_cookies
+            .iter()
+            .any(|v| v.starts_with(AUTH) && v.contains("Max-Age=0"))
     );
     assert_eq!(session.get(SessionKey::<String>::new("flash")).await?, None);
     let anonymous = BrowserSession::new(pool, SessionConfig::default(), None, "");
@@ -601,15 +601,14 @@ async fn chrome_reads_existing_session_without_refreshing_it() -> TestResult {
     );
     rotate(&session, PrivilegeChange::Login(Uuid::from_u128(42))).await?;
     let csrf = session.csrf_token().await?;
-    let id = session
-        .inner
-        .lock()
-        .await
-        .record
-        .as_ref()
-        .ok_or("missing record")?
-        .id
-        .clone();
+    let (id, order) = {
+        let inner = session.inner.lock().await;
+        let record = inner.record.as_ref().ok_or("missing record")?;
+        (
+            record.id.clone(),
+            record.cookie_order.ok_or("missing cookie order")?,
+        )
+    };
     let snapshot = |pool: PgPool| async move {
         sqlx::query_scalar::<_, String>("SELECT row_to_json(s)::text FROM web_sessions s LIMIT 1")
             .fetch_one(&pool)
@@ -636,17 +635,22 @@ async fn chrome_reads_existing_session_without_refreshing_it() -> TestResult {
             },
             crate::chrome::middleware,
         ));
-    for cookie in [None, Some(format!("{COOKIE_NAME}={id}"))] {
+    for (binding, signed_in) in [
+        (None, false),
+        (Some(format!("{COOKIE_NAME}={id}")), true),
+        (Some(format!("{AUTH}{order}={id}")), true),
+        (Some(format!("{AUTH}{}={id}", Uuid::now_v7())), false),
+    ] {
         let mut builder = HttpRequest::get("/en/");
-        if let Some(cookie) = &cookie {
+        if let Some(cookie) = binding {
             builder = builder.header(header::COOKIE, cookie);
         }
         let response = app.clone().oneshot(builder.body(Body::empty())?).await?;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!response.headers().contains_key(header::SET_COOKIE));
         let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert_eq!(html.contains("action=\"/en/logout\""), cookie.is_some());
-        assert_eq!(html.contains(&csrf), cookie.is_some());
+        assert_eq!(html.contains("action=\"/en/logout\""), signed_in);
+        assert_eq!(html.contains(&csrf), signed_in);
     }
     let static_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../static");
     let css = std::fs::read(format!("{static_dir}/css/tokens.css"))?;
@@ -686,6 +690,7 @@ async fn nwave_consent_forms_accept_public_origin_and_reject_forgery() -> TestRe
         id: "test-session".into(),
         csrf: token.clone(),
         account_id: Some(Uuid::now_v7()),
+        cookie_order: None,
     });
     for (origin, csrf, granted, expected) in [
         (
@@ -1023,17 +1028,23 @@ async fn lost_signup_rotation_restarts_without_replacing_a_newer_cookie() -> Tes
         let restarted_csrf = registration_csrf(recovered).await?;
         assert_ne!(restarted_csrf, original_csrf);
         let restarted_jar = format!("{original_cookie}; {recovery_cookie}");
-        let newer_jar = format!("{newer_cookie}; {recovery_cookie}");
-        // Applying the delayed form response leaves the other tab's cookie in charge.
+        let newer_jar = format!("{original_cookie}; {newer_cookie}; {recovery_cookie}");
+        // Of the two live guest bindings, the more recently issued one wins.
         let newer_page = app.clone().oneshot(get(&newer_jar)?).await?;
         assert_eq!(newer_page.status(), StatusCode::OK);
         assert!(!newer_page.headers().contains_key(header::SET_COOKIE));
-        assert_ne!(registration_csrf(newer_page).await?, restarted_csrf);
+        assert_eq!(registration_csrf(newer_page).await?, restarted_csrf);
+        // The original rotation still works in a jar that received only it.
+        let only_original_rotation = app.clone().oneshot(get(&newer_cookie)?).await?;
+        assert_ne!(
+            registration_csrf(only_original_rotation).await?,
+            restarted_csrf
+        );
 
         for (jar, csrf) in [
             (&original_cookie, &original_csrf),
             (&restarted_jar, &original_csrf),
-            (&newer_jar, &restarted_csrf),
+            (&newer_cookie, &restarted_csrf),
         ] {
             let refused = app
                 .clone()
@@ -1060,12 +1071,14 @@ async fn lost_signup_rotation_restarts_without_replacing_a_newer_cookie() -> Tes
             retried.headers()[header::LOCATION],
             format!("/{lang}/register/check-inbox")
         );
-        assert_eq!(
-            session_cookie_pair(&retried)?
-                .split_once('=')
-                .map(|pair| pair.0),
-            recovery_cookie.split_once('=').map(|pair| pair.0),
-        );
+        let reissued = session_cookie_pair(&retried)?;
+        let order = |pair: &str| {
+            pair.split_once('=')
+                .and_then(|(name, _)| name.strip_prefix(GUEST))
+                .and_then(|order| Uuid::parse_str(order).ok())
+        };
+        assert!(order(&reissued).is_some());
+        assert!(order(&reissued) > order(&recovery_cookie));
         let replay = app
             .oneshot(post(
                 &restarted_jar,
@@ -1154,7 +1167,11 @@ async fn restart_cookie_cannot_resolve_an_authenticated_session() -> TestResult 
     )
     .fetch_one(&db.pool)
     .await?;
-    let (primary, _) = credentials(&app).await?;
+    let raw = random_token()?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                 VALUES ($1,$2,'legacy',now()+interval '1 hour',now()+interval '1 day')")
+        .bind(hash(&raw)).bind(random_token()?).execute(&db.pool).await?;
+    let primary = format!("{COOKIE_NAME}={raw}");
     let get = |jar: &str| {
         HttpRequest::get("/form")
             .header(header::COOKIE, jar)
@@ -1244,7 +1261,7 @@ async fn restart_cookie_cannot_resolve_an_authenticated_session() -> TestResult 
             .ok_or("missing promoted cookie")?
             .to_owned()
     };
-    assert!(promoted_cookie.starts_with(&format!("{COOKIE_NAME}=")));
+    assert!(promoted_cookie.starts_with(AUTH));
     let promoted = run(
         &layer,
         &mut get(&format!("{promoted_cookie}; {guest_cookie}"))?,
@@ -1255,5 +1272,146 @@ async fn restart_cookie_cannot_resolve_an_authenticated_session() -> TestResult 
     let replay = app.oneshot(post(&jar, &guest_csrf)?).await?;
     assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    db.close().await
+}
+
+#[tokio::test]
+async fn delayed_restart_form_keeps_the_newer_registration_challenge() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    oteryn_db::test_support::seed_final_signup_editions(
+        &db.pool,
+        oteryn_identity::consents::DEFAULT_LEGAL_VERSION,
+    )
+    .await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let app = crate::router(
+        crate::AppState {
+            db: db.pool.clone(),
+        },
+        "../../static",
+    )
+    .layer(Extension(crate::register::SignupAvailable(true)));
+    for (language, peer) in [("en", "192.0.2.93:1234"), ("pl", "192.0.2.94:1234")] {
+        let primary = format!("{COOKIE_NAME}={}", random_token()?);
+        let path = format!("/{language}/register");
+        let get = || {
+            HttpRequest::get(&path)
+                .header(header::COOKIE, &primary)
+                .body(Body::empty())
+        };
+        let delayed = app.clone().oneshot(get()?).await?;
+        let newer = app.clone().oneshot(get()?).await?;
+        let older_cookie = session_cookie_pair(&delayed)?;
+        let newer_cookie = session_cookie_pair(&newer)?;
+        let stale_csrf = registration_csrf(delayed).await?;
+        let csrf = registration_csrf(newer).await?;
+        // Apply responses in reverse order with ordinary cookie replacement by name.
+        let mut jar = std::collections::BTreeMap::new();
+        for pair in [&primary, &newer_cookie, &older_cookie] {
+            let (name, value) = pair.split_once('=').ok_or("cookie pair")?;
+            jar.insert(name, value);
+        }
+        let jar = jar
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let peer = peer.parse::<SocketAddr>()?;
+        let challenge = |csrf: &str| {
+            HttpRequest::post(format!("{path}/abuse/challenge"))
+                .extension(axum::extract::ConnectInfo(peer))
+                .header(header::COOKIE, &jar)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())
+        };
+        let valid = app.clone().oneshot(challenge(&csrf)?).await?;
+        assert_eq!(valid.status(), StatusCode::OK);
+        let refused = app.clone().oneshot(challenge(&stale_csrf)?).await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    }
+    let issued: i64 = sqlx::query_scalar("SELECT count(*) FROM registration_work")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(issued, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn restored_session_snapshot_accepts_post_snapshot_cookie_recovery() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    oteryn_db::test_support::seed_final_signup_editions(
+        &db.pool,
+        oteryn_identity::consents::DEFAULT_LEGAL_VERSION,
+    )
+    .await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let old_csrf = random_token()?;
+    let old_raw = random_token()?;
+    let old_order: Uuid = sqlx::query_scalar(
+        "INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,cookie_order)
+         VALUES($1,$2,'restored',now()+interval '1 hour',now()+interval '1 day',uuidv7(interval '-1 minute'))
+         RETURNING cookie_order",
+    ).bind(hash(&old_raw)).bind(&old_csrf).fetch_one(&db.pool).await?;
+    let newer_order: Uuid = sqlx::query_scalar("SELECT uuidv7()")
+        .fetch_one(&db.pool)
+        .await?;
+    // A restored snapshot has the earlier guest row but no row for the
+    // authenticated cookie issued by the database after that snapshot.
+    let jar = format!(
+        "{GUEST}{old_order}={old_raw}; {AUTH}{newer_order}={}",
+        random_token()?
+    );
+    let app = crate::router(
+        crate::AppState {
+            db: db.pool.clone(),
+        },
+        "../../static",
+    )
+    .layer(Extension(crate::register::SignupAvailable(true)))
+    .layer(Extension(axum::extract::ConnectInfo(SocketAddr::from((
+        [192, 0, 2, 125],
+        1234,
+    )))));
+    let page = app
+        .clone()
+        .oneshot(
+            HttpRequest::get("/en/register")
+                .header(header::COOKIE, &jar)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let fresh = session_cookie_pair(&page)?;
+    let (name, _) = fresh.split_once('=').ok_or("guest cookie")?;
+    let order = Uuid::parse_str(name.strip_prefix(GUEST).ok_or("ordered guest cookie")?)?;
+    assert!(order > newer_order);
+    let csrf = registration_csrf(page).await?;
+    assert_ne!(csrf, old_csrf);
+    let jar = format!("{jar}; {fresh}");
+    let challenge = |csrf: &str| {
+        HttpRequest::post("/en/register/abuse/challenge")
+            .header(header::COOKIE, &jar)
+            .header("x-csrf-token", csrf)
+            .body(Body::empty())
+    };
+    assert_eq!(
+        app.clone().oneshot(challenge(&old_csrf)?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.oneshot(challenge(&csrf)?).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM registration_work")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
     db.close().await
 }

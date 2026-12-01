@@ -312,6 +312,27 @@ async fn postgres_source_limit_bad_input_and_missing_transport() -> TestResult {
 }
 #[tokio::test]
 async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult {
+    const CHILD: &str = "OTERYN_R5_NATIVE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "postgres_login_returns_to_stored_authorize_target_once",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     let Some(database) = database::Database::open().await? else {
         return Ok(());
     };
@@ -420,6 +441,27 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
 /// (`oauth_mfa_web_tests` stores it through the full router).
 #[tokio::test]
 async fn postgres_login_returns_to_the_stored_challenge_page() -> TestResult {
+    const CHILD: &str = "OTERYN_R5_NATIVE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "postgres_login_returns_to_the_stored_challenge_page",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     let Some(database) = database::Database::open().await? else {
         return Ok(());
     };
@@ -1416,4 +1458,143 @@ async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() ->
         started.elapsed()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn delayed_signup_rotation_and_logout_leave_recovered_sign_in_active() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let version = oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
+    oteryn_db::test_support::seed_final_signup_editions(&db.pool, version).await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES('AE9F0',ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .execute(&db.pool).await?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale,login_mfa_required)
+         VALUES('recovery-login@example.test',$1,'active',now(),'en',false) RETURNING id",
+    ).bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
+    let app = oteryn_web::router(
+        oteryn_web::AppState {
+            db: db.pool.clone(),
+        },
+        "../../static",
+    )
+    .merge(test_login_router(db.pool.clone()))
+    .layer(Extension(oteryn_web::register::SignupAvailable(true)));
+    for (lang, delayed_logout) in [("en", false), ("pl", true)] {
+        use sha2::{Digest, Sha256};
+
+        let raw = uuid::Uuid::now_v7().simple().to_string().repeat(2);
+        let original_hash = Sha256::digest(raw.as_bytes()).to_vec();
+        let primary = format!("{}={raw}", oteryn_web::session::COOKIE_NAME);
+        let old_csrf = "b".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,$3,'legacy',now()+interval '1 hour',now()+interval '1 day')",
+        ).bind(&original_hash).bind(delayed_logout.then_some(account)).bind(&old_csrf).execute(&db.pool).await?;
+        let delayed = if delayed_logout {
+            let path = format!("/{lang}/logout");
+            let refused = app
+                .clone()
+                .oneshot(request("POST", &path, &primary, "_csrf=wrong")?)
+                .await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            app.clone()
+                .oneshot(request(
+                    "POST",
+                    &path,
+                    &primary,
+                    &format!("_csrf={old_csrf}"),
+                )?)
+                .await?
+        } else {
+            let work = oteryn_identity::abuse::issue(&db.pool, &old_csrf).await?;
+            let nonce = (0..5_000_000)
+                .map(|nonce| nonce.to_string())
+                .find(|nonce| oteryn_identity::abuse::valid_solution(&work, nonce))
+                .ok_or("work solution")?;
+            app.clone().oneshot(request("POST", &format!("/{lang}/register"), &primary,
+                &format!("_csrf={old_csrf}&work_token={work}&work_nonce={nonce}&email=delayed-signup%40example.test&password=long-test-password99&password_confirmation=long-test-password99&terms={version}&privacy={version}"))?).await?
+        };
+        assert!(delayed.status().is_redirection());
+        assert!(delayed.headers().contains_key(header::SET_COOKIE));
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)"
+            )
+            .bind(original_hash)
+            .fetch_one(&db.pool)
+            .await?
+        );
+
+        let login = format!("/{lang}/login");
+        let page = app
+            .clone()
+            .oneshot(request("GET", &login, &primary, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let recovered = cookie(&page)?;
+        let html = body(page).await?;
+        let recovery_jar = format!("{primary}; {recovered}");
+        let signed = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &login,
+                &recovery_jar,
+                &format!(
+                    "_csrf={}&email=recovery-login%40example.test&password=test+password",
+                    csrf(&html)?
+                ),
+            )?)
+            .await?;
+        assert!(signed.status().is_redirection());
+        let new_cookie = cookie(&signed)?;
+        let mut jar = std::collections::BTreeMap::new();
+        for response in [&signed, &delayed] {
+            for header in response.headers().get_all(header::SET_COOKIE) {
+                let header = header.to_str()?;
+                let (name, value) = header
+                    .split(';')
+                    .next()
+                    .and_then(|pair| pair.split_once('='))
+                    .ok_or("cookie")?;
+                if header.contains("Max-Age=0") {
+                    jar.remove(name);
+                } else {
+                    jar.insert(name, value);
+                }
+            }
+        }
+        let jar = jar
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let landing = app
+            .clone()
+            .oneshot(request("GET", &login, &jar, "")?)
+            .await?;
+        assert_eq!(landing.status(), StatusCode::FOUND);
+        assert_eq!(landing.headers()[header::LOCATION], format!("/{lang}/"));
+        let (_, bearer) = new_cookie.split_once('=').ok_or("authenticated cookie")?;
+        assert_eq!(
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                "SELECT account_id FROM web_sessions WHERE id_hash=$1"
+            )
+            .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+            .fetch_one(&db.pool)
+            .await?,
+            account
+        );
+    }
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM accounts WHERE email='delayed-signup@example.test'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(status, "pending_verification");
+    db.close().await
 }

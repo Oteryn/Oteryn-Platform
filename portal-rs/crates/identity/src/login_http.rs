@@ -534,10 +534,14 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::E
         .take(NATIVE_RETURN)
         .await?
         .flatten()
-        .filter(|t| login::authorize_return(t)))
+        .filter(|t| native_return(t)))
 }
+fn native_return(target: &str) -> bool {
+    login::authorize_return(target) && session::native_login_enabled()
+}
+
 fn accepted_return(target: &str) -> bool {
-    login::authorize_return(target)
+    native_return(target)
         || oteryn_payments::coin::is_checkout_return(target)
         || create_return(target)
 }
@@ -564,7 +568,7 @@ pub(crate) async fn pending_return(
         .get(NATIVE_RETURN)
         .await?
         .flatten()
-        .filter(|t| login::authorize_return(t));
+        .filter(|t| native_return(t));
     let key = target.as_ref().map(|_| login::NATIVE_RETURN_KEY);
     Ok((target, key))
 }
@@ -585,13 +589,13 @@ pub(crate) fn mfa_return(data: &serde_json::Value) -> (Option<String>, Option<&'
     // Challenges started before the destination was bound use their original slots.
     if let Some(target) = data["mfa_native_return"]
         .as_str()
-        .filter(|t| login::authorize_return(t))
+        .filter(|t| native_return(t))
     {
         return (Some(target.to_owned()), None);
     }
     for key in [login::RETURN_KEY, login::NATIVE_RETURN_KEY] {
         if let Some(target) = data[key].as_str().filter(|target| {
-            login::authorize_return(target) || (key == login::RETURN_KEY && accepted_return(target))
+            native_return(target) || (key == login::RETURN_KEY && accepted_return(target))
         }) {
             return (Some(target.to_owned()), Some(key));
         }

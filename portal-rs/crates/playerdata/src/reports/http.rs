@@ -48,24 +48,6 @@ fn status(error: Error) -> StatusCode {
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
-fn cookie(headers: &HeaderMap) -> Option<&str> {
-    let mut found = None;
-    for header in headers.get_all(header::COOKIE) {
-        for part in header.to_str().ok()?.split(';') {
-            if let Some(("__Host-oteryn_session", value)) = part.trim().split_once('=') {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(value);
-            }
-        }
-    }
-    found.filter(|v| {
-        v.len() == 64
-            && v.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
 async fn actor(
     service: &Reports,
     headers: &HeaderMap,
@@ -78,9 +60,10 @@ async fn browser_actor(
     service: &Reports,
     headers: &HeaderMap,
 ) -> std::result::Result<(Uuid, String), StatusCode> {
-    let token = cookie(headers).ok_or(StatusCode::FORBIDDEN)?;
-    sqlx::query_as("SELECT a.id,s.csrf_token FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now() AND a.status='active' AND a.email_verified_at IS NOT NULL")
-        .bind(Sha256::digest(token.as_bytes()).to_vec()).fetch_optional(&service.pool).await
+    let credential =
+        oteryn_web::session::authenticated_cookie(headers).ok_or(StatusCode::FORBIDDEN)?;
+    sqlx::query_as("SELECT a.id,s.csrf_token FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now() AND a.status='active' AND a.email_verified_at IS NOT NULL AND ($2::uuid IS NULL OR s.cookie_order=$2)")
+        .bind(Sha256::digest(credential.raw.as_bytes()).to_vec()).bind(credential.order).fetch_optional(&service.pool).await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?.ok_or(StatusCode::FORBIDDEN)
 }
 fn csrf(expected: &str, received: &str) -> std::result::Result<(), StatusCode> {

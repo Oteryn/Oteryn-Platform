@@ -1,7 +1,4 @@
-use super::{
-    http::{router, session_cookie},
-    *,
-};
+use super::{http::router, *};
 use axum::{
     extract::ConnectInfo,
     http::{HeaderMap, header},
@@ -15,7 +12,7 @@ fn ambiguous_cookies_deny() {
         header::COOKIE,
         axum::http::HeaderValue::from_static("__Host-oteryn_session=a; __Host-oteryn_session=b"),
     );
-    assert_eq!(session_cookie(&headers), None);
+    assert!(oteryn_web::session::authenticated_cookie(&headers).is_none());
 }
 #[tokio::test]
 async fn disabled_and_bad_input() -> TestResult {
@@ -135,13 +132,25 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
 
     use tower::ServiceExt;
     let app = router(pool.clone(), config.clone());
+    let order: Uuid = sqlx::query_scalar(
+        "UPDATE web_sessions SET cookie_order=uuidv7() WHERE account_id=$1 RETURNING cookie_order",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
     for locale in ["pl", "en"] {
         let target = format!("/{locale}/account/privacy/export");
         let request = |method| -> Result<_, Box<dyn std::error::Error>> {
             axum::http::Request::builder()
                 .method(method)
                 .uri(&target)
-                .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
+                .header(
+                    header::COOKIE,
+                    format!(
+                        "__Host-oteryn_session_auth_{order}={token}; __Host-oteryn_session={}",
+                        "b".repeat(64)
+                    ),
+                )
                 .extension(ConnectInfo("192.0.2.1:1000".parse::<SocketAddr>()?))
                 .body(axum::body::Body::empty())
                 .map_err(Into::into)

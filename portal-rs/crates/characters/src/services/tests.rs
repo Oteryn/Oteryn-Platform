@@ -2451,12 +2451,14 @@ async fn revoked_sudo_session_denies_paid_rename() {
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes')")
-        .bind(&hash).bind(account).bind(&csrf).execute(&db.pool).await.unwrap();
+    let order: Uuid = sqlx::query_scalar("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,cookie_order) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',uuidv7()) RETURNING cookie_order")
+        .bind(&hash).bind(account).bind(&csrf).fetch_one(&db.pool).await.unwrap();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         "cookie",
-        format!("__Host-oteryn_session={token}").parse().unwrap(),
+        format!("__Host-oteryn_session_auth_{order}={token}")
+            .parse()
+            .unwrap(),
     );
     let proof = recent(&db.pool, Some(account), &headers).await;
     assert!(proof.is_some());

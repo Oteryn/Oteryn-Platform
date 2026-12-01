@@ -1,5 +1,6 @@
 //! PostgreSQL pool and migrations for the Oteryn portal.
 
+pub mod browser_cookie;
 use sqlx::{
     Connection, PgConnection,
     migrate::Migrate,

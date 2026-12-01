@@ -76,7 +76,10 @@ pub(super) async fn register(
     locale: &str,
     ip: IpAddr,
     (settings, character): (&Settings, Selection),
-    (session, native_target): (&crate::session::BrowserSession, Option<&str>),
+    (session, native_target): (
+        &crate::session::BrowserSession,
+        Option<(sqlx::types::Uuid, &str)>,
+    ),
 ) -> Result<(), Error> {
     abuse::check_password(pool, &input.password)
         .await

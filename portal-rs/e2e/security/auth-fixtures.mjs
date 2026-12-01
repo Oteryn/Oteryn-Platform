@@ -33,8 +33,20 @@ export async function seedAccount(locale) {
   return { ...account, id: seeded.accountId };
 }
 
+export function currentSessionCookie(cookies) {
+  const order = entry => entry.name.slice(entry.name.lastIndexOf('_') + 1);
+  const latest = kind => cookies
+    .filter(entry => entry.name.startsWith(`${sessionCookie}_${kind}_`))
+    .reduce((winner, entry) => !winner || order(entry) > order(winner) ? entry : winner, undefined);
+  const auth = latest('auth');
+  const logout = latest('logout');
+  if (auth && (!logout || order(auth) > order(logout))) return auth;
+  return latest('guest') ?? cookies.find(entry => entry.name === sessionCookie);
+}
+
 export async function cookie(context, name = sessionCookie) {
-  const result = (await context.cookies()).find(entry => entry.name === name);
+  const cookies = await context.cookies();
+  const result = name === sessionCookie ? currentSessionCookie(cookies) : cookies.find(entry => entry.name === name);
   expect(Boolean(result), `${name} exists`).toBe(true);
   expect({ secure: result.secure, httpOnly: result.httpOnly, sameSite: result.sameSite,
     path: result.path, domain: result.domain }).toEqual({

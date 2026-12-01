@@ -41,6 +41,27 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
 #[tokio::test]
 async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
 -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_NATIVE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "postgres_mfa_browser_csrf_limiter_and_login_challenge",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     // Schema creation and migrations are setup, not the guarded flow; in a full
     // parallel test binary they contend with every other migrating test.
     let Some(db) = database::Database::open().await? else {
@@ -56,6 +77,24 @@ async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
 }
 #[tokio::test]
 async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_NATIVE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["grant_write_failure_withholds_login", "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
@@ -77,6 +116,7 @@ async fn r3_native_mfa_return_survives_concurrent_checkout()
             ])
             .env(CHILD, "1")
             .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1378,6 +1418,27 @@ async fn r3_mfa_rollback_ignores_only_closed_accounts() -> Result<(), Box<dyn st
 #[tokio::test]
 async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
 -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_NATIVE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     use axum::{body::Body, http::Request};
 
     let db = database::Database::open()
@@ -1508,5 +1569,154 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
         )
         .await?;
     assert_eq!(wallet.headers()[header::LOCATION], checkout);
+    db.close().await
+}
+
+#[tokio::test]
+async fn delayed_restart_form_keeps_password_verified_mfa_challenge()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_MFA_RECOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "delayed_restart_form_keeps_password_verified_mfa_challenge",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('recovered-mfa@example.test',$1,'active','pl',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let enrolled = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrolled.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let codes = mfa
+        .confirm(id, "test password", &code)
+        .await?
+        .ok_or("confirmation")?;
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa,
+        SessionLayer::new(db.pool.clone()),
+    );
+    let cookie = |response: &Response| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("cookie")?
+            .into())
+    };
+    let csrf = |html: &str| {
+        html.split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .map(str::to_owned)
+            .ok_or("csrf")
+    };
+    for (locale, backup) in ["en", "pl"].into_iter().zip(codes) {
+        let login = format!("/{locale}/login");
+        let primary = format!(
+            "{}={}",
+            session::COOKIE_NAME,
+            uuid::Uuid::now_v7().simple().to_string().repeat(2)
+        );
+        let request = |method: &str, uri: &str, jar: &str, data: String| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 167], 1234))))
+                .header(header::COOKIE, jar)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(data))
+        };
+        let form = || request("GET", &login, &primary, String::new());
+        let delayed = app.clone().oneshot(form()?).await?;
+        let latest = app.clone().oneshot(form()?).await?;
+        assert_eq!(latest.status(), StatusCode::OK);
+        let latest_jar = format!("{primary}; {}", cookie(&latest)?);
+        let html = String::from_utf8(to_bytes(latest.into_body(), 65536).await?.to_vec())?;
+        let sign_in = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &login,
+                &latest_jar,
+                format!(
+                    "_csrf={}&email=recovered-mfa%40example.test&password=test+password",
+                    csrf(&html)?
+                ),
+            )?)
+            .await?;
+        let path = format!("/{locale}/mfa/challenge");
+        assert_eq!(sign_in.headers()[header::LOCATION], path);
+        let mut jar = std::collections::BTreeMap::new();
+        for pair in [primary, cookie(&sign_in)?, cookie(&delayed)?] {
+            let (name, value) = pair.split_once('=').ok_or("cookie pair")?;
+            jar.insert(name.to_owned(), value.to_owned());
+        }
+        let jar = jar
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let challenge = app
+            .clone()
+            .oneshot(request("GET", &path, &jar, String::new())?)
+            .await?;
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(challenge.into_body(), 65536).await?.to_vec())?;
+        let pending_csrf = csrf(&html)?;
+        let refused = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &jar,
+                format!("_csrf=wrong&code={backup}"),
+            )?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let complete = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &jar,
+                format!("_csrf={pending_csrf}&code={backup}"),
+            )?)
+            .await?;
+        assert!(complete.status().is_redirection());
+        let auth = cookie(&complete)?;
+        let (_, raw) = auth.split_once('=').ok_or("session cookie")?;
+        let authenticated: uuid::Uuid = sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE id_hash=sha256(convert_to($1,'UTF8')) AND data ? 'mfa_grant'")
+            .bind(raw).fetch_one(&db.pool).await?;
+        assert_eq!(authenticated, id);
+    }
     db.close().await
 }

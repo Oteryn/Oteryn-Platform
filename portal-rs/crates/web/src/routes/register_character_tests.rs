@@ -366,6 +366,26 @@ async fn character_signup_skips_closed_recipient() -> Result<(), Box<dyn std::er
 #[tokio::test]
 async fn native_signup_verification_resumes_the_registered_attempt()
 -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_LEGACY_NATIVE_SIGNUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "native_signup_verification_resumes_the_registered_attempt",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
     let (db, app) = setup(Settings::default()).await?;
     let selected = sqlx::types::Uuid::now_v7();
     let newer = sqlx::types::Uuid::now_v7();
@@ -456,6 +476,405 @@ async fn native_signup_verification_resumes_the_registered_attempt()
             .ok_or("native attempt list")?
             .iter()
             .any(|item| item["id"] == newer.to_string() && item["target"] == second)
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn native_signup_retries_lost_signup_and_verification_responses()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_NATIVE_SIGNUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in ["true", "false"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["native_signup_retries_lost_signup_and_verification_responses", "--nocapture"])
+                .env(CHILD, "1")
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("PORTAL_OAUTH_CONFIG", format!(
+                    r#"{{"enabled":{enabled},"clients":[{{"client_id":"native-test","redirect_uris":["http://127.0.0.1:1234/callback"]}}]}}"#
+                ))
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    }
+
+    let enabled = oteryn_gameauth::oauth::Config::from_env().enabled;
+    for (lang, character) in [("pl", false), ("en", true)] {
+        let settings = if character {
+            signup_settings(1)
+        } else {
+            Settings::default()
+        };
+        let (db, app) = setup(settings.clone()).await?;
+        let app = app.layer(Extension(crate::register::SignupAvailable(true)));
+        let get = |uri: &str, jar: &str| {
+            Request::get(uri)
+                .header("cookie", jar)
+                .header("accept-language", lang)
+                .body(Body::empty())
+        };
+        let first = app
+            .clone()
+            .oneshot(get(&format!("/{lang}/register"), "")?)
+            .await?;
+        assert_eq!(first.status(), StatusCode::OK);
+        let pair = |headers: &axum::http::HeaderMap| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(headers["set-cookie"]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("cookie pair")?
+                .to_owned())
+        };
+        let guest = pair(first.headers())?;
+        let target = "/oauth/authorize?response_type=code&client_id=native-test&redirect_uri=http%3A%2F%2F127.0.0.1%3A40123%2Fcallback&scope=account%3Aread&state=native-signup-client-state&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+        let oauth = app.clone().oneshot(get(target, &guest)?).await?;
+        if !enabled {
+            assert_eq!(oauth.status(), StatusCode::NOT_FOUND);
+            assert!(!oauth.headers().contains_key("set-cookie"));
+            let url = format!(
+                "/{lang}/register?native_login={}",
+                sqlx::types::Uuid::now_v7()
+            );
+            let refused = app.clone().oneshot(get(&url, &guest)?).await?;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                !String::from_utf8_lossy(&axum::body::to_bytes(refused.into_body(), 65536).await?)
+                    .contains("/login?native_login=")
+            );
+            // An existing browser-bound receipt stays dormant under the flag.
+            let selector = sqlx::types::Uuid::now_v7();
+            let token = "f".repeat(64);
+            let raw = "e".repeat(64);
+            let account: sqlx::types::Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+                 VALUES ('verified@example.test','fixture','active',now(),$1) RETURNING id",
+            )
+            .bind(lang)
+            .fetch_one(&db.pool)
+            .await?;
+            let digest = oteryn_identity::verify::token_hash(&token);
+            sqlx::query(
+                "INSERT INTO account_email_tokens(account_id,token_hash,purpose,used_at,expires_at)
+                VALUES($1,$2,'verify_email',now(),now()+interval '1 hour')",
+            )
+            .bind(account)
+            .bind(&digest)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO web_native_signup_continuations
+                (account_id,selector,proof_hash,target,expires_at,verification_hash)
+                VALUES($1,$2,$3,$4,now()+interval '1 hour',$5)",
+            )
+            .bind(account)
+            .bind(selector)
+            .bind(Sha256::digest(raw.as_bytes()).to_vec())
+            .bind(target)
+            .bind(digest)
+            .execute(&db.pool)
+            .await?;
+            let legacy = format!("{}={raw}", crate::session::COOKIE_NAME);
+            let replay = app
+                .clone()
+                .oneshot(get(
+                    &format!("/{lang}/verify-email?token={token}"),
+                    &legacy,
+                )?)
+                .await?;
+            assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                !String::from_utf8_lossy(&axum::body::to_bytes(replay.into_body(), 65536).await?)
+                    .contains("/login?native_login=")
+            );
+            db.close().await?;
+            continue;
+        }
+        assert_eq!(oauth.status(), StatusCode::SEE_OTHER);
+        let login = oauth.headers()["location"].to_str()?.to_owned();
+        assert!(login.starts_with(&format!("/{lang}/login?native_login=")));
+        let register = login.replace("/login?", "/register?");
+        let refused = app.clone().oneshot(get(&register, "")?).await?;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        // Apply the OAuth response even when the old implementation sets no
+        // additional cookie. The dropped signup response below exposes the loss.
+        let native = if oauth.headers().contains_key("set-cookie") {
+            pair(oauth.headers())?
+        } else {
+            String::new()
+        };
+        let jar = format!("{guest}; {native}");
+        let page = app.clone().oneshot(get(&register, &jar)?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 131072)
+                .await?
+                .to_vec(),
+        )?;
+        let form_csrf = |html: &str| {
+            html.split("name=\"_csrf\" value=\"")
+                .nth(1)
+                .and_then(|value| value.split('"').next())
+                .map(str::to_owned)
+                .ok_or("csrf")
+        };
+        let csrf = form_csrf(&html)?;
+        let work = oteryn_identity::abuse::issue(&db.pool, &csrf).await?;
+        let nonce = (0..5_000_000)
+            .map(|nonce| nonce.to_string())
+            .find(|nonce| oteryn_identity::abuse::valid_solution(&work, nonce))
+            .ok_or("work solution")?;
+        let character_fields = if character { CHARACTER } else { "" };
+        let signup = app.clone().oneshot(Request::post(&register)
+            .header("cookie", &jar).header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={csrf}&work_token={work}&work_nonce={nonce}&email=native%40example.test&password=long-test-password99&password_confirmation=long-test-password99&terms={VERSION}&privacy={VERSION}{character_fields}")))?).await?;
+        assert_eq!(signup.status(), StatusCode::SEE_OTHER);
+        let commands: i64 = sqlx::query_scalar("SELECT count(*) FROM character_commands")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(commands, i64::from(character));
+
+        // Lose the signup rotation, then rebuild the application before retrying.
+        let app = crate::router(
+            AppState {
+                db: db.pool.clone(),
+            },
+            "../../static",
+        )
+        .layer(Extension(settings))
+        .layer(Extension(ConnectInfo(
+            "192.0.2.83:1234".parse::<SocketAddr>()?,
+        )))
+        .layer(Extension(crate::register::SignupAvailable(true)));
+        let retry = app.clone().oneshot(get(&register, &jar)?).await?;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let recovery = pair(retry.headers())?;
+        let browser = format!("{jar}; {recovery}");
+        let token: String =
+            sqlx::query_scalar("SELECT payload->>'token' FROM outbox WHERE kind='email.verify'")
+                .fetch_one(&db.pool)
+                .await?;
+        let verify = format!("/{lang}/verify-email?token={token}");
+        let form = app.clone().oneshot(get(&verify, &browser)?).await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(form.into_body(), 131072)
+                .await?
+                .to_vec(),
+        )?;
+        let verification_csrf = form_csrf(&html)?;
+        let post = |csrf: &str| {
+            Request::post(&verify)
+                .header("cookie", &browser)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())
+        };
+        assert_eq!(
+            app.clone().oneshot(post("wrong")?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        if !character {
+            sqlx::query("ALTER TABLE web_native_signup_continuations ADD CONSTRAINT refuse_verification_receipt CHECK (verification_hash IS NULL)")
+                .execute(&db.pool).await?;
+            let failed = app.clone().oneshot(post(&verification_csrf)?).await?;
+            assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let unchanged: (String, bool) = sqlx::query_as(
+                "SELECT a.status,t.used_at IS NULL FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id",
+            ).fetch_one(&db.pool).await?;
+            assert_eq!(unchanged, ("pending_verification".into(), true));
+            sqlx::query("ALTER TABLE web_native_signup_continuations DROP CONSTRAINT refuse_verification_receipt")
+                .execute(&db.pool).await?;
+        }
+        let verified = app.clone().oneshot(post(&verification_csrf)?).await?;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(verified.into_body(), 131072)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(&format!("href=\"{login}\"")));
+        let consumed: (String, sqlx::types::time::OffsetDateTime) = sqlx::query_as(
+            "SELECT a.status,t.used_at FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id"
+        ).fetch_one(&db.pool).await?;
+        assert_eq!(consumed.0, "active");
+
+        // Lose the verification response too. Only this browser receives the
+        // same link, and the original activation timestamp is unchanged.
+        let replay = app.clone().oneshot(get(&verify, &browser)?).await?;
+        assert_eq!(replay.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(replay.into_body(), 131072)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(&format!("href=\"{login}\"")));
+        let verification_from_other_browser = app.clone().oneshot(get(&verify, &guest)?).await?;
+        assert_eq!(
+            verification_from_other_browser.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, sqlx::types::time::OffsetDateTime>(
+                "SELECT used_at FROM account_email_tokens"
+            )
+            .fetch_one(&db.pool)
+            .await?,
+            consumed.1
+        );
+
+        // The email token worker removes spent tokens before the original
+        // deadline. The browser receipt must outlive that cleanup.
+        sqlx::query("DELETE FROM account_email_tokens WHERE used_at IS NOT NULL")
+            .execute(&db.pool)
+            .await?;
+        let after_cleanup = app.clone().oneshot(get(&verify, &browser)?).await?;
+        assert_eq!(after_cleanup.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(after_cleanup.into_body(), 131072)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(&format!(r#"href="{login}""#)));
+
+        sqlx::query("UPDATE web_native_signup_continuations SET expires_at=clock_timestamp()")
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("UPDATE web_sessions SET idle_expires_at=clock_timestamp() WHERE data ? 'native_login_attempts'")
+            .execute(&db.pool).await?;
+        crate::session::SessionCleanup {
+            pool: db.pool.clone(),
+        }
+        .clean()
+        .await?;
+        assert_eq!(
+            app.clone().oneshot(get(&verify, &browser)?).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            app.oneshot(get(&register, &browser)?).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_retired_signup_recovers_only_its_bound_native_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R5_RETIRED_NATIVE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "legacy_retired_signup_recovers_only_its_bound_native_attempt",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[]}"#)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let (db, app) = setup(Settings::default()).await?;
+    let app = app.layer(Extension(crate::register::SignupAvailable(true)));
+    let owner: sqlx::types::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('retired@example.test','unused','pl') RETURNING id",
+    ).fetch_one(&db.pool).await?;
+    let bound = sqlx::types::Uuid::now_v7();
+    let unbound = sqlx::types::Uuid::now_v7();
+    let target = "/oauth/authorize?state=committed-native-signup";
+    let data = serde_json::json!({
+        "native_login_attempts":[{"id":bound,"target":target},{"id":unbound,"target":"/oauth/authorize?state=other"}],
+        "native_signups":[{"account":owner,"target":target}]
+    });
+    let raw = "a".repeat(64);
+    let current = Sha256::digest("b".repeat(64).as_bytes()).to_vec();
+    let session: sqlx::types::Uuid = sqlx::query_scalar(
+        "INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+         VALUES($1,$2,'pre-upgrade guest',now()+interval '1 hour',now()+interval '1 day',$3) RETURNING session_id"
+    ).bind(current).bind("c".repeat(64)).bind(data).fetch_one(&db.pool).await?;
+    sqlx::query("INSERT INTO web_retired_session_tokens(id_hash,session_id) VALUES($1,$2)")
+        .bind(Sha256::digest(raw.as_bytes()).to_vec())
+        .bind(session)
+        .execute(&db.pool)
+        .await?;
+    let token = "d".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+        VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(owner)
+    .bind(oteryn_identity::verify::token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    let cookie = format!("{}={raw}", crate::session::COOKIE_NAME);
+    let get = |uri: &str, jar: &str| Request::get(uri).header("cookie", jar).body(Body::empty());
+    let unrelated = app
+        .clone()
+        .oneshot(get(
+            &format!("/pl/register?native_login={unbound}"),
+            &cookie,
+        )?)
+        .await?;
+    assert_eq!(unrelated.status(), StatusCode::BAD_REQUEST);
+    let original = app
+        .clone()
+        .oneshot(get(&format!("/pl/register?native_login={bound}"), &cookie)?)
+        .await?;
+    assert_eq!(original.status(), StatusCode::OK);
+    let fresh = original.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("guest cookie")?;
+    let jar = format!("{cookie}; {fresh}");
+    let verify = format!("/pl/verify-email?token={token}");
+    let confirmation = app.clone().oneshot(get(&verify, &jar)?).await?;
+    assert_eq!(confirmation.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(confirmation.into_body(), 131072)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .ok_or("csrf")?;
+    let success = app
+        .clone()
+        .oneshot(
+            Request::post(&verify)
+                .header("cookie", &jar)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(success.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(success.into_body(), 131072)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains(&format!("href=\"/pl/login?native_login={bound}\"")));
+    let repeat = app.clone().oneshot(get(&verify, &jar)?).await?;
+    assert_eq!(repeat.status(), StatusCode::OK);
+    assert_eq!(
+        app.oneshot(get(&verify, "")?).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
     );
     db.close().await
 }

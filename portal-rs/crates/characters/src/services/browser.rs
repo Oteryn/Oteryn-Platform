@@ -466,29 +466,24 @@ pub async fn recent(
     headers: &axum::http::HeaderMap,
 ) -> Option<SudoProof> {
     let actor = actor?;
-    let mut cookies = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|h| h.split(';'))
-        .filter_map(|s| s.trim().split_once('='))
-        .filter(|(k, _)| *k == "__Host-oteryn_session");
-    let (_, token) = cookies.next()?;
-    if cookies.next().is_some()
-        || token.len() != 64
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
-        return None;
-    }
-    let id_hash = Sha256::digest(token.as_bytes()).to_vec();
+    let pairs = oteryn_db::browser_cookie::pairs(
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+    );
+    let credential = oteryn_db::browser_cookie::Cookies::parse(pairs)
+        .ok()?
+        .authenticated()?;
+    let id_hash = Sha256::digest(credential.raw.as_bytes()).to_vec();
     sqlx::query(
         "SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2
-        AND sudo_until>now() AND idle_expires_at>now() AND absolute_expires_at>now()",
+        AND sudo_until>now() AND idle_expires_at>now() AND absolute_expires_at>now()
+        AND ($3::uuid IS NULL OR cookie_order=$3)",
     )
     .bind(&id_hash)
     .bind(actor)
+    .bind(credential.order)
     .fetch_optional(pool)
     .await
     .ok()??;

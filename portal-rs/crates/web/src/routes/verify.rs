@@ -160,6 +160,15 @@ async fn verification(
         return Ok(error.response(language, false));
     }
     let token = query.token.as_deref().unwrap_or_default();
+    if !verify::valid_token(token) {
+        return Ok(message(
+            language,
+            &session,
+            "verify-invalid",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await);
+    }
     if method != axum::http::Method::POST {
         if verify::available(&state.db, token)
             .await
@@ -194,47 +203,78 @@ async fn verification(
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
             }));
         }
-        return Ok(message(
-            language,
-            &session,
-            "verify-invalid",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await);
+        return Ok(verification_retry(&session, language, token).await);
     }
-    let valid = verify::consume(&state.db, token)
+    let mut tx = state
+        .db
+        .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some(id) = valid else {
-        return Ok(message(
-            language,
-            &session,
-            "verify-invalid",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await);
+    let id = verify::consume_in(&mut tx, token)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(id) = id else {
+        tx.rollback()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok(verification_retry(&session, language, token).await);
     };
+    let selector = session
+        .confirm_native_signup(&mut tx, id, &verify::token_hash(token))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Activation has committed. Browser session storage cannot change the result.
-    let native_query = match refresh_verified_session(&session, id, language).await {
-        Ok(query) => query,
-        Err(_) => {
-            tracing::warn!("verification browser session cleanup or continuation failed");
-            String::new()
-        }
-    };
+    let legacy_query =
+        match refresh_verified_session(&session, id, language, selector.is_some()).await {
+            Ok(query) => query,
+            Err(_) => {
+                tracing::warn!("verification browser session cleanup or continuation failed");
+                String::new()
+            }
+        };
     Ok(render_message(
         language,
         "verify-success",
         StatusCode::OK,
         false,
-        native_query,
+        selector.map_or(legacy_query, |id| format!("?native_login={id}")),
     ))
+}
+
+async fn verification_retry(session: &BrowserSession, language: Language, token: &str) -> Response {
+    match session
+        .verified_native_signup(&verify::token_hash(token))
+        .await
+    {
+        Ok(Some(selector)) => {
+            return render_message(
+                language,
+                "verify-success",
+                StatusCode::OK,
+                session.account_id().await.is_some(),
+                format!("?native_login={selector}"),
+            );
+        }
+        Ok(None) => {}
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    message(
+        language,
+        session,
+        "verify-invalid",
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await
 }
 
 async fn refresh_verified_session(
     session: &BrowserSession,
     id: AccountId,
     language: Language,
+    proof_bound: bool,
 ) -> Result<String, sqlx::Error> {
     let Some(mut data) = crate::session::logout_for_verification(session, id).await? else {
         return Ok(String::new());
@@ -283,7 +323,10 @@ async fn refresh_verified_session(
             }
         }
     }
-    let native_query = if let Some(target) = target {
+    let native_query = if !proof_bound
+        && crate::session::native_login_enabled()
+        && let Some(target) = target
+    {
         session
             .set(
                 SessionKey::new(oteryn_identity::login::NATIVE_RETURN_KEY),
@@ -291,7 +334,15 @@ async fn refresh_verified_session(
             )
             .await?;
         let selector = sqlx::types::Uuid::now_v7();
-        session.store_native_login(selector, &target, None).await?;
+        let mut attempts = session
+            .get::<Vec<serde_json::Value>>(SessionKey::new("native_login_attempts"))
+            .await?
+            .unwrap_or_default();
+        attempts.insert(0, serde_json::json!({"id":selector, "target":target}));
+        attempts.truncate(8);
+        session
+            .set(SessionKey::new("native_login_attempts"), &attempts)
+            .await?;
         format!("?native_login={selector}")
     } else {
         String::new()

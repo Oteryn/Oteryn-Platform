@@ -1141,17 +1141,11 @@ async fn confirm(
     {
         // Confirmation already revoked the session in the transaction. The
         // one-time recovery codes must reach the browser without a second write.
-        let mut response = oteryn_web::render(&Page {
+        session.expire_revoked().await;
+        return Ok(oteryn_web::render(&Page {
             codes,
             ..Page::new(language, "codes", staff.is_some())
-        });
-        response.headers_mut().append(
-            header::SET_COOKIE,
-            HeaderValue::from_static(
-                "__Host-oteryn_session=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-            ),
-        );
-        return Ok(response);
+        }));
     }
     refusal(language, &session, "/mfa").await
 }

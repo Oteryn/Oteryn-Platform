@@ -315,6 +315,23 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    let order: Uuid = sqlx::query_scalar(
+        "UPDATE web_sessions SET cookie_order=uuidv7()
+         WHERE id_hash=sha256(convert_to(repeat('a',64),'UTF8')) RETURNING cookie_order",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let cookie = |token: &str| {
+        if token == "a" {
+            format!(
+                "__Host-oteryn_session_auth_{order}={}; __Host-oteryn_session={}",
+                "a".repeat(64),
+                "b".repeat(64)
+            )
+        } else {
+            format!("__Host-oteryn_session={}", token.repeat(64))
+        }
+    };
     let (service, _) = db.service();
     let app = http::router(service);
     let path = format!(
@@ -339,10 +356,7 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
             .clone()
             .oneshot(
                 Request::post(&path)
-                    .header(
-                        header::COOKIE,
-                        format!("__Host-oteryn_session={}", token.repeat(64)),
-                    )
+                    .header(header::COOKIE, cookie(token))
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(body))?,
             )
@@ -357,10 +371,7 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
         .clone()
         .oneshot(
             Request::post(&path)
-                .header(
-                    header::COOKIE,
-                    format!("__Host-oteryn_session={}", "a".repeat(64)),
-                )
+                .header(header::COOKIE, cookie("a"))
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header(header::ORIGIN, "https://foreign.test")
                 .body(Body::from(format!("_csrf={}&body=foreign", "c".repeat(64))))?,
@@ -371,10 +382,7 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
         .clone()
         .oneshot(
             Request::post("/en/account/journal/reports/email")
-                .header(
-                    header::COOKIE,
-                    format!("__Host-oteryn_session={}", "a".repeat(64)),
-                )
+                .header(header::COOKIE, cookie("a"))
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::empty())?,
         )
@@ -385,10 +393,7 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
             .clone()
             .oneshot(
                 Request::get(path.replace("/en/", &format!("/{lang}/")))
-                    .header(
-                        header::COOKIE,
-                        format!("__Host-oteryn_session={}", "a".repeat(64)),
-                    )
+                    .header(header::COOKIE, cookie("a"))
                     .body(Body::empty())?,
             )
             .await?;
@@ -402,10 +407,7 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
         .clone()
         .oneshot(
             Request::get("/en/account/journal/reports/notes/export")
-                .header(
-                    header::COOKIE,
-                    format!("__Host-oteryn_session={}", "a".repeat(64)),
-                )
+                .header(header::COOKIE, cookie("a"))
                 .body(Body::empty())?,
         )
         .await?;
@@ -424,10 +426,7 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
                 Request::get(format!(
                     "/en/account/journal/reports?week={week}&format={format}"
                 ))
-                .header(
-                    header::COOKIE,
-                    format!("__Host-oteryn_session={}", "a".repeat(64)),
-                )
+                .header(header::COOKIE, cookie("a"))
                 .body(Body::empty())?,
             )
             .await?;

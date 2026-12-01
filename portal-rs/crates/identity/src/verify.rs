@@ -45,34 +45,52 @@ async fn enqueue(
     .await?;
     Ok(())
 }
+pub fn valid_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 /// Check whether to present the confirmation form without consuming the link.
 pub async fn available(pool: &PgPool, token: &str) -> Result<bool, sqlx::Error> {
-    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !valid_token(token) {
         return Ok(false);
     }
     sqlx::query_scalar("SELECT EXISTS(SELECT FROM account_email_tokens t JOIN accounts a ON a.id=t.account_id WHERE t.token_hash=$1 AND t.purpose='verify_email' AND t.used_at IS NULL AND t.expires_at>clock_timestamp() AND a.status='pending_verification' AND a.email_verified_at IS NULL)")
         .bind(token_hash(token)).fetch_one(pool).await
 }
 pub async fn consume(pool: &PgPool, token: &str) -> Result<Option<AccountId>, sqlx::Error> {
-    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !valid_token(token) {
+        return Ok(None);
+    }
+    let mut tx = pool.begin().await?;
+    let account = consume_in(&mut tx, token).await?;
+    if account.is_some() {
+        tx.commit().await?;
+    }
+    Ok(account)
+}
+
+/// Consume and activate within a caller-owned transaction. A missing outcome
+/// must roll back the transaction.
+pub async fn consume_in(
+    conn: &mut sqlx::PgConnection,
+    token: &str,
+) -> Result<Option<AccountId>, sqlx::Error> {
+    if !valid_token(token) {
         return Ok(None);
     }
     let hash = token_hash(token);
-    let mut tx = pool.begin().await?;
-    let id:Option<AccountId>=sqlx::query_scalar("SELECT account_id FROM account_email_tokens WHERE token_hash=$1 AND purpose='verify_email'").bind(&hash).fetch_optional(&mut *tx).await?;
+    let id:Option<AccountId>=sqlx::query_scalar("SELECT account_id FROM account_email_tokens WHERE token_hash=$1 AND purpose='verify_email'").bind(&hash).fetch_optional(&mut *conn).await?;
     let Some(id) = id else {
         return Ok(None);
     };
     // Same lock order as resend. The token is checked again after acquiring the lock.
     sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    let used=sqlx::query("UPDATE account_email_tokens SET used_at=now(),updated_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>clock_timestamp() AND purpose='verify_email'").bind(hash).execute(&mut *tx).await?.rows_affected();
-    if used != 1 || !Accounts::mark_verified(&mut tx, id).await? {
+    let used=sqlx::query("UPDATE account_email_tokens SET used_at=now(),updated_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>clock_timestamp() AND purpose='verify_email'").bind(hash).execute(&mut *conn).await?.rows_affected();
+    if used != 1 || !Accounts::mark_verified(conn, id).await? {
         return Ok(None);
     }
-    tx.commit().await?;
     Ok(Some(id))
 }
 pub async fn resend(

@@ -31,19 +31,24 @@ struct ExportState {
     limiter: RateLimiter,
 }
 
-pub(super) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
-    let mut found = None;
-    for header in headers.get_all(header::COOKIE) {
-        for part in header.to_str().ok()?.split(';') {
-            if let Some(("__Host-oteryn_session", value)) = part.trim().split_once('=') {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(value);
-            }
+async fn selected_token<'a>(pool: &PgPool, headers: &'a HeaderMap) -> Result<&'a str, sqlx::Error> {
+    let Some(credential) = session::authenticated_cookie(headers) else {
+        return Ok("");
+    };
+    if let Some(order) = credential.order {
+        let matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM web_sessions WHERE cookie_order=$1 AND account_id IS NOT NULL
+               AND id_hash=sha256(convert_to($2,'UTF8')))",
+        )
+        .bind(order)
+        .bind(credential.raw)
+        .fetch_one(pool)
+        .await?;
+        if !matches {
+            return Ok("");
         }
     }
-    found
+    Ok(credential.raw)
 }
 
 #[derive(Template)]
@@ -96,7 +101,9 @@ async fn confirmation(
     let Ok(Query(query)) = query else {
         return private_response(StatusCode::BAD_REQUEST.into_response());
     };
-    let session = session_cookie(&headers).unwrap_or_default();
+    let Ok(session) = selected_token(&state.pool, &headers).await else {
+        return private_response(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
     let result = confirmation_access(&state.pool, &state.config, session).await;
     let response = match result {
         Ok(true) => match browser.csrf_token().await {
@@ -196,7 +203,9 @@ async fn journal_request(
     {
         return private_response(error.response(language, false));
     }
-    let session = session_cookie(request.headers()).unwrap_or_default();
+    let Ok(session) = selected_token(&state.pool, request.headers()).await else {
+        return private_response(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
     let audit = match JournalRequest::start(&state.pool, session).await {
         Ok(audit) => audit,
         Err(status) => return private_response(status.into_response()),
@@ -224,7 +233,9 @@ async fn handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
-    let session = session_cookie(&headers).unwrap_or_default();
+    let Ok(session) = selected_token(&state.pool, &headers).await else {
+        return private_response(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
     let deadline = tokio::time::Instant::now() + PRODUCER_DEADLINE;
     let result = async {
         // Charge before opening the streaming transaction. Holding a pool

@@ -161,7 +161,10 @@ impl NativeSelection {
             .map_or_else(String::new, |id| format!("?native_login={id}"))
     }
 
-    async fn target(self, session: &BrowserSession) -> Result<Option<String>, StatusCode> {
+    async fn target(
+        self,
+        session: &BrowserSession,
+    ) -> Result<Option<(sqlx::types::Uuid, String)>, StatusCode> {
         let Some(id) = self.native_login else {
             return Ok(None);
         };
@@ -169,7 +172,7 @@ impl NativeSelection {
         if attempt.step_up.is_some() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        Ok(Some(attempt.target))
+        Ok(Some((id, attempt.target)))
     }
 }
 /// Startup admission decision for the public signup form.
@@ -248,6 +251,9 @@ async fn show_form(
         turnstile,
         native_query: native.query(),
     };
+    if let Some(selector) = native.native_login {
+        session.retain_signup_proof(selector).await;
+    }
     let mut response = render_form(&page);
     if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
@@ -364,7 +370,12 @@ async fn submit(
                         page.lang,
                         source,
                         (&settings, selection),
-                        (&session, native_target.as_deref()),
+                        (
+                            &session,
+                            native_target
+                                .as_ref()
+                                .map(|(id, target)| (*id, target.as_str())),
+                        ),
                     )
                     .await
                 }
@@ -381,7 +392,13 @@ async fn submit(
                     move |tx, account| {
                         Box::pin(async move {
                             session
-                                .record_native_signup(tx, account, native_target.as_deref())
+                                .record_native_signup(
+                                    tx,
+                                    account,
+                                    native_target
+                                        .as_ref()
+                                        .map(|(id, target)| (*id, target.as_str())),
+                                )
                                 .await?;
                             Ok::<_, register::Error>(())
                         })
