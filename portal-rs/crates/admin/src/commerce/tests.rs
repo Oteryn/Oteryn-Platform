@@ -2971,6 +2971,227 @@ async fn reconcile_loads_charged_back_intent() {
     h.close().await;
 }
 
+fn payment_review_app(h: &Harness) -> axum::Router {
+    crate::web::guarded(
+        panels::payments::routes(h.pool.clone()),
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        rbac::Permission::ReconcilePayments,
+    )
+}
+
+async fn payment_review_detail(app: &axum::Router, payment: Uuid) -> (String, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(format!("/admin/payment-review?lang=en&id={payment}"))
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 200_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    (html, cookie)
+}
+
+#[tokio::test]
+async fn postgres_payment_review_shows_spent_browser_topup_debt() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    // Persist two reversed top-ups for the same payer. The reviewed one had been partly spent.
+    let payment: Uuid = sqlx::query_scalar(
+        "WITH wallet AS (
+             INSERT INTO wallet_accounts(account_id) VALUES($1) RETURNING account_id
+         ), intents AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             SELECT uuidv7(),account_id,'test',ref,100,'PLN','chargeback'
+             FROM wallet CROSS JOIN (VALUES ('reviewed'),('other')) AS refs(ref)
+             RETURNING id,account_id,provider_reference
+         ), topups AS (
+             INSERT INTO wallet_operations(id,kind,account_id,amount)
+             SELECT id,'top_up',account_id,100 FROM intents RETURNING id,account_id
+         ), receipts AS (
+             INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+             SELECT uuidv7(),id,account_id,100,'PLN' FROM topups RETURNING id,intent_id,account_id
+         ), events AS (
+             INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+             SELECT uuidv7(),'test',provider_reference,id,'chargeback' FROM intents
+             RETURNING id,intent_id,provider_event_id
+         ), reversals AS (
+             INSERT INTO browser_topup_reversals(id,intent_id,receipt_id,payer,coins,debited)
+             SELECT e.id,e.intent_id,r.id,r.account_id,100,
+                    CASE WHEN e.provider_event_id='reviewed' THEN 60 ELSE 30 END FROM events e
+             JOIN receipts r ON r.intent_id=e.intent_id
+         ) SELECT id FROM intents WHERE provider_reference='reviewed'",
+    )
+    .bind(h.target)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let (html, _) = payment_review_detail(&payment_review_app(&h), payment).await;
+    assert!(
+        html.contains("<dd>40 COINS</dd>"),
+        "missing reviewed top-up debt"
+    );
+    h.close().await;
+}
+
+async fn repay_review_debt(h: &Harness, coins: i64) {
+    let mut tx = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(h.target)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let credit = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'reward',$2,$3)",
+    )
+    .bind(credit)
+    .bind(h.target)
+    .bind(coins)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    wallet::credit_in(&mut tx, credit, h.target, coins)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_payment_review_sums_capture_debt_and_conflicts_after_repayment() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let payment: Uuid = sqlx::query_scalar(
+        "WITH wallet AS (
+             INSERT INTO wallet_accounts(account_id) VALUES($1)
+         ), intent AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES(uuidv7(),$1,'stripe','pi_review',100,'PLN','succeeded') RETURNING id
+         ), receipt AS (
+             INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+             SELECT uuidv7(),id,$1,100,'PLN' FROM intent RETURNING id,intent_id
+         ), quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+             VALUES(uuidv7(),$1,uuidv7(),100,100,'PLN',2,'testing',now()) RETURNING id,package_id
+         ), purchase AS (
+             INSERT INTO coin_purchase_orders
+                 (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,
+                  environment,payment_intent_id,state,code,receipt_id,review_required)
+             SELECT uuidv7(),$1,uuidv7(),q.id,q.package_id,100,100,'PLN',2,'testing',r.intent_id,
+                    'paid','COIN_ORDER_REVERSAL_REVIEW',r.id,true FROM quote q CROSS JOIN receipt r RETURNING id
+         ), first AS (
+             INSERT INTO coin_purchase_reversals
+                 (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,partial,created_at)
+             SELECT uuidv7(),id,$1,'refund','stripe','evt_first',20,0,'held',true,now()-interval '1 day'
+             FROM purchase RETURNING id,order_id
+         ), hold AS (
+             INSERT INTO coin_purchase_holds(account_id,order_id,reason)
+             SELECT $1,id,'reversal_insufficient_balance' FROM purchase
+         ), events AS (
+             INSERT INTO stripe_events(event_id,body_sha256,outcome)
+             VALUES ('evt_first',sha256('first'::bytea),'applied'),('evt_later',sha256('later'::bytea),'applied')
+             RETURNING event_id
+         ), journal AS (
+             INSERT INTO coin_capture_reversals
+                 (id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+             SELECT CASE WHEN event_id='evt_first' THEN first.id ELSE uuidv7() END,order_id,event_id,$1,
+                    'refund',CASE WHEN event_id='evt_first' THEN 20 ELSE 50 END,
+                    CASE WHEN event_id='evt_first' THEN 20 ELSE 30 END,0,0,false FROM first CROSS JOIN events
+         ) SELECT id FROM intent",
+    )
+    .bind(h.target)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let app = payment_review_app(&h);
+    let (before, _) = payment_review_detail(&app, payment).await;
+
+    repay_review_debt(&h, 20).await;
+    let (html, cookie) = payment_review_detail(&app, payment).await;
+    let field = |html: &str, name| {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let post = |request_id: &str, version: &str, csrf: &str, cookie: &str| {
+        app.clone().oneshot(
+            HttpRequest::post("/admin/payment-review")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&id={payment}&request_id={request_id}&version={version}&reason=evidence_reviewed")))
+                .unwrap(),
+        )
+    };
+    let csrf = field(&html, "_csrf");
+    let request_id = field(&html, "request_id");
+    assert_eq!(
+        post(&request_id, "invalid", &csrf, &cookie)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Only the increment's balance changes. The intent, order, first reversal and hold stay the same.
+    repay_review_debt(&h, 5).await;
+    let stale = post(&request_id, &field(&html, "version"), &csrf, &cookie)
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(
+        (
+            before.contains("<dd>50 COINS</dd>"),
+            html.contains("<dd>30 COINS</dd>"),
+            stale
+        ),
+        (true, true, StatusCode::CONFLICT),
+        "combined debt, debt after first repayment, and stale submission status"
+    );
+    assert_eq!(h.count("commerce_operations").await, 0);
+
+    let (html, cookie) = payment_review_detail(&app, payment).await;
+    assert!(html.contains("<dd>25 COINS</dd>"));
+    let response = post(
+        &field(&html, "request_id"),
+        &field(&html, "version"),
+        &field(&html, "_csrf"),
+        &cookie,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(h.count("commerce_operations").await, 1);
+    h.close().await;
+}
+
 #[tokio::test]
 async fn postgres_premium_status_lookup_requires_premium_permission() {
     let Some(h) = Harness::new().await else {

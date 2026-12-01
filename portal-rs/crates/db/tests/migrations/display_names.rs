@@ -233,7 +233,7 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
         .bind(id)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(state, (expected.into(), String::new(), 0));
+        assert_eq!(state, (expected.into(), expected.into(), 0));
     }
 
     // Start order is still inverted for new edits. The revisions follow

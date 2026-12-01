@@ -26,6 +26,8 @@
 {% if let Some(kind) = p.reversal_kind_key() %}
 <dt>{{ chrome.text(kind) }}</dt><dd>{{ chrome.text(p.reversal_key()) }}</dd>
 <dt>{{ chrome.text("commerce-hold") }}</dt><dd>{% if p.purchase_hold %}{{ chrome.text("commerce-hold-active") }}{% else %}{{ chrome.text("commerce-hold-none") }}{% endif %}</dd>
+{% endif %}
+{% if p.has_reversal %}
 <dt>{{ chrome.text("commerce-debt") }}</dt><dd>{{ p.outstanding_debt }} COINS</dd>
 {% endif %}
 <dt>{{ chrome.text("commerce-reconciliation") }}</dt>

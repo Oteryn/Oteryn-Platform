@@ -1113,6 +1113,107 @@ async fn mfa_login_native_challenge_child() -> Result<(), Box<dyn std::error::Er
 }
 
 #[tokio::test]
+async fn postgres_mfa_native_device_revocation_expires_only_the_owners_family_tickets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let owner_cookie = "a".repeat(64);
+    let other_cookie = "b".repeat(64);
+    let csrf = "c".repeat(64);
+    for (email, cookie) in [
+        ("owner@example.test", &owner_cookie),
+        ("other@example.test", &other_cookie),
+    ] {
+        sqlx::query(
+            "WITH account AS (
+                 INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,'fixture','active','en',now()) RETURNING id
+             )
+             INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at,sudo_until)
+             SELECT sha256($2::bytea),id,$3,'test',now()+interval '1 hour',
+                    now()+interval '1 day',now()+interval '10 minutes' FROM account",
+        )
+        .bind(email)
+        .bind(cookie.as_bytes())
+        .bind(&csrf)
+        .execute(pool)
+        .await?;
+    }
+    let family = uuid::Uuid::now_v7();
+    let sibling = uuid::Uuid::now_v7();
+    for (id, hash) in [(family, [1u8; 32]), (sibling, [2u8; 32])] {
+        sqlx::query(
+            "WITH device AS (
+                 INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,
+                     game_generation,native_generation,absolute_expires_at,idle_expires_at)
+                 SELECT $1,id,uuidv7(),uuidv7()::text,game_auth_generation,native_security_generation,
+                        extract(epoch FROM now()+interval '1 day')::bigint,
+                        extract(epoch FROM now()+interval '1 hour')::bigint
+                 FROM accounts WHERE email='owner@example.test'
+                 RETURNING id,account_id,game_generation,native_generation
+             )
+             INSERT INTO game_login_tickets(ticket_hash,account_id,game_generation,native_generation,
+                                            audience,expires_at,device_family_id)
+             SELECT $2,account_id,game_generation::text,native_generation::text,
+                    'oteryn-native-game-gateway',now()+interval '10 minutes',id FROM device",
+        )
+        .bind(id)
+        .bind(&hash[..])
+        .execute(pool)
+        .await?;
+    }
+
+    let app = compose(
+        Router::new(),
+        pool.clone(),
+        Mfa::new(pool.clone(), [7; 32]),
+        SessionLayer::new(pool.clone()),
+        true,
+    );
+    let source = "192.0.2.81:1234".parse::<SocketAddr>()?;
+    let post = |cookie: &str| {
+        axum::http::Request::post("/en/mfa/native-devices")
+            .header(header::COOKIE, format!("{}={cookie}", session::COOKIE_NAME))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(source))
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&family={family}"
+            )))
+    };
+    let state = |id| {
+        sqlx::query_as::<_, (bool, bool, bool)>(
+            "SELECT d.revoked_at IS NOT NULL, t.used_at IS NULL, t.expires_at>clock_timestamp()
+             FROM device_sessions d JOIN game_login_tickets t ON t.device_family_id=d.id
+             WHERE d.id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+    };
+
+    let response = app.clone().oneshot(post(&other_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state(family).await?, (false, true, true));
+
+    let response = app.oneshot(post(&owner_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa");
+    assert!(response.headers().contains_key(header::SET_COOKIE));
+    let revoked = state(family).await?;
+    assert!(revoked.0, "the owner's family should be revoked");
+    assert!(revoked.1, "revocation should leave the ticket unused");
+    assert!(
+        !revoked.2,
+        "the revoked family's unused ticket should expire"
+    );
+    assert_eq!(state(sibling).await?, (false, true, true));
+
+    db.close().await
+}
+
+#[tokio::test]
 async fn enrollment_renders_recovery_codes_after_transactional_session_revocation()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()

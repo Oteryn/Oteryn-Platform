@@ -211,7 +211,8 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         .await?;
     // A queued publisher cannot replace ownership while this transaction reads it.
     let mut held = service.begin().await.map_err(|_| "profile lock failed")?;
-    crate::ownership::shared_fences(&mut held).await?;
+    crate::ownership::shared_restore_fence(&mut held).await?;
+    crate::ownership::shared_issuance_fence(&mut held).await?;
     Service::share_feed(&mut held).await?;
     let mut publisher = pool.acquire().await?;
     sqlx::query("SET lock_timeout='100ms'")
@@ -649,6 +650,119 @@ async fn wait_for_profile_lock(
 }
 
 #[tokio::test]
+async fn postgres_profile_waits_for_restore_before_account_and_issuance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(ProfileFixture {
+        admin,
+        schema,
+        pool,
+        account,
+        other,
+        settings,
+        ..
+    }) = profile_fixture().await?
+    else {
+        return Ok(());
+    };
+    let service = Service::new(pool.clone(), settings, true);
+    let preferences = Preferences {
+        comment: "Owned character".into(),
+        ..Preferences::default()
+    };
+
+    let mut disposition_locks = Vec::new();
+    for save in [false, true] {
+        let mut disposition = pool.begin().await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .execute(&mut *disposition)
+            .await?;
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *disposition)
+            .await?;
+        let request = tokio::spawn({
+            let service = service.clone();
+            let preferences = preferences.clone();
+            async move {
+                if save {
+                    service.update(account, "Aldric", preferences, 1000).await
+                } else {
+                    service.edit(account, "Aldric", 1000).await.map(|_| ())
+                }
+            }
+        });
+        wait_for_profile_lock(&admin, holder).await?;
+
+        // Probe the same account and issuance locks the disposition takes.
+        sqlx::query("SET LOCAL lock_timeout='100ms'")
+            .execute(&mut *disposition)
+            .await?;
+        let staff = sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(account)
+            .fetch_one(&mut *disposition)
+            .await;
+        let issuance = if staff.is_ok() {
+            sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(22005160000)")
+                .fetch_one(&mut *disposition)
+                .await?
+        } else {
+            false
+        };
+        disposition.rollback().await?;
+        let operation = if save { "save" } else { "edit" };
+        assert_eq!(request.await?, Ok(()), "{operation}");
+        disposition_locks.push((operation, staff.is_ok(), issuance));
+    }
+    assert_eq!(
+        disposition_locks,
+        [("edit", true, true), ("save", true, true)],
+        "disposition must lock the staff account and exclusive issuance"
+    );
+
+    let refused = Preferences {
+        hide_all_characters: true,
+        comment: "Refused change".into(),
+        ..Preferences::default()
+    };
+    assert_eq!(
+        service.update(other, "Aldric", refused, 1000).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        service.edit(other, "Aldric", 1000).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        service.edit(account, "Aldric", 1000).await,
+        Ok(("Aldric".into(), preferences))
+    );
+    let profiles: Vec<Uuid> = sqlx::query_scalar("SELECT account_id FROM character_profiles")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(profiles, [account]);
+    let privacy: (bool, i64) = sqlx::query_as(
+        "SELECT character_profiles_hidden,privacy_revision FROM accounts WHERE id=$1",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(privacy, (false, 0));
+    let events: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT account_id,event_type FROM character_profile_events")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        events,
+        [(account, "character.profile_preferences_updated".into())]
+    );
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn public_profile_waits_for_committed_transfer_projection()
 -> Result<(), Box<dyn std::error::Error>> {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -699,16 +813,12 @@ async fn public_profile_waits_for_committed_transfer_projection()
             .map_err(|e| format!("{e:?}"))?
             .is_none()
     );
-    let receipt = serde_json::json!({
-        "character_id": character,
-        "outcome": "COMMITTED",
-        "projection_epoch": "1",
-        "character_revision": "2",
-        "from_projection_revision": "2",
-        "to_projection_revision": "3"
-    });
+    let operation = Uuid::now_v7();
+    let receipt = format!(
+        r#"{{"contract_version":1,"operation":"PublishCharacterCommandReceiptV1","source_authority":"oteryn:character-authority:primary","command":"TransferCharacterOwnership","operation_id":"{operation}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","from_account_id":"{seller}","to_account_id":"{buyer}","character_revision":"2","projection_epoch":"1","from_projection_revision":"2","to_projection_revision":"3","recovery_generation":"1","decided_at":"1000"}}"#
+    );
     sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$1,'sale','TransferCharacterOwnership',$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}',$5,'TERMINAL')")
-        .bind(Uuid::now_v7()).bind(seller).bind(buyer).bind(character).bind(receipt.to_string()).execute(&pool).await?;
+        .bind(operation).bind(seller).bind(buyer).bind(character).bind(receipt).execute(&pool).await?;
 
     assert!(
         authority
@@ -835,6 +945,136 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
     .fetch_one(&pool)
     .await?;
     assert_eq!(stored, ("Original".to_owned(), false));
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_transfer_history_allows_profile_edit_and_save()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(ProfileFixture {
+        admin,
+        schema,
+        pool,
+        account,
+        other,
+        one,
+        two: character,
+        settings,
+    }) = profile_fixture().await?
+    else {
+        return Ok(());
+    };
+    let service = Service::new(pool.clone(), settings, true);
+    let mut tx = pool.begin().await?;
+    for n in 0..257 {
+        let operation = Uuid::now_v7();
+        let receipt = format!(
+            r#"{{"contract_version":1,"operation":"PublishCharacterCommandReceiptV1","source_authority":"oteryn:character-authority:primary","command":"TransferCharacterOwnership","operation_id":"{operation}","outcome":"REJECTED","result_code":"CHAR_CMD_CHARACTER_IN_SESSION","recovery_generation":"1","decided_at":"1000"}}"#
+        );
+        sqlx::query(
+            "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state)
+             VALUES($1,$1,$2,'TransferCharacterOwnership',$3,$4,jsonb_build_object('character_id',$5::uuid)::text,'{}',$6,'TERMINAL')",
+        )
+        .bind(operation)
+        .bind(format!("refused-{n}"))
+        .bind(account)
+        .bind(other)
+        .bind(character)
+        .bind(receipt)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    let (name, before) = service
+        .edit(account, "Belric", 1000)
+        .await
+        .map_err(|e| format!("read after 257 refusals: {e:?}"))?;
+    assert_eq!(name, "Belric");
+    assert!(before.comment.is_empty());
+    service
+        .authorize_update(account, "Belric", 1000)
+        .await
+        .map_err(|e| format!("authorize save: {e:?}"))?;
+    http::save_form(&service, account, "Belric", b"comment=Saved", 1000)
+        .await
+        .map_err(|e| format!("save after 257 refusals: {e:?}"))?;
+    let (_, saved) = service
+        .edit(account, "Belric", 1000)
+        .await
+        .map_err(|e| format!("readback: {e:?}"))?;
+    assert_eq!(saved.comment, "Saved");
+
+    let pending = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json)
+         VALUES($1,$1,'pending','TransferCharacterOwnership',$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}')",
+    )
+    .bind(pending)
+    .bind(account)
+    .bind(other)
+    .bind(character)
+    .execute(&pool)
+    .await?;
+
+    assert_eq!(
+        service.edit(account, "Belric", 1000).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        service.authorize_update(account, "Belric", 1000).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        http::save_form(&service, account, "Belric", b"comment=Denied", 1000).await,
+        Err(Error::NotFound)
+    );
+
+    // A receipt naming a different owner still blocks the stale projection.
+    let committed = format!(
+        r#"{{"contract_version":1,"operation":"PublishCharacterCommandReceiptV1","source_authority":"oteryn:character-authority:primary","command":"TransferCharacterOwnership","operation_id":"{pending}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","from_account_id":"{account}","to_account_id":"{other}","character_revision":"2","projection_epoch":"1","from_projection_revision":"1","to_projection_revision":"2","recovery_generation":"1","decided_at":"1000"}}"#
+    );
+    sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+        .bind(pending)
+        .bind(committed)
+        .execute(&pool)
+        .await?;
+
+    // Exercise an incomplete refusal on a character with no other transfer.
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state)
+         VALUES($1,$1,'malformed','TransferCharacterOwnership',$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}',$5,'TERMINAL')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(account)
+    .bind(other)
+    .bind(one)
+    .bind(r#"{"outcome":"REJECTED","result_code":"CHAR_CMD_CHARACTER_IN_SESSION"}"#)
+    .execute(&pool)
+    .await?;
+    for name in ["Belric", "Aldric"] {
+        assert_eq!(
+            service.edit(account, name, 1000).await,
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            http::save_form(&service, account, name, b"comment=Denied", 1000).await,
+            Err(Error::NotFound)
+        );
+    }
+    let stored: String = sqlx::query_scalar(
+        "SELECT comment FROM character_profiles WHERE account_id=$1 AND character_id=$2",
+    )
+    .bind(account)
+    .bind(character)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(stored, "Saved");
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

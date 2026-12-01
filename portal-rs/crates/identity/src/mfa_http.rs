@@ -1385,6 +1385,9 @@ async fn revoke_native(
     if !revoked {
         return Err(StatusCode::FORBIDDEN);
     }
+    oteryn_identity::native_devices::expire_unused_tickets(&mut tx, request.id, input.family)
+        .await
+        .map_err(unavailable)?;
     sqlx::query("INSERT INTO audit_log(actor,action,target,before,after,request_id) VALUES($1,'account.native_device.revoked',$2,'{\"revoked\":false}','{\"revoked\":true}',$3)")
         .bind(request.id).bind(input.family.to_string()).bind(uuid::Uuid::now_v7())
         .execute(&mut *tx).await.map_err(unavailable)?;

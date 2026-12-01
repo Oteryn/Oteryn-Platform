@@ -9,6 +9,12 @@
   <dt>{{ self.text("panel-identity-last-browser-login") }}</dt><dd>{{ last_browser_login }}</dd>
   {% endif %}
 </dl>
+{% if closure_pending %}
+<p>{{ self.text("shell-account-closure-pending") }}</p>
+<dl>
+  <dt>{{ self.text("panel-identity-display-name") }}</dt><dd>{{ profile.display_name }}</dd>
+</dl>
+{% else %}
 {% if invalid %}<p class="op-error" role="alert">{{ self.text("panel-identity-invalid-name") }}</p>{% endif %}
 <form class="op-stack" method="post" action="/{{ lang }}/account/profile">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -20,4 +26,5 @@
   </div>
   <button class="op-button op-button--primary">{{ self.text("panel-identity-save-profile") }}</button>
 </form>
+{% endif %}
 {% endblock %}

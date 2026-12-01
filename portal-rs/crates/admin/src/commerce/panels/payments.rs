@@ -72,6 +72,7 @@ struct Payment {
     reversal_kind: Option<String>,
     reversal_outcome: Option<String>,
     purchase_hold: bool,
+    has_reversal: bool,
     outstanding_debt: i64,
     requires_review: bool,
     reviewed_at: Option<String>,
@@ -153,6 +154,8 @@ fn review_path(uri: &OriginalUri) -> &'static str {
 
 // The list, detail and locked write all use the same evidence projection. The
 // digest covers the displayed facts and the generations of mutable records.
+// The first native recovery can appear in both reversal tables, so union the
+// IDs before aggregating the payer's debt.
 pub(in crate::commerce) const PAYMENTS: &str = "
     WITH candidates AS MATERIALIZED (
         SELECT payment_intent_id AS intent_id
@@ -182,7 +185,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
         evidence.refund_requested,evidence.credited,
         r.kind AS reversal_kind, r.outcome AS reversal_outcome, h.account_id IS NOT NULL AS purchase_hold,
-        COALESCE(d.owed,0) AS outstanding_debt,
+        debt.reversals IS NOT NULL AS has_reversal, debt.owed AS outstanding_debt,
         needs_review.pending AS requires_review,
         to_char(review.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS reviewed_at
     FROM (
@@ -201,7 +204,20 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         AND coin_job.payload->>'order'=o.id::text AND coin_job.payload->>'intent'=p.id::text
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
     LEFT JOIN coin_purchase_holds h ON h.account_id=p.account_id
-    LEFT JOIN coin_outstanding_debts d ON d.reversal_id=r.id
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(SUM(d.owed),0)::bigint AS owed,
+            jsonb_agg(jsonb_build_array(reversal.id,COALESCE(d.owed,0)) ORDER BY reversal.id) AS reversals
+        FROM (
+            SELECT r.id WHERE r.payer_account_id=p.account_id
+            UNION
+            SELECT c.id FROM coin_capture_reversals c WHERE c.order_id=o.id AND c.payer=p.account_id
+            UNION
+            SELECT b.id FROM invoices i
+            JOIN browser_topup_reversals b ON b.receipt_id=i.id AND b.intent_id=i.intent_id
+            WHERE i.intent_id=p.id AND i.account_id=p.account_id AND b.payer=p.account_id
+        ) reversal
+        LEFT JOIN coin_outstanding_debts d ON d.reversal_id=reversal.id AND d.account_id=p.account_id AND d.owed>0
+    ) debt
     LEFT JOIN LATERAL (
         SELECT id FROM coin_purchase_hold_releases WHERE account_id=p.account_id
         ORDER BY released_at DESC, id DESC LIMIT 1
@@ -226,7 +242,9 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         SELECT encode(sha256(convert_to(jsonb_build_array(
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
             extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
-            r.id,r.kind,r.outcome,d.owed,h.hold_id,h.order_id,release.id,
+            r.id,r.kind,r.outcome,
+            CASE WHEN debt.reversals IS NOT NULL THEN jsonb_build_array(debt.owed,debt.reversals) END,
+            h.hold_id,h.order_id,release.id,
             evidence.refund_settled,evidence.refund_refused,evidence.refund_requested,evidence.credited,
             refund_request.id,extract(epoch FROM refund_request.updated_at),
             f.operation_id,f.state,extract(epoch FROM f.updated_at),

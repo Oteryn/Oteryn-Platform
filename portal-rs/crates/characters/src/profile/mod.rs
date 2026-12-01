@@ -265,12 +265,15 @@ impl Service {
         now: i64,
     ) -> Result<(Uuid, String), Error> {
         oteryn_db::mutation_budget(tx).await?;
+        crate::ownership::shared_restore_fence(tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         sqlx::query("SELECT id FROM accounts WHERE id=$1 AND status='active' FOR SHARE")
             .bind(account)
             .fetch_optional(&mut **tx)
             .await?
             .ok_or(Error::NotFound)?;
-        crate::ownership::shared_fences(tx)
+        crate::ownership::shared_issuance_fence(tx)
             .await
             .map_err(|_| Error::Unavailable)?;
         Self::share_feed(tx).await?;
@@ -333,6 +336,9 @@ impl Service {
     ) -> Result<(), SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Domain)?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        crate::ownership::shared_restore_fence(&mut tx)
+            .await
+            .map_err(|_| SaveError::Domain(Error::Unavailable))?;
         let status =
             sqlx::query_scalar::<_, String>("SELECT status FROM accounts WHERE id=$1 FOR UPDATE")
                 .bind(account)
@@ -341,7 +347,7 @@ impl Service {
         if status.as_deref() != Some("active") {
             return Err(SaveError::Domain(Error::NotFound));
         }
-        crate::ownership::shared_fences(&mut tx)
+        crate::ownership::shared_issuance_fence(&mut tx)
             .await
             .map_err(|_| SaveError::Domain(Error::Unavailable))?;
         Self::share_feed(&mut tx).await?;

@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Unavailable>;
 /// The character-command issuance lock (`characters` commands storage). Held
 /// shared, so no transfer is issued while an admission holds its fence.
 const ISSUANCE_LOCK: i64 = 22_005_160_000;
-/// More transfer commands than this for one character is not read as proof.
+/// Bound the number of committed cuts in one character's ownership proof.
 const MAX_TRANSFERS: i64 = 256;
 /// The receipt cut that made an account the owner of a character.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,16 +58,22 @@ fn uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| Unavailable)
 }
 
-/// Shared fences against transfer issuance and restore, in the issuer's order.
-pub async fn shared_fences(tx: &mut PgConnection) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-        .bind(ISSUANCE_LOCK)
-        .execute(&mut *tx)
-        .await?;
+/// Take the restore fence before locking accounts, matching receipt publication
+/// and staff disposition.
+pub async fn shared_restore_fence(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Unavailable)?;
+    Ok(())
+}
+
+/// Take the issuance fence after restore and account locks, before the feed.
+pub async fn shared_issuance_fence(tx: &mut PgConnection) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(ISSUANCE_LOCK)
+        .execute(&mut *tx)
+        .await?;
     Ok(())
 }
 
@@ -132,12 +138,21 @@ pub async fn live_feed(tx: &mut PgConnection) -> Result<LiveFeed> {
     })
 }
 
-/// A committed transfer receipt as (from account, cut); a rejection is `None`.
-fn receipt(json: &str) -> Result<Option<(Uuid, OwnershipCut)>> {
+/// A committed transfer receipt as (from account, cut); a validated refusal is `None`.
+fn receipt(json: &str, operation: Uuid) -> Result<Option<(Uuid, OwnershipCut)>> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|_| Unavailable)?;
     let s = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
-    if s("outcome") != Some("COMMITTED") || s("result_code") != Some("CHAR_CMD_OK") {
+    if s("outcome") == Some("REJECTED") {
+        if s("command") != Some(crate::commands::TRANSFER)
+            || uuid(s("operation_id").ok_or(Unavailable)?)? != operation
+        {
+            return Err(Unavailable);
+        }
+        crate::commands::parse_receipt(json.as_bytes()).map_err(|_| Unavailable)?;
         return Ok(None);
+    }
+    if s("outcome") != Some("COMMITTED") || s("result_code") != Some("CHAR_CMD_OK") {
+        return Err(Unavailable);
     }
     let from = uuid(s("from_account_id").ok_or(Unavailable)?)?;
     Ok(Some((
@@ -228,25 +243,42 @@ async fn transfer_cuts(
     tx: &mut PgConnection,
     character: Uuid,
 ) -> Result<Vec<(Uuid, OwnershipCut)>> {
-    let rows = sqlx::query("SELECT state,receipt_json FROM character_commands WHERE command='TransferCharacterOwnership' AND binding_json::jsonb->>'character_id'=$1 ORDER BY source_revision LIMIT $2 FOR SHARE")
-        .bind(character.to_string())
+    let character = character.to_string();
+    let mut after: Option<i64> = None;
+    let mut transfers = Vec::new();
+    // Read bounded pages under the existing fences. Only committed cuts count
+    // toward the proof limit; every skipped refusal still needs valid evidence.
+    loop {
+        let rows = sqlx::query(
+            "SELECT id,source_revision,state,receipt_json FROM character_commands
+             WHERE command='TransferCharacterOwnership' AND binding_json::jsonb->>'character_id'=$1
+               AND ($2::bigint IS NULL OR source_revision > $2)
+             ORDER BY source_revision LIMIT $3 FOR SHARE",
+        )
+        .bind(&character)
+        .bind(after)
         .bind(MAX_TRANSFERS + 1)
         .fetch_all(&mut *tx)
         .await?;
-    if rows.len() as i64 > MAX_TRANSFERS {
-        return Err(Unavailable);
-    }
-    let mut transfers: Vec<(Uuid, OwnershipCut)> = Vec::new();
-    for row in &rows {
-        if row.try_get::<String, _>("state")? != "TERMINAL" {
-            return Err(Unavailable);
+        for row in &rows {
+            if row.try_get::<String, _>("state")? != "TERMINAL" {
+                return Err(Unavailable);
+            }
+            let json: &str = row
+                .try_get::<Option<&str>, _>("receipt_json")?
+                .ok_or(Unavailable)?;
+            if let Some(cut) = receipt(json, row.try_get("id")?)? {
+                if transfers.len() as i64 == MAX_TRANSFERS {
+                    return Err(Unavailable);
+                }
+                transfers.push(cut);
+            }
         }
-        let json: String = row
-            .try_get::<Option<String>, _>("receipt_json")?
-            .ok_or(Unavailable)?;
-        transfers.extend(receipt(&json)?);
+        if rows.len() as i64 <= MAX_TRANSFERS {
+            return Ok(transfers);
+        }
+        after = Some(rows.last().ok_or(Unavailable)?.try_get("source_revision")?);
     }
-    Ok(transfers)
 }
 
 /// Proves who owns `character` now. Pending or ambiguous evidence denies

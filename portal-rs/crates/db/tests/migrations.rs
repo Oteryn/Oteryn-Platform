@@ -303,10 +303,8 @@ async fn all_migrations_apply_with_existing_purchase_reversals() -> TestResult {
     result
 }
 
-#[tokio::test]
-async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> TestResult {
-    let (root, pool, database) = create_migration_database().await?;
-    MIGRATOR.run_to(20261202102800, &pool).await?;
+async fn seed_legacy_display_names(pool: &PgPool) -> TestResult {
+    MIGRATOR.run_to(20261202102800, pool).await?;
     sqlx::query(
         "INSERT INTO accounts(email,password_hash,status,locale,display_name,profile_display_name)
          VALUES ('kept@example.test','fixture','active','en','Original',''),
@@ -315,14 +313,14 @@ async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> Te
                 ('staff@example.test','fixture','active','en','Newer staff edit','Earlier profile edit'),
                 ('closed@example.test','fixture','closed','en','Canonical residue','Panel residue')",
     )
-    .execute(&pool)
+    .execute(pool)
     .await?;
     sqlx::query(
         "INSERT INTO audit_log(actor,action,target,before,after,request_id)
          SELECT id,'account.profile.updated',id::text,'{}','{\"has_display_name\":false}',uuidv7()
          FROM accounts WHERE email='blank@example.test'",
     )
-    .execute(&pool)
+    .execute(pool)
     .await?;
     sqlx::query(
         "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
@@ -332,8 +330,15 @@ async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> Te
          SELECT uuidv7(),'players.account.edited',id::text,'{}'::jsonb,'{\"field\":\"display-name\"}'::jsonb,uuidv7(),now()
          FROM accounts WHERE email='staff@example.test'",
     )
-    .execute(&pool)
+    .execute(pool)
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn display_name_upgrade_requires_reconciliation_of_ambiguous_edits() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    seed_legacy_display_names(&pool).await?;
     let Err(error) = migrate(&pool).await else {
         return Err("audit start times cannot order staff and owner edits".into());
     };
@@ -351,8 +356,50 @@ async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> Te
     assert_eq!(
         rows,
         ["", "", "Original", "Żółty Lis", "Newer staff edit"]
+            .map(|name| (name.to_owned(), name.to_owned()))
+    );
+    drop_migration_database(root, pool, database).await
+}
+
+#[tokio::test]
+async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    seed_legacy_display_names(&pool).await?;
+    MIGRATOR.run_to(20261202102900, &pool).await?;
+    let names = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT display_name,profile_display_name FROM accounts ORDER BY email",
+        )
+        .fetch_all(&pool)
+    };
+    assert_eq!(
+        names().await?,
+        ["", "", "Original", "Żółty Lis", "Newer staff edit"]
             .map(|name| (name.to_owned(), String::new()))
     );
+
+    let staff_name = "ą".repeat(80);
+    sqlx::query("UPDATE accounts SET display_name=$1 WHERE email='staff@example.test'")
+        .bind(&staff_name)
+        .execute(&pool)
+        .await?;
+    migrate(&pool).await?;
+    assert_eq!(
+        names().await?,
+        ["", "", "Original", "Żółty Lis", &staff_name]
+            .map(|name| (name.to_owned(), name.to_owned()))
+    );
+
+    for name in ["ę".repeat(80), String::new()] {
+        let row: (String, String) = sqlx::query_as(
+            "UPDATE accounts SET display_name=$1 WHERE email='staff@example.test'
+             RETURNING display_name,profile_display_name",
+        )
+        .bind(&name)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row, (name.clone(), name));
+    }
     drop_migration_database(root, pool, database).await
 }
 
