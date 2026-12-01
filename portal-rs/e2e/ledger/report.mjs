@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inventoryDigest, ledgerInventory, validateCapture } from './capture.mjs';
+import { inventoryDigest, ledgerInventory, sameCapture, validateCapture } from './capture.mjs';
 
 const inventory = ledgerInventory();
 const forms = JSON.parse(readFileSync(new URL('./forms.json', import.meta.url)));
@@ -98,7 +98,8 @@ if (!hitFiles.length) throw new Error(`No Playwright ledger evidence in ${hitDir
 for (const file of hitFiles) {
   for (const line of readFileSync(join(hitDirectory, file), 'utf8').split('\n').filter(Boolean)) {
     const hit = JSON.parse(line);
-    if (hit.status === null) continue;
+    if (!sameCapture(hit.capture, capture)) throw new Error('Ledger captures do not match the Playwright run.');
+    if (hit.status === null || !passing.has(key(hit.spec, hit.test, hit.project, hit.worker, hit.retry))) continue;
     observe(rows.get(key('R', hit.route_pattern, hit.method)), hit);
     if (hit.form_action) {
       const { action, buttons, operation } = hit.form_action;

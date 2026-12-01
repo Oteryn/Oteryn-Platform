@@ -38,7 +38,7 @@ function fixture(t) {
   return {
     directory, env, capture,
     run: (...args) => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs'), ...args], { env, encoding: 'utf8' }),
-    saveResults: file => writeFileSync(file, JSON.stringify(results)),
+    saveResults: (file, suites = results.suites) => writeFileSync(file, JSON.stringify({ ...results, suites })),
     saveHits: (rows = [{ status: 200 }, { status: 403 }], file = 'requests.jsonl') =>
       writeFileSync(join(directory, 'test-results/ledger', file),
         rows.map(row => JSON.stringify({ ...hit, ...row })).join('\n') + '\n'),
@@ -138,5 +138,95 @@ test('ledger reporter credits only the submitted operation in JSON, Markdown and
   for (const row of operationRows()) {
     assert.deepEqual(row.evidence.map(hit => hit.status), [200], row.id);
     assert.ok(!finalGaps.some(line => line.startsWith(`${row.id} `)), row.id);
+  }
+});
+
+test('training coverage requires a passing, expected-to-pass attempt in each locale', t => {
+  const { directory, env, run, saveResults, saveHits } = fixture(t);
+  env.PLAYWRIGHT_JSON_OUTPUT_FILE = join(directory, 'playwright.json');
+  const spec = 'specs/ledger-unhit-calculator.spec.mjs';
+  const title = 'calculator submits the training form';
+  const projects = ['pl-1440', 'en-390'];
+  const attempt = (status, workerIndex, retry) => ({ status, workerIndex, retry });
+  saveResults(env.PLAYWRIGHT_JSON_OUTPUT_FILE, [{ specs: [
+    { file: spec, title, tests: projects.map((projectName, index) => ({
+      projectName, expectedStatus: 'passed',
+      results: [attempt('failed', index, 0), attempt('passed', index + 2, 1)],
+    })) },
+    { file: spec, title: 'expected failure', tests: [{
+      projectName: projects[0], expectedStatus: 'failed', results: [attempt('passed', 4, 0)],
+    }] },
+  ] }]);
+  const action = '/{lang}/wiki/calculators';
+  const submission = {
+    spec, test: title, route_pattern: action, status: 200,
+    form_action: { action, buttons: [null], operation: { name: 'calculator', value: 'training' } },
+  };
+  for (const [index, project] of projects.entries()) {
+    saveHits([
+      { ...submission, project, worker: index, retry: 0 },
+      { ...submission, project, worker: index, retry: 1 },
+      { ...submission, project, worker: index + 2, retry: 0 },
+    ], `${project}-${index}.jsonl`);
+  }
+  saveHits([{ ...submission, project: projects[0], test: 'expected failure', worker: 4 }], 'expected-failure.jsonl');
+
+  const training = () => {
+    const { rows } = JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8'));
+    return rows.find(row => row.operation?.name === 'calculator' && row.operation.value === 'training');
+  };
+  const markdownRow = id => readFileSync(join(directory, 'LEDGER.md'), 'utf8')
+    .split('\n').find(line => line.startsWith(`| ${id} |`));
+  const runGate = () => {
+    const result = run('--gate');
+    assert.equal(result.status, 1, result.stderr);
+    return result.stderr.split('\n');
+  };
+  const gaps = runGate();
+  const { id, evidence, hit } = training();
+  assert.deepEqual(evidence, []);
+  assert.equal(hit, false);
+  assert.ok(gaps.some(line => line.startsWith(`${id} `)));
+  assert.match(markdownRow(id), /calculator=training.*\| — \| No \| No \|$/);
+
+  for (const [index, project] of projects.entries()) {
+    const passingHit = { ...submission, project, worker: index + 2, retry: 1, status: 503 };
+    saveHits([passingHit, passingHit], `${project}-${index + 2}.jsonl`);
+  }
+  const remaining = runGate();
+  assert.equal(training().hit, true);
+  assert.deepEqual(training().evidence, [{
+    actor: 'anonymous', credential: 'none', status: 503, projects: [...projects].sort(),
+    cases: [...projects].sort().map(project => ({ spec, test: title, project })),
+  }]);
+  assert.ok(!remaining.some(line => line.startsWith(`${id} `)));
+  assert.match(markdownRow(id), /calculator=training.*\| anonymous \[none\] 503 \| No \| No \|$/);
+});
+
+test('ledger reporter refuses stale or missing capture provenance before writing reports', async t => {
+  for (const field of ['runId', 'revision', 'inventory', 'clean', 'missing']) {
+    await t.test(field, t => {
+      const { directory, capture, run, saveResults, saveHits } = fixture(t);
+      saveResults(join(directory, 'test-results/results.json'));
+      saveHits();
+      const changed = {
+        runId: '20000000-0000-4000-8000-000000000000',
+        revision: 'b'.repeat(40),
+        inventory: '0'.repeat(64),
+        clean: false,
+      };
+      const action = '/{lang}/wiki/calculators';
+      saveHits([{
+        capture: field === 'missing' ? undefined : { ...capture, [field]: changed[field] },
+        route_pattern: action, status: 200,
+        form_action: { action, buttons: [null], operation: { name: 'calculator', value: 'training' } },
+      }], 'stale.jsonl');
+
+      const result = run();
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Ledger captures do not match the Playwright run\./);
+      assert.equal(existsSync(join(directory, 'ledger.json')), false);
+      assert.equal(existsSync(join(directory, 'LEDGER.md')), false);
+    });
   }
 });
