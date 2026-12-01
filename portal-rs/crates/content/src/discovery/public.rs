@@ -221,6 +221,14 @@ fn editorial_path(uri: &Uri, headers: &HeaderMap) -> Option<EditorialPath> {
     if let Some((section, segment)) = suffix.split_once('/') {
         match section {
             "pages" => return detail("pages", lang, segment),
+            "faq" => {
+                return Some(EditorialPath {
+                    kind: "pages",
+                    lang,
+                    slug: crate::pages::faq_page_slug(&decode_segment(segment)?)?,
+                    id: None,
+                });
+            }
             "news" => return detail("news", lang, segment),
             "events" => return detail("events", lang, segment),
             "announcements" => {

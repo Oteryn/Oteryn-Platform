@@ -550,7 +550,7 @@ async fn postgres_news_lifecycle() {
         .await
         .unwrap();
     let guarded = || {
-        oteryn_admin::web::guarded(
+        with_editor_csrf_limit(oteryn_admin::web::guarded(
             admin_router(pool.clone()),
             pool.clone(),
             oteryn_admin::web::PanelConfig {
@@ -560,7 +560,7 @@ async fn postgres_news_lifecycle() {
             Identity(context.account),
             oteryn_admin::web::PortalIdentity::configured(pool.clone()),
             Permission::ManageNews,
-        )
+        ))
     };
     let request = || {
         Request::builder()
@@ -689,6 +689,87 @@ async fn postgres_news_lifecycle() {
         )
         .await,
         StatusCode::FOUND
+    );
+    let submit = async |path: &str, form: String| {
+        guarded()
+            .oneshot(
+                Request::post(path)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    // Four-byte characters use 12 bytes each in a native URL-encoded form.
+    let encoded_body = "%F0%9F%8C%8D".repeat(100_000);
+    let large_fields = format!(
+        "slug=long-bilingual-news&title=News&title_pl=Aktualnosci&body={encoded_body}&body_pl={encoded_body}&published_at="
+    );
+    assert_eq!(
+        submit(
+            "/admin/news",
+            format!("_csrf={token}&{large_fields}&action=save")
+        )
+        .await,
+        StatusCode::FOUND,
+    );
+    let long_id: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='long-bilingual-news'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let long_path = format!("/admin/news/{long_id}");
+    let revision: String = sqlx::query_scalar("SELECT updated_at::text FROM news WHERE id=$1")
+        .bind(long_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let revision = revision.replace('+', "%2B").replace(' ', "%20");
+    let schedule = format!(
+        "{large_fields}&expected_revision={revision}&action=schedule&schedule_at=2099-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        submit(
+            &long_path,
+            format!("{schedule}&_csrf={token}&_csrf={token}")
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        submit(
+            &long_path,
+            format!("{schedule}&_csrf={token}&padding={}", "x".repeat(16_384))
+        )
+        .await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+    );
+    assert_eq!(
+        submit(&long_path, format!("{schedule}&_csrf={token}")).await,
+        StatusCode::FOUND,
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i32, i32, bool)>(
+            "SELECT length(body), length(body_pl), published_at=translation_published_at
+             AND published_at>now() FROM news WHERE id=$1",
+        )
+        .bind(long_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        (100_000, 100_000, true),
+    );
+    assert_eq!(
+        submit(
+            &format!("{long_path}/delete"),
+            format!("{large_fields}&_csrf={token}")
+        )
+        .await,
+        StatusCode::PAYLOAD_TOO_LARGE,
     );
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

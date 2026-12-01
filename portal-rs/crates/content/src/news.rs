@@ -5,8 +5,9 @@ use crate::revisions::{self, Edit, Target};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -14,6 +15,7 @@ use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{CheckContext, MutationAuthorization, MutationCheck, Permission},
 };
+use oteryn_web::csrf::FormBodyLimit;
 use oteryn_web::ratelimit::{self, PublicGameData, RateLimit, RateLimiter};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
@@ -188,15 +190,23 @@ fn parse_tags(value: &str) -> Result<Vec<&str>, StatusCode> {
     Ok(tags)
 }
 
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_BODY_CHARS: usize = 100_000;
+// Two locales, up to four UTF-8 bytes per character at three URL-encoded
+// bytes each, plus room for field names, tags, timestamps and the CSRF token.
+const EDITOR_FORM_BYTES: usize = 2 * (MAX_TITLE_CHARS + MAX_BODY_CHARS) * 12 + 4_096;
+const ADMIN_NEWS: &str = "/admin/news";
+const ADMIN_NEWS_ITEM: &str = "/admin/news/{id}";
+
 impl Input {
     fn valid(&self) -> bool {
         slug_valid(&self.slug)
             && !self.title.trim().is_empty()
-            && self.title.chars().count() <= 200
+            && self.title.chars().count() <= MAX_TITLE_CHARS
             && !self.body.trim().is_empty()
-            && self.body.chars().count() <= 100000
-            && self.title_pl.chars().count() <= 200
-            && self.body_pl.chars().count() <= 100000
+            && self.body.chars().count() <= MAX_BODY_CHARS
+            && self.title_pl.chars().count() <= MAX_TITLE_CHARS
+            && self.body_pl.chars().count() <= MAX_BODY_CHARS
             && (self.translation_published_at.is_empty()
                 || (!self.title_pl.trim().is_empty() && !self.body_pl.trim().is_empty()))
     }
@@ -234,31 +244,62 @@ fn public_router_at(pool: PgPool, origin: &str) -> Router {
 }
 pub fn admin_router(pool: PgPool) -> Router {
     let discussions = discussion::staff_routes(pool.clone());
+    let editor_limit = DefaultBodyLimit::max(EDITOR_FORM_BYTES);
     Router::new()
-        .route("/admin/news", get(admin_index).post(create))
+        .route(
+            ADMIN_NEWS,
+            get(admin_index).merge(post(create).route_layer(editor_limit)),
+        )
         .route("/admin/news/create", get(new))
         .route("/admin/news/{id}/edit", get(edit))
         .route("/admin/news/{id}/revisions", get(history))
         .route("/admin/news/{id}/revisions/{source}/restore", post(restore))
         .route("/admin/news/{id}/preview/{lang}/{revision}", get(preview))
-        .route("/admin/news/{id}", post(update).put(update).delete(delete))
+        .route(
+            ADMIN_NEWS_ITEM,
+            post(update)
+                .put(update)
+                .route_layer(editor_limit)
+                .delete(delete),
+        )
         .route("/admin/news/{id}/delete", post(delete))
         .with_state(pool)
         .merge(discussions)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(headers))
 }
+fn with_editor_csrf_limit(routes: Router) -> Router {
+    // Install the budget outside the staff guard so its CSRF verifier sees it.
+    routes.route_layer(middleware::from_fn(
+        |mut request: Request, next: Next| async move {
+            let path = request
+                .extensions()
+                .get::<MatchedPath>()
+                .map(MatchedPath::as_str);
+            if matches!(
+                (request.method(), path),
+                (&Method::POST, Some(ADMIN_NEWS | ADMIN_NEWS_ITEM))
+                    | (&Method::PUT, Some(ADMIN_NEWS_ITEM))
+            ) {
+                request
+                    .extensions_mut()
+                    .insert(FormBodyLimit(EDITOR_FORM_BYTES));
+            }
+            next.run(request).await
+        },
+    ))
+}
+
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let origin =
         std::env::var("OTERYN_PUBLIC_ORIGIN").unwrap_or_else(|_| "http://localhost:3000".into());
     oteryn_web::seo::Seo::new(&origin, false)?;
-    Ok(
-        public_router_at(pool.clone(), &origin).merge(oteryn_admin::web::configured_guard(
-            admin_router(pool.clone()),
-            pool,
-            Permission::ManageNews,
-        )?),
-    )
+    let admin = oteryn_admin::web::configured_guard(
+        admin_router(pool.clone()),
+        pool.clone(),
+        Permission::ManageNews,
+    )?;
+    Ok(public_router_at(pool, &origin).merge(with_editor_csrf_limit(admin)))
 }
 fn language(lang: &str) -> Result<(), StatusCode> {
     if matches!(lang, "pl" | "en") {

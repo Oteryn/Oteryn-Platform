@@ -47,6 +47,10 @@ pub(crate) fn valid_slug(slug: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         })
 }
+pub(crate) fn faq_page_slug(slug: &str) -> Option<String> {
+    (valid_slug(slug) && slug.len() <= MAX_SLUG_LENGTH - FAQ_PREFIX.len())
+        .then(|| format!("{FAQ_PREFIX}{slug}"))
+}
 pub(crate) fn text(lang: &str, key: &str) -> String {
     use fluent_bundle::{FluentResource, concurrent::FluentBundle};
     use std::sync::LazyLock;
@@ -170,10 +174,10 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
                 &format!("/{lang}/faq/{{slug}}"),
                 get(
                     move |State(state): State<PublicPages>, Path(slug): Path<String>| async move {
-                        if !valid_slug(&slug) || slug.len() > MAX_SLUG_LENGTH - FAQ_PREFIX.len() {
+                        let Some(page_slug) = faq_page_slug(&slug) else {
                             return StatusCode::NOT_FOUND.into_response();
-                        }
-                        show(&state, lang, &format!("{FAQ_PREFIX}{slug}")).await
+                        };
+                        show(&state, lang, &page_slug).await
                     },
                 ),
             );
