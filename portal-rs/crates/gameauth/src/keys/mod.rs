@@ -409,11 +409,30 @@ impl<S: KeyStorage> Keyring<S> {
     }
     /// Key id of the current signing key, placed in the grant header before signing.
     pub fn active_key_id(&self) -> Option<&str> {
+        self.active_record().map(|record| record.kid.as_str())
+    }
+    fn active_record(&self) -> Option<&Record> {
         self.state
             .records
             .iter()
             .find(|r| r.state == KeyState::Active)
-            .map(|r| r.kid.as_str())
+    }
+    pub(crate) fn check_active_key(
+        &self,
+        now: u64,
+        trust: &dyn SigningTrust,
+    ) -> Result<(), KeyError> {
+        self.enabled()?;
+        self.trusted_active_record(now, trust).map(|_| ())
+    }
+    fn trusted_active_record(
+        &self,
+        now: u64,
+        trust: &dyn SigningTrust,
+    ) -> Result<&Record, KeyError> {
+        let record = self.active_record().ok_or(KeyError::InvalidState)?;
+        self.check_trust(record, now, trust)?;
+        Ok(record)
     }
     pub fn state(&self, kid: &str) -> Option<KeyState> {
         self.state
@@ -476,13 +495,7 @@ impl<S: KeyStorage> Keyring<S> {
         {
             return Err(KeyError::BadInput);
         }
-        let record = self
-            .state
-            .records
-            .iter()
-            .find(|r| r.state == KeyState::Active)
-            .ok_or(KeyError::InvalidState)?;
-        self.check_trust(record, now, trust)?;
+        let record = self.trusted_active_record(now, trust)?;
         let signature = sign(record, input)?;
         let result = SignedInput {
             key_id: record.kid.clone(),
