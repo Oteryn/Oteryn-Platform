@@ -533,6 +533,72 @@ async fn db_concurrent_activation_has_serial_history() {
     db.finish().await;
 }
 #[tokio::test]
+async fn db_catalog_activation_observes_native_catalog_pin() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("PostgreSQL required");
+    let store = db.store();
+    let actor = actor();
+    let access = access();
+    let current = store.import(VALID, actor, &access).await.unwrap();
+    let next_list = std::str::from_utf8(VALID)
+        .unwrap()
+        .replace(r#""unit_price":"25""#, r#""unit_price":"26""#);
+    let next = store
+        .import(next_list.as_bytes(), actor, &access)
+        .await
+        .unwrap();
+    assert_ne!(current, next);
+    store.activate(&current, actor, &access).await.unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261215001250_store_native_catalog_pin.sql"
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        pin_native_revision(&db.pool, &next)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let pin = pin_native_revision(&db.pool, &current)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store.activate(&next, actor, &access).await,
+        Err(Error::Conflict)
+    ));
+    store.activate(&current, actor, &access).await.unwrap();
+    let active = store.active().await.unwrap().unwrap();
+    assert_eq!(active.revision(), current);
+    let activation_count = async || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM store_catalog_activations")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(activation_count().await, 1);
+    sqlx::Connection::close(pin).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match store.activate(&next, actor, &access).await {
+                Err(Error::Conflict) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                result => break result,
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(store.active().await.unwrap().unwrap().revision(), next);
+    assert_eq!(activation_count().await, 2);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn db_activation_history_failure_rolls_back_pointer() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::new().await else {

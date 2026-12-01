@@ -2520,11 +2520,6 @@ async fn db_mounted_store_v2_drains_committed_work_after_catalog_rollover() {
         );
         requests.push(canonical::encode(&payload).unwrap());
     }
-    let accepted =
-        store_capability_call(&app, STORE, BUY, &requests[0], None, Some(&old_capability)).await;
-    assert_eq!(accepted.0, StatusCode::OK);
-    assert_eq!(result(&accepted.1), "ACCEPTED");
-
     let next_price_list = PRICE_LIST.replace(r#""unit_price":"25""#, r#""unit_price":"35""#);
     let next_revision = Catalog::parse(next_price_list.as_bytes())
         .unwrap()
@@ -2537,10 +2532,48 @@ async fn db_mounted_store_v2_drains_committed_work_after_catalog_rollover() {
         .import(next_price_list.as_bytes(), actor, &Funding)
         .await
         .unwrap();
-    catalog
-        .activate(&next_revision, actor, &Funding)
-        .await
-        .unwrap();
+    assert!(matches!(
+        catalog.activate(&next_revision, actor, &Funding).await,
+        Err(oteryn_store::catalog::Error::Conflict)
+    ));
+    assert_eq!(
+        catalog.active().await.unwrap().unwrap().revision(),
+        db.revision
+    );
+    let quote = store_quote_v2(&db, Uuid::now_v7());
+    issued(
+        store_capability_call(
+            &app,
+            STORE,
+            ISSUE,
+            &intent_envelope(quote, []),
+            Some(&token),
+            Some(&old_capability),
+        )
+        .await,
+        BUY,
+    );
+    let accepted =
+        store_capability_call(&app, STORE, BUY, &requests[0], None, Some(&old_capability)).await;
+    assert_eq!(accepted.0, StatusCode::OK);
+    assert_eq!(result(&accepted.1), "ACCEPTED");
+    assert_eq!(db.available().await, 75);
+    assert_eq!(db.written().await, [1; 5]);
+
+    drop(app);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match catalog.activate(&next_revision, actor, &Funding).await {
+                Err(oteryn_store::catalog::Error::Conflict) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
     db.revision = next_revision;
     let new_capability = configure_store_v2(&db, &mut config);
     assert_ne!(new_capability, old_capability);
@@ -2565,6 +2598,42 @@ async fn db_mounted_store_v2_drains_committed_work_after_catalog_rollover() {
     assert_eq!(db.available().await, 75);
     assert_eq!(db.written().await, [1; 5]);
     assert_store_delivery_version(&db, &app, &old_capability, &accepted.1).await;
+    let mut new_quote = store_quote_v2(&db, Uuid::now_v7());
+    set(&mut new_quote, "unit_price", text("35"));
+    let new_purchase = issued(
+        store_capability_call(
+            &app,
+            STORE,
+            ISSUE,
+            &intent_envelope(new_quote, []),
+            Some(&token),
+            Some(&new_capability),
+        )
+        .await,
+        BUY,
+    );
+    let bought = store_capability_call(
+        &app,
+        STORE,
+        BUY,
+        &canonical::encode(&new_purchase).unwrap(),
+        None,
+        Some(&new_capability),
+    )
+    .await;
+    assert_eq!(bought.0, StatusCode::OK);
+    assert_eq!(result(&bought.1), "ACCEPTED");
+    assert_eq!(db.available().await, 40);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM store_order_lines WHERE catalog_revision=$1"
+        )
+        .bind(&db.revision)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        1
+    );
     db.finish().await;
 }
 

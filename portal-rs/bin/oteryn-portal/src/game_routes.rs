@@ -511,7 +511,8 @@ impl Routes {
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default(),
             ),
-        );
+        )
+        .await;
         // The factory adds the Store identity itself and refuses any other in its group.
         let others = bindings
             .into_iter()

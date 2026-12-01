@@ -98,7 +98,12 @@ pub(super) async fn store_catalog(
     store
         .activate(&revision, SEED_ACTOR, &SeedCatalogAccess)
         .await
-        .map_err(catalog_error)?;
+        .map_err(|error| match error {
+            catalog::Error::Conflict => SeedError::Conflict(
+                "native Store listeners still select the active revision".into(),
+            ),
+            other => catalog_error(other),
+        })?;
     let offers = catalog::Catalog::parse(&raw)
         .map_err(catalog_error)?
         .offers()

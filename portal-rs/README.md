@@ -112,6 +112,13 @@ Ownership comes from the character projection and a receipt chain: the committed
 
 Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` (prints the revision), then `oteryn-portal catalog activate <catalog_revision> --actor <account-uuid>`. The active account needs `store.catalog.import` or `store.catalog.activate`, respectively; the explicit command enables catalog operations and audits changes.
 
+A native Store v2 listener whose configured capability selects the active revision holds a
+PostgreSQL session lock on it. The staff approval panel and the CLI report a conflict
+if a listener still holds that lock. To rotate, drain the native listeners for the
+current revision, activate the new import, and serve the new revision with its
+matching Platform and Game capability. Exact committed decisions remain replayable
+under their original capability header after rotation.
+
 Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
 
 `oteryn-portal seed signing-custody` provisions grant signing custody in

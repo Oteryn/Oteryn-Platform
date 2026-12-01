@@ -531,6 +531,20 @@ async fn apply_activation(
         return Err(Error::Forbidden);
     }
     sqlx::query(
+        "UPDATE store_active_catalog SET catalog_revision=$1,activated_by=$2,updated_at=now() WHERE id=1",
+    )
+    .bind(&revision)
+    .bind(actor)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| {
+        if oteryn_store::catalog::native_catalog_pinned(&error) {
+            Error::Conflict
+        } else {
+            error.into()
+        }
+    })?;
+    sqlx::query(
         "INSERT INTO store_catalog_activations
          (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)",
     )
@@ -538,13 +552,6 @@ async fn apply_activation(
     .bind(&revision)
     .bind(actor)
     .bind(id)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "UPDATE store_active_catalog SET catalog_revision=$1,activated_by=$2,updated_at=now() WHERE id=1",
-    )
-    .bind(&revision)
-    .bind(actor)
     .execute(&mut *conn)
     .await?;
     Ok(Some(

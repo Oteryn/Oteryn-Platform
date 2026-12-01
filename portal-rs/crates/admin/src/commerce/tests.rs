@@ -1263,7 +1263,8 @@ async fn postgres_catalog_rolls_back_an_older_revision_with_approval_and_generat
                 "source_line": 1
             }]
         }))?)?;
-        assert!(insert_revision(&mut conn, &catalog, h.actor).await?);
+        // The importer must be distinct from the requester and approver.
+        assert!(insert_revision(&mut conn, &catalog, h.target).await?);
         revisions.push(catalog.revision().to_owned());
     }
     drop(conn);
@@ -1467,7 +1468,96 @@ async fn postgres_catalog_rolls_back_an_older_revision_with_approval_and_generat
     );
     assert_eq!(h.count("store_catalog_activations").await, 2);
 
+    // This listener is a separate actor from both staff sessions.
+    #[derive(Clone)]
+    struct NoNativeSession;
+    impl wallet::native_intent::Authenticator for NoNativeSession {
+        async fn session(&self, _: &str) -> Option<wallet::native_intent::Session> {
+            None
+        }
+        async fn verify_totp(
+            &self,
+            _: &mut PgConnection,
+            _: Uuid,
+            _: &str,
+        ) -> Result<bool, sqlx::Error> {
+            Ok(false)
+        }
+    }
+    let settings = oteryn_store::purchase::Settings::from_lookup(|key| {
+        Some(match key {
+            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"
+            | "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => "true".into(),
+            "OTERYN_ENV" => "testing".into(),
+            "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY" => "game".into(),
+            "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY" => "store.oteryn.internal".into(),
+            "PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY" => serde_json::json!({
+                "contract_version": 2,
+                "peer_identity": "store.oteryn.internal",
+                "source_authority": "game",
+                "world_id": Uuid::now_v7(),
+                "catalog_revision": current,
+            })
+            .to_string(),
+            _ => return None,
+        })
+    });
+    let listener = oteryn_store::purchase::http::router_with_native(
+        oteryn_store::purchase::database(h.pool.clone(), settings, false),
+        vec![],
+        true,
+        NoNativeSession,
+    )
+    .await;
+    assert_eq!(
+        post(
+            &app, &cookie, current, older, generation, reason, csrf, "new"
+        )
+        .await,
+        StatusCode::SEE_OTHER
+    );
+    let pending: Uuid = sqlx::query_scalar(
+        "SELECT request_id FROM store_catalog_activation_requests WHERE generation=$1 AND catalog_revision=$2",
+    ).bind(generation.parse::<i64>()?).bind(older).fetch_one(&h.pool).await?;
+    let audit_before = h.count("audit_log").await;
+    for locale in ["en", "pl"] {
+        let response = second_app.clone().oneshot(
+            HttpRequest::post(format!("/admin/store-activation?lang={locale}"))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &second_cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={second_csrf}&current={current}&revision={older}&generation={generation}&reason={reason}&request={pending}"
+                )))?,
+        ).await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(response.into_body(), 200_000).await?.to_vec())?;
+        assert!(html.contains(&format!(r#"<html lang="{locale}""#)));
+    }
+    let active: String =
+        sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(&active, current);
+    assert_eq!(h.count("store_catalog_activations").await, 2);
+    assert_eq!(h.count("audit_log").await, audit_before);
+    drop(listener);
+    // Wait for PostgreSQL to observe the listener connection closing.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let pinned: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND classid=29 AND objid='store_active_catalog'::regclass::oid AND objsubid=2 AND mode='ShareLock')",
+            ).fetch_one(&h.pool).await?;
+            if !pinned {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await??;
+
     let rollback = activate(current, older, generation).await;
+    assert_eq!(rollback, pending);
     let active: String =
         sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
             .fetch_one(&h.pool)

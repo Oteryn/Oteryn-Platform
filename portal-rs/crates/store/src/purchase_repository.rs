@@ -9,8 +9,9 @@ use oteryn_wallet::{
     op_auth::{self, Binding, Effect},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountState {
@@ -36,6 +37,7 @@ pub struct Purchases<A, B, H, C> {
     own_use_wallet: Ledger<A, B, H>,
     coin_maturity: bool,
     native_wire: bool,
+    native_catalog: Mutex<Option<PgConnection>>,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
@@ -96,6 +98,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             own_use_wallet,
             coin_maturity,
             native_wire: false,
+            native_catalog: Mutex::new(None),
             accounts,
             premium,
         }
@@ -106,6 +109,27 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         self.wallet = self.wallet.with_coin_maturity(self.coin_maturity);
         self.own_use_wallet = self.own_use_wallet.with_coin_maturity(self.coin_maturity);
         self
+    }
+
+    pub(super) async fn ensure_native_catalog(&self) -> Result<(), Error> {
+        let capability = self.settings.selected_v2().ok_or(Error::Unavailable)?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut pin = self.native_catalog.lock().await;
+            if let Some(session) = pin.as_mut()
+                && session.ping().await.is_ok()
+            {
+                return Ok(());
+            }
+            *pin = None;
+            let session =
+                crate::catalog::pin_native_revision(&self.pool, &capability.catalog_revision)
+                    .await?
+                    .ok_or(Error::Unavailable)?;
+            *pin = Some(session);
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
     }
 
     pub fn settings(&self) -> &Settings {
@@ -229,6 +253,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .selected_v2()
             .ok_or(Error::Unavailable)?
             .verify_quote(&quote)?;
+        self.ensure_native_catalog().await?;
         let active: Option<String> =
             sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
                 .fetch_one(&self.pool)
@@ -291,10 +316,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let quote = PurchaseRequest::decode_version(&encode(&Value::Object(members), 1024)?, 2)?;
         self.source(&quote.source_authority)?;
-        self.settings
-            .selected_v2()
-            .ok_or(Error::Unavailable)?
-            .verify_purchase_scope(catalog, &quote)?;
+        let capability = self.settings.selected_v2().ok_or(Error::Unavailable)?;
+        capability.verify_purchase_scope(catalog, &quote)?;
         let proof = native_intent::Proof {
             operation: uuid(&quote.purchase_request_id)?,
             account: uuid(&quote.account_id)?,
@@ -322,8 +345,16 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             self.settings.purchases_per_account_per_minute,
         )
         .await?;
+        // A failed pin only affects new work. An exact, authorized decision can
+        // replay even when its revision has retired.
+        let catalog_ready = matches!(channel, PurchaseChannel::Native(_))
+            && self
+                .settings
+                .selected_v2()
+                .is_some_and(|capability| capability.catalog_revision == request.catalog_revision)
+            && self.ensure_native_catalog().await.is_ok();
         oteryn_db::retry::transaction(|| {
-            self.purchase_attempt(raw, &request, account, key, &channel)
+            self.purchase_attempt(raw, &request, account, key, &channel, catalog_ready)
         })
         .await
     }
@@ -334,6 +365,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         account: Uuid,
         key: Uuid,
         channel: &PurchaseChannel<'_>,
+        catalog_ready: bool,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
         let mut tx = self.begin().await?;
         native_intent::lock_operation_in(&mut tx, key).await?;
@@ -362,6 +394,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         // A retired catalog can replay an exact decision. Only the selected
         // capability may authorize a first decision.
         if native.is_some() {
+            if !catalog_ready {
+                return Err(Error::Unavailable.into());
+            }
             self.settings
                 .selected_v2()
                 .ok_or(Error::Unavailable)?

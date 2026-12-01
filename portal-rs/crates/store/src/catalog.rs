@@ -50,7 +50,50 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 impl From<sqlx::Error> for Error {
     fn from(value: sqlx::Error) -> Self {
-        Self::Database(value)
+        if native_catalog_pinned(&value) {
+            Self::Conflict
+        } else {
+            Self::Database(value)
+        }
+    }
+}
+
+/// A running native Store listener refused a change to the active revision.
+pub fn native_catalog_pinned(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|error| {
+        error.code().as_deref() == Some("55006")
+            && error.constraint() == Some("store_native_catalog_pin")
+    })
+}
+
+pub(crate) async fn pin_native_revision(
+    pool: &PgPool,
+    revision: &str,
+) -> Result<Option<PgConnection>, sqlx::Error> {
+    // Detach so returning the connection cannot leak the session lock into the pool.
+    // This lock is tied to the PostgreSQL session and survives ordinary transactions.
+    let mut session = pool.acquire().await?.detach();
+    let pinned: bool = sqlx::query_scalar(
+        "SELECT CASE WHEN catalog_revision=$1 THEN
+             pg_try_advisory_lock_shared(29, 'store_active_catalog'::regclass::oid::integer)
+             ELSE false END FROM store_active_catalog WHERE id=1",
+    )
+    .bind(revision)
+    .fetch_one(&mut session)
+    .await?;
+    if !pinned {
+        return Ok(None);
+    }
+    // The lock statement could see a snapshot from before a concurrent rotation
+    // committed. Recheck the revision while holding the shared lock.
+    let active: Option<String> =
+        sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+            .fetch_one(&mut session)
+            .await?;
+    if active.as_deref() == Some(revision) {
+        Ok(Some(session))
+    } else {
+        Ok(None)
     }
 }
 
@@ -382,8 +425,8 @@ impl CatalogStore {
             .await?;
         if current.as_deref() != Some(revision) {
             let activation_id = Uuid::now_v7();
-            sqlx::query("INSERT INTO store_catalog_activations (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)").bind(&current).bind(revision).bind(actor).bind(activation_id).execute(&mut *tx).await?;
             sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1, activated_by=$2, updated_at=now() WHERE id=1").bind(revision).bind(actor).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO store_catalog_activations (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)").bind(&current).bind(revision).bind(actor).bind(activation_id).execute(&mut *tx).await?;
             if self.audit_log {
                 write_audit(
                     &mut tx,

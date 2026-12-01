@@ -114,6 +114,108 @@ async fn activate(db: &Database, revision: &str) -> TestResult {
 }
 
 #[tokio::test]
+async fn catalog_cli_refuses_rotation_until_all_native_listeners_stop() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?;
+    let current = import(&db).await?;
+    activate(&db, &current).await?;
+    let next_price_list = std::fs::read_to_string(fixtures().join("price-list.valid.json"))?
+        .replace(r#""unit_price":"25""#, r#""unit_price":"35""#);
+    let store = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let next = store
+        .import(next_price_list.as_bytes(), db.actor, &Access)
+        .await?;
+    assert_ne!(current, next);
+
+    let capability = serde_json::json!({
+        "contract_version": 2,
+        "peer_identity": "store.oteryn.internal",
+        "source_authority": "game",
+        "world_id": Uuid::now_v7(),
+        "catalog_revision": current,
+    });
+    let mut config = std::collections::BTreeMap::from([
+        ("APP_ENV".into(), "testing".into()),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED".into(),
+            "true".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED".into(),
+            "true".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY".into(),
+            "store.oteryn.internal".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY".into(),
+            "game".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY".into(),
+            capability.to_string(),
+        ),
+    ]);
+    let listener = async |config: &_| {
+        crate::game_routes::Routes::configured(
+            db.pool.clone(),
+            config,
+            oteryn_core::Environment::Testing,
+        )
+        .await
+        .mount(axum::Router::new())
+    };
+    // The flag-off listener stays up throughout. Two enabled listeners must
+    // each release their own session before an independently run CLI can rotate.
+    let flag_off = listener(&config).await;
+    config.insert("OTERYN_COINS_V2_WIRE".into(), "true".into());
+    let first = listener(&config).await;
+    let second = listener(&config).await;
+    let before = db.counts().await?;
+    let rotate = command("activate", &next, db.actor)?;
+    let denied = command("activate", &next, Uuid::now_v7())?;
+    assert_eq!(execute(&db.pool, &denied).await, Err("Denied"));
+    activate(&db, &current).await?;
+    assert_eq!(execute(&db.pool, &rotate).await, Err("Conflict"));
+    assert_eq!(db.counts().await?, before);
+    assert_eq!(
+        store
+            .active()
+            .await?
+            .ok_or("missing active catalog")?
+            .revision(),
+        current
+    );
+
+    drop(first);
+    assert_eq!(execute(&db.pool, &rotate).await, Err("Conflict"));
+    assert_eq!(db.counts().await?, before);
+    drop(second);
+    // Closing the sockets releases the locks when PostgreSQL processes EOF.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match execute(&db.pool, &rotate).await {
+                Err("Conflict") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                result => break result,
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        store
+            .active()
+            .await?
+            .ok_or("missing active catalog")?
+            .revision(),
+        next
+    );
+    assert_eq!(db.counts().await?, (2, 1, 2, before.3 + 1));
+    drop(flag_off);
+    db.close().await
+}
+
+#[tokio::test]
 async fn catalog_cli_imports_activates_and_reads_active() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?;
