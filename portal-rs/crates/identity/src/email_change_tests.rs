@@ -424,6 +424,314 @@ async fn postgres_integrated_recovery_proof_confirm_revert_and_refusals() -> Tes
 }
 
 #[tokio::test]
+async fn pending_staff_proposal_allows_browser_signup() -> TestResult {
+    use axum::{Extension, body::Body, extract::ConnectInfo, http};
+    use oteryn_web::{AppState, Language, ratelimit::RateLimiter, session};
+    use tower::ServiceExt;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let version = crate::consents::DEFAULT_LEGAL_VERSION;
+    oteryn_db::test_support::seed_final_signup_editions(&db.pool, version).await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let password = "long-test-password99";
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&crate::breach::sha1_hex(password)[..5]).execute(&db.pool).await?;
+
+    for (locale, language) in [("en", Language::En), ("pl", Language::Pl)] {
+        let address = format!("signup-{locale}@example.invalid");
+        let (target, proposal) = staff_proposal(&db.pool, &address, locale).await?;
+        let raw = Uuid::now_v7().simple().to_string().repeat(2);
+        sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),'signup test',$2,now()+interval '1 hour',now()+interval '1 day')")
+            .bind(raw.as_bytes()).bind(&raw).execute(&db.pool).await?;
+        let app = oteryn_web::register::routes()
+            .with_state(AppState {
+                db: db.pool.clone(),
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                session::SessionLayer::new(db.pool.clone()),
+                session::middleware,
+            ))
+            .layer(Extension(language))
+            .layer(Extension(RateLimiter::new(db.pool.clone())))
+            .layer(Extension(ConnectInfo(
+                "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
+            )));
+        let signup = |csrf| {
+            http::Request::post(format!("/{locale}/register"))
+                .header("cookie", format!("{}={raw}", session::COOKIE_NAME))
+                .header("x-csrf-token", csrf)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "email=SIGNUP-{locale}%40example.invalid&password={password}&password_confirmation={password}&terms={version}&privacy={version}"
+                )))
+        };
+        assert_eq!(
+            app.clone().oneshot(signup("invalid")?).await?.status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM accounts WHERE email=$1)")
+                .bind(&address)
+                .fetch_one(&db.pool)
+                .await?
+        );
+        let response = app.oneshot(signup(&raw)?).await?;
+        assert_eq!(response.status(), http::StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()["location"],
+            format!("/{locale}/register/check-inbox")
+        );
+
+        let job: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT a.id, o.payload->>'token' FROM accounts a JOIN outbox o
+             ON o.payload->>'account_id'=a.id::text WHERE a.email=$1 AND a.locale=$2
+             AND a.status='pending_verification' AND o.kind='email.verify' AND o.payload->>'locale'=$2",
+        ).bind(&address).bind(locale).fetch_optional(&db.pool).await?;
+        let (account, token) =
+            job.ok_or("signup must create the account and queue verification")?;
+        assert_ne!(account, target);
+        assert_eq!(
+            crate::verify::consume(&db.pool, &token).await?,
+            Some(account)
+        );
+        assert_eq!(crate::verify::consume(&db.pool, &token).await?, None);
+        let service = Service {
+            pool: db.pool.clone(),
+            enabled: true,
+            origin: "https://portal.example.invalid".into(),
+            security: Arc::new(Authority),
+        };
+        let request = Request {
+            email: address.clone(),
+            email_confirmation: address,
+            ..input(false, false)
+        };
+        assert_eq!(service.request(target, request).await?, Outcome::Refused);
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT owner_approved_at IS NULL AND cancelled_at IS NULL AND applied_at IS NULL
+             FROM account_email_changes WHERE id=$1",
+            )
+            .bind(proposal)
+            .fetch_one(&db.pool)
+            .await?
+        );
+    }
+    db.close().await
+}
+
+// Match the durable row written by the admin proposal flow before owner authorization.
+async fn staff_proposal(
+    pool: &PgPool,
+    address: &str,
+    locale: &str,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
+    sqlx::query_as(
+        "WITH target AS (
+            INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+            VALUES(uuidv7()::text || '@example.invalid',$1,$2,'active',now()) RETURNING id,email
+         )
+         INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+            revert_hash,immediate,apply_after,expires_at,revert_until,initiated_by_staff)
+         SELECT id,'primary',email,$3,$4,$5,false,now()+interval '7 days',
+            now()+interval '8 days',now()+interval '30 days',true FROM target RETURNING account_id,id",
+    )
+    .bind(password::hash("test-password").map_err(sqlx::Error::Protocol)?)
+    .bind(locale).bind(address).bind(token_hash(&random_token()?)).bind(token_hash(&random_token()?))
+    .fetch_one(pool).await
+}
+
+#[tokio::test]
+async fn staff_proposal_claim_starts_at_owner_approval() -> TestResult {
+    let (db, mut service, competitor) = setup().await?.ok_or("PostgreSQL required")?;
+    let (owner, proposal) = staff_proposal(&db.pool, "new@example.invalid", "pl").await?;
+    let mut request = input(false, false);
+    request.current_password = "wrong password".into();
+    assert_eq!(service.request(owner, request).await?, Outcome::Refused);
+    let mut request = input(false, false);
+    request.proof = "wrong proof".into();
+    assert_eq!(service.request(owner, request).await?, Outcome::Refused);
+    service.enabled = false;
+    assert_eq!(
+        service.request(owner, input(false, false)).await?,
+        Outcome::Refused
+    );
+    service.enabled = true;
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT owner_approved_at IS NULL AND cancelled_at IS NULL FROM account_email_changes WHERE id=$1",
+    ).bind(proposal).fetch_one(&db.pool).await?);
+    assert_eq!(service.apply_due().await?, 0);
+
+    assert_eq!(
+        service.request(owner, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let approved: Uuid = sqlx::query_scalar(
+        "SELECT id FROM account_email_changes WHERE account_id=$1 AND initiated_by_staff
+         AND owner_approved_at IS NOT NULL AND NOT immediate AND cancelled_at IS NULL",
+    )
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_ne!(approved, proposal);
+    assert_eq!(
+        service.request(competitor, input(false, true)).await?,
+        Outcome::Refused
+    );
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        crate::accounts::Accounts::create(&mut tx, "NEW@example.invalid", "unused", "en")
+            .await?
+            .is_none()
+    );
+    tx.rollback().await?;
+
+    let (confirm, _) = tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Confirmed);
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
+    assert_eq!(service.apply_due().await?, 0);
+    sqlx::query("UPDATE account_email_changes SET apply_after=clock_timestamp() WHERE id=$1")
+        .bind(approved)
+        .execute(&db.pool)
+        .await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = Worker {
+        service: Service {
+            security: Arc::new(Authority),
+            ..service
+        },
+        sender: sender.clone(),
+    };
+    worker.tick().await.map_err(std::io::Error::other)?;
+    worker.tick().await.map_err(std::io::Error::other)?;
+    assert_eq!(sender.emails.lock().unwrap().len(), 2);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT a.email=c.new_email AND c.applied_at IS NOT NULL AND p.cancelled_at IS NOT NULL
+         FROM account_email_changes c JOIN accounts a ON a.id=c.account_id
+         JOIN account_email_changes p ON p.account_id=a.id WHERE c.id=$1 AND p.id=$2",
+        )
+        .bind(approved)
+        .bind(proposal)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn pending_staff_proposals_allow_other_account_email_changes() -> TestResult {
+    use crate::staff_account::{self, Edit, Field};
+
+    let (db, mut service, owner) = setup().await?.ok_or("PostgreSQL required")?;
+    let request = |email: &str, backup| Request {
+        email: email.into(),
+        email_confirmation: email.into(),
+        ..input(false, backup)
+    };
+    for (email, backup) in [
+        ("primary@example.invalid", false),
+        ("backup@example.invalid", true),
+    ] {
+        staff_proposal(&db.pool, email, "en").await?;
+        assert_eq!(
+            service.request(owner, request(email, backup)).await?,
+            Outcome::Requested
+        );
+    }
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind,new_email FROM account_email_changes WHERE account_id=$1 ORDER BY kind",
+    )
+    .bind(owner)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        stored,
+        vec![
+            ("backup".into(), "backup@example.invalid".into()),
+            ("primary".into(), "primary@example.invalid".into())
+        ]
+    );
+    let confirmation = async |email: &str| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT split_part(body,'/confirm/',2) FROM account_email_change_mail WHERE recipient=$1",
+        ).bind(email).fetch_one(&db.pool).await
+    };
+    assert_eq!(
+        service
+            .confirm(&confirmation("backup@example.invalid").await?)
+            .await?,
+        Outcome::BackupConfirmed
+    );
+    assert!(confirmed_backup(&db.pool, owner).await?);
+
+    staff_proposal(&db.pool, "recovery@example.invalid", "pl").await?;
+    service.security = Arc::new(TransactionalSecurity(crate::mfa::Mfa::new(
+        db.pool.clone(),
+        [9; 32],
+    )));
+    let mut keys = crate::recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled = crate::recovery_key::Enabled(true);
+    let key = keys.generate(owner, "test-password").await?;
+    keys.confirm(owner, "test-password", &key).await?;
+    let recover = |proof| RecoveryRequest {
+        current_email: "old@example.invalid".into(),
+        email: "recovery@example.invalid".into(),
+        email_confirmation: "recovery@example.invalid".into(),
+        proof,
+    };
+    assert_eq!(
+        service.recover(recover("wrong proof".into())).await?,
+        Outcome::Refused
+    );
+    assert_eq!(
+        service.recover(recover(key.clone())).await?,
+        Outcome::Requested
+    );
+    assert_eq!(service.recover(recover(key)).await?, Outcome::Refused);
+    assert_eq!(
+        service
+            .confirm(&confirmation("recovery@example.invalid").await?)
+            .await?,
+        Outcome::Changed
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT email FROM accounts WHERE id=$1")
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await?,
+        "recovery@example.invalid"
+    );
+
+    staff_proposal(&db.pool, "direct@example.invalid", "en").await?;
+    let mut tx = db.pool.begin().await?;
+    let edit = Edit::parse(Field::Email, "DIRECT@example.invalid")?;
+    assert!(matches!(
+        Edit::parse(Field::Email, "invalid"),
+        Err(staff_account::Error::BadInput)
+    ));
+    edit.lock_address(&mut tx).await?;
+    let target: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('unverified@example.invalid','unused','en') RETURNING id",
+    ).fetch_one(&mut *tx).await?;
+    let details = staff_account::details(&mut tx, target)
+        .await?
+        .ok_or("missing target")?;
+    assert!(edit.apply(&mut tx, target, &details).await?);
+    tx.commit().await?;
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT email='direct@example.invalid' AND status='pending_verification'
+         AND EXISTS(SELECT 1 FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=a.id::text)
+         FROM accounts a WHERE id=$1",
+    ).bind(target).fetch_one(&db.pool).await?);
+    db.close().await
+}
+
+#[tokio::test]
 async fn audit02_registration_respects_pending_and_backup_claims() -> TestResult {
     let Some((db, s, id)) = setup().await? else {
         return Ok(());
