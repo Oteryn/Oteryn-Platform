@@ -314,7 +314,7 @@ impl FencedProjection {
         payer: Uuid,
         character: Uuid,
     ) -> Result<Ownership, sqlx::Error> {
-        // The order transaction already holds the Character Authority issuance fence.
+        // The quote or order transaction holds the Character Authority issuance fence.
         // LCFA publication and epoch changes lock this row exclusively. Read
         // freshness and the snapshot in a new statement after any lock wait.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")

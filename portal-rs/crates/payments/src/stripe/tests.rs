@@ -658,11 +658,132 @@ async fn postgres_async_checkout_failures_expiry_and_refunds() -> TestResult {
     h.close().await
 }
 
-#[tokio::test]
-async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResult {
+async fn checkout_browser(
+    pool: &PgPool,
+    coins: Arc<CoinPurchases>,
+    payer: Uuid,
+) -> TestResult<(Router, String)> {
     use axum::{Extension, middleware, routing::get};
     use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
 
+    let session_fixture = Router::new()
+        .route(
+            "/fixture-session",
+            get(
+                move |Extension(session): Extension<BrowserSession>| async move {
+                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
+                        .await
+                        .map(|_| StatusCode::OK)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            oteryn_web::session::middleware,
+        ));
+    let app = crate::coin_http::router(pool.clone(), Some(coins))
+        .merge(session_fixture)
+        .layer(Extension(oteryn_web::csrf::CsrfConfig {
+            trusted_origins: vec![ORIGIN.into()],
+            ..Default::default()
+        }));
+    let login = app
+        .clone()
+        .oneshot(Request::get("/fixture-session").body(Body::empty())?)
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("session cookie")?
+        .to_owned();
+    Ok((app, cookie))
+}
+
+#[tokio::test]
+async fn stripe_test_order_get_is_read_only_and_sandbox_actions_are_refused() -> TestResult {
+    let h = Harness::in_mode(0, true).await?;
+    let order = h.new_order().await?;
+    let path = checkout_path(order.order_id);
+    let sandbox_settings = CoinSettings {
+        enabled: true,
+        origin: ORIGIN.into(),
+        environment: "testing".into(),
+        packages: parse_packages(PACKAGE).ok_or("package fixture")?,
+    };
+    let sandbox = Arc::new(CoinPurchases::new(
+        h.pool.clone(),
+        sandbox_settings,
+        crate::TestProvider::new(&[42; 32])?,
+        Arc::new(TestCoinHost(h.pool.clone())),
+    ));
+    for (coins, stripe) in [(sandbox.clone(), false), (h.coins.clone(), true)] {
+        let (app, cookie) = checkout_browser(&h.pool, coins, h.payer).await?;
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+        assert!(!html.contains("name=\"action\" value=\"pay\""));
+        assert!(!html.contains("name=\"action\" value=\"fail\""));
+        assert_eq!(html.contains("name=\"action\" value=\"stripe\""), stripe);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stripe_checkouts")
+                .fetch_one(&h.pool)
+                .await?,
+            0
+        );
+        let (_, session) = cookie.split_once('=').ok_or("session cookie")?;
+        let csrf: String = sqlx::query_scalar(
+            "SELECT csrf_token FROM web_sessions WHERE account_id=$1 AND id_hash=sha256(convert_to($2,'UTF8'))",
+        ).bind(h.payer).bind(session).fetch_one(&h.pool).await?;
+        let post = |action: &str, token: &str| {
+            Request::post(&path)
+                .header("host", "oteryn.example")
+                .header("origin", ORIGIN)
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={token}&action={action}")))
+        };
+        for action in ["pay", "fail"] {
+            assert_eq!(
+                app.clone().oneshot(post(action, &csrf)?).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        if stripe {
+            assert_eq!(
+                app.clone()
+                    .oneshot(post("stripe", "wrong")?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            let response = app.oneshot(post("stripe", &csrf)?).await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert!(
+                response.headers()["location"]
+                    .to_str()?
+                    .starts_with("https://checkout.stripe.com/")
+            );
+        }
+    }
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.state,
+        OrderState::AwaitingPayment
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new(0).await?;
     let order = h.new_order().await?;
@@ -686,45 +807,13 @@ async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResu
         )
         .await?;
 
-    let payer = h.payer;
-    let session_fixture = Router::new()
-        .route(
-            "/fixture-session",
-            get(
-                move |Extension(session): Extension<BrowserSession>| async move {
-                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
-                        .await
-                        .map(|_| StatusCode::OK)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-                },
-            ),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(h.pool.clone()),
-            oteryn_web::session::middleware,
-        ));
-    let app = crate::coin_http::router(h.pool.clone(), Some(h.coins.clone()))
-        .merge(session_fixture)
-        .layer(Extension(oteryn_web::csrf::CsrfConfig {
-            trusted_origins: vec![ORIGIN.into()],
-            ..Default::default()
-        }));
-    let login = app
-        .clone()
-        .oneshot(Request::get("/fixture-session").body(Body::empty())?)
-        .await?;
-    assert_eq!(login.status(), StatusCode::OK);
-    let cookie = login.headers()["set-cookie"]
-        .to_str()?
-        .split(';')
-        .next()
-        .ok_or("session cookie")?;
+    let (app, cookie) = checkout_browser(&h.pool, h.coins.clone(), h.payer).await?;
     let path = checkout_path(order.order_id);
     let page = app
         .clone()
         .oneshot(
             Request::get(&path)
-                .header("cookie", cookie)
+                .header("cookie", &cookie)
                 .body(Body::empty())?,
         )
         .await?;
@@ -744,7 +833,7 @@ async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResu
         Request::post(&path)
             .header("host", "oteryn.example")
             .header("origin", ORIGIN)
-            .header("cookie", cookie)
+            .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
                 "_csrf={token}&action=refund&coins={coins}&refund_request={request_id}"

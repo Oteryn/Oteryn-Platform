@@ -411,7 +411,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         {
             return Err(Refusal::InvalidReason.into());
         }
-        if self.adjustment_kind == AdjustmentKind::TopUp
+        if self.adjustment_kind.is_top_up()
             && (amount <= 0 || actor != account || reason != format!("wallet-top-up:{key}"))
         {
             return Err(Refusal::InvalidReason.into());
@@ -428,7 +428,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         // A committed paid credit remains a success after an identity restriction.
         // Read existing claims before eligibility, and keep the identity-before-wallet
         // lock order when creating a new claim.
-        if self.adjustment_kind == AdjustmentKind::TopUp && replay_claim(tx, &operation).await? {
+        if self.adjustment_kind.is_top_up() && replay_claim(tx, &operation).await? {
             return receipt(tx, key, true).await;
         }
         self.active(tx, account).await?;
@@ -441,7 +441,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             outgoing::check_provider_loss(tx, account).await?;
         }
         // The paid-credit caller records its lot and snapshot after this credit.
-        let as_of = if self.adjustment_kind == AdjustmentKind::TopUp {
+        let as_of = if self.adjustment_kind.is_top_up() {
             None
         } else {
             maturity::clock_if(tx, self.coin_maturity).await?
@@ -485,7 +485,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 result => result?,
             }
         }
-        credit(tx, key, account, amount).await?;
+        if self.adjustment_kind == AdjustmentKind::BrowserTopUp {
+            // Older captures may together exceed the ceiling. Deliver a paid
+            // checkout only if it fits after the reserved payouts. The caller
+            // can refund any checkout that cannot be delivered.
+            credit_with_capacity(tx, key, account, amount, 0, true).await?;
+        } else {
+            credit(tx, key, account, amount).await?;
+        }
         let after = balance(tx, account).await?;
         let event = AdjustmentAudit {
             operation_id: key,
@@ -936,6 +943,17 @@ pub(crate) async fn credit_deltas(
     amount: i64,
     reserved: i64,
 ) -> Result<i64, Error> {
+    credit_with_capacity(tx, key, account, amount, reserved, false).await
+}
+
+async fn credit_with_capacity(
+    tx: &mut PgConnection,
+    key: Uuid,
+    account: Uuid,
+    amount: i64,
+    reserved: i64,
+    existing_promise: bool,
+) -> Result<i64, Error> {
     let before = balance(tx, account).await?;
     if amount == 0 && reserved == 0 {
         return Ok(0);
@@ -948,7 +966,11 @@ pub(crate) async fn credit_deltas(
         0
     };
     let after = before.apply(amount - repaid, reserved)?;
-    let incoming = incoming_capacity_in(tx, account).await?;
+    let incoming = if existing_promise {
+        reserved_incoming_capacity_in(tx, account).await?
+    } else {
+        incoming_capacity_in(tx, account).await?
+    };
     after.apply(incoming, 0)?;
     Ok(repaid)
 }
@@ -1271,6 +1293,18 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
 impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H> {
     /// Immutable committed result for reconciliation. None also covers in-flight work.
     pub async fn operation(&self, key: Uuid) -> Result<Option<Receipt>, Error> {
+        self.operation_for_reconciliation(key, false).await
+    }
+
+    pub(crate) async fn legacy_operation(&self, key: Uuid) -> Result<Option<Receipt>, Error> {
+        self.operation_for_reconciliation(key, true).await
+    }
+
+    async fn operation_for_reconciliation(
+        &self,
+        key: Uuid,
+        legacy: bool,
+    ) -> Result<Option<Receipt>, Error> {
         self.enabled()?;
         valid_key(key)?;
         let mut tx = self.pool.begin().await?;
@@ -1284,6 +1318,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         };
         if kind == "release" {
             Self::active_state(self.accounts.safe_return(&mut tx, account).await)?;
+        } else if legacy && kind == "settlement" {
+            self.legacy_settlement_suspended_seller(&mut tx, account)
+                .await?;
         } else {
             self.active(&mut tx, account).await?;
         }
@@ -1294,6 +1331,33 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         };
         tx.commit().await?;
         Ok(Some(result))
+    }
+
+    /// An authenticated Game caller can reconcile its already committed
+    /// settlement after a seller suspension. Other identity refusals remain.
+    async fn legacy_settlement_suspended_seller(
+        &self,
+        db: &mut PgConnection,
+        seller: Uuid,
+    ) -> Result<bool, Error> {
+        match self.active(db, seller).await {
+            Ok(()) => Ok(false),
+            Err(Error::Refused(Refusal::AccountDenied)) => {
+                let suspended: bool = sqlx::query_scalar(
+                    "SELECT status='suspended' FROM accounts WHERE id=$1 FOR SHARE",
+                )
+                .bind(seller)
+                .fetch_optional(db)
+                .await?
+                .unwrap_or(false);
+                if suspended {
+                    Ok(true)
+                } else {
+                    Err(Refusal::AccountDenied.into())
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
     /// Audited reward or staff credit to the one coin balance: spendable,
     /// reservable and transferable like a top-up. The actor, reason and the
@@ -1561,8 +1625,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if seller == buyer {
             return Err(Refusal::SameAccount.into());
         }
+        let mut suspended_seller_replay = false;
         for account in lock_order(seller, buyer) {
-            self.active(&mut tx, account).await?;
+            if account == seller && !fresh && legacy.is_some() && wire.is_none() {
+                suspended_seller_replay = self
+                    .legacy_settlement_suspended_seller(&mut tx, account)
+                    .await?;
+            } else {
+                self.active(&mut tx, account).await?;
+            }
         }
         for account in lock_order(seller, buyer) {
             lock(&mut tx, account).await?;
@@ -1598,7 +1669,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         .await?;
         self.check_wire_claim(&mut tx, trade, replayed, false, wire, legacy)
             .await?;
-        self.allowed(&mut tx, seller).await?;
+        if suspended_seller_replay && !replayed {
+            return Err(Refusal::AccountDenied.into());
+        }
+        if !suspended_seller_replay {
+            self.allowed(&mut tx, seller).await?;
+        }
         self.allowed(&mut tx, buyer).await?;
         if !replayed {
             market_inventory::check_account(&mut tx, seller).await?;
@@ -1687,6 +1763,57 @@ pub async fn incoming_capacity_in(db: &mut PgConnection, account: Uuid) -> Resul
     incoming_capacity_with_topup_in(db, account, 0).await
 }
 
+/// Capacity already reserved by the domain that will fulfill the obligation.
+/// The caller holds the wallet lock.
+pub async fn reserved_incoming_capacity_in(
+    db: &mut PgConnection,
+    account: Uuid,
+) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Consume a reserved payout after its handoff has been verified. Other
+/// reservations retain priority over refundable browser checkout promises.
+/// The caller holds the wallet lock and owns replay and rollback.
+pub async fn credit_reserved_payout_in(
+    db: &mut PgConnection,
+    operation: Uuid,
+    reservation: Uuid,
+    account: Uuid,
+    amount: i64,
+) -> Result<(), Error> {
+    let as_of = maturity::clock_if(db, crate::coin_maturity_enabled()).await?;
+    credit_reserved_payout(db, operation, reservation, account, amount).await?;
+    maturity::snapshot(db, operation, account, as_of).await
+}
+
+pub(crate) async fn credit_reserved_payout(
+    db: &mut PgConnection,
+    operation: Uuid,
+    reservation: Uuid,
+    account: Uuid,
+    amount: i64,
+) -> Result<i64, Error> {
+    positive(amount)?;
+    let consumed = sqlx::query(
+        "DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2 AND amount=$3",
+    )
+    .bind(reservation)
+    .bind(account)
+    .bind(amount)
+    .execute(&mut *db)
+    .await?;
+    if consumed.rows_affected() != 1 {
+        return Err(Refusal::ReservationMissing.into());
+    }
+    credit_with_capacity(db, operation, account, amount, 0, true).await
+}
+
 /// Project incoming capacity under the wallet lock, including a proposed
 /// browser checkout. A succeeded checkout promises its package until delivery
 /// claims the intent's top_up operation. Refunds before delivery end the promise.
@@ -1712,6 +1839,12 @@ pub async fn incoming_capacity_with_topup_in(
             WHERE t.account_id=$1 AND i.state='succeeded'
               AND NOT EXISTS (SELECT 1 FROM wallet_operations w
                               WHERE w.id=i.id AND w.account_id=t.account_id AND w.kind='top_up')
+              AND NOT EXISTS (
+                  SELECT 1 FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id
+                  WHERE r.intent_id=i.id AND o.actor_id IS NULL
+                    AND (r.provider_reference IS NOT NULL
+                       OR o.result->>'refund_outcome' IS DISTINCT FROM 'refused')
+              )
         )
         SELECT ((SELECT COALESCE(sum(amount), 0) FROM wallet_incoming_capacity WHERE account_id=$1)
                 + CASE WHEN gross > 0 THEN GREATEST(0, gross - $3::bigint) ELSE 0 END)::bigint
@@ -2438,7 +2571,7 @@ mod coin_wire_tests {
     }
 
     #[tokio::test]
-    async fn legacy_market_settlement_revalidates_seller_after_suspension() -> TestResult {
+    async fn legacy_market_settlement_retains_receipt_after_seller_suspension() -> TestResult {
         let db = Fixture::open().await?;
         let router = db.router(false, false)?;
         let offer = Uuid::now_v7();
@@ -2486,25 +2619,29 @@ mod coin_wire_tests {
             .bind(db.sender)
             .execute(&db.pool)
             .await?;
+        assert_eq!(call(&router, &lookup, None, true).await?, committed);
+        let replay = call(&router, path, Some(&body), true).await?;
+        assert_eq!(replay.0, StatusCode::OK);
+        let replay = canonical::decode(&replay.1, 2048, 4)?;
+        assert_eq!(replay.get("receipt"), receipt.get("receipt"));
+        assert_eq!(replay.get("result"), Some(&text("replay")));
         for (target, payload) in [(&*lookup, None), (path, Some(body.as_str()))] {
-            let (status, response) = call(&router, target, payload, true).await?;
-            assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(
-                canonical::decode(&response, 2048, 4)?.get("result"),
-                Some(&text("account_inactive"))
+                call(&router, target, payload, false).await?.0,
+                StatusCode::UNAUTHORIZED
             );
         }
+        let changed = call(&router, path, Some(&settlement(trade, 6)), true).await?;
+        assert_eq!(changed.0, StatusCode::CONFLICT);
         assert_eq!(
-            call(&router, path, Some(&settlement(trade, 6)), true)
-                .await?
-                .0,
-            StatusCode::CONFLICT
+            canonical::decode(&changed.1, 2048, 4)?.get("result"),
+            Some(&text("idempotency_conflict"))
         );
+        let fresh = call(&router, path, Some(&settlement(Uuid::now_v7(), 1)), true).await?;
+        assert_eq!(fresh.0, StatusCode::CONFLICT);
         assert_eq!(
-            call(&router, path, Some(&settlement(Uuid::now_v7(), 1)), true)
-                .await?
-                .0,
-            StatusCode::CONFLICT
+            canonical::decode(&fresh.1, 2048, 4)?.get("result"),
+            Some(&text("account_inactive"))
         );
         assert_eq!(
             call(&router, path, Some(&settlement(Uuid::now_v7(), 0)), true)

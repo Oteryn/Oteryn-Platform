@@ -294,6 +294,8 @@ pub enum AdjustmentKind {
     PassPurchase,
     CardSetPurchase,
     TopUp,
+    /// A verified, succeeded browser checkout can be refunded before credit.
+    BrowserTopUp,
 }
 impl AdjustmentKind {
     pub(crate) fn is_purchase(self) -> bool {
@@ -302,8 +304,12 @@ impl AdjustmentKind {
             | Self::StoreOwnUse
             | Self::PassPurchase
             | Self::CardSetPurchase => true,
-            Self::Operator | Self::TopUp => false,
+            Self::Operator | Self::TopUp | Self::BrowserTopUp => false,
         }
+    }
+
+    pub(crate) fn is_top_up(self) -> bool {
+        matches!(self, Self::TopUp | Self::BrowserTopUp)
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -312,7 +318,7 @@ impl AdjustmentKind {
             Self::StorePurchase | Self::StoreOwnUse => "store_purchase",
             Self::PassPurchase => "pass_purchase",
             Self::CardSetPurchase => "card_set_purchase",
-            Self::TopUp => "top_up",
+            Self::TopUp | Self::BrowserTopUp => "top_up",
         }
     }
 }

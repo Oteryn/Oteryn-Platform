@@ -127,6 +127,12 @@ impl Delivery {
             .await
             .map_err(|_| "top-up refund lookup unavailable")?;
         if refund_approved {
+            if oteryn_admin::commerce::topup_capacity_refund_in(&mut tx, payload.intent_id)
+                .await
+                .map_err(|_| "top-up refund lookup unavailable")?
+            {
+                return Ok(DeliveryOutcome::Complete);
+            }
             return Err("top-up refund approved");
         }
         let topup = sqlx::query(
@@ -184,12 +190,22 @@ impl Delivery {
             Policy,
             Policy,
         )
-        .with_adjustment_kind(AdjustmentKind::TopUp);
-        // Claiming the intent as a top_up operation consumes its pending capacity
-        // under the wallet lock. A failed credit rolls back that claim as well.
+        .with_adjustment_kind(AdjustmentKind::BrowserTopUp);
+        // Retain the wallet lock across a failed credit and refund enqueue.
+        sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(payload.account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| "top-up wallet unavailable")?;
+        sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+            .bind(payload.account_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| "top-up wallet unavailable")?;
+        let mut attempt = tx.begin().await.map_err(|_| "top-up wallet unavailable")?;
         let credit = ledger
             .adjust_in(
-                &mut tx,
+                &mut attempt,
                 payload.intent_id,
                 payload.account_id,
                 coins,
@@ -197,6 +213,27 @@ impl Delivery {
                 &format!("wallet-top-up:{}", payload.intent_id),
             )
             .await;
+        if credit.is_ok() {
+            attempt
+                .commit()
+                .await
+                .map_err(|_| "top-up commit unavailable")?;
+        } else {
+            attempt
+                .rollback()
+                .await
+                .map_err(|_| "top-up rollback unavailable")?;
+        }
+        if matches!(
+            &credit,
+            Err(wallet::Error::Refused(wallet::Refusal::Overflow))
+        ) {
+            oteryn_admin::commerce::queue_topup_capacity_refund_in(&mut tx, payload.intent_id)
+                .await
+                .map_err(|_| "top-up capacity refund unavailable")?;
+            tx.commit().await.map_err(|_| "top-up commit unavailable")?;
+            return Ok(DeliveryOutcome::Complete);
+        }
         if matches!(
             &credit,
             Err(wallet::Error::Refused(wallet::Refusal::AccountDenied))
@@ -278,6 +315,193 @@ mod tests {
         }
     }
 
+    async fn isolated_pool() -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let admin = PgPool::connect(&url).await?;
+        let schema = format!("browser_topup_{}", Uuid::now_v7().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await?;
+        let pool = PgPoolOptions::new()
+            .after_connect({
+                let schema = schema.clone();
+                move |db, _| {
+                    let schema = schema.clone();
+                    Box::pin(async move {
+                        sqlx::query("SELECT set_config('search_path',$1,false)")
+                            .bind(schema)
+                            .execute(db)
+                            .await?;
+                        Ok(())
+                    })
+                }
+            })
+            .connect(&url)
+            .await?;
+        Ok((pool, admin, schema))
+    }
+
+    #[tokio::test]
+    async fn postgres_legacy_topup_and_payout_keep_capacity_and_replay_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pool, admin, schema) = isolated_pool().await?;
+        oteryn_db::MIGRATOR.run_to(20261203100000, &pool).await?;
+        let provider = TestProvider::new(&[42; 32])?;
+        let flags = PaymentFlags { enabled: true };
+        let payments = Payments::new(pool.clone(), provider.clone(), Active, flags);
+        let refunds = TestPaymentAdapter::new(pool.clone(), provider.clone(), flags);
+        let delivery = Delivery {
+            pool: pool.clone(),
+            payments_enabled: true,
+            wallet_enabled: true,
+        };
+
+        let mut promised = Vec::new();
+        for fits in [true, false] {
+            let payer: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,now(),'unused','active','en') RETURNING id",
+            )
+            .bind(format!("capacity-{fits}@example.invalid"))
+            .fetch_one(&pool)
+            .await?;
+            let balance = wallet::MAX_BALANCE - 50 + i64::from(!fits);
+            let mut opening = pool.begin().await?;
+            let opening_key = Uuid::now_v7();
+            sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+                .bind(payer)
+                .execute(&mut *opening)
+                .await?;
+            sqlx::query("INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'adjustment',$2,$3)")
+                .bind(opening_key).bind(payer).bind(balance).execute(&mut *opening).await?;
+            wallet::credit_in(&mut opening, opening_key, payer, balance).await?;
+            opening.commit().await?;
+
+            let intent = payments
+                .create_intent(
+                    payer,
+                    Amount {
+                        minor_units: 149,
+                        currency: "EUR".into(),
+                    },
+                )
+                .await?;
+            sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
+                        minor_units,currency,payment_intent_id) VALUES(uuidv7(),$1,'legacy',25,149,'EUR',$2)")
+                .bind(payer).bind(intent.id).execute(&pool).await?;
+            let event = PaymentEvent {
+                event_id: Uuid::now_v7().to_string(),
+                intent_id: intent.id,
+                provider_reference: intent.provider_reference,
+                amount: intent.amount,
+                state: IntentState::Succeeded,
+            };
+            let paid = serde_json::to_vec(&event)?;
+            assert_eq!(
+                payments.webhook(&paid, &provider.sign(&paid)?).await?,
+                WebhookOutcome::Applied
+            );
+            // Simulate a payout already promised by the pre-upgrade binary.
+            let payout = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO wallet_incoming_capacity(id,account_id,amount) VALUES($1,$2,25)",
+            )
+            .bind(payout)
+            .bind(payer)
+            .execute(&pool)
+            .await?;
+            let (id, kind, payload, attempts) = sqlx::query_as(
+                "SELECT id,kind,payload::text,attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+            ).bind(intent.id.to_string()).fetch_one(&pool).await?;
+            let job = Job {
+                id,
+                kind,
+                payload,
+                attempts,
+            };
+            promised.push((fits, payer, balance, event, job));
+        }
+        oteryn_db::migrate(&pool).await?;
+
+        for (fits, payer, balance, mut event, job) in promised {
+            let intent = event.intent_id;
+            for _ in 0..2 {
+                assert!(matches!(
+                    delivery.credit(&job).await?,
+                    DeliveryOutcome::Complete
+                ));
+            }
+            let refund: Option<Uuid> =
+                sqlx::query_scalar("SELECT operation_id FROM commerce_refunds WHERE intent_id=$1")
+                    .bind(intent)
+                    .fetch_optional(&pool)
+                    .await?;
+            if fits {
+                assert_eq!(refund, None);
+            } else {
+                let operation = refund.ok_or("refund was not queued")?;
+                let queued_operation: Uuid = sqlx::query_scalar(
+                    "SELECT (payload->>'operation')::uuid FROM outbox WHERE kind='commerce.refund' AND idempotency_key=$1",
+                ).bind(intent.to_string()).fetch_one(&pool).await?;
+                assert_eq!(queued_operation, operation);
+                refunds.deliver_refund(&pool, operation).await?;
+                refunds.deliver_refund(&pool, operation).await?;
+                assert_eq!(payments.intent(intent).await?.state, IntentState::Succeeded);
+                event.event_id = Uuid::now_v7().to_string();
+                event.state = IntentState::Refunded;
+                let body = serde_json::to_vec(&event)?;
+                let signature = provider.sign(&body)?;
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Applied
+                );
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                assert_eq!(payments.intent(intent).await?.state, IntentState::Refunded);
+                assert!(matches!(
+                    delivery.credit(&job).await?,
+                    DeliveryOutcome::Complete
+                ));
+                let audits: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM audit_log WHERE request_id=$1 AND
+                     action IN ('wallet.top_up.capacity_refund_queued','commerce.refund.dispatched')",
+                ).bind(operation).fetch_one(&pool).await?;
+                assert_eq!(audits, 2);
+            }
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+                .bind(payer)
+                .fetch_one(&mut *tx)
+                .await?;
+            assert_eq!(
+                wallet::reserved_incoming_capacity_in(&mut tx, payer).await?,
+                25
+            );
+            assert_eq!(wallet::incoming_capacity_in(&mut tx, payer).await?, 25);
+            let actual: i64 = sqlx::query_scalar(
+                "SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
+            )
+            .bind(payer)
+            .fetch_one(&mut *tx)
+            .await?;
+            assert_eq!(actual, balance + if fits { 25 } else { 0 });
+            let credits: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM wallet_operations WHERE id=$1")
+                    .bind(intent)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            assert_eq!(credits, i64::from(fits));
+            tx.commit().await?;
+        }
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn postgres_topup_delivery_serializes_with_staff_refund()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -301,28 +525,7 @@ mod tests {
             assert!(status.success());
             return Ok(());
         }
-        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
-        let admin = PgPool::connect(&url).await?;
-        let schema = format!("staff_topup_{}", Uuid::now_v7().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let pool = PgPoolOptions::new()
-            .after_connect({
-                let schema = schema.clone();
-                move |db, _| {
-                    let schema = schema.clone();
-                    Box::pin(async move {
-                        sqlx::query("SELECT set_config('search_path',$1,false)")
-                            .bind(schema)
-                            .execute(db)
-                            .await?;
-                        Ok(())
-                    })
-                }
-            })
-            .connect(&url)
-            .await?;
+        let (pool, admin, schema) = isolated_pool().await?;
         oteryn_db::migrate(&pool).await?;
         let provider = TestProvider::new(&[42; 32])?;
         let flags = PaymentFlags { enabled: true };

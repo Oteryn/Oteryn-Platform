@@ -248,6 +248,7 @@ struct CheckoutPage {
     state: String,
     awaiting: bool,
     sandbox: bool,
+    start_stripe: bool,
     refundable: bool,
     refund_request: Uuid,
 }
@@ -300,30 +301,16 @@ async fn page(
         return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
             .into_response();
     };
-    let stripe = !service.sandbox_enabled();
-    let returned = stripe && matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
-    let result = if !stripe || returned {
-        // Sandbox starts payment only on POST. Stripe returns display the
-        // local state, which is advanced by signed payment evidence.
-        service.checkout_status(account, order).await
-    } else {
-        service.checkout(account, order).await
-    };
-    let order = match result {
-        Ok(order) => order,
+    let (order, bound) = match service.checkout_status(account, order).await {
+        Ok(status) => status,
         Err(error) => return refusal(error),
     };
-    if stripe
-        && !returned
-        && let Some(url) = &order.checkout_url
-    {
-        // checkout() returns a validated Stripe URL only for an awaiting order.
-        return Redirect::to(url).into_response();
-    }
     let Ok(csrf) = session.csrf_token().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let sandbox = !stripe && order.sandbox;
+    let sandbox = bound && service.sandbox_enabled();
+    let awaiting = order.state == OrderState::AwaitingPayment;
+    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     oteryn_web::render(&CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
@@ -333,7 +320,8 @@ async fn page(
         coins: order.coins,
         price: order.price.display(),
         state: locale.text(order.display_state()),
-        awaiting: sandbox && order.state == OrderState::AwaitingPayment,
+        awaiting: sandbox && awaiting,
+        start_stripe: bound && !sandbox && awaiting && !returned,
         refundable: service.refunds_enabled()
             && order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()
@@ -361,6 +349,18 @@ async fn act(
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if decision.action == "stripe" {
+        return match service.start_stripe_checkout(account, order).await {
+            Ok(ready) if ready.state == OrderState::AwaitingPayment => {
+                ready.checkout_url.as_deref().map_or_else(
+                    || refusal(CoinError::Unavailable),
+                    |url| Redirect::to(url).into_response(),
+                )
+            }
+            Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(error) => refusal(error),
+        };
+    }
     if decision.action == "refund" {
         let (Some(request_id), Some(coins)) = (decision.refund_request, decision.coins) else {
             return StatusCode::BAD_REQUEST.into_response();

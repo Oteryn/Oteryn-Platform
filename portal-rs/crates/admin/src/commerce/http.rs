@@ -563,7 +563,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
         let (original, target, saved): (Uuid, Uuid, Value) = sqlx::query_as(
-            "SELECT actor_id,target_id,command FROM commerce_operations WHERE id=$1",
+            "SELECT actor_id,target_id,command FROM commerce_operations WHERE id=$1 AND actor_id IS NOT NULL",
         )
         .bind(id)
         .fetch_optional(&mut *tx)

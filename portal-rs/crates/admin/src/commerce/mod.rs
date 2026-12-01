@@ -309,7 +309,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         if inserted == 0 {
             let row = sqlx::query("SELECT actor_id,target_id,command,reason_sha256,result FROM commerce_operations WHERE id=$1 FOR UPDATE")
                 .bind(request.request_id).fetch_one(&mut *tx).await?;
-            if row.try_get::<Uuid, _>("actor_id")? != context.account
+            if row.try_get::<Option<Uuid>, _>("actor_id")? != Some(context.account)
                 || row.try_get::<Uuid, _>("target_id")? != request.target
                 || row.try_get::<Value, _>("command")? != command
                 || row.try_get::<String, _>("reason_sha256")? != hash
@@ -373,7 +373,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         let (original, target): (Uuid, Uuid) =
-            sqlx::query_as("SELECT actor_id,target_id FROM commerce_operations WHERE id=$1")
+            sqlx::query_as("SELECT actor_id,target_id FROM commerce_operations WHERE id=$1 AND actor_id IS NOT NULL")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?

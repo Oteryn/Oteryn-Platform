@@ -368,6 +368,13 @@ fn stripe_environment(environment: &str) -> bool {
     environment.starts_with("stripe:")
 }
 
+async fn lock_character_issuance(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
     let exponent: i16 = row.try_get("exponent")?;
     let state: String = row.try_get("state")?;
@@ -724,6 +731,10 @@ impl CoinPurchases {
             .bind(payer)
             .execute(&mut *tx)
             .await?;
+        if let Some(character) = character {
+            lock_character_issuance(&mut tx).await?;
+            ownership_result(self.host.ownership_in(&mut tx, payer, character).await)?;
+        }
         if maturity_enabled {
             // Retire unused incompatible quotes before counting the allowance.
             // Consumed quotes retain the exact evidence accepted by their orders.
@@ -1096,9 +1107,7 @@ impl CoinPurchases {
         }
         if request.character_id.is_some() {
             // Character services take the issuance fence before wallet locks.
-            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
-                .execute(&mut *tx)
-                .await?;
+            lock_character_issuance(&mut tx).await?;
         }
         // A reversal records its hold under the wallet row lock: share it, then
         // recheck, so a hold committed while this create waited is not missed.
@@ -1206,18 +1215,47 @@ impl CoinPurchases {
             .await
     }
 
-    /// Read the local status on return from Stripe.
+    /// Read the local checkout and whether the configured rail owns its binding.
     pub(crate) async fn checkout_status(
         &self,
         payer: Uuid,
         order: Uuid,
-    ) -> Result<CoinOrder, CoinError> {
+    ) -> Result<(CoinOrder, bool), CoinError> {
         self.enabled()?;
-        Ok(self.find_order(payer, order).await?.order)
+        let row = self.find_order(payer, order).await?;
+        let bound = self.checkout_binding(&row).await?;
+        Ok((row.order, bound))
+    }
+
+    async fn checkout_binding(&self, row: &OrderRow) -> Result<bool, CoinError> {
+        if row.environment != self.settings.environment
+            || stripe_environment(&row.environment) == self.provider.sandbox()
+        {
+            return Ok(false);
+        }
+        // Unstarted orders may have no intent yet. An existing intent must
+        // belong to the configured provider as well as the stored environment.
+        let provider: Option<String> =
+            sqlx::query_scalar("SELECT provider FROM payment_intents WHERE id=$1")
+                .bind(row.intent)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(provider.is_none_or(|provider| provider == self.provider.name()))
     }
 
     pub(crate) fn sandbox_enabled(&self) -> bool {
         self.provider.sandbox()
+    }
+
+    pub(crate) async fn start_stripe_checkout(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+    ) -> Result<CoinOrder, CoinError> {
+        if self.sandbox_enabled() {
+            return Err(CoinError::Forbidden);
+        }
+        self.checkout(payer, order).await
     }
 
     /// The hosted page can start checkout. A verified event settles payment.
@@ -1225,9 +1263,7 @@ impl CoinPurchases {
         self.enabled()?;
         let mut row = self.find_order(payer, order).await?;
         if row.order.state == OrderState::AwaitingPayment {
-            if stripe_environment(&row.environment) == self.provider.sandbox()
-                || (!self.provider.sandbox() && row.environment != self.settings.environment)
-            {
+            if !self.checkout_binding(&row).await? {
                 return Err(CoinError::Unavailable);
             }
             self.payable(payer, order, "checkout").await?;
@@ -1259,11 +1295,11 @@ impl CoinPurchases {
     ) -> Result<CoinOrder, CoinError> {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
+        if !self.sandbox_enabled() || !self.checkout_binding(&row).await? {
+            return Err(CoinError::Forbidden);
+        }
         if row.order.state != OrderState::AwaitingPayment {
             return Ok(row.order);
-        }
-        if stripe_environment(&row.environment) || !self.provider.sandbox() {
-            return Err(CoinError::Forbidden);
         }
         let has_policy = self.payable(payer, order, "sandbox_payment").await?;
         let intent = self

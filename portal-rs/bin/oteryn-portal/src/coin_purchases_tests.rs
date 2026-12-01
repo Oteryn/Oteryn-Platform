@@ -2689,6 +2689,24 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
     sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$1,'sale','TransferCharacterOwnership',$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}',$5,'TERMINAL')")
         .bind(Uuid::now_v7()).bind(payer).bind(foreign_payer).bind(mine).bind(receipt.to_string()).execute(&db.pool).await?;
     assert_eq!(host.ownership(payer, mine).await, Ownership::Owned);
+    let quotes = db
+        .count("SELECT count(*) FROM coin_purchase_quotes")
+        .await?;
+    assert_eq!(
+        get(
+            db.app(&service),
+            &format!("{API}/catalogue?character_id={mine}"),
+            &token,
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_quotes")
+            .await?,
+        quotes
+    );
     assert_eq!(
         post(
             db.app(&service),
