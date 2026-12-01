@@ -303,7 +303,7 @@ pub enum PrivilegeChange {
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
-    /// Rotates an anonymous session in place and clears its prior data.
+    /// Rotates an anonymous session in place, clears its data, and captures this request's client metadata.
     ResetAnonymous,
 }
 /// Prepared durable rotation. Apply to request memory only after its transaction commits.
@@ -471,6 +471,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     } else if matches!(change, PrivilegeChange::ResetAnonymous) {
         sqlx::query(
             "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data='{}'::jsonb,
+                 ip=$4::text::inet, user_agent_summary=$5,
                  sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp()
              WHERE id_hash=$1 AND account_id IS NULL
                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
@@ -478,6 +479,8 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         .bind(hash(&previous_id))
         .bind(hash(&id))
         .bind(&csrf)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
         .execute(&mut *tx)
         .await?
     } else {

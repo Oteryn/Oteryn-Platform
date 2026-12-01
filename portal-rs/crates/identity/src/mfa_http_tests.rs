@@ -205,6 +205,361 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_mfa_login_records_password_request_metadata()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use oteryn_player_api::account_feed::{PlayerReads, PrivateReads};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let Ok(lang) = std::env::var("MFA_LOGIN_METADATA_TEST") else {
+        for (mfa, lang) in [
+            ("false", "en"),
+            ("false", "pl"),
+            ("true", "en"),
+            ("true", "pl"),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mfa_http::tests::postgres_mfa_login_records_password_request_metadata",
+                    "--nocapture",
+                ])
+                .env("MFA_LOGIN_METADATA_TEST", lang)
+                .env("OTERYN_ACCOUNT_MFA", mfa)
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_SESSIONS", "true")
+                .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+                .env("OTERYN_ACCOUNT_EXPORT_ENABLED", "true")
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_TRUSTED_PROXY_MODE", "forwarded")
+                .env("TRUSTED_PROXIES", "192.0.2.10")
+                .status()?;
+            assert!(status.success(), "MFA metadata test ({mfa}, {lang})");
+        }
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let login_path = format!("/{lang}/login");
+    let challenge_path = format!("/{lang}/mfa/challenge");
+    let sessions_path = format!("/{lang}/account/sessions");
+    let export_path = format!("/{lang}/account/privacy/export");
+    let app = |pool: &PgPool| {
+        let app = crate::login_http::configured_router(pool.clone())
+            .merge(crate::credentials_http::configured_router(pool.clone()))
+            .merge(crate::export_http::router(
+                pool.clone(),
+                oteryn_identity::export::ExportConfig::configured(),
+            ));
+        configured(
+            crate::sessions_http::configured(app, pool.clone()),
+            pool.clone(),
+        )
+    };
+    let req = |method, path: &str, cookie: &str, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ORIGIN, "https://portal.example.test")
+            .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 10], 1234))))
+            .body(Body::from(body))
+    };
+    let get = |path: &str, cookie: &str| req("GET", path, cookie, String::new());
+    let post = |path: &str, cookie: &str, body| req("POST", path, cookie, body);
+    let send = async |app: &Router, request| app.clone().oneshot(request).await;
+    let html = async |response: Response| {
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 32768).await?.to_vec(),
+        )?)
+    };
+    let client = |mut request: Request<Body>, agent, ip| {
+        request
+            .headers_mut()
+            .insert(header::USER_AGENT, HeaderValue::from_static(agent));
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static(ip));
+        request
+    };
+    let cookie = |response: &Response| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|value| value.split(';').next())
+            .find(|value| value.starts_with(&format!("{}=", session::COOKIE_NAME)))
+            .ok_or("browser session cookie")?
+            .to_owned())
+    };
+    let csrf = |body: &str| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(body
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+            .ok_or("CSRF token")?
+            .to_owned())
+    };
+
+    let browser = app(pool)?;
+    let guest = send(
+        &browser,
+        client(get(&login_path, "")?, "Known Browser", "198.51.100.1"),
+    )
+    .await?;
+    assert_eq!(guest.status(), StatusCode::OK);
+    let guest_cookie = cookie(&guest)?;
+    let login_page = html(guest).await?;
+    let login_csrf = csrf(&login_page)?;
+    let password =
+        |token: &str| format!("_csrf={token}&email=browser%40example.test&password=test+password");
+
+    if !oteryn_identity::navigation::mfa_enabled() {
+        sqlx::query(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                     VALUES('browser@example.test',$1,'active',$2,now())",
+        )
+        .bind(oteryn_identity::password::hash("test password")?)
+        .bind(&lang)
+        .execute(pool)
+        .await?;
+        for path in [format!("/{lang}/mfa"), challenge_path] {
+            assert!(!login_page.contains(&path));
+            let missing = send(&browser, get(&path, &guest_cookie)?).await?;
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let signed_in = send(
+            &browser,
+            post(&login_path, &guest_cookie, password(&login_csrf))?,
+        )
+        .await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        let page = send(&browser, get(&sessions_path, &cookie(&signed_in)?)?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(!html(page).await?.contains("/mfa#remembered-devices"));
+        return db.close().await;
+    }
+
+    let (account, codes) = enroll_browser_account(&db, &Mfa::new(pool.clone(), [7; 32])).await?;
+    sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+        .bind(account)
+        .bind(&lang)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO web_known_devices(account_id,fingerprint) VALUES($1,$2)")
+        .bind(account)
+        .bind(Sha256::digest(b"Known Browser").to_vec())
+        .execute(pool)
+        .await?;
+    let login = |token: &str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(client(
+            post(&login_path, &guest_cookie, password(token))?,
+            "Updated Browser",
+            "198.51.100.2",
+        ))
+    };
+    let refused = send(&browser, login("invalid-csrf")?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let guest_row: (uuid::Uuid, String, String) = sqlx::query_as(
+        "SELECT session_id,user_agent_summary,host(ip) FROM web_sessions WHERE account_id IS NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(guest_row.1, "Known Browser");
+    assert_eq!(guest_row.2, "198.51.100.1");
+    let pending = send(&browser, login(&login_csrf)?).await?;
+    assert_eq!(pending.status(), StatusCode::FOUND);
+    assert_eq!(pending.headers()[header::LOCATION], challenge_path);
+    let pending_cookie = cookie(&pending)?;
+    assert_ne!(pending_cookie, guest_cookie);
+
+    drop(browser);
+    // Rebuild the portal with new database connections before submitting the second factor.
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(pool)
+        .await?;
+    let search_path = format!("{schema},pg_catalog");
+    let connection = || {
+        (*pool.connect_options())
+            .clone()
+            .options([("search_path", search_path.as_str())])
+    };
+    let restarted_pool = PgPool::connect_with(connection()).await?;
+    let browser = app(&restarted_pool)?;
+    let challenge = send(&browser, get(&challenge_path, &pending_cookie)?).await?;
+    assert_eq!(challenge.status(), StatusCode::OK);
+    let challenge = html(challenge).await?;
+    let challenge_csrf = csrf(&challenge)?;
+    let answer = |code: &str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(client(
+            post(
+                &challenge_path,
+                &pending_cookie,
+                format!("_csrf={challenge_csrf}&code={code}"),
+            )?,
+            "Challenge Browser",
+            "198.51.100.3",
+        ))
+    };
+    let refused = send(&browser, answer("bad-code")?).await?;
+    assert_eq!(refused.status(), StatusCode::FOUND);
+    assert_eq!(refused.headers()[header::LOCATION], challenge_path);
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT
+          (SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'),
+          (SELECT count(*) FROM email_outbox WHERE account_id=$1 AND template_kind='new-device')",
+        )
+        .bind(account)
+        .fetch_one(pool)
+    };
+    assert_eq!(counts().await?, (0, 0));
+    let signed_in = send(&browser, answer(&codes[0])?).await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    assert_ne!(signed_in.headers()[header::LOCATION], challenge_path);
+    let signed_in_cookie = cookie(&signed_in)?;
+    let audit: (uuid::Uuid, String, String) = sqlx::query_as(
+        "SELECT session_id,device,host(ip) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'",
+    ).bind(account).fetch_one(pool).await?;
+    assert_eq!(
+        (audit, counts().await?),
+        (
+            (guest_row.0, "Updated Browser".into(), "198.51.100.2".into()),
+            (1, 1)
+        )
+    );
+    let replay = send(&browser, answer(&codes[0])?).await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(counts().await?, (1, 1));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM web_known_devices WHERE account_id=$1 AND fingerprint=$2)",
+        )
+        .bind(account)
+        .bind(Sha256::digest(b"Updated Browser").to_vec())
+        .fetch_one(pool)
+        .await?
+    );
+
+    let list = send(&browser, get(&sessions_path, &signed_in_cookie)?).await?;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = html(list).await?;
+    assert!(list.contains(&format!("href=\"/{lang}/mfa#remembered-devices\"")));
+    for metadata in ["Updated Browser", "198.51.100.2"] {
+        assert_eq!(
+            list.matches(metadata).count(),
+            2,
+            "active session and login history"
+        );
+    }
+    assert!(!list.contains("Challenge Browser"));
+    let sudo = send(
+        &browser,
+        post(
+            &format!("/{lang}/account/sudo?continue=account-export"),
+            &signed_in_cookie,
+            format!("_csrf={}&current_password=test+password", csrf(&list)?),
+        )?,
+    )
+    .await?;
+    assert_eq!(sudo.status(), StatusCode::FOUND);
+    assert_eq!(sudo.headers()[header::LOCATION], export_path);
+    let sudo_cookie = cookie(&sudo)?;
+    let confirmation = send(&browser, get(&export_path, &sudo_cookie)?).await?;
+    assert_eq!(confirmation.status(), StatusCode::OK);
+    let confirmation = html(confirmation).await?;
+    let export = send(
+        &browser,
+        post(
+            &export_path,
+            &sudo_cookie,
+            format!("_csrf={}", csrf(&confirmation)?),
+        )?,
+    )
+    .await?;
+    assert_eq!(export.status(), StatusCode::OK);
+    let export: serde_json::Value =
+        serde_json::from_slice(&to_bytes(export.into_body(), 1024 * 1024).await?)?;
+    for collection in ["sessions", "security_events"] {
+        assert_eq!(export[collection][0]["device"], "Updated Browser");
+        assert_eq!(export[collection][0]["ip"], "198.51.100.2");
+    }
+
+    assert_eq!(
+        export["web_known_devices"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(export["email_outbox"][0]["template_kind"], "new-device");
+    assert!(
+        export["notifications"][0]["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("Updated Browser"))
+    );
+
+    let expected_subject = if lang == "pl" {
+        "Nowe urządzenie"
+    } else {
+        "New device"
+    };
+    let feed = PrivateReads {
+        pool: restarted_pool.clone(),
+        money_enabled: false,
+        wallet: None,
+    }
+    .feed(account, 10, true)
+    .await
+    .map_err(|status| status.to_string())?;
+    assert_eq!(feed.len(), 1);
+    assert_eq!(feed[0].subject, expected_subject);
+    assert!(feed[0].body.contains("Updated Browser"));
+    drop(browser);
+    restarted_pool.close().await;
+    // Simulate a worker stopping after claim. A new worker must deliver the
+    // existing alert once when that lease expires.
+    let claimed = oteryn_db::outbox::claim(pool, 1, 60).await?;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].kind, oteryn_notify::EMAIL_JOB);
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(claimed[0].id)
+        .execute(pool)
+        .await?;
+    let worker_pool = PgPool::connect_with(connection()).await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let mut worker = crate::worker::Registry::default();
+    worker.notifications(oteryn_notify::Delivery {
+        notifications: oteryn_identity::sessions::security_notifications(worker_pool.clone())
+            .map_err(|error| error.to_string())?,
+        sender: sender.clone(),
+    })?;
+    assert_eq!(worker.batch(&worker_pool).await?, 1);
+    assert_eq!(worker.batch(&worker_pool).await?, 0);
+    {
+        let sent = sender.emails.lock().map_err(|_| "capture lock")?;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subject, expected_subject);
+        assert!(sent[0].text.contains("Updated Browser"));
+    }
+    let job: (String, i32) = sqlx::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+        .bind(claimed[0].id)
+        .fetch_one(&worker_pool)
+        .await?;
+    assert_eq!(job, ("done".into(), 2));
+    worker_pool.close().await;
+    db.close().await
+}
+
 async fn enroll_browser_account(
     db: &database::Database,
     mfa: &Mfa,
