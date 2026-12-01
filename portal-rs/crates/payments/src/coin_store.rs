@@ -2649,6 +2649,181 @@ pub(super) mod cutover_tests {
     }
 
     #[tokio::test]
+    async fn postgres_sandbox_refund_recovers_after_final_lease_expires() -> TestResult {
+        use crate::refund_policy::{Dispatch, JOB_KIND, Refund, Refusal};
+        use oteryn_db::outbox::{self, Cleanup};
+
+        for (environment, wrong_environment) in [("testing", "preprod"), ("preprod", "testing")] {
+            let db = Fixture::open().await?;
+            let lookup = |environment: &str, enabled: bool, key: &str| {
+                match key {
+                    "PORTAL_COIN_PURCHASES_ENABLED" => Some("true"),
+                    "OTERYN_REFUNDS_ENABLED" if enabled => Some("true"),
+                    "OTERYN_ENV" => Some(environment),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            };
+            let settings = CoinSettings {
+                environment: environment.into(),
+                ..db.service.settings.clone()
+            };
+            let payer = db.payer;
+            let service = super::super::CoinPurchases::new(
+                db.pool.clone(),
+                settings,
+                TestProvider::new(&[9; 32])?,
+                Arc::new(Host(db.pool.clone())),
+            )
+            .with_test_maturity()
+            .with_test_refunds(environment);
+            let mut refunds = Vec::new();
+            for _ in 0..2 {
+                let catalogue = service.catalogue(payer, None).await?;
+                let package = catalogue.packages.first().ok_or("missing package")?;
+                let order = service
+                    .create_order(
+                        payer,
+                        &CoinOrderRequest {
+                            request_id: Uuid::now_v7(),
+                            package_id: package.id,
+                            quote_id: package.quote_id,
+                            character_id: None,
+                        },
+                    )
+                    .await?;
+                service
+                    .sandbox_complete(payer, order.order_id, true)
+                    .await?;
+                let id = Uuid::now_v7();
+                assert_eq!(
+                    service.refund_order(payer, order.order_id, id, 0).await,
+                    Err(Refusal::InvalidAmount)
+                );
+                refunds.push(service.refund_order(payer, order.order_id, id, 40).await?);
+            }
+            sqlx::query("UPDATE outbox SET max_attempts=1 WHERE kind=$1")
+                .bind(JOB_KIND)
+                .execute(&db.pool)
+                .await?;
+            let jobs = outbox::claim(&db.pool, 5, 60).await?;
+            assert_eq!(jobs.len(), 2);
+            let [settled, unsettled] = refunds.as_slice() else {
+                return Err("expected two refund bookings".into());
+            };
+            let settled_job = jobs
+                .iter()
+                .find(|job| {
+                    serde_json::from_str::<Refund>(&job.payload).ok().as_ref() == Some(settled)
+                })
+                .ok_or("missing settled job")?;
+            let unsettled_job = jobs
+                .iter()
+                .find(|job| job.id != settled_job.id)
+                .ok_or("missing unsettled job")?;
+            let dispatch =
+                Dispatch::configured(db.pool.clone(), |key| lookup(environment, true, key))
+                    .ok_or("sandbox delivery was not configured")?;
+            dispatch.deliver(settled_job).await?;
+            drop(dispatch);
+
+            // Both owners exit with the final lease unacknowledged. A fresh worker
+            // connection must distinguish settlement from an unattempted payout.
+            sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE kind=$1")
+                .bind(JOB_KIND)
+                .execute(&db.pool)
+                .await?;
+            let options = db.pool.connect_options().as_ref().clone();
+            let worker =
+                PgPool::connect_with(options.options([("search_path", db.schema.as_str())]))
+                    .await?;
+            assert!(outbox::claim(&worker, 5, 60).await?.is_empty());
+            let status = async |id| -> TestResult<(String, i32, Option<String>)> {
+                Ok(
+                    sqlx::query_as("SELECT state,attempts,last_error FROM outbox WHERE id=$1")
+                        .bind(id)
+                        .fetch_one(&worker)
+                        .await?,
+                )
+            };
+            let dead = (
+                "dead".into(),
+                1,
+                Some("lease expired on final attempt".into()),
+            );
+            assert_eq!(status(settled_job.id).await?, dead);
+            assert_eq!(status(unsettled_job.id).await?, dead);
+            assert!(!outbox::finish(&db.pool, settled_job, None, false).await?);
+            assert!(
+                Dispatch::configured(worker.clone(), |key| lookup(environment, false, key))
+                    .is_none()
+            );
+            assert!(
+                Dispatch::configured_recovery(worker.clone(), |key| lookup(
+                    environment,
+                    false,
+                    key
+                ))
+                .is_none()
+            );
+
+            let cleanup =
+                Dispatch::configured_recovery(worker.clone(), |key| lookup(environment, true, key))
+                    .ok_or("sandbox recovery was not configured")?;
+            let wrong_cleanup = Dispatch::configured_recovery(worker.clone(), |key| {
+                lookup(wrong_environment, true, key)
+            })
+            .ok_or("other sandbox environment was not configured")?;
+            wrong_cleanup.clean().await?;
+            assert_eq!(status(settled_job.id).await?, dead);
+
+            // The right request ID alone cannot acknowledge a mismatched booking.
+            sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{coins}','41') WHERE id=$1")
+                .bind(settled_job.id)
+                .execute(&db.pool)
+                .await?;
+            assert_eq!(cleanup.clean().await, Err(Error::InvalidInput.to_string()));
+            assert_eq!(status(settled_job.id).await?, dead);
+            sqlx::query("UPDATE outbox SET payload=$2::text::jsonb,run_after=now() WHERE id=$1")
+                .bind(settled_job.id)
+                .bind(&settled_job.payload)
+                .execute(&db.pool)
+                .await?;
+            cleanup.clean().await?;
+            cleanup.clean().await?;
+            assert_eq!(status(settled_job.id).await?, ("done".into(), 1, None));
+            assert_eq!(status(unsettled_job.id).await?, dead);
+            let evidence: (String, String, i64, i64, i64) = sqlx::query_as(
+                "SELECT o.code,i.state,
+                    (SELECT count(*) FROM audit_log WHERE action='coin_purchase.refund_dispatched' AND request_id=$1),
+                    (SELECT count(*) FROM wallet_operations WHERE reason='coin-purchase-refund' AND id=$1),
+                    (SELECT count(*) FROM wallet_incoming_capacity WHERE id=$2)
+                 FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+                 WHERE o.id=$3",
+            )
+            .bind(settled.request_id)
+            .bind(unsettled.request_id)
+            .bind(settled.order)
+            .fetch_one(&worker)
+            .await?;
+            assert_eq!(
+                evidence,
+                (
+                    "COIN_ORDER_PARTIALLY_REFUNDED".into(),
+                    "succeeded".into(),
+                    1,
+                    1,
+                    1
+                )
+            );
+            worker.close().await;
+            db.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn refund_after_full_reversal_restores_the_surplus_exactly_once() -> TestResult {
         let mut db = Fixture::open().await?;
         db.service.coin_maturity = true;

@@ -140,14 +140,17 @@ impl Dispatch {
         Self::configured_stripe(pool, lookup)
     }
 
+    /// Sandbox recovery acknowledges committed settlements.
     /// Stripe readback remains available when voluntary refunds are disabled.
     /// An undispatched booking requires the refund flag for its first POST.
     pub fn configured_recovery(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<impl outbox::Cleanup> {
-        if CoinSettings::from_lookup(&lookup).enabled {
-            return None;
+        let sandbox = CoinSettings::from_lookup(&lookup);
+        if sandbox.enabled {
+            return (lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true"))
+                .then(|| Self::for_checkout(pool, sandbox.environment, None));
         }
         Self::configured_stripe(pool, &lookup).map(|dispatch| dispatch.with_recovery_policy(lookup))
     }
@@ -363,6 +366,7 @@ impl Dispatch {
                 }
             }
             Some(stripe) => return self.recover_stripe(stripe, refund, tagged).await,
+            None if mode == DispatchMode::Recovery => return Err(Error::Unavailable),
             None if send => RefundOutcome::Paid(crate::TestProvider::refund_reference(
                 refund.intent,
                 &refund.amount,
@@ -685,22 +689,30 @@ impl outbox::Cleanup for Dispatch {
 
 impl Dispatch {
     async fn recover_dead(&self) -> Result<(), Error> {
-        let Some(stripe) = &self.stripe else {
-            return Ok(());
-        };
+        let sandbox = self.stripe.is_none();
         // Settlement releases the reservation and records a durable disposition.
-        // Recover either state without resetting the POST budget.
+        // Sandbox can acknowledge that disposition. Stripe can also read back
+        // an outstanding reservation without resetting the POST budget.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
-                 JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
-                   AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
+                   AND o.environment=$2
                    AND (
-                       EXISTS (SELECT FROM wallet_incoming_capacity w
+                       ($5 AND j.payload->>'order'=o.id::text
+                           AND j.payload->>'intent'=o.payment_intent_id::text
+                           AND EXISTS (SELECT FROM payment_intents i
+                                       WHERE i.id=o.payment_intent_id AND i.provider='test'))
+                       OR (NOT $5 AND EXISTS (
+                           SELECT FROM stripe_capture_evidence c
+                           WHERE c.order_id=o.id AND c.environment=$2 AND c.merchant=$3
+                       ))
+                   )
+                   AND (
+                       (NOT $5 AND EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
-                                 AND w.account_id=o.payer_account_id)
+                                 AND w.account_id=o.payer_account_id))
                        OR EXISTS (
                            SELECT FROM audit_log a
                            WHERE a.request_id=CASE
@@ -717,8 +729,9 @@ impl Dispatch {
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
-        .bind(stripe.merchant())
+        .bind(self.stripe.as_ref().and_then(StripeProvider::merchant))
         .bind(DISPOSITION_ACTIONS)
+        .bind(sandbox)
         .fetch_optional(&self.pool)
         .await?;
         let Some((job, order_key, payload)) = job else {
@@ -731,6 +744,41 @@ impl Dispatch {
         self.dispatch(&refund, DispatchMode::Recovery).await?;
         sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
             .bind(job).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sandbox_refund_recovery_requires_both_flags_and_a_sandbox_environment()
+    -> Result<(), sqlx::Error> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (environment, purchases, refunds, expected) in [
+            ("testing", "true", "true", true),
+            ("preprod", "true", "true", true),
+            ("testing", "true", "false", false),
+            ("testing", "false", "true", false),
+            ("production", "true", "true", false),
+        ] {
+            let recovery = Dispatch::configured_recovery(pool.clone(), |key| {
+                match key {
+                    "OTERYN_ENV" => Some(environment),
+                    "PORTAL_COIN_PURCHASES_ENABLED" => Some(purchases),
+                    "OTERYN_REFUNDS_ENABLED" => Some(refunds),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            });
+            assert_eq!(
+                recovery.is_some(),
+                expected,
+                "{environment} {purchases} {refunds}"
+            );
+        }
         Ok(())
     }
 }
