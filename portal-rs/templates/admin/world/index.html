@@ -28,7 +28,18 @@
 <label class="op-stack">{{ labels.compare }} <input class="op-input" name="compare" value="{{ comparison }}" type="text" size="20" maxlength="36"></label><label class="op-stack">{{ labels.page }} <input class="op-input" type="number" name="page" min="1" max="10000" value="{{ number }}"></label><button class="op-button">{{ labels.inspect }}</button></form>{% endif %}
 {% if !selected.is_empty() %}
 <h2>{{ labels.version }}</h2><p><code>{{ selected }}</code></p>{% for v in versions %}{% if v.id.to_string() == selected %}<p><code>{{ v.source_commit }}</code></p>{% endif %}{% endfor %}
-{% if can_publish %}<form class="op-stack" method="post" action="/admin/world"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="publish"><input type="hidden" name="version" value="{{ selected }}"><button class="op-button">{{ labels.publish }}</button></form>{% endif %}
+{% if let Some(id) = publication_id %}
+<form class="op-stack" method="post" action="/admin/world">
+{% if legacy_active != active %}<p>{{ labels.legacy_active }}: {% if legacy_active.is_empty() %}{{ labels.unavailable }}{% else %}<code>{{ legacy_active }}</code>{% endif %}</p>{% endif %}
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="action" value="publish">
+<input type="hidden" name="version" value="{{ selected }}">
+<input type="hidden" name="expected_active" value="{{ legacy_active }}">
+<input type="hidden" name="expected_revision" value="{{ legacy_revision }}">
+<input type="hidden" name="publication_id" value="{{ id }}">
+<button class="op-button">{{ labels.publish }}</button>
+</form>
+{% endif %}
 {% if let Some(snapshot) = rollback_target %}<form class="op-stack" method="post" action="/admin/world"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="rollback"><input type="hidden" name="version" value="{{ selected }}"><p><code>{{ snapshot }}</code></p><button class="op-button">{{ labels.rollback }}</button></form>{% endif %}
 <h2>{{ labels.validation }}</h2><div class="op-table-wrap" role="region" aria-label="{{ labels.validation }}" tabindex="0"><pre>{{ report }}</pre></div><h2>{{ labels.entities }}</h2>
 {% for row in rows %}<article class="op-stack"><h3>{{ row.kind }} / {{ row.key }}</h3>

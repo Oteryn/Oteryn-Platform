@@ -3,6 +3,7 @@ version = Wersja
 compare = Porównaj z wersją (opcjonalnie)
 inspect = Sprawdź
 active = Aktywna wersja
+legacy_active = Aktywna wersja starszego katalogu
 publish = Opublikuj tę wersję
 entities = Encje
 allowed = Dopuszczona

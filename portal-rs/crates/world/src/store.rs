@@ -357,13 +357,16 @@ async fn lock_active(
 
 /// The caller holds the active-pointer row lock. Puzzle publication takes a
 /// share lock on that same row before inserting its immutable definition.
+/// The admin form uses updated_at as its revision, including when a previous version becomes active again.
 pub(crate) async fn switch_active(
     tx: &mut Transaction<'_, Postgres>,
     version: Uuid,
     active: Option<Uuid>,
 ) -> Result<(), WorldError> {
     let result = sqlx::query(
-        "UPDATE world_active_version SET version_id=$1,previous_version_id=$2,updated_at=now()
+        "UPDATE world_active_version
+         SET version_id=$1, previous_version_id=$2,
+             updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
          WHERE singleton AND NOT EXISTS (
             SELECT 1 FROM puzzles_daily
             WHERE day=(clock_timestamp() AT TIME ZONE 'UTC')::date

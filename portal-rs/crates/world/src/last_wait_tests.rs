@@ -114,6 +114,10 @@ async fn postgres_last_wait_grant_expiry_rolls_back_world() -> TestResult {
         .await?;
     let pool = db.pool.clone();
     let context = db.context;
+    let revision = super::legacy_head(&db.pool)
+        .await
+        .map_err(|status| status.to_string())?
+        .revision;
     let result = audit_wait(&db.pool, context, async move {
         let panel = super::Panel {
             auth: std::sync::Arc::new(Authorizer::new(
@@ -129,6 +133,9 @@ async fn postgres_last_wait_grant_expiry_rolls_back_world() -> TestResult {
             super::ChangeForm {
                 action: "publish".into(),
                 version,
+                expected_active: Some(String::new()),
+                expected_revision: Some(revision),
+                publication_id: Some(Uuid::now_v7()),
                 kind: None,
                 key: None,
                 allowed: None,

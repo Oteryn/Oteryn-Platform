@@ -15,16 +15,20 @@ async fn disabled_router_refuses_before_database() {
         oteryn_admin::web::PendingAuthentication,
         oteryn_admin::web::PendingAuthentication,
     );
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/admin/world")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for method in [axum::http::Method::GET, axum::http::Method::POST] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/admin/world")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }
 #[test]
 fn translations_and_bad_names() {
@@ -82,11 +86,14 @@ fn app(pool: PgPool, identity: Identity) -> Router {
     )
 }
 async fn get(app: Router, uri: &str) -> Response {
+    get_in(app, uri, "en").await
+}
+async fn get_in(app: Router, uri: &str, lang: &str) -> Response {
     use tower::ServiceExt;
     app.oneshot(
         Request::get(uri)
             .header("host", "staff.test")
-            .header("accept-language", "en")
+            .header("accept-language", lang)
             .body(axum::body::Body::empty())
             .unwrap(),
     )
@@ -97,39 +104,44 @@ async fn post(app: Router, cookie: &str, csrf: &str, body: String) -> Response {
     post_to(app, "/admin/world", cookie, csrf, body).await
 }
 async fn post_to(app: Router, path: &str, cookie: &str, csrf: &str, body: String) -> Response {
+    send_form(app, path, cookie, Some(csrf), body).await
+}
+async fn send_form(
+    app: Router,
+    path: &str,
+    cookie: &str,
+    csrf: Option<&str>,
+    body: String,
+) -> Response {
     use tower::ServiceExt;
-    app.oneshot(
-        Request::post(path)
-            .header("host", "staff.test")
-            .header("origin", "https://staff.test")
-            .header("cookie", cookie)
-            .header("x-csrf-token", csrf)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(axum::body::Body::from(body))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+    let mut request = Request::post(path)
+        .header("host", "staff.test")
+        .header("origin", "https://staff.test")
+        .header("cookie", cookie)
+        .header("content-type", "application/x-www-form-urlencoded");
+    if let Some(token) = csrf {
+        request = request.header("x-csrf-token", token);
+    }
+    app.oneshot(request.body(axum::body::Body::from(body)).unwrap())
+        .await
+        .unwrap()
 }
 
-#[tokio::test]
-async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
-    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    use axum::body::to_bytes;
-    use oteryn_admin::rbac::AccountState;
-    use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
-    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
-        eprintln!("SKIPPED PostgreSQL T14C test: PORTAL_TEST_DATABASE_URL is unset");
-        return;
-    };
-    let root = PgPool::connect(&url).await.unwrap();
+async fn admin_db(url: &str) -> (PgPool, PgPool, String) {
+    use sqlx::AssertSqlSafe;
+    let root = PgPool::connect(url).await.unwrap();
     let schema = format!("world_admin_{}", Uuid::now_v7().simple());
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&root)
         .await
         .unwrap();
-    let path = schema.clone();
-    let pool = PgPoolOptions::new()
+    let pool = admin_pool(url, &schema).await;
+    (root, pool, schema)
+}
+
+async fn admin_pool(url: &str, schema: &str) -> PgPool {
+    let path = schema.to_owned();
+    sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
         .after_connect(move |c, _| {
             let path = path.clone();
@@ -141,9 +153,342 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect(url)
+        .await
+        .unwrap()
+}
+
+async fn close_admin_db(root: PgPool, pool: PgPool, schema: String) {
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
         .await
         .unwrap();
+    root.close().await;
+}
+
+struct PublicationForm {
+    cookie: String,
+    csrf: String,
+    body: String,
+}
+
+impl PublicationForm {
+    async fn submit(&self, app: &Router) -> Response {
+        send_form(
+            app.clone(),
+            "/admin/world",
+            &self.cookie,
+            None,
+            self.body.clone(),
+        )
+        .await
+    }
+}
+
+async fn publication_form(app: &Router, version: Uuid, lang: &str) -> PublicationForm {
+    let response = get_in(
+        app.clone(),
+        &format!("/admin/world?version={version}"),
+        lang,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = axum::body::to_bytes(response.into_body(), 200000)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+    let form = html
+        .split("</form>")
+        .find(|part| part.contains("name=\"action\" value=\"publish\""))
+        .unwrap();
+    let fields: Vec<_> = form
+        .split("<input type=\"hidden\" name=\"")
+        .skip(1)
+        .map(|field| {
+            let (name, value) = field.split_once("\" value=\"").unwrap();
+            (name, value.split('"').next().unwrap())
+        })
+        .collect();
+    let csrf = fields.iter().find(|(name, _)| *name == "_csrf").unwrap().1;
+    let body = fields
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    PublicationForm {
+        cookie,
+        csrf: csrf.to_owned(),
+        body,
+    }
+}
+
+#[tokio::test]
+async fn postgres_staff_world_navigation_follows_flag() {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap();
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (root, pool, schema) = admin_db(&url).await;
+    oteryn_db::migrate(&pool).await.unwrap();
+    let identity = Identity {
+        account: Uuid::now_v7(),
+        mfa: true,
+        state: oteryn_admin::rbac::AccountState::Active,
+    };
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(identity.account).execute(&pool).await.unwrap();
+    let app = oteryn_admin::web::router(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity,
+    );
+    let enabled = std::env::var("OTERYN_WORLD_ADMIN").as_deref() == Ok("true");
+    for lang in ["pl", "en"] {
+        let response = get_in(app.clone(), "/admin", lang).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 200000)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert_eq!(html.contains("href=\"/admin/world\""), enabled);
+    }
+    close_admin_db(root, pool, schema).await;
+}
+
+#[tokio::test]
+async fn postgres_legacy_publication_replay_preserves_newer_head() {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap();
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (root, pool, schema) = admin_db(&url).await;
+    oteryn_db::MIGRATOR
+        .run_to(20261215000639, &pool)
+        .await
+        .unwrap();
+    let first = Identity {
+        account: Uuid::now_v7(),
+        mfa: true,
+        state: oteryn_admin::rbac::AccountState::Active,
+    };
+    let second = Identity {
+        account: Uuid::now_v7(),
+        ..first.clone()
+    };
+    for identity in [&first, &second] {
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+            .bind(identity.account).execute(&pool).await.unwrap();
+    }
+    let original = Uuid::now_v7();
+    let destination = Uuid::now_v7();
+    let newer = Uuid::now_v7();
+    for version in [original, destination, newer] {
+        sqlx::query(
+            "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('a',40),'ready')",
+        )
+        .bind(version)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
+        .bind(original)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES($1,'world.publish',$2,'{\"version\":null}',$3,uuidv7())",
+    )
+    .bind(first.account)
+    .bind(original.to_string())
+    .bind(json!({"version":original}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+    for version in [original, destination, newer] {
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'test','entry','{}',true)")
+            .bind(version).execute(&pool).await.unwrap();
+    }
+    let store = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
+    store.allow("test", "entry").await.unwrap();
+
+    let first_app = app(pool.clone(), first.clone());
+    let second_pool = admin_pool(&url, &schema).await;
+    let second_app = app(second_pool.clone(), second.clone());
+    let form = publication_form(&first_app, destination, "pl").await;
+    assert!(form.body.contains(&format!("expected_active={original}")));
+    let stale = publication_form(&first_app, newer, "pl").await;
+    assert_eq!(
+        form.submit(&first_app).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(store.active_version_id().await.unwrap(), Some(destination));
+    assert_eq!(
+        form.submit(&first_app).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        stale.submit(&first_app).await.status(),
+        StatusCode::CONFLICT
+    );
+    let rollback_stale = publication_form(&second_app, original, "en").await;
+    let second_form = publication_form(&second_app, newer, "en").await;
+    assert!(
+        second_form
+            .body
+            .contains(&format!("expected_active={destination}"))
+    );
+    assert_eq!(
+        second_form.submit(&second_app).await.status(),
+        StatusCode::SEE_OTHER
+    );
+
+    // Recreate the first service against persisted sessions and publication receipts.
+    drop(first_app);
+    drop(store);
+    pool.close().await;
+    let pool = admin_pool(&url, &schema).await;
+    let first_app = app(pool.clone(), first);
+    let replay = form.submit(&first_app).await;
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(replay.headers()[header::LOCATION], "/admin/world");
+
+    let wrong_csrf = form.body.replace(&form.csrf, "invalid");
+    assert_eq!(
+        send_form(
+            first_app.clone(),
+            "/admin/world",
+            &form.cookie,
+            None,
+            wrong_csrf
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let wrong_actor = form.body.replace(&form.csrf, &second_form.csrf);
+    assert_eq!(
+        send_form(
+            second_app.clone(),
+            "/admin/world",
+            &second_form.cookie,
+            None,
+            wrong_actor
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    for (body, status) in [
+        (
+            form.body.replace(
+                &format!("version={destination}"),
+                &format!("version={newer}"),
+            ),
+            StatusCode::CONFLICT,
+        ),
+        (
+            form.body.replace(
+                &format!("expected_active={original}"),
+                "expected_active=invalid",
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            format!("action=publish&version={destination}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            post(first_app.clone(), &form.cookie, &form.csrf, body)
+                .await
+                .status(),
+            status
+        );
+    }
+    let pointers: (Uuid, Uuid) = sqlx::query_as(
+        "SELECT version_id,previous_version_id FROM world_active_version WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pointers, (newer, destination));
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='world.publish'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 3);
+    let store = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
+    let listed = store.list_by_kind("test", None, 10).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].version_id, newer);
+    assert_eq!(
+        store
+            .get_entity("test", "entry")
+            .await
+            .unwrap()
+            .unwrap()
+            .version_id,
+        newer
+    );
+    assert_eq!(
+        store.public_snapshot(&["test"]).await.unwrap().unwrap().0,
+        newer
+    );
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        store
+            .get_entity_locked(&mut tx, "test", "entry")
+            .await
+            .unwrap()
+            .unwrap()
+            .version_id,
+        newer
+    );
+    tx.rollback().await.unwrap();
+    let panel = get(first_app, "/admin/world").await;
+    let html = axum::body::to_bytes(panel.into_body(), 200000)
+        .await
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&html)
+            .unwrap()
+            .contains(&format!("<p>Active version: <code>{newer}</code></p>"))
+    );
+
+    assert_eq!(store.rollback().await.unwrap(), destination);
+    assert_eq!(
+        rollback_stale.submit(&second_app).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.active_version_id().await.unwrap(), Some(destination));
+    second_pool.close().await;
+    close_admin_db(root, pool, schema).await;
+}
+
+#[tokio::test]
+async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    use axum::body::to_bytes;
+    use oteryn_admin::rbac::AccountState;
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED PostgreSQL T14C test: PORTAL_TEST_DATABASE_URL is unset");
+        return;
+    };
+    let (root, pool, schema) = admin_db(&url).await;
     oteryn_db::migrate(&pool).await.unwrap();
     let identity = Identity {
         account: Uuid::now_v7(),
@@ -257,7 +602,14 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
         .status(),
         StatusCode::NOT_FOUND
     );
-    let publish = format!("action=publish&version={two}");
+    let publish = publication_form(&app(pool.clone(), identity.clone()), two, "en")
+        .await
+        .body;
+    let publish = publish
+        .split('&')
+        .filter(|field| !field.starts_with("_csrf="))
+        .collect::<Vec<_>>()
+        .join("&");
     assert_eq!(
         post(
             app(pool.clone(), identity.clone()),
@@ -274,7 +626,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             app(pool.clone(), identity.clone()),
             &cookie,
             csrf,
-            format!("action=publish&version={failed}")
+            publish.replace(&format!("version={two}"), &format!("version={failed}"))
         )
         .await
         .status(),
@@ -471,6 +823,9 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     .unwrap();
     assert_eq!(audits, 1);
     assert_eq!(store.active_version_id().await.unwrap(), Some(two));
+    let restore = publication_form(&app(pool.clone(), identity.clone()), one, "en")
+        .await
+        .body;
     // An audit failure must roll back the pointer and visibility change.
     sqlx::query("CREATE FUNCTION fail_world_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test audit failure'; END; $$").execute(&pool).await.unwrap();
     sqlx::query("CREATE TRIGGER fail_world_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_world_audit()").execute(&pool).await.unwrap();
@@ -479,7 +834,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             app(pool.clone(), identity.clone()),
             &cookie,
             csrf,
-            format!("action=publish&version={one}")
+            restore.clone()
         )
         .await
         .status(),
@@ -506,7 +861,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             app(pool.clone(), identity.clone()),
             &cookie,
             csrf,
-            format!("action=publish&version={one}"),
+            restore.clone(),
         )
         .await
         .status(),
@@ -532,7 +887,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             app(pool.clone(), identity.clone()),
             &cookie,
             csrf,
-            format!("action=publish&version={one}")
+            restore.clone()
         )
         .await
         .status(),
@@ -549,12 +904,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await
-        .unwrap();
-    root.close().await;
+    close_admin_db(root, pool, schema).await;
 }
 
 // Native review runs in its own schema: the exact-rollback flow above leaves an

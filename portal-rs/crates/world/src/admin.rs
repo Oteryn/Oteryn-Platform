@@ -179,6 +179,22 @@ struct Difference {
     before: String,
     after: String,
 }
+#[derive(PartialEq, serde::Serialize, sqlx::FromRow)]
+struct LegacyHead {
+    version: Option<Uuid>,
+    revision: i64,
+}
+
+async fn legacy_head<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<LegacyHead, StatusCode> {
+    sqlx::query_as(
+        "SELECT version_id AS version, (extract(epoch FROM updated_at) * 1000000)::bigint AS revision
+         FROM world_active_version WHERE singleton",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(unavailable)
+}
+
 #[derive(Template)]
 #[template(path = "admin/world/index.html", config = "src/admin_askama.toml")]
 struct Page {
@@ -187,7 +203,9 @@ struct Page {
     csrf: String,
     versions: Vec<Version>,
     candidates: Vec<Candidate>,
-    can_publish: bool,
+    publication_id: Option<Uuid>,
+    legacy_active: String,
+    legacy_revision: i64,
     rollback_target: Option<String>,
     rollback_paused: bool,
     can_change_visibility: bool,
@@ -208,6 +226,7 @@ struct Labels {
     compare: String,
     inspect: String,
     active: String,
+    legacy_active: String,
     publish: String,
     rollback: String,
     rollback_paused: String,
@@ -433,10 +452,8 @@ async fn load_page<A: AccountStateReader>(
     }
     let offset = i64::from(number - 1) * 200;
     let store = WorldStore::new(s.pool.clone(), WorldOptions { enabled: s.enabled });
-    let legacy_active = store
-        .active_version_id()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let legacy_head = legacy_head(&s.pool).await?;
+    let legacy_active = legacy_head.version;
     let (catalog_active, rollback_paused): (Option<Uuid>, bool) = sqlx::query_as(
         "SELECT v.version_id,p.rollback_selected AND p.snapshot_id IS NOT NULL
          FROM world_catalog_publication p LEFT JOIN world_catalog_versions v USING(snapshot_id)
@@ -560,6 +577,7 @@ async fn load_page<A: AccountStateReader>(
             compare,
             inspect,
             active,
+            legacy_active,
             publish,
             rollback,
             rollback_paused,
@@ -614,7 +632,9 @@ async fn load_page<A: AccountStateReader>(
         },
         versions,
         candidates,
-        can_publish,
+        publication_id: can_publish.then(Uuid::now_v7),
+        legacy_active: legacy_active.map(|v| v.to_string()).unwrap_or_default(),
+        legacy_revision: legacy_head.revision,
         rollback_target,
         rollback_paused: rollback_paused && rollback_source.is_some(),
         can_change_visibility,
@@ -632,6 +652,9 @@ async fn load_page<A: AccountStateReader>(
 struct ChangeForm {
     action: String,
     version: Uuid,
+    expected_active: Option<String>,
+    expected_revision: Option<i64>,
+    publication_id: Option<Uuid>,
     kind: Option<String>,
     key: Option<String>,
     allowed: Option<String>,
@@ -826,11 +849,9 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         None
     };
     let mut tx = begin_mutation(s, context, permission).await?;
-    let (active,): (Option<Uuid>,) =
-        sqlx::query_as("SELECT version_id FROM world_active_version WHERE singleton FOR UPDATE")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+    // begin_mutation holds the singleton lock through the head check and audit append.
+    let head = legacy_head(&mut *tx).await?;
+    let active = head.version;
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM world_versions WHERE id=$1")
             .bind(form.version)
@@ -894,7 +915,46 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         let after = json!({"snapshot_id":target});
         (target, json!({"snapshot_id":catalog_active}), after)
     } else if form.action == "publish" {
-        if active == Some(form.version) {
+        let publication_id = form
+            .publication_id
+            .filter(|id| !id.is_nil())
+            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let version = match form.expected_active.as_deref() {
+            Some("") => None,
+            Some(version) => Some(
+                version
+                    .parse()
+                    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
+            ),
+            None => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+        };
+        let expected = LegacyHead {
+            version,
+            revision: form
+                .expected_revision
+                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+        };
+        let before = json!(expected);
+        let target = form.version.to_string();
+
+        // The audit receipt commits with the switch and survives later switches.
+        let receipt: Option<(Option<Uuid>, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT actor, target, before FROM audit_log
+             WHERE action='world.publish' AND after ? 'publication_id'
+               AND after->>'publication_id'=$1",
+        )
+        .bind(publication_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if let Some(receipt) = receipt {
+            if receipt != (Some(context.account), target, before) {
+                return Err(StatusCode::CONFLICT);
+            }
+            recheck_mutation(s, &mut tx, context, permission).await?;
+            return tx.commit().await.map_err(unavailable);
+        }
+        if head != expected || active == Some(form.version) {
             return Err(StatusCode::CONFLICT);
         }
         crate::store::switch_active(&mut tx, form.version, active)
@@ -904,9 +964,9 @@ async fn mutate_with_rollback<A: AccountStateReader>(
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             })?;
         (
-            form.version.to_string(),
-            json!({"version":active}),
-            json!({"version":form.version}),
+            target,
+            before,
+            json!({"version":form.version,"publication_id":publication_id}),
         )
     } else {
         let current_catalog = catalog_snapshot.is_some() && catalog_snapshot == catalog_active;
