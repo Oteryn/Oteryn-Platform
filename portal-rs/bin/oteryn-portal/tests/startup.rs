@@ -103,6 +103,73 @@ fn oracle_candidate_accepts_predecessor_image_check() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
+async fn oracle_first_install_migrates_an_empty_schema_and_preserves_legal_gate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let admin = oteryn_db::lazy_pool(&url)?;
+    let schema = format!("signup_first_install_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let scoped_url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let pool = oteryn_db::lazy_pool(&scoped_url)?;
+    let oracle = |role: &str| {
+        Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
+            .arg(role)
+            .env_clear()
+            .env("OTERYN_ENV", "production")
+            .env("OTERYN_DATABASE_URL", &scoped_url)
+            .env("OTERYN_TERMS_VERSION", DEFAULT_LEGAL_VERSION)
+            .env("OTERYN_PRIVACY_VERSION", DEFAULT_LEGAL_VERSION)
+            .env("OTERYN_ORACLE_DEPLOY_IMAGE", "1")
+            .output()
+    };
+
+    let upgrade = "check-signup-legal-upgrade";
+    // An unrelated relation alone is enough to distinguish an incomplete
+    // installation from a fresh schema.
+    sqlx::query("CREATE TABLE existing_data (id integer)")
+        .execute(&pool)
+        .await?;
+    assert!(!oracle(upgrade)?.status.success());
+    assert!(!oracle("migrate")?.status.success());
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('_sqlx_migrations') IS NULL")
+            .fetch_one(&pool)
+            .await?
+    );
+    sqlx::query("DROP TABLE existing_data")
+        .execute(&pool)
+        .await?;
+
+    assert!(oracle(upgrade)?.status.success());
+    let migrate = oracle("migrate")?;
+    assert!(
+        migrate.status.success(),
+        "first-install migration failed: {}{}",
+        String::from_utf8_lossy(&migrate.stdout),
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('pages') IS NOT NULL")
+            .fetch_one(&pool)
+            .await?
+    );
+    assert!(!oracle("check-signup-legal")?.status.success());
+    assert!(!oracle(upgrade)?.status.success());
+    assert!(!oracle("migrate")?.status.success());
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_signup_preflight_requires_staged_bilingual_editions_before_migration()
 -> Result<(), Box<dyn std::error::Error>> {
     use oteryn_db::test_support::{APPROVED_SIGNUP_EDITION, seed_signup_editions};
