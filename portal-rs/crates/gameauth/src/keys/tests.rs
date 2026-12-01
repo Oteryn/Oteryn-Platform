@@ -171,19 +171,25 @@ fn release_readiness_requires_a_current_matching_active_key() -> TestResult {
     let key = ring.generate_next("candidate")?;
     trust.publish(&key, 100)?;
     assert_eq!(
-        ring.check_active_key(107, &trust),
+        ring.check_signing_ready(107, &trust),
         Err(KeyError::InvalidState)
     );
     ring.activate("candidate", 107, &trust)?;
-    ring.check_active_key(107, &trust)?;
+    ring.check_signing_ready(107, &trust)?;
     let published = trust
         .0
         .get_mut("candidate")
         .ok_or("missing published key")?;
     published.public_key = [0; 32];
-    assert_eq!(ring.check_active_key(107, &trust), Err(KeyError::Untrusted));
+    assert_eq!(
+        ring.check_signing_ready(107, &trust),
+        Err(KeyError::Untrusted)
+    );
     trust.publish(&key, 108)?;
-    assert_eq!(ring.check_active_key(107, &trust), Err(KeyError::Untrusted));
+    assert_eq!(
+        ring.check_signing_ready(107, &trust),
+        Err(KeyError::Untrusted)
+    );
     Ok(())
 }
 
@@ -495,6 +501,109 @@ impl Database {
         Ok(now as u64)
     }
 }
+#[tokio::test]
+async fn postgres_fresh_release_readiness_requires_writable_custody() -> TestResult {
+    release_readiness_requires_writable_custody(Scope::Fresh).await
+}
+
+#[tokio::test]
+async fn postgres_recovery_release_readiness_requires_writable_custody() -> TestResult {
+    release_readiness_requires_writable_custody(Scope::Recovery).await
+}
+
+async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult {
+    use crate::admission::{Error, GrantSigner, KeyringSigner};
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let custody_dir = Directory::new()?;
+    let path = custody_dir.0.join("custody");
+    let wrapping = custody_dir.0.join("wrapping");
+    EncryptedFileStorage::create_key_file(&wrapping)?;
+    let storage = || EncryptedFileStorage::from_key_file(&path, &wrapping);
+    let settings = match scope {
+        Scope::Fresh => settings(),
+        Scope::Recovery => Settings {
+            key_purpose: RECOVERY_KEY_PURPOSE.into(),
+            ..settings()
+        },
+    };
+    let registry = PublicTrustRegistry::new_scoped(
+        db.pool.clone(),
+        settings.clone(),
+        scope,
+        db.directory.0.clone(),
+    )?;
+    let mut ring = Keyring::create_scoped(settings.clone(), scope, storage()?)?;
+    let key = ring.generate_next("active")?;
+    registry.publish(&key).await?;
+    sqlx::query("UPDATE native_game_signing_trust_key_versions SET trusted_at=clock_timestamp()-interval '10 seconds'")
+        .execute(&db.pool).await?;
+    let trust = registry.snapshot().await?;
+    ring.activate(&key.key_id, trust.observed_at(), &trust)?;
+    drop(ring);
+
+    let open_signer = || -> Result<KeyringSigner<EncryptedFileStorage>, KeyError> {
+        let ring = Keyring::open_scoped(settings.clone(), scope, storage()?)?;
+        Ok(match scope {
+            Scope::Fresh => KeyringSigner::new(ring, registry.clone()),
+            Scope::Recovery => KeyringSigner::recovery(ring, registry.clone()),
+        })
+    };
+    let signer = open_signer()?;
+    let readiness: &dyn GrantSigner = &signer;
+    readiness.release_ready().await?;
+    signer.prepare().await?;
+    let now = db.now().await?;
+    let previous = signer.sign_async(b"{}", now + 15, now).await?;
+    let (previous_input, _) = previous.rsplit_once('.').ok_or("missing signature")?;
+    let persisted = fs::read(&path)?;
+
+    fs::set_permissions(&custody_dir.0, fs::Permissions::from_mode(0o500))?;
+    let unavailable = readiness.release_ready().await;
+    fs::set_permissions(&custody_dir.0, fs::Permissions::from_mode(0o700))?;
+    assert!(matches!(unavailable, Err(Error::Unavailable)));
+    assert_eq!(fs::read(&path)?, persisted);
+
+    // Readiness retries on the running signer. A concurrent grant must retain
+    // its newer expiry across either ordering of the two custody writes.
+    let (ready, token) = tokio::join!(
+        readiness.release_ready(),
+        signer.sign_async(br#"{"new":true}"#, now + 30, now),
+    );
+    ready?;
+    let token = token?;
+    let (input, _) = token.rsplit_once('.').ok_or("missing signature")?;
+    drop(signer);
+
+    let restarted = open_signer()?;
+    restarted.release_ready().await?;
+    restarted.prepare().await?;
+    let replayed_at = db.now().await?;
+    assert_eq!(
+        restarted
+            .resign_async(previous_input, now + 15, replayed_at)
+            .await?,
+        previous
+    );
+    assert_eq!(
+        restarted.resign_async(input, now + 30, replayed_at).await?,
+        token
+    );
+    assert!(matches!(
+        restarted.resign_async(input, now + 31, replayed_at).await,
+        Err(Error::ReconciliationRequired)
+    ));
+    registry.revoke(&key.key_id).await?;
+    assert!(matches!(
+        restarted.release_ready().await,
+        Err(Error::Unavailable)
+    ));
+    db.close().await
+}
+
 #[tokio::test]
 async fn postgres_publication_rotation_evidence_and_terminal_revocation() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

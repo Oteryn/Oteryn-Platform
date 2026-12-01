@@ -106,7 +106,7 @@ impl Issuance {
 /// The issuer's signing boundary. Implementations hold the private key; the
 /// returned token is never persisted (contract §6.1).
 pub trait GrantSigner: Send + Sync + fmt::Debug {
-    /// Qualify the active signing key for release readiness without issuing a grant.
+    /// Qualify the active signing key and durable custody without issuing a grant.
     fn release_ready(&self) -> Future<'_, ()> {
         Box::pin(async { Err(Error::Unavailable) })
     }
@@ -214,7 +214,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
                 let _permit = permit;
                 ring.lock()
                     .map_err(|_| Error::Unavailable)?
-                    .check_active_key(snapshot.observed_at(), &snapshot)
+                    .check_signing_ready(snapshot.observed_at(), &snapshot)
                     .map_err(|error| signing_refusal(error, Error::Unavailable))
             })
             .await

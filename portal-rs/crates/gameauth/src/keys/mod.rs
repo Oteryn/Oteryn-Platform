@@ -417,13 +417,17 @@ impl<S: KeyStorage> Keyring<S> {
             .iter()
             .find(|r| r.state == KeyState::Active)
     }
-    pub(crate) fn check_active_key(
+    pub(crate) fn check_signing_ready(
         &self,
         now: u64,
         trust: &dyn SigningTrust,
     ) -> Result<(), KeyError> {
         self.enabled()?;
-        self.trusted_active_record(now, trust).map(|_| ())
+        self.trusted_active_record(now, trust)?;
+        // Exercise the same atomic write as issuance with the existing custody
+        // bytes. A failed rewrite cannot leave a different key state or expiry.
+        let bytes = self.storage.load()?.ok_or(KeyError::InvalidState)?;
+        self.storage.save(&bytes)
     }
     fn trusted_active_record(
         &self,

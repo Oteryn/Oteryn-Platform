@@ -774,47 +774,194 @@ async fn database_native_mfa_account_enrolls_and_issues_ticket()
 #[tokio::test]
 async fn database_native_character_projection_and_failure_rollback()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let Some((s, account, client, bearer)) = native_setup().await? else {
-        return Ok(());
-    };
-    let enrolled = s.enroll_test(&bearer, true).await.unwrap();
-    assert_eq!(
-        s.rotate(enrolled.secret(), client, Purpose::Characters)
-            .await,
-        Err(Failure::Unavailable)
-    );
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='test-source',complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint,observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint WHERE id=1").execute(&s.pool).await?;
-    let empty = s
-        .rotate(enrolled.secret(), client, Purpose::Characters)
-        .await
-        .unwrap();
-    assert_eq!(empty["characters"], serde_json::json!([]));
-    let successor = empty["device_credential"].as_str().unwrap();
-    assert_ne!(successor, enrolled.secret());
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'test-source','1','1',0,$2)").bind(account).bind(vec![0u8;32]).execute(&s.pool).await?;
-    let character = Uuid::now_v7();
-    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Player','AVAILABLE')").bind(account).bind(character).bind(Uuid::now_v7()).execute(&s.pool).await?;
-    let response = s
-        .rotate(successor, client, Purpose::Characters)
-        .await
-        .unwrap();
-    assert_eq!(
-        response["characters"][0]["character_id"],
-        character.to_string()
-    );
-    sqlx::query("UPDATE account_character_snapshots SET invalid=true WHERE account_id=$1")
+    for (locale, remembered, bound) in
+        [("en", true, false), ("pl", true, true), ("pl", false, true)]
+    {
+        let Some((s, account, client, bearer)) = native_setup().await? else {
+            return Ok(());
+        };
+        sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+            .bind(account)
+            .bind(locale)
+            .execute(&s.pool)
+            .await?;
+        let app = tls::tests::Harness::new(router(s.clone())).await;
+        let (status, enrolled) = if bound {
+            app.post(
+                "",
+                &format!("Bearer {bearer}"),
+                &enrollment_body(&bearer, client, remembered),
+            )
+            .await
+        } else {
+            app.post_body("", &format!("Bearer {bearer}"), GAME_UNBOUND_ENROLLMENT)
+                .await
+        };
+        assert_eq!(status, 200);
+        let family: Uuid = serde_json::from_value(enrolled["family_id"].clone())?;
+        let credential = enrolled["device_credential"]
+            .as_str()
+            .ok_or("missing credential")?;
+        let authorization = format!("OterynDevice {credential}");
+        let operation = game_operation(client);
+        let denied = fixture_value("denied.json");
+        let web_session = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at,sudo_until)
+             VALUES($1,$2,repeat('c',64),'test',now()+interval '1 hour',
+                    now()+interval '1 day',now()+interval '5 minutes')",
+        )
+        .bind(hash(&web_session))
         .bind(account)
         .execute(&s.pool)
         .await?;
-    assert_eq!(
-        s.rotate(
-            response["device_credential"].as_str().unwrap(),
-            client,
-            Purpose::Characters
+        let read_views = || async {
+            use oteryn_identity::{export, native_devices, sessions};
+
+            let (listed, _) = native_devices::list(&s.pool, account, None).await?;
+            let listed: Vec<_> = listed
+                .into_iter()
+                .map(|device| (device.id, device.state(), device.expires))
+                .collect();
+            let staff = sessions::staff_sessions(&s.pool, account).await?;
+            let body = export::stream_download(
+                &s.pool,
+                &export::ExportConfig { enabled: true },
+                &web_session,
+            )
+            .await
+            .map_err(|status| format!("account export returned {status}"))?;
+            let export: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(body, 1024 * 1024).await?)?;
+            Ok::<_, Box<dyn std::error::Error>>((
+                listed,
+                staff,
+                export["device_sessions"].clone(),
+                export["device_session_credentials"].clone(),
+            ))
+        };
+        let before = read_views().await?;
+        assert_eq!(before.0.len(), usize::from(remembered));
+        assert!(before.1.iter().any(|(kind, _)| kind == "device"));
+        assert_eq!(before.2[0]["id"], family.to_string());
+        assert_eq!(before.3[0]["sequence"], 0);
+
+        let read = || app.post_body("/native-characters", &authorization, &operation);
+        assert_eq!(read().await, (503, denied.clone())); // No live feed yet.
+
+        sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='test-source',complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint,observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint WHERE id=1").execute(&s.pool).await?;
+        let (first, second) = tokio::join!(read(), read());
+        for (status, body) in [first, second] {
+            assert_eq!(status, 503); // Live feed, no account snapshot.
+            assert_eq!(body, denied);
+        }
+        let wrong_client = game_operation(Uuid::now_v7());
+        assert_eq!(
+            app.post_body("/native-characters", &authorization, &wrong_client)
+                .await,
+            (401, denied.clone())
+        );
+        let mut disabled = s.clone();
+        disabled.settings.enabled = false;
+        let disabled = tls::tests::Harness::new(router(disabled)).await;
+        assert_eq!(
+            disabled
+                .post_body("/native-characters", &authorization, &operation)
+                .await,
+            (503, denied.clone())
+        );
+        let state: (i64, i64, Option<i64>, Option<i64>, i64) = sqlx::query_as(
+            "SELECT f.sequence, f.idle_expires_at, f.revoked_at, c.consumed_at,
+                    (SELECT count(*) FROM device_session_credentials WHERE family_id=f.id)
+             FROM device_sessions f JOIN device_session_credentials c ON c.family_id=f.id
+             WHERE f.id=$1 AND c.secret_hash=$2",
         )
-        .await,
-        Err(Failure::Unavailable)
-    );
+        .bind(family)
+        .bind(hash(credential))
+        .fetch_one(&s.pool)
+        .await?;
+        assert_eq!(
+            state,
+            (
+                0,
+                enrolled["idle_expires_at"]
+                    .as_i64()
+                    .ok_or("missing idle expiry")?,
+                None,
+                None,
+                1
+            )
+        );
+
+        assert_eq!(read_views().await?, before);
+
+        sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'test-source','1','1',0,$2)").bind(account).bind(vec![0u8;32]).execute(&s.pool).await?;
+        let (status, empty) = read().await;
+        assert_eq!(status, 200);
+        assert_eq!(empty["characters"], serde_json::json!([]));
+        assert_eq!(
+            empty["absolute_expires_at"],
+            enrolled["absolute_expires_at"]
+        );
+        assert_ne!(empty["device_credential"], enrolled["device_credential"]);
+        let successor = format!(
+            "OterynDevice {}",
+            empty["device_credential"]
+                .as_str()
+                .ok_or("missing successor")?
+        );
+
+        let character = Uuid::now_v7();
+        sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Player','AVAILABLE')").bind(account).bind(character).bind(Uuid::now_v7()).execute(&s.pool).await?;
+        sqlx::query(
+            "UPDATE account_character_feed SET highest_epoch='2',watermark_epoch='2' WHERE id=1",
+        )
+        .execute(&s.pool)
+        .await?;
+        // Use a fresh HTTP listener with the original persisted family.
+        let restarted = tls::tests::Harness::new(router(s.clone())).await;
+        let read = || restarted.post_body("/native-characters", &successor, &operation);
+        assert_eq!(read().await, (503, denied.clone())); // Older epoch.
+        sqlx::query(
+            "UPDATE account_character_snapshots SET projection_epoch='2' WHERE account_id=$1",
+        )
+        .bind(account)
+        .execute(&s.pool)
+        .await?;
+        let (status, response) = read().await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response["characters"][0]["character_id"],
+            character.to_string()
+        );
+        sqlx::query("UPDATE account_character_snapshots SET invalid=true WHERE account_id=$1")
+            .bind(account)
+            .execute(&s.pool)
+            .await?;
+        let current = format!(
+            "OterynDevice {}",
+            response["device_credential"]
+                .as_str()
+                .ok_or("missing current credential")?
+        );
+        assert_eq!(
+            restarted
+                .post_body("/native-characters", &current, &operation)
+                .await,
+            (503, denied.clone())
+        );
+        assert_eq!(read().await, (401, denied)); // Committed predecessor replay.
+        let state: (i64, bool, i64) = sqlx::query_as(
+            "SELECT sequence, revoked_at IS NOT NULL,
+                    (SELECT count(*) FROM device_session_credentials WHERE family_id=f.id)
+             FROM device_sessions f WHERE id=$1",
+        )
+        .bind(family)
+        .fetch_one(&s.pool)
+        .await?;
+        assert_eq!(state, (2, true, 3));
+    }
     Ok(())
 }
 
