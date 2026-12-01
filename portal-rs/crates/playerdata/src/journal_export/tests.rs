@@ -1,4 +1,4 @@
-use crate::journal_export::{Error, Settings, assemble_with};
+use crate::journal_export::{ENABLED, Error, Settings, assemble_with};
 use crate::store::{self, http::Clock};
 use oteryn_internal_api::playerdata::Scope;
 use serde_json::json;
@@ -272,5 +272,31 @@ async fn disabled_export_short_circuits_before_database_access() -> TestResult {
         assemble_with(&pool, Uuid::now_v7(), &Settings::from_lookup(|_| None)).await,
         Err(Error::Disabled)
     ));
+    Ok(())
+}
+
+pub(crate) async fn assert_current_login_export(
+    pool: &PgPool,
+    owner: Uuid,
+    source: &str,
+    event: Uuid,
+) -> TestResult {
+    for enabled in [true, false] {
+        let settings = Settings::from_lookup(|key| match key {
+            ENABLED | "OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED" => Some("true".into()),
+            "OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED" if enabled => Some("true".into()),
+            crate::journal::PROGRESS_SOURCE => Some(source.into()),
+            crate::journal::FAMILIES => Some("game_login".into()),
+            _ => None,
+        });
+        let export = assemble_with(pool, owner, &settings).await?;
+        let records = &export.g11["game_login"].records;
+        if enabled {
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["login_event_id"], event.to_string());
+        } else {
+            assert!(records.is_empty());
+        }
+    }
     Ok(())
 }

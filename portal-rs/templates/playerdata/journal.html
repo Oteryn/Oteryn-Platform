@@ -16,6 +16,7 @@
     <form class="op-stack" method="post" action="{{ locale.url() }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="request_id" value="{{ request_id }}">
+      <input type="hidden" name="decision_version" value="1">
       <label for="title">{{ locale.label("journal-goal-title") }}</label>
       <input class="op-input" id="title" name="title" required maxlength="120" dir="auto">
       <label for="kind">{{ locale.label("journal-goal-kind") }}</label>
@@ -82,7 +83,7 @@
       {% endfor %}
     </section>
     {% endfor %}
-    <p><a href="/{{ locale.code }}/account/game-logins">{{ locale.label("game_login") }}</a></p>
+    {% if login_history %}<p><a href="/{{ locale.code }}/account/game-logins">{{ locale.label("game_login") }}</a></p>{% endif %}
   </section>
 </main>
 </body>

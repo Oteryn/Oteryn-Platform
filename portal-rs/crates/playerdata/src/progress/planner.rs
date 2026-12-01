@@ -24,6 +24,7 @@ pub(super) enum Error {
 #[derive(Debug, Deserialize)]
 pub(super) struct NewGoal {
     pub request_id: Uuid,
+    pub decision_version: Option<u8>,
     pub kind: String,
     pub title: String,
     pub remind_on: String,
@@ -50,6 +51,7 @@ impl NewGoal {
     fn fields(&self) -> Result<(&str, Option<Date>), Error> {
         let title = self.title.trim();
         if !super::id(&self.request_id.to_string())
+            || self.decision_version.is_some_and(|version| version != 1)
             || !KINDS.contains(&self.kind.as_str())
             || !(1..=120).contains(&title.chars().count())
             || title.chars().any(char::is_control)
@@ -113,7 +115,10 @@ pub(super) async fn create(pool: &PgPool, account: Uuid, form: NewGoal) -> Resul
     let (title, date) = form.fields()?;
     let replay: Option<bool> = sqlx::query_scalar(
         "SELECT kind=$3 AND title=$4 AND remind_on IS NOT DISTINCT FROM $5
-         FROM pd_journal_goals WHERE id=$1 AND account_id=$2",
+         FROM pd_journal_goals WHERE id=$1 AND account_id=$2
+         UNION ALL
+         SELECT create_digest=pd_journal_goal_digest($3,$4,$5)
+         FROM pd_journal_goal_deletions WHERE id=$1 AND account_id=$2",
     )
     .bind(form.request_id)
     .bind(account)
@@ -124,6 +129,11 @@ pub(super) async fn create(pool: &PgPool, account: Uuid, form: NewGoal) -> Resul
     .await?;
     if let Some(matches) = replay {
         return if matches { Ok(()) } else { Err(Error::Invalid) };
+    }
+    // A missing legacy ID may have been deleted before replay decisions existed.
+    // The owner can reopen the planner to get a form for a fresh creation.
+    if form.decision_version.is_none() {
+        return Err(Error::Invalid);
     }
     let today = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
         .fetch_one(&mut *tx)

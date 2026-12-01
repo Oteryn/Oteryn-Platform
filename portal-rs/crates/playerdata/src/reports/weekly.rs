@@ -163,7 +163,7 @@ impl WeeklyEmail {
             .await
         {
             Ok(_) => false,
-            Err(Error::Unavailable) => true,
+            Err(Error::Unavailable | Error::Conflict) => true,
             Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
         };
         // Resolve the current verified address and both consents after the source

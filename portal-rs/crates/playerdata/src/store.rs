@@ -300,14 +300,45 @@ pub(crate) async fn character_deleted(
     character: &str,
     ownership_revision: Option<u64>,
 ) -> Result<bool> {
+    character_erasure(conn, account, character, ownership_revision, None).await
+}
+
+/// A proven login-history cut can exclude queued transfers of earlier periods.
+/// Account-wide and permanent erasures still fence every period immediately.
+pub(crate) async fn login_character_deleted(
+    conn: &mut PgConnection,
+    account: &str,
+    character: &str,
+    ownership_revision: u64,
+) -> Result<bool> {
+    character_erasure(
+        conn,
+        account,
+        character,
+        Some(ownership_revision),
+        Some(ownership_revision),
+    )
+    .await
+}
+
+async fn character_erasure(
+    conn: &mut PgConnection,
+    account: &str,
+    character: &str,
+    ownership_revision: Option<u64>,
+    pending_revision: Option<u64>,
+) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pd_deleted_scopes WHERE scope_digest=$1 AND (closed_revision IS NULL OR $4::text::numeric IS NULL OR closed_revision >= $4::text::numeric))
-            OR EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$2 AND (character_id IS NULL OR character_id=$3))
+            OR EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$2 AND
+                (character_id IS NULL OR (character_id=$3 AND
+                    (closed_revision IS NULL OR $5::text::numeric IS NULL OR closed_revision >= $5::text::numeric))))
             OR EXISTS(SELECT 1 FROM accounts WHERE id=$2::text::uuid AND journal_opted_out)")
             .bind(scope_digest(account, Some(character)))
             .bind(account)
             .bind(character)
             .bind(ownership_revision.map(|v| v.to_string()))
+            .bind(pending_revision.map(|v| v.to_string()))
             .fetch_one(conn)
             .await?,
     )

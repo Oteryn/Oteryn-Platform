@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub mod http;
+mod note_edits;
 mod render;
 mod source;
 pub mod weekly;
@@ -22,6 +23,7 @@ pub enum Error {
     Disabled,
     Denied,
     Invalid,
+    Conflict,
     Unavailable,
 }
 impl std::fmt::Display for Error {
@@ -308,28 +310,65 @@ impl Reports {
         let week = Week::new(start, now)?;
         build(account, week, self.source.snapshot(account, week).await?)
     }
-    pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
+    async fn note_draft(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        target: Target,
+    ) -> Result<note_edits::Draft> {
         self.enabled()?;
         target.validate()?;
-        let mut tx = self.pool.begin().await?;
-        let since = self.source.authorize(&mut tx, account, target).await?;
-        let body = sqlx::query_scalar("SELECT body FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND updated_at >= $4")
-            .bind(account).bind(target.kind()).bind(target.id).bind(since).fetch_optional(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(body)
+        crate::store::lock_account(tx, &account.to_string())
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let since = self.source.authorize(tx, account, target).await?;
+        let row = sqlx::query_as(
+            "SELECT body,edit_revision FROM pd_report_notes
+             WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND updated_at >= $4",
+        )
+        .bind(account)
+        .bind(target.kind())
+        .bind(target.id)
+        .bind(since)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let scope = format!(
+            "{}:{}:{}",
+            target.kind(),
+            target.id,
+            since.unix_timestamp_nanos()
+        );
+        note_edits::Draft::open(tx, account, &scope, row).await
     }
-    /// Empty text deletes a note. No markup is interpreted, no copied game text.
-    pub async fn save_note(&self, account: Uuid, target: Target, body: &str) -> Result<()> {
-        self.enabled()?;
-        target.validate()?;
+
+    async fn note(&self, account: Uuid, target: Target) -> Result<note_edits::Draft> {
+        let mut tx = self.pool.begin().await?;
+        let draft = self.note_draft(&mut tx, account, target).await?;
+        tx.commit().await?;
+        Ok(draft)
+    }
+
+    /// Empty text deletes the note and invalidates editors opened before the clear.
+    async fn save_note(
+        &self,
+        account: Uuid,
+        target: Target,
+        body: &str,
+        revision: &str,
+    ) -> Result<()> {
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
-        self.source.authorize(&mut tx, account, target).await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        self.note_draft(&mut tx, account, target)
+            .await?
+            .expect(revision)?;
         if body.trim().is_empty() {
             sqlx::query("DELETE FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3")
                 .bind(account).bind(target.kind()).bind(target.id).execute(&mut *tx).await?;
+            note_edits::record_clear(&mut tx, account).await?;
         } else {
-            sqlx::query("INSERT INTO pd_report_notes(account_id,target_kind,target_id,body,updated_at) VALUES($1,$2,$3,$4,clock_timestamp()) ON CONFLICT(account_id,target_kind,target_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at")
+            sqlx::query("INSERT INTO pd_report_notes(account_id,target_kind,target_id,body,updated_at) VALUES($1,$2,$3,$4,clock_timestamp())
+                ON CONFLICT(account_id,target_kind,target_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at,edit_revision=excluded.edit_revision")
                 .bind(account).bind(target.kind()).bind(target.id).bind(body).execute(&mut *tx).await?;
         }
         tx.commit().await?;

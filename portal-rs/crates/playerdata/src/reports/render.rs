@@ -1,4 +1,4 @@
-use super::{Error, Report, Result, Week};
+use super::{Error, Report, Result, Week, note_edits::Draft};
 use askama::Template;
 use fluent_bundle::{FluentBundle, FluentResource};
 
@@ -133,7 +133,7 @@ pub fn weekly(
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"note\">{{ title }}</label><p id=\"hint\">{{ hint }}</p><textarea class=\"op-input\" id=\"note\" name=\"body\" rows=\"8\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"hint\">{{ body }}</textarea><button class=\"op-button\">{{ save }}</button></form></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"revision\" value=\"{{ revision }}\"><label for=\"note\">{{ title }}</label><p id=\"hint\">{{ hint }}</p><textarea class=\"op-input\" id=\"note\" name=\"body\" rows=\"8\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"hint\">{{ body }}</textarea><button class=\"op-button\">{{ save }}</button></form></main></body></html>",
     ext = "html"
 )]
 struct Note<'a> {
@@ -143,15 +143,17 @@ struct Note<'a> {
     save: String,
     csrf: &'a str,
     body: &'a str,
+    revision: &'a str,
 }
-pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
+pub(super) fn note(locale: Locale, csrf: &str, draft: &Draft) -> Result<String> {
     Note {
         lang: locale.code(),
         title: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,
         csrf,
-        body,
+        body: &draft.body,
+        revision: &draft.revision,
     }
     .render()
     .map_err(|_| Error::Unavailable)
@@ -190,7 +192,7 @@ pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
 struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
-    reports: String,
+    reports: Option<String>,
     label: String,
     hint: String,
     save: String,
@@ -205,16 +207,18 @@ struct WeeklyNote<'a> {
     next: Option<i64>,
     csrf: &'a str,
     body: &'a str,
+    revision: &'a str,
     error: Option<String>,
 }
 
-pub fn weekly_note(
+pub(super) fn weekly_note(
     locale: Locale,
     week: Week,
     clock: i64,
     csrf: &str,
-    body: &str,
+    draft: &Draft,
     invalid: bool,
+    reports_enabled: bool,
 ) -> Result<String> {
     let date = |seconds| {
         time::OffsetDateTime::from_unix_timestamp(seconds)
@@ -224,7 +228,9 @@ pub fn weekly_note(
     WeeklyNote {
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
-        reports: message(locale, "title")?,
+        reports: reports_enabled
+            .then(|| message(locale, "title"))
+            .transpose()?,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,
@@ -240,7 +246,8 @@ pub fn weekly_note(
             .map(|value| value.start),
         next: Week::closed(week.end, clock).ok().map(|value| value.start),
         csrf,
-        body,
+        body: &draft.body,
+        revision: &draft.revision,
         error: invalid
             .then(|| message(locale, "weekly-note-invalid"))
             .transpose()?,

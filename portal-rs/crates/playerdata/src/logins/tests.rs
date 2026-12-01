@@ -534,10 +534,7 @@ async fn postgres_character_ownership_cut_denies_transferred_history() {
         character,
         cut: new_cut,
     });
-    assert!(matches!(
-        service.history(record.account).await,
-        Err(Error::Unavailable)
-    ));
+    assert!(service.history(record.account).await.unwrap().is_empty());
     let buyer = account(&db.pool).await;
     assert!(matches!(service.history(buyer).await, Err(Error::Denied)));
     db.close().await;

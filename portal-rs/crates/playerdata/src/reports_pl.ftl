@@ -19,3 +19,4 @@ report-unavailable = Tygodniowe dane z gry są niedostępne.
 weeks = Wybierz tydzień
 previous-week = Poprzedni tydzień
 next-week = Następny tydzień
+note-conflict = Notatka zmieniła się podczas edycji. Otwórz ją ponownie przed zapisem.

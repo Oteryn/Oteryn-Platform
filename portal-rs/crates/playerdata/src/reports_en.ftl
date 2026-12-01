@@ -19,3 +19,4 @@ report-unavailable = Weekly gameplay data is unavailable.
 weeks = Select week
 previous-week = Previous week
 next-week = Next week
+note-conflict = This note changed while you were editing. Reopen it before saving again.

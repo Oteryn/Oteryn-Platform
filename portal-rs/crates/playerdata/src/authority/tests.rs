@@ -1599,6 +1599,11 @@ async fn postgres_pd2_02_return_transfer_admits_only_new_ownership_cut() {
     );
     assert_eq!(record(&app, &old).await.0, StatusCode::OK);
     login_watermark(&app, &db, SELLER, 1).await;
+    db.exec(
+        "CREATE TABLE retained_login_fixture AS TABLE pd_game_logins",
+        &[],
+    )
+    .await;
     db.transfer(
         CHARACTER,
         SELLER,
@@ -1628,6 +1633,114 @@ async fn postgres_pd2_02_return_transfer_admits_only_new_ownership_cut() {
     assert_eq!(record(&app, &fresh).await.0, StatusCode::OK);
     login_watermark(&app, &db, SELLER, 2).await;
     assert_eq!(history(&db, SELLER).await, vec![event]);
+    // A restored projection can keep an A-era row after the erasure handoff.
+    db.exec(
+        "INSERT INTO pd_game_logins SELECT * FROM retained_login_fixture",
+        &[],
+    )
+    .await;
+    let make_logins = |enabled| crate::logins::Logins {
+        pool: db.pool.clone(),
+        flags: crate::logins::Flags {
+            progress_ingest_enabled: false,
+            progress_read_enabled: enabled,
+            game_login_history_enabled: enabled,
+        },
+        authority: Arc::new(JournalLoginAuthority {
+            source: PROGRESS_AUTHORITY.into(),
+        }),
+    };
+    use sha2::{Digest, Sha256};
+    let token = "a".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                 VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(id(SELLER)).bind("c".repeat(64))
+        .execute(&db.pool).await.unwrap();
+    let layer = oteryn_web::session::SessionLayer::new(db.pool.clone());
+    let routes = crate::logins::web::router(make_logins(true), layer.clone());
+    let off = crate::logins::web::router(make_logins(false), layer);
+    let get = |routes: Router, path: String, authenticated: bool| {
+        let mut request = Request::get(path);
+        if authenticated {
+            request = request.header(header::COOKIE, format!("__Host-oteryn_session={token}"));
+        }
+        routes.oneshot(request.body(Body::empty()).unwrap())
+    };
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/account/game-logins");
+        let page = get(routes.clone(), path.clone(), true).await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()[header::CONTENT_LANGUAGE], lang);
+        let page = to_bytes(page.into_body(), 65536).await.unwrap();
+        let page = std::str::from_utf8(&page).unwrap();
+        assert_eq!(page.matches("<li>").count(), 1);
+        let latest = get(routes.clone(), format!("{path}?view=latest"), true)
+            .await
+            .unwrap();
+        assert_eq!(latest.status(), StatusCode::OK);
+        let bytes = to_bytes(latest.into_body(), 65536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload, serde_json::json!({"entered_at":now-1000}));
+        assert_eq!(
+            get(routes.clone(), path.clone(), false)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(off.clone(), path, true).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(history(&db, SELLER).await, vec![event]);
+    db.exec(
+        "UPDATE accounts SET email_verified_at=now() WHERE id=$1::uuid",
+        &[SELLER],
+    )
+    .await;
+    crate::journal_export::tests::assert_current_login_export(
+        &db.pool,
+        id(SELLER),
+        PROGRESS_AUTHORITY,
+        event,
+    )
+    .await
+    .unwrap();
+    // Re-queued cleanup of the first ownership period still protects the
+    // current period, before and after the worker handles the old rows.
+    db.exec(
+        "INSERT INTO pd_erasure_jobs(account_id,character_id,closed_revision) VALUES ($1,$2,10)",
+        &[SELLER, CHARACTER],
+    )
+    .await;
+    assert_eq!(history(&db, SELLER).await, vec![event]);
+    crate::retention::Retention(db.pool.clone())
+        .expire_batch()
+        .await
+        .unwrap();
+    assert_eq!(history(&db, SELLER).await, vec![event]);
+    // An unbounded handoff must still hide the character.
+    db.exec(
+        "INSERT INTO pd_erasure_jobs(account_id,character_id) VALUES ($1,$2)",
+        &[SELLER, CHARACTER],
+    )
+    .await;
+    assert!(history(&db, SELLER).await.is_empty());
+    db.exec("DELETE FROM pd_erasure_jobs WHERE account_id=$1 AND character_id=$2 AND closed_revision IS NULL", &[SELLER, CHARACTER]).await;
+    // Contradictory evidence inside the current period still fails closed.
+    db.exec(
+        "UPDATE pd_game_logins SET projection_revision=15 WHERE login_event_id=$1::uuid",
+        &[&event.to_string()],
+    )
+    .await;
+    assert_eq!(
+        get(routes, "/en/account/game-logins".into(), true)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     // The G-10 read adapter must likewise reach the current cut, not a stale
     // tombstone. Baseline verification still refuses access independently.
     let mut conn = db.pool.acquire().await.unwrap();

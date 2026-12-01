@@ -110,19 +110,19 @@ async fn show(
     let (title, description) = match (lang, opted_out) {
         ("pl", true) => (
             "Dziennik w portalu wyłączony",
-            "Portal nie używa już danych z Twojego dziennika. Zlecono usunięcie zapisanych danych.",
+            "Portal nie używa już danych dziennika z gry. Zlecono ich usunięcie. Prywatne notatki tygodniowe i cele planera pozostają na koncie.",
         ),
         ("pl", false) => (
             "Wyłącz dziennik w portalu",
-            "Portal przestanie używać danych z Twojego dziennika i zleci usunięcie zapisanych danych.",
+            "Portal przestanie używać danych dziennika z gry i zleci ich usunięcie. Prywatne notatki tygodniowe i cele planera pozostaną na koncie.",
         ),
         (_, true) => (
             "Journal disabled in the portal",
-            "The portal has stopped using your journal data and scheduled deletion of the stored data.",
+            "The portal has stopped using your game journal data and scheduled its deletion. Private weekly notes and planner goals stay in your account.",
         ),
         (_, false) => (
             "Disable journal in the portal",
-            "The portal will stop using your journal data and schedule deletion of the stored data.",
+            "The portal will stop using your game journal data and schedule its deletion. Private weekly notes and planner goals will stay in your account.",
         ),
     };
     Page {

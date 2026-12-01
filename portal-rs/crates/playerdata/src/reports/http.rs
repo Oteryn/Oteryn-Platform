@@ -31,6 +31,8 @@ struct NoteForm {
     #[serde(rename = "_csrf", alias = "csrf")]
     csrf: String,
     body: String,
+    #[serde(default)]
+    revision: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +47,7 @@ fn status(error: Error) -> StatusCode {
         Error::Disabled => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::Conflict => StatusCode::CONFLICT,
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -169,12 +172,8 @@ async fn note(
 ) -> std::result::Result<Response, StatusCode> {
     let (account, token) = actor(&service, &headers).await?;
     let locale = Locale::parse(&lang).map_err(status)?;
-    let body = service
-        .note(account, target)
-        .await
-        .map_err(status)?
-        .unwrap_or_default();
-    Ok(Html(render::note(locale, &token, &body).map_err(status)?).into_response())
+    let draft = service.note(account, target).await.map_err(status)?;
+    Ok(Html(render::note(locale, &token, &draft).map_err(status)?).into_response())
 }
 async fn save_note(
     State(service): State<Reports>,
@@ -182,15 +181,30 @@ async fn save_note(
     headers: HeaderMap,
     Query(target): Query<Target>,
     Form(form): Form<NoteForm>,
-) -> std::result::Result<StatusCode, StatusCode> {
-    Locale::parse(&lang).map_err(status)?;
+) -> std::result::Result<Response, StatusCode> {
+    let locale = Locale::parse(&lang).map_err(status)?;
     let (account, token) = actor(&service, &headers).await?;
     csrf(&token, &form.csrf)?;
-    service
-        .save_note(account, target, &form.body.replace("\r\n", "\n"))
+    match service
+        .save_note(
+            account,
+            target,
+            &form.body.replace("\r\n", "\n"),
+            &form.revision,
+        )
         .await
-        .map_err(status)?;
-    Ok(StatusCode::NO_CONTENT)
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(Error::Conflict) => Ok(note_conflict(locale)),
+        Err(error) => Err(status(error)),
+    }
+}
+
+fn note_conflict(locale: Locale) -> Response {
+    match render::message(locale, "note-conflict") {
+        Ok(message) => (StatusCode::CONFLICT, message).into_response(),
+        Err(error) => status(error).into_response(),
+    }
 }
 async fn preference(
     State(service): State<Reports>,
@@ -257,8 +271,9 @@ async fn weekly_note(
         week,
         clock,
         &token,
-        note.as_ref().map_or("", |note| &note.body),
+        &note,
         false,
+        service.flags.enabled,
     )
     .map_err(status)?;
     Ok(weekly_note_response(locale, week, StatusCode::OK, html))
@@ -294,11 +309,28 @@ async fn save_weekly_note(
     Action::WeeklyNoteSave
         .charge(&service.pool, account)
         .await?;
-    let body = form.body.replace("\r\n", "\n");
-    if let Err(error) = service.save_weekly_note(account, week, &body).await {
+    let draft = note_edits::Draft {
+        body: form.body.replace("\r\n", "\n"),
+        revision: form.revision,
+    };
+    if let Err(error) = service
+        .save_weekly_note(account, week, &draft.body, &draft.revision)
+        .await
+    {
+        if error == Error::Conflict {
+            return Ok(note_conflict(locale));
+        }
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &draft,
+                true,
+                service.flags.enabled,
+            )
+            .map_err(status)?;
             return Ok(weekly_note_response(
                 locale,
                 week,

@@ -217,10 +217,13 @@ impl Retention {
             .await?;
             let removed = sqlx::query("DELETE FROM pd_game_logins WHERE ctid IN (SELECT ctid FROM pd_game_logins WHERE account_id=$1 AND ($2::uuid IS NULL OR character_id=$2) AND ($4::text IS NULL OR character_revision IS NULL OR character_revision <= $4::text::numeric) LIMIT $3 FOR UPDATE)")
                 .bind(account_id).bind(character_id).bind(limit).bind(closed_revision.as_deref()).execute(&mut *tx).await?.rows_affected();
+            // Account-wide jobs can mean a feed opt-out or account closure.
+            // Private weekly notes and planner goals follow the account lifecycle.
             let notes_done = if character_id.is_none() {
                 sqlx::query(
                     "DELETE FROM pd_weekly_notes WHERE id IN (
                        SELECT id FROM pd_weekly_notes WHERE account_id=$1
+                         AND EXISTS (SELECT 1 FROM accounts WHERE id=$1 AND status='closed')
                        ORDER BY week_start LIMIT $2 FOR UPDATE)",
                 )
                 .bind(account_id)
@@ -374,6 +377,7 @@ async fn erase_derived_views(
         sqlx::query(
             "DELETE FROM pd_journal_goals WHERE ctid IN (
                 SELECT ctid FROM pd_journal_goals WHERE account_id=$1
+                  AND EXISTS (SELECT 1 FROM accounts WHERE id=$1 AND status='closed')
                 ORDER BY created_at,id LIMIT $2 FOR UPDATE
              )",
         )

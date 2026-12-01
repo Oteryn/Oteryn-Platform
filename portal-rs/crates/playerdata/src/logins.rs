@@ -349,12 +349,19 @@ impl Logins {
                     .map(str::parse::<u64>)
                     .transpose()
                     .map_err(|_| Error::Unavailable)?;
+                // The same account can own a character again in the same
+                // epoch. Older periods are ineligible even before erasure.
+                if row.character_id.is_some()
+                    && (row.entered_at < cut.visibility_floor_ms
+                        || character_revision
+                            .zip(cut.ownership_character_revision)
+                            .is_some_and(|(actual, floor)| actual < floor))
+                {
+                    continue;
+                }
                 if row.entered_at > now
                     || row.left_at.is_some_and(|left| left > now)
                     || row.world_id != cut.world_id
-                    || character_revision
-                        .zip(cut.ownership_character_revision)
-                        .is_some_and(|(actual, floor)| actual < floor)
                     || cut.epoch != base.epoch
                     || cut.recovery_generation != base.recovery_generation
                     || row.epoch != cut.epoch.to_string()

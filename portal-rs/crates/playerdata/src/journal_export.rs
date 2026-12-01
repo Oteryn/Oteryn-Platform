@@ -454,4 +454,4 @@ fn progress_facts(family: &str, payload: oteryn_internal_api::canonical::Value) 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
