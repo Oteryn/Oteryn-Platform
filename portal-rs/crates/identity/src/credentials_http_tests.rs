@@ -39,6 +39,102 @@ async fn security_landing_preserves_the_language() {
     }
 }
 
+#[tokio::test]
+async fn postgres_disabled_sudo_refuses_before_session_refresh_or_form_extraction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('disabled-sudo@example.test','test-only','active','en',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    // A pending closure on a different account must not enable this session's sudo.
+    sqlx::query(
+        "WITH other AS (
+             INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('other-closure@example.test','test-only','active','en',now()) RETURNING id
+         )
+         INSERT INTO account_terminations(account_id,scheduled_for)
+         SELECT id, now()+interval '7 days' FROM other",
+    )
+    .execute(pool)
+    .await?;
+    let token = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let hash = Sha256::digest(token.as_bytes()).to_vec();
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,last_seen_at,
+                                  idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'test',now()-interval '10 minutes',
+                now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(&hash)
+    .bind(account)
+    .bind(&csrf)
+    .execute(pool)
+    .await?;
+    let service = Credentials {
+        pool: pool.clone(),
+        enabled: false,
+        revoker: Arc::new(credentials::TransactionalRevoker),
+        notifications: Arc::new(
+            oteryn_identity::sessions::security_notifications(pool.clone())
+                .map_err(|error| error.to_string())?,
+        ),
+    };
+    let cookie = format!("{}={token}", session::COOKIE_NAME);
+    let session_snapshot = || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM web_sessions WHERE id_hash=$1")
+            .bind(&hash)
+            .fetch_one(pool)
+    };
+    let mut failures = Vec::new();
+    for (prefix, lang) in [
+        ("", Language::Pl),
+        ("/pl", Language::Pl),
+        ("/en", Language::En),
+    ] {
+        let app = router(service.clone(), false).layer(Extension(lang));
+        for query in ["", "?return_to=closure"] {
+            let path = format!("{prefix}/account/sudo{query}");
+            for (method, form) in [
+                ("GET", String::new()),
+                ("POST", format!("_csrf={csrf}")),
+                ("POST", format!("_csrf={csrf}&current_password=wrong")),
+            ] {
+                let prior = session_snapshot().await?;
+                let response = app
+                    .clone()
+                    .oneshot(request(method, &path, &cookie, &csrf, &form)?)
+                    .await?;
+                let status = response.status();
+                let set_cookie = response.headers().contains_key(header::SET_COOKIE);
+                let wrote_session = session_snapshot().await? != prior;
+                if status != StatusCode::NOT_FOUND || set_cookie || wrote_session {
+                    failures.push(format!(
+                        "{method} {path} returned {status}, set_cookie={set_cookie}, wrote_session={wrote_session}"
+                    ));
+                }
+            }
+        }
+    }
+    let (rate_limits, sudo_events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM web_rate_limits),
+                (SELECT count(*) FROM credential_security_events WHERE account_id=$1)",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    db.close().await?;
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!((rate_limits, sudo_events), (0, 0));
+    Ok(())
+}
+
 /// Cache a complete range for `password` so the change makes no range request.
 async fn cache_range(
     pool: &sqlx::PgPool,

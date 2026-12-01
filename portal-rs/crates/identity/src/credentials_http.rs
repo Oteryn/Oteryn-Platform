@@ -2,8 +2,9 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, State},
+    extract::{OriginalUri, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -119,13 +120,30 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
                 );
         }
     }
-    let routes = routes
+    let mut routes = routes
         .layer(Extension(ClosureIntake(closure_intake)))
-        .route_layer(axum::middleware::from_fn_with_state(
-            sessions,
+        .route_layer(middleware::from_fn_with_state(
+            sessions.clone(),
             session::middleware,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
+        ));
+    if !service.enabled {
+        // Only closure may use sudo with credentials off. Determine eligibility
+        // before session refresh, CSRF verification and form extraction.
+        if !closure_intake {
+            routes = routes
+                .route_layer(middleware::from_fn_with_state(
+                    service.pool.clone(),
+                    pending_closure_sudo,
+                ))
+                .route_layer(middleware::from_fn_with_state(
+                    sessions,
+                    session::read_only_middleware,
+                ));
+        }
+        routes = routes.route_layer(middleware::from_fn(closure_sudo_target));
+    }
+    let routes = routes
+        .layer(middleware::from_fn_with_state(
             limiter,
             oteryn_web::ratelimit::supply,
         ))
@@ -278,6 +296,25 @@ impl SudoQuery {
     }
 }
 
+async fn closure_sudo_target(request: Request, next: Next) -> Result<Response, StatusCode> {
+    let (target, _, _) = sudo_target(request.uri())?;
+    if !matches!(target, SudoReturn::Closure) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(next.run(request).await)
+}
+
+async fn pending_closure_sudo(
+    State(pool): State<sqlx::PgPool>,
+    signed_in: Option<Extension<session::SignedInSession>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let Extension(signed_in) = signed_in.ok_or(StatusCode::NOT_FOUND)?;
+    require_pending_closure(&pool, signed_in.account_id).await?;
+    Ok(next.run(request).await)
+}
+
 async fn show_sudo(
     State(service): State<Credentials>,
     Extension(intake): Extension<ClosureIntake>,
@@ -302,14 +339,23 @@ async fn check_closure_sudo<'a>(
     if !matches!(target, SudoReturn::Closure) {
         return Err(StatusCode::NOT_FOUND);
     }
-    if intake.0
-        || oteryn_identity::termination::pending_closure(db, account)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    if !intake.0 {
+        require_pending_closure(db, account).await?;
+    }
+    Ok(())
+}
+
+async fn require_pending_closure<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    account: uuid::Uuid,
+) -> Result<(), StatusCode> {
+    if !oteryn_identity::termination::pending_closure(db, account)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Ok(())
-    } else {
         Err(StatusCode::NOT_FOUND)
+    } else {
+        Ok(())
     }
 }
 

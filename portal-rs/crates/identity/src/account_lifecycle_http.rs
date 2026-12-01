@@ -954,16 +954,22 @@ mod deletion_tests {
                     .map_err(|error| error.to_string())?,
             ),
         };
-        let closure = "/en/account/privacy/delete";
-        let sudo = "/en/account/sudo?return_to=closure";
         let password = "closure+fixture+password";
         let csrf = "b".repeat(64);
-        for intake in [true, false] {
+        for (intake, language) in [
+            (true, Language::En),
+            (true, Language::Pl),
+            (false, Language::En),
+            (false, Language::Pl),
+        ] {
+            let lang = language.code();
+            let closure = format!("/{lang}/account/privacy/delete");
+            let sudo = format!("/{lang}/account/sudo?return_to=closure");
             let account: Uuid = sqlx::query_scalar(
                 "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
                  VALUES($1,$2,'active','en',now()) RETURNING id",
             )
-            .bind(format!("closure-sudo-{intake}@example.test"))
+            .bind(format!("closure-sudo-{intake}-{lang}@example.test"))
             .bind(oteryn_identity::password::hash("closure fixture password")?)
             .fetch_one(pool)
             .await?;
@@ -983,11 +989,12 @@ mod deletion_tests {
             };
             let app = router(pool.clone(), termination, intake)
                 .merge(crate::credentials_http::router(service.clone(), intake))
-                .layer(Extension(Language::En));
+                .layer(Extension(language));
             let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
             let peer: SocketAddr = "192.0.2.7:12345".parse()?;
-            let send = |method: &'static str, path: &'static str, cookie: String, form: String| {
+            let send = |method: &'static str, path: &str, cookie: String, form: String| {
                 let app = app.clone();
+                let path = path.to_owned();
                 async move {
                     let mut request = Request::builder()
                         .method(method)
@@ -1003,20 +1010,20 @@ mod deletion_tests {
             if !intake {
                 for (method, body) in [("GET", String::new()), ("POST", form.clone())] {
                     assert_eq!(
-                        send(method, sudo, cookie.clone(), body).await?.status(),
+                        send(method, &sudo, cookie.clone(), body).await?.status(),
                         StatusCode::NOT_FOUND
                     );
                 }
                 sqlx::query("INSERT INTO account_terminations(account_id,scheduled_for) VALUES($1,now()+interval '7 days')")
                     .bind(account).execute(pool).await?;
             }
-            let response = send("GET", sudo, cookie.clone(), String::new()).await?;
+            let response = send("GET", &sudo, cookie.clone(), String::new()).await?;
             assert_eq!(
                 response.status(),
                 StatusCode::OK,
-                "closure sudo with intake={intake}"
+                "closure sudo with intake={intake} in {lang}"
             );
-            let page = send("GET", closure, cookie.clone(), String::new()).await?;
+            let page = send("GET", &closure, cookie.clone(), String::new()).await?;
             assert_eq!(page.status(), StatusCode::OK);
             assert!(
                 std::str::from_utf8(&to_bytes(page.into_body(), 16_384).await?)?
@@ -1025,36 +1032,41 @@ mod deletion_tests {
 
             for (path, body, status) in [
                 (
-                    "/en/account/sudo?return_to=export",
+                    format!("/{lang}/account/sudo?return_to=export"),
                     form.clone(),
                     StatusCode::NOT_FOUND,
                 ),
                 (
-                    "/en/account/sudo?return_to=invalid",
+                    format!("/{lang}/account/sudo?return_to=invalid"),
                     form.clone(),
                     StatusCode::BAD_REQUEST,
                 ),
                 (
-                    sudo,
+                    sudo.clone(),
                     format!("current_password={password}"),
                     StatusCode::FORBIDDEN,
                 ),
                 (
-                    sudo,
+                    sudo.clone(),
                     format!("_csrf={csrf}&current_password=wrong"),
                     StatusCode::FOUND,
                 ),
             ] {
-                let response = send("POST", path, cookie.clone(), body).await?;
+                let response = send("POST", &path, cookie.clone(), body).await?;
                 assert_eq!(response.status(), status, "POST {path}");
                 if status == StatusCode::FOUND {
-                    assert_eq!(response.headers()[header::LOCATION], sudo);
+                    assert_eq!(response.headers()[header::LOCATION], sudo.as_str());
                 }
             }
             assert_eq!(
-                send("GET", "/en/password/change", cookie.clone(), String::new())
-                    .await?
-                    .status(),
+                send(
+                    "GET",
+                    &format!("/{lang}/password/change"),
+                    cookie.clone(),
+                    String::new()
+                )
+                .await?
+                .status(),
                 StatusCode::NOT_FOUND
             );
             assert!(
@@ -1063,9 +1075,9 @@ mod deletion_tests {
                     .is_none()
             );
 
-            let response = send("POST", sudo, cookie, form).await?;
+            let response = send("POST", &sudo, cookie.clone(), form.clone()).await?;
             assert_eq!(response.status(), StatusCode::FOUND);
-            assert_eq!(response.headers()[header::LOCATION], closure);
+            assert_eq!(response.headers()[header::LOCATION], closure.as_str());
             let rotated = response.headers()[header::SET_COOKIE]
                 .to_str()?
                 .split(';')
@@ -1078,25 +1090,56 @@ mod deletion_tests {
                 oteryn_identity::credentials::sudo_account(pool, &rotated_hash).await?,
                 Some(account)
             );
+            assert_eq!(
+                send("POST", &sudo, cookie, form).await?.status(),
+                if intake {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NOT_FOUND
+                },
+                "the old session cannot replay sudo"
+            );
+            let confirmations: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM credential_security_events
+                 WHERE account_id=$1 AND kind='sudo_confirmed'",
+            )
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(confirmations, 1);
             let rotated_csrf: String =
                 sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
                     .bind(rotated_hash)
                     .fetch_one(pool)
                     .await?;
             let (action, confirmation) = if intake {
-                (closure, "&confirmation=TERMINATE")
+                (closure.clone(), "&confirmation=TERMINATE")
             } else {
-                ("/en/account/privacy/delete/cancel", "")
+                (format!("{closure}/cancel"), "")
             };
             let response = send(
                 "POST",
-                action,
+                &action,
                 rotated.into(),
                 format!("_csrf={rotated_csrf}&current_password={password}{confirmation}"),
             )
             .await?;
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             assert_eq!(termination::pending_closure(pool, account).await?, intake);
+            if !intake {
+                assert_eq!(
+                    send("GET", &sudo, rotated.into(), String::new())
+                        .await?
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
+                let page = send("GET", &closure, rotated.into(), String::new()).await?;
+                assert_eq!(page.status(), StatusCode::OK);
+                assert!(
+                    !std::str::from_utf8(&to_bytes(page.into_body(), 16_384).await?)?
+                        .contains(&format!("href=\"{sudo}\""))
+                );
+            }
         }
         Ok(())
     }
