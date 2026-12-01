@@ -595,3 +595,70 @@ async fn spki_bound_admin_agent_requires_the_pinned_leaf_and_cn() -> TestResult 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn documented_premium_and_store_certificates_use_dns_san() -> TestResult {
+    let mut bindings = Vec::new();
+    let mut routes = Router::new();
+    let examples = [
+        (
+            include_str!("../../../../docs/contracts/OTERYN_V2_PREMIUM_TIME_SNAPSHOT_CONTRACT.md"),
+            "export PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY=",
+            "premium-reader",
+        ),
+        (
+            include_str!("../../../../docs/contracts/OTERYN_V2_STORE_WIRE_CONTRACT.md"),
+            "export PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY=",
+            "store-reader",
+        ),
+    ];
+    for (contract, prefix, purpose) in examples {
+        let san = contract
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix(prefix))
+            .ok_or("missing DNS SAN provisioning example")?;
+        assert!(contract.contains(&format!("DNS:{san}")));
+        bindings.push(Binding {
+            identity: Identity::dns_san(san)?,
+            group: purpose.into(),
+        });
+    }
+    let identities = Arc::new(IdentityMap::new(bindings)?);
+    for (_, _, purpose) in examples {
+        routes = routes.merge(guard::protect(
+            Router::new().route(
+                &format!("/internal/v1/{purpose}"),
+                post(|| async { "accepted" }),
+            ),
+            identities.clone(),
+            RoutePolicy {
+                enabled: true,
+                group: purpose.into(),
+                max_body_bytes: 2,
+                max_json_depth: 4,
+                json: JsonRule::Object,
+            },
+        ));
+    }
+    let fixture = listener_with(routes, None).await?;
+    for (_, _, purpose) in examples {
+        let request = format!(
+            "POST /internal/v1/{purpose} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (cert, key) = fixture
+            .ca
+            .issue_agent(&format!("{purpose}.oteryn.internal"), Some("other-cn"))?;
+        assert_eq!(
+            status(&call(&fixture, Some((&cert, &key)), &request).await?),
+            Some("200")
+        );
+        let (cert, key) = fixture
+            .ca
+            .issue_agent("unbound.oteryn.internal", Some(purpose))?;
+        assert_eq!(
+            status(&call(&fixture, Some((&cert, &key)), &request).await?),
+            Some("401")
+        );
+    }
+    Ok(())
+}
