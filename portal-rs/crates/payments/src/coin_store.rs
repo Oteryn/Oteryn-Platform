@@ -2367,6 +2367,37 @@ pub(super) mod cutover_tests {
                 character_id: None,
             })
         }
+
+        async fn checkout_session(&self) -> TestResult<(String, String)> {
+            use sha2::{Digest, Sha256};
+
+            let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+            let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+            sqlx::query(
+                "INSERT INTO web_sessions
+                     (id_hash, csrf_token, account_id, user_agent_summary, idle_expires_at, absolute_expires_at)
+                 VALUES ($1, $2, $3, 'test', now() + interval '30 minutes', now() + interval '1 day')",
+            )
+            .bind(Sha256::digest(token.as_bytes()).to_vec())
+            .bind(&csrf)
+            .bind(self.payer)
+            .execute(&self.pool)
+            .await?;
+            Ok((format!("{}={token}", oteryn_web::session::COOKIE_NAME), csrf))
+        }
+
+        fn checkout_router(&self) -> TestResult<axum::Router> {
+            let service = crate::coin_store::CoinPurchases::new(
+                self.pool.clone(),
+                self.service.settings.clone(),
+                TestProvider::new(&[9; 32])?,
+                Arc::new(Host(self.pool.clone())),
+            );
+            Ok(crate::coin_http::router(
+                self.pool.clone(),
+                Some(Arc::new(service)),
+            ))
+        }
     }
 
     #[tokio::test]
@@ -2457,12 +2488,70 @@ pub(super) mod cutover_tests {
     }
 
     #[tokio::test]
+    async fn restricted_sandbox_checkout_reads_leave_audit_evidence_unchanged() -> TestResult {
+        use axum::{
+            body::Body,
+            http::{Method, Request, StatusCode, header},
+        };
+        use tower::ServiceExt;
+
+        let fixture = Fixture::open().await?;
+        let request = fixture.request().await?;
+        let order = fixture.service.create_order(fixture.payer, &request).await?;
+        assert_eq!(order.state, OrderState::AwaitingPayment);
+        let (cookie, _) = fixture.checkout_session().await?;
+        let app = fixture.checkout_router()?;
+        let path = crate::coin::checkout_path(order.order_id);
+        let read = |method: Method| {
+            Request::builder()
+                .method(method)
+                .uri(&path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+        };
+        assert_eq!(
+            app.clone().oneshot(read(Method::GET)?).await?.status(),
+            StatusCode::OK
+        );
+
+        sqlx::query(
+            "INSERT INTO coin_purchase_holds (account_id, order_id, reason)
+             VALUES ($1, $2, 'reversal_insufficient_balance')",
+        )
+        .bind(fixture.payer)
+        .bind(order.order_id)
+        .execute(&fixture.pool)
+        .await?;
+        for method in [Method::GET, Method::HEAD] {
+            let response = app.clone().oneshot(read(method.clone())?).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{method}");
+        }
+
+        let refusal_rows: (i64, i64) = sqlx::query_as(
+            "SELECT count(a.id), count(e.id)
+             FROM audit_log a LEFT JOIN audit_evidence_records e ON e.id = a.id
+             WHERE a.request_id = $1 AND a.action = 'coin_purchase.payment_refused'",
+        )
+        .bind(order.order_id)
+        .fetch_one(&fixture.pool)
+        .await?;
+
+        drop(app);
+        fixture.close().await?;
+        assert_eq!(
+            refusal_rows,
+            (0, 0),
+            "checkout reads wrote payment-attempt rows to the audit log and evidence store"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sandbox_checkout_get_does_not_create_missing_payment_intent() -> TestResult {
         use axum::{
             body::Body,
             http::{Request, StatusCode, header},
         };
-        use sha2::{Digest, Sha256};
         use tower::ServiceExt;
 
         let fixture = Fixture::open().await?;
@@ -2471,11 +2560,7 @@ pub(super) mod cutover_tests {
         let Created::Inserted(row) = fixture.service.insert_order(payer, &request).await? else {
             return Err("expected a fresh order".into());
         };
-        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
-        let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
-        sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
-            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(payer).execute(&fixture.pool).await?;
-        let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+        let (cookie, csrf) = fixture.checkout_session().await?;
         let path = crate::coin::checkout_path(row.order.order_id);
         let has_intent = || {
             sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM payment_intents WHERE id=$1)")
@@ -2492,13 +2577,7 @@ pub(super) mod cutover_tests {
             .fetch_all(&fixture.pool)
         };
         let origin = fixture.service.settings.origin.clone();
-        let service = crate::coin_store::CoinPurchases::new(
-            fixture.pool.clone(),
-            fixture.service.settings.clone(),
-            TestProvider::new(&[9; 32])?,
-            Arc::new(Host(fixture.pool.clone())),
-        );
-        let app = crate::coin_http::router(fixture.pool.clone(), Some(Arc::new(service)));
+        let app = fixture.checkout_router()?;
         let read = |method: &str, lang: &str| {
             Request::builder()
                 .method(method)
