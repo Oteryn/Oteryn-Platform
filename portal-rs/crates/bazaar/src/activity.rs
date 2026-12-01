@@ -24,7 +24,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     router(pool, enabled())
 }
 
-fn router(pool: PgPool, enabled: bool) -> Router {
+pub(crate) fn router(pool: PgPool, enabled: bool) -> Router {
     if !enabled {
         return Router::new();
     }
