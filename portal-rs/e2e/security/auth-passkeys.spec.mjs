@@ -141,7 +141,8 @@ test('first-use native passkey sign-in completes with only an attempt cookie', a
   };
   const target = `/oauth/authorize?${new URLSearchParams(options)}`;
   try {
-    await waitForLoginBudget(5);
+    // One password POST, four WebAuthn POSTs, and both OAuth authorize GETs.
+    await waitForLoginBudget(7);
     await login(page, lang, account);
     expect((await page.goto(route)).status()).toBe(200);
     await page.locator('#passkey-password').fill(account.password);
@@ -169,9 +170,13 @@ test('first-use native passkey sign-in completes with only an attempt cookie', a
     expect((await post(`${startPath}?native_login=${randomUUID()}`, {}, csrf)).status()).toBe(403);
     expect((await post(startPath + loginUrl.search, {}, 'wrong')).status()).toBe(403);
 
+    const targetUrl = new URL(target, loginUrl).href;
     let completed;
+    let resumed;
     page.on('response', response => {
       if (response.request().method() === 'POST' && new URL(response.url()).pathname === finishPath) completed = response;
+      if (response.request().isNavigationRequest() && response.request().method() === 'GET' &&
+        response.url() === targetUrl) resumed = response;
     });
     const [started] = await Promise.all([
       page.waitForResponse(response => response.request().method() === 'POST' &&
@@ -182,6 +187,7 @@ test('first-use native passkey sign-in completes with only an attempt cookie', a
     expect(new URL(started.url()).search).toBe(loginUrl.search);
     await expect.poll(() => completed?.status(), { message: 'native attempt finish accepts the assertion' }).toBe(200);
     const finish = completed.request();
+    await expect.poll(() => resumed?.status(), { message: 'resumed OAuth authorization returns HTTP 200' }).toBe(200);
     await expect(page).toHaveURL(target);
     expect(new URL(finish.url()).search).toBe(loginUrl.search);
     expect((await finish.headerValue('x-csrf-token')) === csrf).toBe(true);
