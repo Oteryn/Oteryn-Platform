@@ -188,12 +188,10 @@ impl GameBoundary {
         let intent = Intent::parse(&retained.intent)?;
         let receipt = Receipt::parse(&retained.receipt)?;
         let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        let historical_close = work.resolution.is_none()
-            && receipt.outcome == "COMMITTED"
-            && decided_generation < current;
+        let historical = receipt.outcome == "COMMITTED" && decided_generation < current;
         receipt.bind(
             &intent,
-            if historical_close {
+            if historical {
                 decided_generation
             } else {
                 current
@@ -235,22 +233,15 @@ impl GameBoundary {
         }
         let projection = Projection::parse(&raw)?;
         require_matching_projection(&projection, &wm, &receipt, result, &retained.receipt_sha256)?;
+        if historical
+            && wire::number(&projection.projection_epoch, true)?
+                <= wire::number(&result.projection_epoch, true)?
+        {
+            return Err(Error::UnknownState);
+        }
         if work.resolution.is_none() {
-            if historical_close
-                && wire::number(&projection.projection_epoch, true)?
-                    <= wire::number(&result.projection_epoch, true)?
-            {
-                return Err(Error::UnknownState);
-            }
-            self.require_detached_portfolio(
-                tx,
-                work.account_id,
-                &receipt,
-                result,
-                now,
-                historical_close,
-            )
-            .await?;
+            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, historical)
+                .await?;
         }
         Ok(json!({
             "operation_id": operation,
