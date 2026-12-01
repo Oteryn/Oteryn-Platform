@@ -31,7 +31,7 @@ async fn seconds(db: &mut PgConnection) -> Result<i64, Error> {
         .map_err(|_| Error::Unavailable)
 }
 
-pub(super) async fn require_live_feed(
+pub(crate) async fn require_live_feed(
     db: &mut PgConnection,
     projection_authority: &str,
 ) -> Result<(), Error> {

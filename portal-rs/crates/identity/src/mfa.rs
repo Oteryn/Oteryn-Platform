@@ -765,6 +765,32 @@ impl Mfa {
         .await?;
         Ok(true)
     }
+    /// Issue a browser grant from a fresh authenticator code. The caller must bind
+    /// it to the still-live session and commit in this transaction.
+    pub async fn oauth_step_up(
+        &self,
+        tx: &mut Tx<'_>,
+        id: AccountId,
+        code: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let Some(password) = Self::lock(tx, id).await? else {
+            Self::audit(tx, Some(id), "mfa.refused").await?;
+            return Ok(None);
+        };
+        let required: bool =
+            sqlx::query_scalar("SELECT login_mfa_required FROM accounts WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?;
+        if !required || !self.verify_totp_in_connection(tx, id, code).await? {
+            Self::audit(tx, Some(id), "mfa.refused").await?;
+            return Ok(None);
+        }
+        let state = Self::state(tx, id).await?.ok_or_else(error)?;
+        let grant = Self::token(tx, id, &state, &password, "grant", None, 86400).await?;
+        Self::audit(tx, Some(id), "mfa.step_up.totp").await?;
+        Ok(Some(grant))
+    }
     /// Safe identifiers only; bearer material is never listed.
     pub async fn devices(&self, id: AccountId) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar("SELECT encode(COALESCE(parent_hash,token_hash),'hex') FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND expires_at>clock_timestamp() ORDER BY created_at DESC,token_hash LIMIT 50").bind(id).fetch_all(&self.pool).await

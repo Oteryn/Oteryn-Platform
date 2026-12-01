@@ -377,7 +377,11 @@ pub(crate) async fn exchange(
                 || challenge.account != code.account
                 || challenge.client_id != input.client_id
                 || challenge.redirect_uri != input.redirect_uri
-                || !same(&challenge.credential_hash, &code.stamp)
+                || !same(&challenge.credential_hash, &code.credentials.stamp)
+                || !challenge
+                    .return_uri
+                    .as_deref()
+                    .is_some_and(|uri| callback_registered(oauth, &input.client_id, uri))
                 || !same(
                     URL_SAFE_NO_PAD
                         .encode(hash(&input.code_verifier))
@@ -429,6 +433,9 @@ pub(crate) async fn exchange(
             } else {
                 return redeem_code(tx, input, code).await.map(Outcome::Tokens);
             };
+            if !callback_available(oauth, &input.client_id) {
+                return Err(Error::Unavailable);
+            }
             let id = Uuid::now_v7();
             // Never later than the code itself; the code row is not touched.
             // A whole second, so the signed `exp` is the exact redemption end.
@@ -583,24 +590,38 @@ pub struct Attempt {
     pub redirect_uri: String,
     pub state: String,
 }
+fn callback_registered(oauth: &Config, client: &str, uri: &str) -> bool {
+    let port = uri
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|port| port.parse::<u16>().ok());
+    port.is_some_and(|port| port != 0)
+        && loopback_parts(uri).is_some_and(|(host, _)| host == "127.0.0.1")
+        && oauth.redirect(client, uri, registered_redirect)
+}
+
+fn callback_available(oauth: &Config, client: &str) -> bool {
+    // The port can be chosen at run time. Check the same registration and
+    // URI rules the browser uses, with a representative nonzero port.
+    oauth.clients.iter().any(|entry| {
+        entry.client_id == client
+            && entry.redirect_uris.iter().any(|uri| {
+                loopback_parts(uri).is_some_and(|(host, path)| {
+                    host == "127.0.0.1"
+                        && callback_registered(oauth, client, &format!("http://127.0.0.1:1{path}"))
+                })
+            })
+    })
+}
+
 impl Attempt {
     /// The return URI is a new IPv4 loopback URI registered for the client,
     /// with an explicit, nonzero port the client is listening on.
     pub(crate) fn valid(&self, oauth: &Config) -> Option<Uuid> {
-        let loopback =
-            loopback_parts(&self.redirect_uri).is_some_and(|(host, _)| host == "127.0.0.1");
-        let port = self
-            .redirect_uri
-            .strip_prefix("http://127.0.0.1:")
-            .and_then(|rest| rest.split('/').next())
-            .and_then(|port| port.parse::<u16>().ok())
-            .is_some_and(|port| port != 0);
-        (loopback
-            && port
+        (callback_registered(oauth, &self.client_id, &self.redirect_uri)
             && self.state.len() >= 16
             && self.state.len() <= 1024
-            && self.state.bytes().all(|b| b.is_ascii_graphic())
-            && oauth.redirect(&self.client_id, &self.redirect_uri, registered_redirect))
+            && self.state.bytes().all(|b| b.is_ascii_graphic()))
         .then(|| challenge_id(&self.challenge_id))
         .flatten()
     }
@@ -634,7 +655,7 @@ fn new_answer() -> Result<String, Error> {
 /// current native security generation.
 const SESSION: &str = "SELECT 1 FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.account_id=$2 AND (s.authorization_generation IS NULL OR s.authorization_generation=a.native_security_generation) AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() FOR UPDATE OF s";
 /// The bound code, still redeemable under the current credentials.
-const CODE: &str = "SELECT c.expires_at>clock_timestamp() AND c.used_at IS NULL AND c.revoked_at IS NULL AND c.credential_hash=$2 FROM oauth_authorization_codes c WHERE c.code_hash=(SELECT code_hash FROM native_login_challenges WHERE id=$1) FOR UPDATE OF c";
+const CODE: &str = "SELECT c.expires_at>clock_timestamp() AND c.used_at IS NULL AND c.revoked_at IS NULL AND c.credential_hash=$2 AND c.native_generation=$3 FROM oauth_authorization_codes c WHERE c.code_hash=(SELECT code_hash FROM native_login_challenges WHERE id=$1) FOR UPDATE OF c";
 const LIVE: &str = "SELECT id, code_hash, account_id, client_id, code_challenge, redirect_uri, credential_hash, policy_version, return_uri, return_state_hash, answer, answer_attempts, floor(extract(epoch FROM expires_at))::bigint AS expires_unix FROM native_login_challenges WHERE id=$1 AND client_id=$2 AND account_id=$3 AND policy_version=$4 AND expires_at>clock_timestamp() AND completed_at IS NULL AND answer_attempts<$5 FOR UPDATE";
 /// Locks in the token route's order: account, then (here) the browser
 /// session, then the code, then the challenge. Every refusal is
@@ -651,7 +672,7 @@ async fn live(
         Error::Unavailable => Error::Unavailable,
         _ => Error::InvalidRequest,
     };
-    let current = stamp(tx, account).await.map_err(refuse)?;
+    let current = credentials(tx, account).await.map_err(refuse)?;
     sqlx::query(SESSION)
         .bind(&proof.session_hash)
         .bind(account)
@@ -660,7 +681,8 @@ async fn live(
         .ok_or(Error::InvalidRequest)?;
     let code: Option<Option<bool>> = sqlx::query_scalar(CODE)
         .bind(id)
-        .bind(&current)
+        .bind(&current.stamp)
+        .bind(current.native_generation)
         .fetch_optional(&mut **tx)
         .await?;
     if code != Some(Some(true)) {

@@ -318,13 +318,48 @@ pub async fn rotate_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     until: OffsetDateTime,
 ) -> Result<CommittedRotation, sqlx::Error> {
+    rotate_authenticated(session, tx, AuthenticatedRotation::Sudo(until)).await
+}
+
+/// Rotate the browser credential in the transaction that verified MFA, preserving sudo.
+pub async fn rotate_with_mfa_grant(
+    session: &BrowserSession,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    grant: &str,
+) -> Result<CommittedRotation, sqlx::Error> {
+    rotate_authenticated(session, tx, AuthenticatedRotation::Mfa(grant)).await
+}
+
+enum AuthenticatedRotation<'a> {
+    Sudo(OffsetDateTime),
+    Mfa(&'a str),
+}
+
+async fn rotate_authenticated(
+    session: &BrowserSession,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rotation: AuthenticatedRotation<'_>,
+) -> Result<CommittedRotation, sqlx::Error> {
     let inner = session.inner.lock().await;
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
     let account = record.account_id.ok_or(sqlx::Error::RowNotFound)?;
     let id = random_token()?;
     let csrf = random_token()?;
-    let changed = sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,sudo_until=$4,updated_at=clock_timestamp() WHERE id_hash=$1 AND account_id=$5 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-        .bind(hash(&record.id)).bind(hash(&id)).bind(&csrf).bind(until).bind(account).execute(&mut **tx).await?;
+    let previous = hash(&record.id);
+    let replacement = hash(&id);
+    let changed = match rotation {
+        AuthenticatedRotation::Sudo(until) => sqlx::query(
+            "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,sudo_until=$4,updated_at=clock_timestamp()
+             WHERE id_hash=$1 AND account_id=$5 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+        ).bind(previous).bind(replacement).bind(&csrf).bind(until).bind(account).execute(&mut **tx).await?,
+        AuthenticatedRotation::Mfa(grant) => sqlx::query(
+            "UPDATE web_sessions s SET id_hash=$2,csrf_token=$3,data=jsonb_set(s.data,'{mfa_grant}',to_jsonb($5::text)),
+                authorization_generation=a.native_security_generation,updated_at=clock_timestamp()
+             FROM accounts a WHERE s.id_hash=$1 AND s.account_id=$4 AND a.id=$4
+                AND (s.authorization_generation IS NULL OR s.authorization_generation=a.native_security_generation)
+                AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()",
+        ).bind(previous).bind(replacement).bind(&csrf).bind(account).bind(grant).execute(&mut **tx).await?,
+    };
     if changed.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);
     }

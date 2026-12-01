@@ -1551,3 +1551,53 @@ async fn database_rotation_rolls_back_when_original_family_deadline_elapses()
     sessions.pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn database_http_remembered_roster_rotates_on_empty_and_retries_after_bad_feed()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (sessions, account, client, bearer) = native_setup().await?.ok_or("PostgreSQL required")?;
+    let api = tls::tests::Harness::new(router(sessions.clone())).await;
+    let (status, enrolled) = api
+        .post_body("", &format!("Bearer {bearer}"), GAME_UNBOUND_ENROLLMENT)
+        .await;
+    assert_eq!(status, 200);
+    let credential = format!(
+        "OterynDevice {}",
+        enrolled["device_credential"].as_str().unwrap()
+    );
+    let operation = game_operation(client);
+    let suffix = "/native-characters";
+    assert_eq!(api.post_body(suffix, &credential, &operation).await.0, 503);
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='test-source',complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
+        .execute(&sessions.pool).await?;
+    let (status, empty) = api.post_body(suffix, &credential, &operation).await;
+    assert_eq!(status, 200);
+    assert_eq!(empty["characters"], serde_json::json!([]));
+    assert_eq!(empty["family_id"], enrolled["family_id"]);
+    assert_eq!(
+        empty["absolute_expires_at"],
+        enrolled["absolute_expires_at"]
+    );
+    assert_ne!(empty["device_credential"], enrolled["device_credential"]);
+
+    let rotated = format!(
+        "OterynDevice {}",
+        empty["device_credential"].as_str().unwrap()
+    );
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest,invalid) VALUES($1,'test-source','1','1',0,$2,true)")
+        .bind(account).bind(vec![0u8;32]).execute(&sessions.pool).await?;
+    assert_eq!(api.post_body(suffix, &rotated, &operation).await.0, 503);
+    sqlx::query("UPDATE account_character_snapshots SET invalid=false WHERE account_id=$1")
+        .bind(account)
+        .execute(&sessions.pool)
+        .await?;
+    let replica = tls::tests::Harness::new(router(sessions.clone())).await;
+    assert_eq!(replica.post_body(suffix, &rotated, &operation).await.0, 200);
+    assert_eq!(api.post_body(suffix, &rotated, &operation).await.0, 401);
+
+    let mut disabled = sessions;
+    disabled.settings.enabled = false;
+    let off = tls::tests::Harness::new(router(disabled)).await;
+    assert_eq!(off.post_body(suffix, &rotated, &operation).await.0, 503);
+    Ok(())
+}

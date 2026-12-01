@@ -25,9 +25,13 @@
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/challenge">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <div class="op-field"><label for="code">{{ self.text("mfa-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" maxlength="64" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
+{% if let Some(target) = oauth_return %}
+<input type="hidden" name="oauth_return" value="{{ target }}">
+{% else %}
 <label><input type="checkbox" name="remember" value="yes"> {{ self.text("mfa-remember") }}</label>
+{% endif %}
 <button class="op-button op-button--primary">{{ self.text("mfa-verify") }}</button></form>
-<form method="post" action="/{{ lang }}/mfa/email"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button">{{ self.text("mfa-send-email") }}</button></form>
+{% if oauth_return.is_none() %}<form method="post" action="/{{ lang }}/mfa/email"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button">{{ self.text("mfa-send-email") }}</button></form>{% endif %}
 {% else if mode == "enrollment" %}
 <p>{{ self.text("mfa-provision") }}</p><p class="op-prose">{{ secret }}</p>
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/confirm">

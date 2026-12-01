@@ -793,7 +793,9 @@ async fn browser_app(
         csrf: "a".repeat(64),
         language: language.into(),
     }));
-    let app = app.layer(Extension(browser_proof(db, account, mfa).await?));
+    let app = app
+        .layer(Extension(browser_proof(db, account, mfa).await?))
+        .layer(Extension(MfaStepUp));
     Ok(match mfa {
         Some(account) => app.layer(Extension(MfaSession { account })),
         None => app,
@@ -880,9 +882,9 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
     let other = db.account().await?;
     let fields = authorize_query();
     for (language, mfa, expected) in [
-        ("en", None, "/en/login"),
-        ("pl", Some(other), "/pl/login"),
-        ("//evil.example/x", None, "/pl/login"),
+        ("en", None, "/en/mfa/challenge"),
+        ("pl", Some(other), "/pl/mfa/challenge"),
+        ("//evil.example/x", None, "/pl/mfa/challenge"),
     ] {
         let app = browser_app(&db, account, language, mfa).await?;
         let r = app
@@ -890,11 +892,33 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
             .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
             .await?;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        let (path, query) = r.headers()["location"]
+            .to_str()?
+            .split_once('?')
+            .ok_or("step-up query")?;
+        assert_eq!(path, expected);
+        assert_eq!(
+            url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
+            [(
+                "oauth_return".into(),
+                authorization().return_target().into()
+            )]
+        );
         assert_eq!(r.headers()["cache-control"], "no-store");
         let r = approve_post(&app, &fields).await?;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        let (path, query) = r.headers()["location"]
+            .to_str()?
+            .split_once('?')
+            .ok_or("step-up query")?;
+        assert_eq!(path, expected);
+        assert_eq!(
+            url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
+            [(
+                "oauth_return".into(),
+                authorization().return_target().into()
+            )]
+        );
     }
     // A client-supplied MFA or return claim is never accepted.
     let app = browser_app(&db, account, "en", None).await?;
@@ -1245,5 +1269,118 @@ async fn postgres_code_exchange_on_selected_loopback_port() -> TestResult {
     );
     input.redirect_uri = a.redirect_uri;
     exchange(&db.pool, &config(), &input).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_pending_code_survives_rollback_but_not_restore_or_missing_generation()
+-> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let original = code(&db, account).await?;
+    let restored = code(&db, account).await?;
+    let legacy = code(&db, account).await?;
+    // A row carried over from before the additive migration has no approval generation.
+    sqlx::query("UPDATE oauth_authorization_codes SET native_generation=NULL WHERE code_hash=$1")
+        .bind(hash(&legacy.code))
+        .execute(&db.pool)
+        .await?;
+    let send = |input: &TokenRequest| {
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", &input.grant_type),
+                ("client_id", &input.client_id),
+                ("redirect_uri", &input.redirect_uri),
+                ("code", &input.code),
+                ("code_verifier", &input.code_verifier),
+            ])
+            .finish();
+        Request::post("/oauth/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .map(|request| {
+                token_routes_with(db.pool.clone(), config(), Default::default()).oneshot(request)
+            })
+    };
+    let advance =
+        "UPDATE accounts SET native_security_generation=native_security_generation+1 WHERE id=$1";
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(advance).bind(account).execute(&mut *tx).await?;
+    tx.rollback().await?;
+    assert_eq!(send(&original)?.await?.status(), StatusCode::OK);
+    assert_eq!(send(&legacy)?.await?.status(), StatusCode::BAD_REQUEST);
+
+    for status in ["suspended", "active"] {
+        sqlx::query("UPDATE accounts SET status=$2 WHERE id=$1")
+            .bind(account)
+            .bind(status)
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(send(&restored)?.await?.status(), StatusCode::BAD_REQUEST);
+    }
+    let fresh = code(&db, account).await?;
+    assert_eq!(send(&fresh)?.await?.status(), StatusCode::OK);
+    assert_eq!(send(&fresh)?.await?.status(), StatusCode::BAD_REQUEST);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_token_route_refuses_code_pruned_during_account_lock_wait() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let input = code(&db, account).await?;
+    let digest = hash(&input.code);
+    sqlx::query("UPDATE oauth_authorization_codes SET expires_at=clock_timestamp()-interval '1 second' WHERE code_hash=$1")
+        .bind(&digest).execute(&db.pool).await?;
+    let mut blocker = db.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *blocker)
+        .await?;
+    let app = token_routes_with(db.pool.clone(), config(), Default::default());
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("grant_type", &input.grant_type),
+            ("client_id", &input.client_id),
+            ("redirect_uri", &input.redirect_uri),
+            ("code", &input.code),
+            ("code_verifier", &input.code_verifier),
+        ])
+        .finish();
+    let request = Request::post("/oauth/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form))?;
+    let exchange = tokio::spawn(app.oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let deleted = sqlx::query(
+        "DELETE FROM oauth_authorization_codes WHERE code_hash=$1 AND expires_at<clock_timestamp()",
+    )
+    .bind(&digest)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(deleted.rows_affected(), 1);
+    blocker.commit().await?;
+    let response = exchange.await??;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["error"], "invalid_grant");
     db.close().await
 }

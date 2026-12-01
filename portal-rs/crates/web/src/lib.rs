@@ -124,6 +124,9 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     let oauth_sessions = session_layer.clone();
     // Web MFA proof for OAuth authorize: absent when MFA is not configured.
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
+    let oauth_step_up = oauth_mfa.is_some()
+        && std::env::var("OTERYN_ACCOUNT_MFA").as_deref() == Ok("true")
+        && std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true");
     let oauth_config = oteryn_gameauth::oauth::Config::from_env();
     let oauth_challenge = oteryn_gameauth::oauth::challenge::ChallengeConfig::from_env();
     let oauth_flags = (
@@ -157,20 +160,18 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .map_or("pl", |_| "en")
                     .to_owned();
                 let pending = session::SessionKey::<Option<String>>::new("oauth_return");
-                if request.method() == axum::http::Method::GET
-                    && request.uri().to_string().len() <= 8192
-                {
-                    // Origin-relative path and query only: the login accepts
-                    // nothing else as a return target.
-                    let target = if session.account_id().await.is_none() {
-                        request
-                            .uri()
-                            .path_and_query()
-                            .map(|p| p.as_str().to_owned())
-                    } else {
-                        None
-                    };
-                    if session.set(pending, &target).await.is_err() {
+                let account = session.account_id().await;
+                if request.method() == axum::http::Method::GET && account.is_none() {
+                    let target = request
+                        .uri()
+                        .path_and_query()
+                        .map(|p| p.as_str())
+                        .filter(|target| oteryn_identity::login::authorize_return(target));
+                    if session
+                        .set(pending, &target.map(str::to_owned))
+                        .await
+                        .is_err()
+                    {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
                 }
@@ -178,7 +179,11 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     Ok(v) => v,
                     Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 };
-                let account = session.account_id().await;
+                if oauth_step_up {
+                    request
+                        .extensions_mut()
+                        .insert(oteryn_gameauth::oauth::MfaStepUp);
+                }
                 let mut mfa_grant_hash = None;
                 if let (Some(account), Some(mfa)) = (account, &oauth_mfa) {
                     let key =

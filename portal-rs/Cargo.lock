@@ -2807,6 +2807,7 @@ dependencies = [
  "oteryn-characters",
  "oteryn-core",
  "oteryn-db",
+ "oteryn-gameauth",
  "oteryn-identity",
  "oteryn-internal-api",
  "oteryn-notify",
@@ -3423,6 +3424,7 @@ dependencies = [
  "tracing-subscriber",
  "unic-langid",
  "uuid",
+ "webauthn-authenticator-rs",
  "x509-parser",
 ]
 

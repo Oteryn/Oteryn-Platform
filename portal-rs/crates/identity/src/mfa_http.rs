@@ -6,7 +6,7 @@ use crate::staff_host::{self, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, OriginalUri, Request, State},
+    extract::{ConnectInfo, OriginalUri, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
@@ -42,6 +42,7 @@ const TRUSTED: &str = "__Host-oteryn_mfa_device";
 struct Context {
     mfa: Mfa,
     limiter: RateLimiter,
+    oauth_enabled: bool,
 }
 /// Public adapter for future staff guards. Ambiguous state always denies.
 pub async fn session_satisfied(mfa: &Mfa, session: &BrowserSession) -> bool {
@@ -72,6 +73,7 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
     let context = Context {
         mfa,
         limiter: RateLimiter::new(pool),
+        oauth_enabled: oteryn_gameauth::oauth::Config::from_env().enabled,
     };
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
@@ -244,6 +246,7 @@ struct Page {
     language: Language,
     staff: bool,
     csrf: String,
+    oauth_return: Option<String>,
     mode: &'static str,
     failed: bool,
     recovery_notice: String,
@@ -261,6 +264,7 @@ impl Page {
             language,
             staff,
             csrf: String::new(),
+            oauth_return: None,
             mode,
             failed: false,
             recovery_notice: String::new(),
@@ -469,14 +473,72 @@ async fn pending(
         .map_err(unavailable)?
         .map(|_| token))
 }
+#[derive(Deserialize)]
+struct OAuthStepUp {
+    oauth_return: Option<String>,
+}
+
+fn oauth_return(
+    context: &Context,
+    staff: bool,
+    target: Option<String>,
+) -> Result<String, StatusCode> {
+    if !context.oauth_enabled || staff {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    target
+        .filter(|target| {
+            target.starts_with("/oauth/authorize?")
+                && oteryn_identity::login::authorize_return(target)
+        })
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+async fn oauth_step_up_page(
+    language: Language,
+    session: &BrowserSession,
+    target: String,
+    failed: bool,
+) -> Result<Response, StatusCode> {
+    let mut response = render_page(
+        Page {
+            oauth_return: Some(target),
+            failed,
+            ..Page::new(language, "challenge", false)
+        },
+        session,
+    )
+    .await?;
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin"),
+    );
+    if failed && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
+}
 async fn show_challenge(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     staff: Option<Extension<StaffHost>>,
+    query: Result<Query<OAuthStepUp>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
-        return Ok(redirect(language, "/"));
+        let target = query.map_err(|_| StatusCode::BAD_REQUEST)?.0.oauth_return;
+        return match target {
+            Some(target) => {
+                oauth_step_up_page(
+                    language,
+                    &session,
+                    oauth_return(&context, staff.is_some(), Some(target))?,
+                    false,
+                )
+                .await
+            }
+            None => Ok(redirect(language, "/")),
+        };
     }
     if pending(&context, &session).await?.is_none() {
         return Ok(redirect(language, "/login"));
@@ -738,6 +800,7 @@ struct Input {
     code: String,
     remember: Option<String>,
     device: String,
+    oauth_return: Option<String>,
 }
 async fn challenge(
     State(context): State<Context>,
@@ -751,9 +814,17 @@ async fn challenge(
     headers: HeaderMap,
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
-    if session.account_id().await.is_some() {
-        return Ok(redirect(language, "/"));
-    }
+    let account = session.account_id().await;
+    let input = form.map(|v| v.0).unwrap_or_default();
+    let step_up = match (account, input.oauth_return) {
+        (Some(account), Some(target)) => Some((
+            account,
+            oauth_return(&context, staff.is_some(), Some(target))?,
+        )),
+        (Some(_), None) => return Ok(redirect(language, "/")),
+        (None, Some(_)) => return Err(StatusCode::UNAUTHORIZED),
+        (None, None) => None,
+    };
     let limiter = supplied
         .map(|v| v.0)
         .unwrap_or_else(|| context.limiter.clone());
@@ -769,15 +840,20 @@ async fn challenge(
     {
         return Ok(*r);
     }
-    let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+    let (id, token) = if let Some((id, _)) = &step_up {
+        (*id, None)
+    } else {
+        let Some(token) = pending(&context, &session).await? else {
+            return Ok(redirect(language, "/login"));
+        };
+        let id = context
+            .mfa
+            .pending_account(&token)
+            .await
+            .map_err(unavailable)?
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        (id, Some(token))
     };
-    let id = context
-        .mfa
-        .pending_account(&token)
-        .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
     if let Err(r) = charge(
         &limiter,
         peer,
@@ -793,7 +869,28 @@ async fn challenge(
     {
         return Ok(*r);
     }
-    let input = form.map(|v| v.0).unwrap_or_default();
+    if let Some((id, target)) = step_up {
+        let mut tx = oteryn_db::transaction::begin_mutation(&context.mfa.pool())
+            .await
+            .map_err(unavailable)?;
+        let Some(grant) = context
+            .mfa
+            .oauth_step_up(&mut tx, id, &input.code)
+            .await
+            .map_err(unavailable)?
+        else {
+            tx.commit().await.map_err(unavailable)?;
+            crate::login_http::record_failure(&context.mfa.pool()).await;
+            return oauth_step_up_page(language, &session, target, true).await;
+        };
+        let rotation = session::rotate_with_mfa_grant(&session, &mut tx, &grant)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        session::apply_rotation(&session, rotation).await;
+        return Ok(Redirect::to(&target).into_response());
+    }
+    let token = token.ok_or(StatusCode::UNAUTHORIZED)?;
     if let Some(auth) = context
         .mfa
         .complete(

@@ -8,8 +8,8 @@ mod oauth_http;
 #[cfg(test)]
 mod oauth_tests;
 pub use oauth_http::{
-    Browser, BrowserProof, MfaSession, browser_routes, browser_routes_with, token_routes,
-    token_routes_with,
+    Browser, BrowserProof, MfaSession, MfaStepUp, browser_routes, browser_routes_with,
+    token_routes, token_routes_with,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -126,6 +126,21 @@ fn known_scope(scope: &str) -> Option<&'static str> {
     }
 }
 impl Authorization {
+    fn return_target(&self) -> String {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("response_type", &self.response_type),
+                ("client_id", &self.client_id),
+                ("redirect_uri", &self.redirect_uri),
+                ("scope", &self.scope),
+                ("state", &self.state),
+                ("code_challenge", &self.code_challenge),
+                ("code_challenge_method", &self.code_challenge_method),
+            ])
+            .finish();
+        format!("/oauth/authorize?{query}")
+    }
+
     fn valid(&self, config: &Config) -> bool {
         self.response_type == "code"
             && known_scope(&self.scope).is_some()
@@ -209,12 +224,14 @@ fn verifier(s: &str) -> bool {
 /// enforced where a browser approves a grant (`approve`), and turning it on rotates
 /// `game_auth_generation`. Refresh and access verification compare the family's
 /// stored generation with that one, so the rotation ends every older family.
-/// Returns the stamp, the MFA requirement and the current `game_auth_generation`.
-async fn credentials(
-    tx: &mut sqlx::PgConnection,
-    account: Uuid,
-) -> Result<(Vec<u8>, bool, i64), Error> {
-    let row = sqlx::query("SELECT password_hash, email, email_verified_at::text AS verified, login_mfa_required, status, game_auth_generation FROM accounts WHERE id=$1 FOR UPDATE")
+struct Credentials {
+    stamp: Vec<u8>,
+    mfa_required: bool,
+    game_generation: i64,
+    native_generation: i64,
+}
+async fn credentials(tx: &mut sqlx::PgConnection, account: Uuid) -> Result<Credentials, Error> {
+    let row = sqlx::query("SELECT password_hash, email, email_verified_at::text AS verified, login_mfa_required, status, game_auth_generation, native_security_generation FROM accounts WHERE id=$1 FOR UPDATE")
         .bind(account).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidGrant)?;
     if row.get::<String, _>("status") != "active"
         || row.get::<Option<String>, _>("verified").is_none()
@@ -227,14 +244,12 @@ async fn credentials(
         row.get::<Option<String>, _>("verified"),
     ))
     .map_err(|_| Error::Unavailable)?;
-    Ok((
-        hash(&input),
-        row.get::<bool, _>("login_mfa_required"),
-        row.get::<i64, _>("game_auth_generation"),
-    ))
-}
-async fn stamp(tx: &mut sqlx::PgConnection, account: Uuid) -> Result<Vec<u8>, Error> {
-    Ok(credentials(tx, account).await?.0)
+    Ok(Credentials {
+        stamp: hash(&input),
+        mfa_required: row.get("login_mfa_required"),
+        game_generation: row.get("game_auth_generation"),
+        native_generation: row.get("native_security_generation"),
+    })
 }
 async fn event(
     tx: &mut Transaction<'_, Postgres>,
@@ -300,7 +315,7 @@ async fn approve_inner(
     let mut tx = pool.begin().await?;
     // Lock before reading either the session or grant; credential revocation uses
     // this same account lock and cannot slip between validation and code commit.
-    credentials(&mut tx, account).await?;
+    let current = credentials(&mut tx, account).await?;
     let mfa = if let Some(proof) = proof {
         let grant: Option<Option<String>> = sqlx::query_scalar("SELECT s.data->>'mfa_grant' FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.account_id=$2 AND (s.authorization_generation IS NULL OR s.authorization_generation=a.native_security_generation) AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() FOR UPDATE OF s")
             .bind(&proof.session_hash).bind(account).fetch_optional(&mut *tx).await?;
@@ -321,31 +336,30 @@ async fn approve_inner(
     } else {
         mfa
     };
-    let Some(stamp) = step_up(&mut tx, account, mfa).await? else {
+    if needs_step_up(&mut tx, account, &current, mfa).await? {
         tx.commit().await?;
         return Ok(None);
-    };
+    }
     let code = secret()?;
     let scope = known_scope(&request.scope).ok_or(Error::InvalidRequest)?;
-    sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash,scope) VALUES($1,$2,$3,$4,$5,$6,$7)")
-        .bind(hash(&code)).bind(account).bind(&request.client_id).bind(&request.redirect_uri).bind(&request.code_challenge).bind(stamp).bind(scope).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash,scope,native_generation) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(hash(&code)).bind(account).bind(&request.client_id).bind(&request.redirect_uri).bind(&request.code_challenge).bind(current.stamp).bind(scope).bind(current.native_generation).execute(&mut *tx).await?;
     event(&mut tx, Some(account), "authorization_approved").await?;
     tx.commit().await?;
     Ok(Some(code))
 }
-/// Locks the account and returns its credential stamp; `None` (with an audit
-/// event) when MFA is required but the browser session has not proven it.
-async fn step_up(
+/// Audits a missing MFA proof against the locked account.
+async fn needs_step_up(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
+    current: &Credentials,
     mfa: bool,
-) -> Result<Option<Vec<u8>>, Error> {
-    let (stamp, required, _) = credentials(tx, account).await?;
-    if required && !mfa {
+) -> Result<bool, Error> {
+    let required = current.mfa_required && !mfa;
+    if required {
         event(tx, Some(account), "mfa_step_up_required").await?;
-        return Ok(None);
     }
-    Ok(Some(stamp))
+    Ok(required)
 }
 async fn issue(
     tx: &mut Transaction<'_, Postgres>,
@@ -413,7 +427,7 @@ async fn exchange_code(
 /// A fully validated, locked and still unused authorization code.
 pub(crate) struct PendingCode {
     pub(crate) account: Uuid,
-    pub(crate) stamp: Vec<u8>,
+    credentials: Credentials,
     pub(crate) scope: &'static str,
 }
 /// The request-only checks of the authorization-code grant, before any I/O.
@@ -437,9 +451,9 @@ async fn pending_code(
             .fetch_optional(&mut **tx)
             .await?
             .ok_or(Error::InvalidGrant)?;
-    let current = stamp(tx, account).await?;
+    let current = credentials(tx, account).await?;
     let row = sqlx::query("SELECT *, expires_at>clock_timestamp() AND used_at IS NULL AND revoked_at IS NULL AS valid FROM oauth_authorization_codes WHERE code_hash=$1 FOR UPDATE")
-        .bind(hash(&input.code)).fetch_one(&mut **tx).await?;
+        .bind(hash(&input.code)).fetch_optional(&mut **tx).await?.ok_or(Error::InvalidGrant)?;
     let bound_redirect: String = row.get("redirect_uri");
     if bound_redirect != input.redirect_uri
         && !config.redirect(&input.client_id, &input.redirect_uri, str::eq)
@@ -449,7 +463,8 @@ async fn pending_code(
     if !row.get::<bool, _>("valid")
         || row.get::<String, _>("client_id") != input.client_id
         || bound_redirect != input.redirect_uri
-        || !same(&current, &row.get::<Vec<u8>, _>("credential_hash"))
+        || row.get::<Option<i64>, _>("native_generation") != Some(current.native_generation)
+        || !same(&current.stamp, &row.get::<Vec<u8>, _>("credential_hash"))
         || !same(
             URL_SAFE_NO_PAD
                 .encode(hash(&input.code_verifier))
@@ -462,7 +477,7 @@ async fn pending_code(
     let scope = known_scope(&row.get::<String, _>("scope")).ok_or(Error::InvalidGrant)?;
     Ok(PendingCode {
         account,
-        stamp: current,
+        credentials: current,
         scope,
     })
 }
@@ -474,23 +489,20 @@ async fn redeem_code(
 ) -> Result<Tokens, Error> {
     let PendingCode {
         account,
-        stamp: current,
+        credentials: current,
         scope,
     } = code;
-    sqlx::query(
-        "UPDATE oauth_authorization_codes SET used_at=now(),updated_at=now() WHERE code_hash=$1",
+    let consumed = sqlx::query(
+        "UPDATE oauth_authorization_codes SET used_at=now(),updated_at=now() WHERE code_hash=$1 AND expires_at>clock_timestamp()",
     )
     .bind(hash(&input.code))
     .execute(&mut *tx)
     .await?;
+    if consumed.rows_affected() != 1 {
+        return Err(Error::InvalidGrant);
+    }
     let family = Uuid::now_v7();
-    let (game_generation, native_generation): (i64, i64) = sqlx::query_as(
-        "SELECT game_auth_generation,native_security_generation FROM accounts WHERE id=$1",
-    )
-    .bind(account)
-    .fetch_one(&mut *tx)
-    .await?;
-    sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,game_generation,native_generation,scope) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(family).bind(account).bind(&input.client_id).bind(current).bind(game_generation).bind(native_generation).bind(scope).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash,game_generation,native_generation,scope) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(family).bind(account).bind(&input.client_id).bind(current.stamp).bind(current.game_generation).bind(current.native_generation).bind(scope).execute(&mut *tx).await?;
     let tokens = issue(&mut tx, family, scope).await?;
     event(&mut tx, Some(account), "code_exchanged").await?;
     tx.commit().await?;
@@ -510,7 +522,7 @@ async fn refresh(pool: &PgPool, input: &TokenRequest) -> Result<Tokens, Error> {
     let row = sqlx::query("SELECT f.account_id, f.id FROM oauth_tokens t JOIN oauth_token_families f ON f.id=t.family_id WHERE t.refresh_hash=$1").bind(hash(&input.refresh_token)).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidGrant)?;
     let account: Uuid = row.get("account_id");
     let family: Uuid = row.get("id");
-    let (current, _, generation) = credentials(&mut tx, account).await?;
+    let current = credentials(&mut tx, account).await?;
     let row = sqlx::query("SELECT *, expires_at>clock_timestamp() AND revoked_at IS NULL AS valid FROM oauth_token_families WHERE id=$1 FOR UPDATE").bind(family).fetch_one(&mut *tx).await?;
     if row.get::<String, _>("client_id") != input.client_id {
         return Err(Error::InvalidGrant);
@@ -520,7 +532,7 @@ async fn refresh(pool: &PgPool, input: &TokenRequest) -> Result<Tokens, Error> {
             .bind(hash(&input.refresh_token))
             .fetch_one(&mut *tx)
             .await?;
-    if used || !same(&current, &row.get::<Vec<u8>, _>("credential_hash")) {
+    if used || !same(&current.stamp, &row.get::<Vec<u8>, _>("credential_hash")) {
         return revoke_family(tx, account, family, "refresh_reuse_or_credentials_changed").await;
     }
     if !row.get::<bool, _>("valid") {
@@ -529,7 +541,7 @@ async fn refresh(pool: &PgPool, input: &TokenRequest) -> Result<Tokens, Error> {
     // A live family from before the latest generation rotation (MFA turned on,
     // a credential or status change) is revoked; one without a generation
     // fails closed.
-    if row.get::<Option<i64>, _>("game_generation") != Some(generation) {
+    if row.get::<Option<i64>, _>("game_generation") != Some(current.game_generation) {
         return revoke_family(tx, account, family, "family_generation_stale").await;
     }
     // A refresh never changes or widens the family's single scope.
@@ -628,16 +640,16 @@ async fn verify_scoped(
     let mut tx = pool.begin().await?;
     let row = sqlx::query("SELECT f.account_id, f.client_id, f.credential_hash FROM oauth_tokens t JOIN oauth_token_families f ON f.id=t.family_id WHERE t.access_hash=$1 AND t.access_expires_at>clock_timestamp() AND f.expires_at>clock_timestamp() AND f.revoked_at IS NULL AND f.scope=$2").bind(hash(token)).bind(scope).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidGrant)?;
     let account = row.get("account_id");
-    let (current, _, generation) = credentials(&mut tx, account).await?;
+    let current = credentials(&mut tx, account).await?;
     // Re-read after acquiring the account lock so concurrent revocation cannot
     // leave a stale family snapshot authorized.
     let row = sqlx::query("SELECT f.id, f.client_id, f.credential_hash, f.game_generation FROM oauth_tokens t JOIN oauth_token_families f ON f.id=t.family_id WHERE t.access_hash=$1 AND t.access_expires_at>clock_timestamp() AND f.expires_at>clock_timestamp() AND f.revoked_at IS NULL AND f.scope=$2").bind(hash(token)).bind(scope).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidGrant)?;
     if !config.client(&row.get::<String, _>("client_id"))
-        || !same(&current, &row.get::<Vec<u8>, _>("credential_hash"))
+        || !same(&current.stamp, &row.get::<Vec<u8>, _>("credential_hash"))
     {
         return Err(Error::InvalidGrant);
     }
-    if row.get::<Option<i64>, _>("game_generation") != Some(generation) {
+    if row.get::<Option<i64>, _>("game_generation") != Some(current.game_generation) {
         return revoke_family(tx, account, row.get("id"), "family_generation_stale").await;
     }
     tx.commit().await?;
@@ -680,7 +692,7 @@ pub(crate) async fn native_enrollment(
     // Device enrollment (and so every game ticket) needs a game:ticket grant.
     let (account, client): (Uuid, String) = sqlx::query_as("SELECT f.account_id,f.client_id FROM oauth_tokens t JOIN oauth_token_families f ON f.id=t.family_id WHERE t.access_hash=$1 AND f.scope=$2")
         .bind(hash(token)).bind(TICKET_SCOPE).fetch_optional(&mut *db).await?.ok_or(Error::InvalidGrant)?;
-    let current = stamp(db, account).await?;
+    let current = credentials(db, account).await?;
     let client_id = Uuid::parse_str(&client).map_err(|_| Error::InvalidClient)?;
     crate::devices::native::lock_client(db, config, client_id)
         .await
@@ -698,7 +710,10 @@ pub(crate) async fn native_enrollment(
         || client != client_id.to_string()
         || !same(&hash(token), &row.try_get::<Vec<u8>, _>("access_hash")?)
         || !config.client(&client)
-        || !same(&current, &row.try_get::<Vec<u8>, _>("credential_hash")?)
+        || !same(
+            &current.stamp,
+            &row.try_get::<Vec<u8>, _>("credential_hash")?,
+        )
     {
         return Err(Error::InvalidGrant);
     }
@@ -706,14 +721,8 @@ pub(crate) async fn native_enrollment(
     if client_id.to_string() != client {
         return Err(Error::InvalidClient);
     }
-    let (game_generation, native_generation): (i64, i64) = sqlx::query_as(
-        "SELECT game_auth_generation,native_security_generation FROM accounts WHERE id=$1",
-    )
-    .bind(account)
-    .fetch_one(db)
-    .await?;
-    if row.try_get::<Option<i64>, _>("game_generation")? != Some(game_generation)
-        || row.try_get::<Option<i64>, _>("native_generation")? != Some(native_generation)
+    if row.try_get::<Option<i64>, _>("game_generation")? != Some(current.game_generation)
+        || row.try_get::<Option<i64>, _>("native_generation")? != Some(current.native_generation)
     {
         return Err(Error::InvalidGrant);
     }
@@ -721,8 +730,8 @@ pub(crate) async fn native_enrollment(
         authorization: crate::devices::Authorization {
             account_id: account,
             client_id,
-            game_generation,
-            native_generation,
+            game_generation: current.game_generation,
+            native_generation: current.native_generation,
         },
         token_id: row.try_get::<Uuid, _>("id")?.to_string(),
     })

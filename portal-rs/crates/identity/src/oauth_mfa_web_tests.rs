@@ -52,6 +52,8 @@ fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
         ])
         .env(CHILD, "1")
         .env("OTERYN_MFA_KEY", key)
+        .env("OTERYN_ACCOUNT_MFA", "true")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -101,9 +103,18 @@ async fn flow(db: &Database) -> Result {
             app.clone().oneshot(approve(cookie)?).await?,
         ] {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .ok_or("location")?
+                .to_str()?;
+            assert!(location.starts_with("/en/mfa/challenge?"));
             assert_eq!(
-                response.headers().get(header::LOCATION).ok_or("location")?,
-                "/en/login"
+                query_value(location, "oauth_return")?,
+                format!(
+                    "/oauth/authorize?{}",
+                    serde_urlencoded::to_string(AUTHORIZATION)?
+                )
             );
         }
     }

@@ -12,6 +12,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             language,
             staff: false,
             csrf: String::new(),
+            oauth_return: None,
             mode: "challenge",
             failed: true,
             recovery_notice: String::new(),
@@ -516,6 +517,7 @@ async fn postgres_mfa_limits_and_missing_transport() -> Result<(), Box<dyn std::
     let context = Context {
         mfa: Mfa::new(db.pool.clone(), [7; 32]),
         limiter: RateLimiter::new(db.pool.clone()),
+        oauth_enabled: false,
     };
     let peer = Some(Extension(ConnectInfo(
         "127.0.0.1:4321".parse::<SocketAddr>()?,
@@ -1348,6 +1350,352 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         )?;
         assert_eq!(html.contains("Konto zostało odzyskane."), expected);
         assert!(html.contains("name=\"password\""));
+    }
+    db.close().await
+}
+
+#[test]
+fn postgres_oauth_mfa_step_up_resumes_authorize_and_approval()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (oauth, mfa) in [(true, true), (false, true), (true, false)] {
+        let config = serde_json::json!({"enabled": oauth, "clients": [
+            {"client_id":"native-test","redirect_uris":["http://127.0.0.1:43210/callback"]}
+        ]});
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "mfa_http::tests::oauth_step_up_child",
+                "--nocapture",
+            ])
+            .env("PORTAL_OAUTH_STEP_UP_CHILD", "1")
+            .env("PORTAL_OAUTH_CONFIG", config.to_string())
+            .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":false}"#)
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", mfa.to_string())
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.example.test")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_step_up_child() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const REDIRECT: &str = "http://127.0.0.1:43210/callback";
+    if std::env::var_os("PORTAL_OAUTH_STEP_UP_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::configured(db.pool.clone())?;
+    let oauth_enabled = oteryn_gameauth::oauth::Config::from_env().enabled;
+    let mfa_enabled = std::env::var("OTERYN_ACCOUNT_MFA").as_deref() == Ok("true");
+    let make_router = |pool: PgPool| {
+        let app = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static")
+            .merge(crate::login_http::configured_router(pool.clone()));
+        configured(app, pool)
+    };
+    let app = make_router(db.pool.clone())?;
+    let staff_app = crate::staff_host::configured(app.clone())?;
+    for (index, (language, method)) in [("pl", "GET"), ("en", "POST")].into_iter().enumerate() {
+        let email = format!("step-up-{language}@example.test");
+        let account: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active',$3,now()) RETURNING id")
+            .bind(&email).bind(oteryn_identity::password::hash("test password")?).bind(language).fetch_one(&db.pool).await?;
+        let enrollment = mfa
+            .enroll(account, "test password")
+            .await?
+            .ok_or("enrollment")?;
+        let totp = totp_rs::TOTP::new(
+            totp_rs::Algorithm::SHA1,
+            6,
+            1,
+            30,
+            totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?,
+        )?;
+        let confirm = totp.generate_current()?;
+        let recovery = mfa
+            .confirm(account, "test password", &confirm)
+            .await?
+            .ok_or("confirm")?;
+        // Account state with an authenticator enrolled before the current TOTP window.
+        sqlx::query("UPDATE account_mfa_totp SET last_step=last_step-1 WHERE account_id=$1")
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+        let old_grant = if method == "POST" {
+            let pending = mfa
+                .begin_login(&Credentials {
+                    email,
+                    password: "test password".into(),
+                })
+                .await?
+                .ok_or("pending")?;
+            let auth = mfa
+                .complete(&pending.token, &recovery[0], false)
+                .await?
+                .ok_or("grant")?;
+            Some(auth.grant)
+        } else {
+            None
+        };
+        let old_id = format!("{:064x}", index + 1);
+        let old_cookie = format!("{}={old_id}", session::COOKIE_NAME);
+        let old_csrf = "a".repeat(64);
+        let expires: String = sqlx::query_scalar("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,data,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,'test',$3,jsonb_build_object('mfa_grant',$4::text),now()+interval '1 hour',now()+interval '1 day') RETURNING absolute_expires_at::text")
+            .bind(old_id.as_bytes()).bind(account).bind(&old_csrf).bind(old_grant.as_deref()).fetch_one(&db.pool).await?;
+        let fields = [
+            ("response_type", "code"),
+            ("client_id", "native-test"),
+            ("redirect_uri", REDIRECT),
+            ("scope", "game:ticket"),
+            ("state", "state+with&encoded=value"),
+            (
+                "code_challenge",
+                "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            ),
+            ("code_challenge_method", "S256"),
+        ];
+        let query = serde_urlencoded::to_string(fields)?;
+        let target = format!("/oauth/authorize?{query}");
+        let mfa_path = format!("/{language}/mfa/challenge");
+        let step_url = format!(
+            "{mfa_path}?{}",
+            serde_urlencoded::to_string([("oauth_return", target.as_str())])?
+        );
+        let peer = ConnectInfo(SocketAddr::from((
+            [192, 0, 2, 20 + u8::try_from(index)?],
+            1234,
+        )));
+        let request = |method: &str, uri: &str, cookie: &str, body: String| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::COOKIE, cookie)
+                .header(header::ACCEPT_LANGUAGE, language)
+                .header(header::ORIGIN, "https://portal.example.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(peer)
+                .body(Body::from(body))
+        };
+        let approval = |csrf: &str| {
+            let mut form = fields.to_vec();
+            form.extend([("_csrf", csrf), ("decision", "approve")]);
+            serde_urlencoded::to_string(form)
+        };
+        if old_grant.is_some() {
+            if oauth_enabled && mfa_enabled {
+                let response = app
+                    .clone()
+                    .oneshot(request("GET", &target, &old_cookie, String::new())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            sqlx::query("UPDATE account_mfa_tokens SET expires_at=clock_timestamp()-interval '1 second' WHERE account_id=$1 AND purpose='grant'")
+                .bind(account).execute(&db.pool).await?;
+        }
+        let (uri, body) = if method == "POST" {
+            ("/oauth/authorize", approval(&old_csrf)?)
+        } else {
+            (target.as_str(), String::new())
+        };
+        let response = app
+            .clone()
+            .oneshot(request(method, uri, &old_cookie, body)?)
+            .await?;
+        if !oauth_enabled || !mfa_enabled {
+            let expected = if oauth_enabled {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(response.status(), expected);
+            assert!(!response.headers().contains_key(header::LOCATION));
+            let step = app
+                .clone()
+                .oneshot(request("GET", &step_url, &old_cookie, String::new())?)
+                .await?;
+            assert_eq!(step.status(), StatusCode::NOT_FOUND);
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], step_url);
+        let no_codes: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM oauth_authorization_codes WHERE account_id=$1)",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(no_codes);
+
+        let mut staff_request = request("GET", &step_url, &old_cookie, String::new())?;
+        staff_request
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("staff.example.test"));
+        assert_eq!(
+            staff_app.clone().oneshot(staff_request).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let replacement_pool = db
+            .pool
+            .options()
+            .clone()
+            .max_connections(2)
+            .connect_with((*db.pool.connect_options()).clone())
+            .await?;
+        let replacement = make_router(replacement_pool)?;
+        let response = replacement
+            .clone()
+            .oneshot(request("GET", &step_url, &old_cookie, String::new())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!(r#"action="{mfa_path}""#)));
+        assert!(html.contains(r#"name="oauth_return""#));
+        assert!(html.contains(&old_csrf));
+        assert!(html.contains(&format!(r#"lang="{language}""#)));
+        assert!(!html.contains(r#"name="remember""#));
+        let post =
+            |csrf: &str, code: &str, target: &str| -> Result<_, Box<dyn std::error::Error>> {
+                let body = serde_urlencoded::to_string([
+                    ("_csrf", csrf),
+                    ("code", code),
+                    ("oauth_return", target),
+                ])?;
+                Ok(request("POST", &mfa_path, &old_cookie, body)?)
+            };
+        for (csrf, code, target, status) in [
+            ("wrong", "wrong", target.as_str(), StatusCode::FORBIDDEN),
+            (
+                old_csrf.as_str(),
+                "wrong",
+                "//external.example/",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                old_csrf.as_str(),
+                "wrong",
+                target.as_str(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let response = replacement
+                .clone()
+                .oneshot(post(csrf, code, target)?)
+                .await?;
+            assert_eq!(response.status(), status);
+        }
+
+        let code = totp.generate_current()?;
+        if index == 0 {
+            sqlx::query("CREATE FUNCTION deny_mfa_rotation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test rollback'; END $$")
+                .execute(&db.pool).await?;
+            sqlx::query("CREATE TRIGGER deny_mfa_rotation BEFORE UPDATE OF id_hash ON web_sessions FOR EACH ROW EXECUTE FUNCTION deny_mfa_rotation()")
+                .execute(&db.pool).await?;
+            let refused = replacement
+                .clone()
+                .oneshot(post(&old_csrf, &code, &target)?)
+                .await?;
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let active_grants: i64 = sqlx::query_scalar("SELECT count(*) FROM account_mfa_tokens WHERE account_id=$1 AND purpose='grant' AND expires_at>clock_timestamp()")
+                .bind(account).fetch_one(&db.pool).await?;
+            assert_eq!(active_grants, 0);
+            sqlx::query("DROP TRIGGER deny_mfa_rotation ON web_sessions")
+                .execute(&db.pool)
+                .await?;
+        }
+        let response = replacement
+            .clone()
+            .oneshot(post(&old_csrf, &code, &target)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], target);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("cookie")?;
+        assert_ne!(cookie, old_cookie);
+        let rotated: (String, String, bool) = sqlx::query_as("SELECT csrf_token,absolute_expires_at::text,sudo_until IS NULL AND authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1) FROM web_sessions WHERE account_id=$1")
+            .bind(account).fetch_one(&db.pool).await?;
+        assert_ne!(rotated.0, old_csrf);
+        assert_eq!(rotated.1, expires);
+        assert!(rotated.2);
+        let stale = replacement
+            .clone()
+            .oneshot(post(&old_csrf, &code, &target)?)
+            .await?;
+        assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+        let replay = replacement
+            .clone()
+            .oneshot(request(
+                "POST",
+                &mfa_path,
+                cookie,
+                serde_urlencoded::to_string([
+                    ("_csrf", rotated.0.as_str()),
+                    ("code", code.as_str()),
+                    ("oauth_return", target.as_str()),
+                ])?,
+            )?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = app
+            .clone()
+            .oneshot(request("GET", &target, cookie, String::new())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/oauth/authorize",
+                cookie,
+                approval(&rotated.0)?,
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let callback = response.headers()[header::LOCATION]
+            .to_str()?
+            .split_once('?')
+            .ok_or("callback query")?
+            .1;
+        let callback: std::collections::BTreeMap<String, String> =
+            serde_urlencoded::from_str(callback)?;
+        assert_eq!(callback["state"], "state+with&encoded=value");
+        let token = serde_urlencoded::to_string([
+            ("grant_type", "authorization_code"),
+            ("client_id", "native-test"),
+            ("redirect_uri", REDIRECT),
+            ("code", callback["code"].as_str()),
+            ("code_verifier", VERIFIER),
+        ])?;
+        for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+            let response = replacement
+                .clone()
+                .oneshot(request("POST", "/oauth/token", "", token.clone())?)
+                .await?;
+            assert_eq!(response.status(), status);
+        }
+        let families: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM oauth_token_families WHERE account_id=$1")
+                .bind(account)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(families, 1);
     }
     db.close().await
 }

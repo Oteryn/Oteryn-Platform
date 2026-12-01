@@ -25,6 +25,10 @@ pub struct Browser {
 pub struct MfaSession {
     pub account: Uuid,
 }
+/// Supplied by the web adapter when the localized MFA route is available.
+#[derive(Clone, Copy, Debug)]
+pub struct MfaStepUp;
+
 /// Server-side session identity, revalidated under the account lock at issuance.
 #[derive(Clone)]
 pub struct BrowserProof {
@@ -195,6 +199,17 @@ fn sign_in(language: &str) -> Response {
     };
     no_store(Redirect::to(path).into_response())
 }
+fn mfa_step_up(language: &str, available: bool, target: &str) -> Response {
+    if !available || target.len() > 8192 {
+        return response(Error::Unavailable);
+    }
+    let language = if language == "en" { "en" } else { "pl" };
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("oauth_return", target)
+        .finish();
+    no_store(Redirect::to(&format!("/{language}/mfa/challenge?{query}")).into_response())
+}
+
 /// True only for a server-supplied proof bound to the same account.
 fn mfa_proven(mfa: Option<Extension<MfaSession>>, account: Uuid) -> bool {
     mfa.is_some_and(|Extension(m)| m.account == account)
@@ -203,6 +218,7 @@ async fn show(
     State(state): State<HttpState>,
     Extension(browser): Extension<Browser>,
     mfa: Option<Extension<MfaSession>>,
+    step_up: Option<Extension<MfaStepUp>>,
     query: Result<Query<Authorization>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if !state.config.enabled {
@@ -219,9 +235,11 @@ async fn show(
     };
     let mfa = mfa_proven(mfa, account);
     let language = browser.language.clone();
+    let target = request.return_target();
     let result = async {
         let mut tx = state.pool.begin().await?;
-        if step_up(&mut tx, account, mfa).await?.is_none() {
+        let current = credentials(&mut tx, account).await?;
+        if needs_step_up(&mut tx, account, &current, mfa).await? {
             tx.commit().await?;
             return Ok(None);
         }
@@ -249,7 +267,7 @@ async fn show(
     .await;
     match result {
         Ok(Some(response)) => no_store(response),
-        Ok(None) => sign_in(&language),
+        Ok(None) => mfa_step_up(&language, step_up.is_some(), &target),
         Err(e) => refused(&state, Some(account), e).await,
     }
 }
@@ -257,6 +275,7 @@ async fn consent(
     State(state): State<HttpState>,
     Extension(browser): Extension<Browser>,
     proof: Option<Extension<BrowserProof>>,
+    step_up: Option<Extension<MfaStepUp>>,
     form: Result<Form<Vec<(String, String)>>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if !state.config.enabled {
@@ -305,7 +324,13 @@ async fn consent(
             return refused(&state, Some(account), Error::InvalidGrant).await;
         };
         match approve_browser(&state.pool, &state.config, account, &proof, &request).await {
-            Ok(None) => return sign_in(&browser.language),
+            Ok(None) => {
+                return mfa_step_up(
+                    &browser.language,
+                    step_up.is_some(),
+                    &request.return_target(),
+                );
+            }
             Ok(Some(code)) => {
                 redirect
                     .query_pairs_mut()

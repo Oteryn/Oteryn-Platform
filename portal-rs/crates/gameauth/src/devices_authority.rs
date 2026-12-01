@@ -118,20 +118,15 @@ impl NativeAuthority for PlatformAuthority {
                     })
                 }
                 Purpose::Characters => {
-                    if self.projection_authority.is_empty() {
-                        return Err(Failure::Unavailable);
-                    }
-                    // Matches the native projection's 30-second freshness and 1-second
-                    // uncertainty bounds; the shared lock excludes concurrent replacement.
-                    let live: Option<bool> = sqlx::query_scalar("SELECT highest_epoch IS NOT NULL AND highest_epoch=watermark_epoch AND source_authority=$1 AND complete_through<=extract(epoch FROM clock_timestamp())+1 AND extract(epoch FROM clock_timestamp())-complete_through+1<=30 FROM account_character_feed WHERE id=1 FOR SHARE")
-                        .bind(&self.projection_authority).fetch_optional(&mut *db).await.map_err(unavailable)?;
-                    if live != Some(true) {
-                        return Err(Failure::Unavailable);
-                    }
-                    let valid: Option<bool> = sqlx::query_scalar("SELECT NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2 FROM account_character_snapshots s CROSS JOIN account_character_feed f WHERE s.account_id=$1 AND f.id=1")
+                    crate::admission::require_live_feed(db, &self.projection_authority)
+                        .await
+                        .map_err(|_| Failure::Unavailable)?;
+                    let valid: Option<bool> = sqlx::query_scalar("SELECT (NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2) IS TRUE FROM account_character_snapshots s CROSS JOIN account_character_feed f WHERE s.account_id=$1 AND f.id=1")
                         .bind(auth.account_id).bind(&self.projection_authority).fetch_optional(&mut *db).await.map_err(unavailable)?;
-                    if valid != Some(true) {
-                        return Err(Failure::Unavailable);
+                    match valid {
+                        None => return Ok(NativeResult::Characters(Vec::new())),
+                        Some(false) => return Err(Failure::Unavailable),
+                        Some(true) => {}
                     }
                     let rows = sqlx::query("SELECT character_id,world_id,name,availability FROM account_characters WHERE account_id=$1 ORDER BY character_id LIMIT 65")
                         .bind(auth.account_id).fetch_all(db).await.map_err(unavailable)?;

@@ -2072,3 +2072,201 @@ async fn postgres_unusable_policy_still_charges_the_source() -> TestResult {
     assert_eq!(counts, vec![("source_attempt".to_owned(), 2)]);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_token_challenges_only_clients_with_usable_callbacks() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let (account, _) = db.account().await?;
+    for (index, redirect) in [
+        "https://client.example.test/callback",
+        "http://[::1]:41000/callback",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut oauth = oauth();
+        oauth.clients[0].redirect_uris = vec![redirect.into()];
+        let mut authorization = authorization();
+        authorization.redirect_uri = redirect.into();
+        let make_request = |code| TokenRequest {
+            code,
+            redirect_uri: redirect.into(),
+            grant_type: "authorization_code".into(),
+            client_id: "native-test".into(),
+            code_verifier: VERIFIER.into(),
+            ..Default::default()
+        };
+        let approve = || authorize(&db.pool, &oauth, account, &authorization);
+        let mut policy = policy();
+        policy.source_attempts = 2;
+        let peer = Extension(ConnectInfo(SocketAddr::new(
+            source(100 + u8::try_from(index)?),
+            40000,
+        )));
+        let enabled = token_routes_with(db.pool.clone(), oauth.clone(), policy.clone()).layer(peer);
+        let control = make_request(approve().await?);
+        assert_eq!(
+            post_token(&enabled, form(&control)).await?.0,
+            StatusCode::OK
+        );
+
+        let pending = make_request(approve().await?);
+        let (status, body, _) = post_token(&enabled, form(&pending)).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["error"], "server_error");
+        let untouched: bool = sqlx::query_scalar("SELECT used_at IS NULL AND NOT EXISTS(SELECT FROM native_login_challenges n WHERE n.code_hash=c.code_hash) FROM oauth_authorization_codes c WHERE code_hash=$1")
+            .bind(hash(&pending.code)).fetch_one(&db.pool).await?;
+        assert!(untouched);
+
+        let disabled =
+            token_routes_with(db.pool.clone(), oauth.clone(), ChallengeConfig::default());
+        assert_eq!(
+            post_token(&disabled, form(&make_request(approve().await?)))
+                .await?
+                .0,
+            StatusCode::OK
+        );
+
+        // Keep the original redirect. A separate registered IPv4 callback
+        // makes the same grant usable on another router over the same DB.
+        let without_callback = oauth.clone();
+        oauth.clients[0].redirect_uris.push(REDIRECT.into());
+        let enabled = token_routes_with(db.pool.clone(), oauth.clone(), policy.clone()).layer(peer);
+        let (status, body, _) = post_token(&enabled, form(&pending)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (id, _) = challenge_of(&body);
+        let (_, session_hash) = browser_session(&db, Some(account), policy.clone()).await?;
+        let browser = browser_routes_with(db.pool.clone(), oauth.clone(), policy.clone())
+            .layer(Extension(Browser {
+                account: Some(account),
+                language: "en".into(),
+                csrf: "a".repeat(64),
+            }))
+            .layer(Extension(BrowserProof {
+                session_hash,
+                mfa_grant_hash: None,
+            }));
+        let (status, _) = get_page(
+            &browser,
+            &attempt_query(&id, "http://127.0.0.1:50123/unregistered", STATE),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let proof = proof_of(&complete_in_browser(&browser, &id).await?);
+        let retry = TokenRequest {
+            challenge_id: Some(id),
+            challenge_token: Some(proof),
+            ..pending
+        };
+        let removed = token_routes_with(db.pool.clone(), without_callback, policy).layer(peer);
+        assert_eq!(
+            post_token(&removed, form(&retry)).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(post_token(&enabled, form(&retry)).await?.0, StatusCode::OK);
+        assert_eq!(
+            post_token(&enabled, form(&retry)).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_browser_and_proof_retry_require_the_code_generation() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let (account, email) = db.account().await?;
+    let policy = policy();
+    let (shown, shown_id) = challenged(&db, &policy, account, &email).await?;
+    let shown_id = shown_id.to_string();
+    let query = attempt_query(&shown_id, RETURN, STATE);
+    let browser = browser_app(&db, Some(account), policy.clone()).await?;
+    let (status, html) = get_page(&browser, &query).await?;
+    assert_eq!(status, StatusCode::OK);
+    let answer = shown_code(&html);
+    let (completed, completed_id) = challenged(&db, &policy, account, &email).await?;
+    let proof = proof_of(&complete_in_browser(&browser, &completed_id.to_string()).await?);
+
+    sqlx::query(
+        "UPDATE accounts SET native_security_generation=native_security_generation+1 WHERE id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let browser = browser_app(&db, Some(account), policy.clone()).await?;
+    assert_eq!(get_page(&browser, &query).await?.0, StatusCode::BAD_REQUEST);
+    let response = post_page(
+        &browser,
+        format!("{query}&_csrf={}&answer={answer}", "a".repeat(64)),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let token = token_app(&db, policy.clone(), source(9));
+    let retry = TokenRequest {
+        challenge_id: Some(completed_id.to_string()),
+        challenge_token: Some(proof),
+        ..completed
+    };
+    assert_eq!(
+        post_token(&token, form(&retry)).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_token(&token, form(&shown)).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let unused: bool = sqlx::query_scalar("SELECT n.consumed_at IS NULL AND c.used_at IS NULL FROM native_login_challenges n JOIN oauth_authorization_codes c USING(code_hash) WHERE n.id=$1")
+        .bind(completed_id).fetch_one(&db.pool).await?;
+    assert!(unused);
+    let (fresh, id) = challenged(&db, &policy, account, &email).await?;
+    let fresh_retry = TokenRequest {
+        challenge_id: Some(id.to_string()),
+        challenge_token: Some(proof_of(
+            &complete_in_browser(&browser, &id.to_string()).await?,
+        )),
+        ..fresh
+    };
+    assert_eq!(
+        post_token(&token, form(&fresh_retry)).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_token(&token, form(&fresh_retry)).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_retry_rolls_back_if_code_expires_before_consumption() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let config = policy();
+    let (account, email) = db.account().await?;
+    let (input, id) = challenged(&db, &config, account, &email).await?;
+    let browser = browser_app(&db, Some(account), config.clone()).await?;
+    let proof = proof_of(&complete_in_browser(&browser, &id.to_string()).await?);
+    let retry = TokenRequest {
+        challenge_id: Some(id.to_string()),
+        challenge_token: Some(proof),
+        ..input
+    };
+    sqlx::query("CREATE FUNCTION close_code_window() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE oauth_authorization_codes SET expires_at=clock_timestamp() WHERE account_id=NEW.account_id AND used_at IS NULL; RETURN NEW; END $$")
+        .execute(&db.pool).await?;
+    sqlx::query("CREATE TRIGGER close_code_window BEFORE INSERT ON oauth_security_events FOR EACH ROW WHEN (NEW.event='native_challenge_redeemed') EXECUTE FUNCTION close_code_window()")
+        .execute(&db.pool).await?;
+    let token = token_app(&db, config, source(9));
+    assert_eq!(
+        post_token(&token, form(&retry)).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let unconsumed: bool = sqlx::query_scalar("SELECT n.consumed_at IS NULL AND c.used_at IS NULL AND NOT EXISTS(SELECT 1 FROM oauth_token_families f WHERE f.account_id=c.account_id) FROM native_login_challenges n JOIN oauth_authorization_codes c USING(code_hash) WHERE n.id=$1")
+        .bind(id).fetch_one(&db.pool).await?;
+    assert!(unconsumed);
+    sqlx::query("DROP TRIGGER close_code_window ON oauth_security_events")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(post_token(&token, form(&retry)).await?.0, StatusCode::OK);
+    db.close().await
+}

@@ -1017,6 +1017,64 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             Backend { id: db.target },
         )
     };
+    use oteryn_gameauth::oauth::{self, Authorization, Client, Config};
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let redirect = "http://127.0.0.1:43210/callback";
+    let config = Config {
+        enabled: true,
+        clients: vec![Client {
+            client_id: "kick-regression".into(),
+            redirect_uris: vec![redirect.into()],
+        }],
+    };
+    let authorization = Authorization {
+        response_type: "code".into(),
+        client_id: "kick-regression".into(),
+        redirect_uri: redirect.into(),
+        scope: "game:ticket".into(),
+        state: "random-kick-regression".into(),
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+        code_challenge_method: "S256".into(),
+    };
+    let approve = || oauth::authorize(&db.pool, &config, db.target, &authorization);
+    let token = oauth::token_routes_with(db.pool.clone(), config.clone(), Default::default());
+    let exchange = |code: String| {
+        let form = serde_urlencoded::to_string([
+            ("grant_type", "authorization_code"),
+            ("client_id", "kick-regression"),
+            ("redirect_uri", redirect),
+            ("code_verifier", VERIFIER),
+            ("code", code.as_str()),
+        ])
+        .unwrap();
+        token.clone().oneshot(
+            Request::post("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+    };
+    let unaffected = approve().await.unwrap();
+    let pending = approve().await.unwrap();
+    for enabled in [false, true] {
+        let detail = app(kicker, true, enabled)
+            .oneshot(
+                Request::get(&path)
+                    .header("host", "staff.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let body = to_bytes(detail.into_body(), 100000).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains(r#"value="kick""#),
+            enabled
+        );
+    }
     // Support staff reach the page but lack the kick permission.
     let (cookie, csrf) = kick_session(app(db.support, true, true), &path).await;
     assert_eq!(
@@ -1070,6 +1128,7 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         kick_state(&db).await,
         (1, "active".into(), "synthetic-hash".into(), 0)
     );
+    assert_eq!(exchange(unaffected).await.unwrap().status(), StatusCode::OK);
     assert_eq!(
         kick_post(
             app(kicker, true, true),
@@ -1084,6 +1143,23 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         kick_state(&db).await,
         (2, "active".into(), "synthetic-hash".into(), 1)
     );
+    let refusal = exchange(pending).await.unwrap();
+    assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(refusal.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["error"], "invalid_grant");
+    let fresh = approve().await.unwrap();
+    assert_eq!(
+        exchange(fresh.clone()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        exchange(fresh).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let families: Vec<i64> = sqlx::query_scalar("SELECT native_generation FROM oauth_token_families WHERE account_id=$1 ORDER BY native_generation")
+        .bind(db.target).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(families, [1, 2]);
     db.close().await;
 }
 /// A hold on `db.target` for a synthetic processing order (no wallet effect).

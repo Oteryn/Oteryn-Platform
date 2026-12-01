@@ -469,3 +469,165 @@ async fn passkey_management_distinguishes_storage_failure_from_refusal()
     );
     db.close().await
 }
+
+async fn browser_registration(app: &Router) -> String {
+    use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+
+    let started = app
+        .clone()
+        .oneshot(request(
+            "register/start",
+            r#"{"password":"test-only-password"}"#,
+            CSRF,
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let mut start: serde_json::Value =
+        serde_json::from_slice(&to_bytes(started.into_body(), 65536).await.unwrap()).unwrap();
+    let mut options = start["options"].take();
+    // The software test authenticator signs genuine WebAuthn responses, but
+    // does not store resident credentials.
+    options["publicKey"]["authenticatorSelection"]["residentKey"] = "discouraged".into();
+    options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = false.into();
+    let credential = SoftPasskey::new(true)
+        .do_registration(
+            "https://example.test".parse().unwrap(),
+            serde_json::from_value(options).unwrap(),
+        )
+        .unwrap();
+    serde_json::json!({"token":start["token"],"credential":credential}).to_string()
+}
+
+async fn postgres_oauth_code_follows_passkey_generation(removing: bool) {
+    use oteryn_gameauth::oauth::{self, Authorization, Client, Config};
+
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let password = oteryn_identity::password::hash("test-only-password").unwrap();
+    let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES ('passkey-code@example.test',$1,'active',now(),'en') RETURNING id")
+        .bind(password).fetch_one(&db.pool).await.unwrap();
+    let app = app(&db, Some(account)).await;
+    let (path, body) = if removing {
+        let body = browser_registration(&app).await;
+        let response = app
+            .clone()
+            .oneshot(request("register/finish", &body, CSRF, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        seed_session(&db, Some(account)).await;
+        let key: Uuid = sqlx::query_scalar("SELECT id FROM account_passkeys WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        (
+            format!("{key}/remove"),
+            r#"{"password":"test-only-password"}"#.to_owned(),
+        )
+    } else {
+        (
+            "register/finish".to_owned(),
+            browser_registration(&app).await,
+        )
+    };
+    let redirect = "http://127.0.0.1:43210/callback";
+    let config = Config {
+        enabled: true,
+        clients: vec![Client {
+            client_id: "passkey-regression".into(),
+            redirect_uris: vec![redirect.into()],
+        }],
+    };
+    let authorization = Authorization {
+        response_type: "code".into(),
+        client_id: "passkey-regression".into(),
+        redirect_uri: redirect.into(),
+        scope: "game:ticket".into(),
+        state: "random-passkey-regression".into(),
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+        code_challenge_method: "S256".into(),
+    };
+    let approve = || oauth::authorize(&db.pool, &config, account, &authorization);
+    let token = oauth::token_routes_with(db.pool.clone(), config.clone(), Default::default());
+    let exchange = |code: &str| {
+        let form = serde_urlencoded::to_string([
+            ("grant_type", "authorization_code"),
+            ("client_id", "passkey-regression"),
+            ("redirect_uri", redirect),
+            (
+                "code_verifier",
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            ),
+            ("code", code),
+        ])
+        .unwrap();
+        token.clone().oneshot(
+            Request::post("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+    };
+
+    let unaffected = approve().await.unwrap();
+    let pending = approve().await.unwrap();
+    let refused = app
+        .clone()
+        .oneshot(request(&path, &body, "wrong", true))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    if removing {
+        let refused = app
+            .clone()
+            .oneshot(request(&path, r#"{"password":"wrong"}"#, CSRF, true))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        exchange(&unaffected).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.oneshot(request(&path, &body, CSRF, true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        exchange(&pending).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let fresh = approve().await.unwrap();
+    assert_eq!(exchange(&fresh).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        exchange(&fresh).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let unused: bool = sqlx::query_scalar(
+        "SELECT used_at IS NULL FROM oauth_authorization_codes WHERE code_hash=sha256($1::bytea)",
+    )
+    .bind(pending.as_bytes())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(unused);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_passkey_registration_ends_pending_oauth_authority() {
+    postgres_oauth_code_follows_passkey_generation(false).await;
+}
+
+#[tokio::test]
+async fn postgres_passkey_removal_ends_pending_oauth_authority() {
+    postgres_oauth_code_follows_passkey_generation(true).await;
+}
