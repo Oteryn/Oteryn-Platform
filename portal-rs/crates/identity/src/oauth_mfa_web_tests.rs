@@ -53,6 +53,7 @@ fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
         .env(CHILD, "1")
         .env("OTERYN_MFA_KEY", key)
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -289,6 +290,7 @@ fn postgres_web_native_challenge_completes_through_the_router() -> Result {
         ])
         .env(CHALLENGE_CHILD, "1")
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
         .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#)
         .env(
             "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
@@ -476,15 +478,18 @@ async fn challenge_flow(db: &Database) -> Result {
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        r.headers().get(header::LOCATION).ok_or("login")?,
-        "/en/login"
+    assert!(
+        r.headers()
+            .get(header::LOCATION)
+            .ok_or("login")?
+            .to_str()?
+            .starts_with("/en/login?native_login=")
     );
     // The anonymous session keeps exactly this path and query for the login
     // to return to (`login_http_tests`: the login side of the same target).
     let guest = set_cookie(&r)?;
     let stored: Option<String> = sqlx::query_scalar(
-        "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
+        "SELECT data->>'native_oauth_return' FROM web_sessions WHERE account_id IS NULL",
     )
     .fetch_one(&db.pool)
     .await?;

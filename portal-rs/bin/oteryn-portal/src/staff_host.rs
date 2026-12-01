@@ -162,16 +162,6 @@ pub(crate) async fn pending_return(
     Ok(session.get(RETURN).await?.flatten())
 }
 
-pub(crate) async fn keep_return(
-    session: &BrowserSession,
-    target: Option<String>,
-) -> Result<(), sqlx::Error> {
-    if target.is_some() {
-        session.set(RETURN, &target).await?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
     let target = pending_return(session)
         .await

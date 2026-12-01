@@ -8,8 +8,8 @@ mod oauth_http;
 #[cfg(test)]
 mod oauth_tests;
 pub use oauth_http::{
-    Browser, BrowserProof, MfaSession, browser_routes, browser_routes_with, token_routes,
-    token_routes_with,
+    Browser, BrowserProof, MfaSession, PendingLogin, browser_routes, browser_routes_with,
+    token_routes, token_routes_with,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

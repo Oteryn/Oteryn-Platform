@@ -179,15 +179,29 @@ async fn verification(
         // Carry the native continuation from an anonymous signup session only.
         let oauth_key =
             crate::session::SessionKey::<Option<String>>::new(oteryn_identity::login::RETURN_KEY);
-        let oauth = if session.account_id().await.is_none() {
-            session
-                .get(oauth_key.clone())
+        let native_key = crate::session::SessionKey::<Option<String>>::new(
+            oteryn_identity::login::NATIVE_RETURN_KEY,
+        );
+        let (return_key, oauth) = if session.account_id().await.is_none() {
+            let native = session
+                .get(native_key.clone())
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 .flatten()
-                .filter(|target| oteryn_identity::login::authorize_return(target))
+                .filter(|target| oteryn_identity::login::authorize_return(target));
+            if native.is_some() {
+                (native_key, native)
+            } else {
+                let legacy = session
+                    .get(oauth_key.clone())
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .flatten()
+                    .filter(|target| oteryn_identity::login::authorize_return(target));
+                (oauth_key, legacy)
+            }
         } else {
-            None
+            (native_key, None)
         };
         let referral = session
             .get(REFERRAL)
@@ -207,7 +221,7 @@ async fn verification(
         }
         if oauth.is_some() {
             session
-                .set(oauth_key, &oauth)
+                .set(return_key, &oauth)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }

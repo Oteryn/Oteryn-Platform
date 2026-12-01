@@ -273,7 +273,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             identity,
         ))
         .merge(crate::login_http::configured_router(pool.clone()));
-    let app = crate::mfa_http::configured(app, pool.clone())?;
+    let app = crate::mfa_http::configured(app, pool.clone()).await?;
     let app = app.layer(middleware::from_fn_with_state(
         Shell {
             registry: oteryn_ui::Registry::default(),

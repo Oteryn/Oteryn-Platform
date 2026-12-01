@@ -462,7 +462,7 @@ impl Mfa {
         seconds: i32,
     ) -> Result<String, sqlx::Error> {
         let token = random_token()?;
-        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7),clock_timestamp())").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,statement_timestamp()+make_interval(secs=>$7),statement_timestamp())").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
         Ok(token)
     }
     /// Password validation never creates an authenticated session. Unknown accounts do equal-cost hashing.
@@ -549,7 +549,31 @@ impl Mfa {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
+        // Resends can extend the challenge only within the original issuance
+        // window. Lock the parent against expiration cleanup until commit.
+        let parent = digest(challenge);
+        let issuable: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM account_mfa_tokens WHERE token_hash=$1 AND purpose='challenge'
+             AND expires_at>clock_timestamp()
+             AND created_at + interval '5 minutes'>clock_timestamp() FOR UPDATE",
+        )
+        .bind(&parent)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if issuable.is_none() {
+            Self::refuse(tx, Some(id)).await?;
+            return Ok(None);
+        }
         let token = Self::token(&mut tx, id, &state, &hash, "email", Some(challenge), 300).await?;
+        sqlx::query(
+            "UPDATE account_mfa_tokens challenge SET expires_at=email.expires_at
+             FROM account_mfa_tokens email
+             WHERE challenge.token_hash=$1 AND email.token_hash=$2",
+        )
+        .bind(parent)
+        .bind(digest(&token))
+        .execute(&mut *tx)
+        .await?;
         let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
             .bind(id)
             .fetch_one(&mut *tx)

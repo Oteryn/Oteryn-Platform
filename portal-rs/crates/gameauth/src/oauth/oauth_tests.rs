@@ -540,6 +540,7 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
         account: Some(account),
         csrf: "a".repeat(64),
         language: "en".into(),
+        login_enabled: true,
     };
     let app = browser_routes(db.pool.clone(), config())
         .layer(Extension(browser.clone()))
@@ -621,7 +622,15 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
         .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(r.headers()["location"], "/en/login");
+    let pending = r
+        .extensions()
+        .get::<PendingLogin>()
+        .ok_or("pending login")?;
+    assert_eq!(
+        r.headers()["location"],
+        format!("/en/login?native_login={}", pending.id)
+    );
+    assert_eq!(pending.target, format!("/oauth/authorize?{fields}"));
     let r = anonymous
         .oneshot(
             Request::post("/oauth/authorize")
@@ -700,6 +709,7 @@ async fn disabled_oauth_denies_without_database_access() -> TestResult {
             account: None,
             csrf: String::new(),
             language: "pl".into(),
+            login_enabled: true,
         }))
         .oneshot(Request::get("/oauth/authorize").body(Body::empty())?)
         .await?;
@@ -792,6 +802,7 @@ async fn browser_app(
         account: Some(account),
         csrf: "a".repeat(64),
         language: language.into(),
+        login_enabled: true,
     }));
     let app = app.layer(Extension(browser_proof(db, account, mfa).await?));
     Ok(match mfa {
@@ -1142,6 +1153,7 @@ async fn consent_response(
         account: Some(db.account().await?),
         csrf: "a".repeat(64),
         language: language.into(),
+        login_enabled: true,
     };
     let app = browser_routes(db.pool.clone(), config())
         .layer(Extension(browser))
@@ -1245,5 +1257,41 @@ async fn postgres_code_exchange_on_selected_loopback_port() -> TestResult {
     );
     input.redirect_uri = a.redirect_uri;
     exchange(&db.pool, &config(), &input).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_native_authorize_when_browser_login_is_unavailable() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Err("PostgreSQL required".into());
+    };
+    let path = format!("/oauth/authorize?{}", authorize_query());
+    for (login_enabled, expected) in [
+        (false, StatusCode::SERVICE_UNAVAILABLE),
+        (true, StatusCode::SEE_OTHER),
+    ] {
+        let app = browser_routes(db.pool.clone(), config()).layer(Extension(Browser {
+            account: None,
+            csrf: String::new(),
+            language: "en".into(),
+            login_enabled,
+        }));
+        let result = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        assert_eq!(result.status(), expected);
+        assert_eq!(result.headers().contains_key("location"), login_enabled);
+        assert_eq!(
+            result.extensions().get::<PendingLogin>().is_some(),
+            login_enabled
+        );
+        assert_eq!(result.headers()["cache-control"], "no-store");
+        let invalid = app
+            .oneshot(Request::get("/oauth/authorize?state=bad").body(Body::empty())?)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert!(!invalid.headers().contains_key("location"));
+    }
     db.close().await
 }

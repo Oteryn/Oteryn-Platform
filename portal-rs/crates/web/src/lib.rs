@@ -122,6 +122,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     let session_layer =
         public_sessions(state.db.clone(), std::env::var("OTERYN_PUBLIC_ORIGIN").ok());
     let oauth_sessions = session_layer.clone();
+    let login_enabled = oteryn_identity::login::enabled();
     // Web MFA proof for OAuth authorize: absent when MFA is not configured.
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
     let oauth_config = oteryn_gameauth::oauth::Config::from_env();
@@ -156,29 +157,15 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .filter(|v| v.trim().split(['-', ';']).next() == Some("en"))
                     .map_or("pl", |_| "en")
                     .to_owned();
-                let pending = session::SessionKey::<Option<String>>::new("oauth_return");
-                if request.method() == axum::http::Method::GET
-                    && request.uri().to_string().len() <= 8192
-                {
-                    // Origin-relative path and query only: the login accepts
-                    // nothing else as a return target.
-                    let target = if session.account_id().await.is_none() {
-                        request
-                            .uri()
-                            .path_and_query()
-                            .map(|p| p.as_str().to_owned())
-                    } else {
-                        None
-                    };
-                    if session.set(pending, &target).await.is_err() {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                }
-                let csrf = match session.csrf_token().await {
-                    Ok(v) => v,
-                    Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                };
                 let account = session.account_id().await;
+                let csrf = if account.is_some() {
+                    match session.csrf_token().await {
+                        Ok(v) => v,
+                        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
+                } else {
+                    String::new()
+                };
                 let mut mfa_grant_hash = None;
                 if let (Some(account), Some(mfa)) = (account, &oauth_mfa) {
                     let key =
@@ -206,8 +193,20 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                         account,
                         csrf,
                         language,
+                        login_enabled,
                     });
-                next.run(request).await
+                let mut response = next.run(request).await;
+                if let Some(pending) = response
+                    .extensions_mut()
+                    .remove::<oteryn_gameauth::oauth::PendingLogin>()
+                    && session
+                        .store_native_login(pending.id, &pending.target)
+                        .await
+                        .is_err()
+                {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                response
             }
         },
     ))

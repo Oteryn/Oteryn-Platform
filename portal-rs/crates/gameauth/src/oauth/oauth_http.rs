@@ -3,8 +3,8 @@ use super::*;
 use askama::Template;
 use axum::{
     Extension, Form, Json, Router,
-    extract::{Query, State},
-    http::{StatusCode, header},
+    extract::{OriginalUri, Query, State},
+    http::{StatusCode, Uri, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -17,6 +17,7 @@ pub struct Browser {
     pub account: Option<Uuid>,
     pub csrf: String,
     pub language: String,
+    pub login_enabled: bool,
 }
 /// Supplied exclusively by the web session adapter, next to [`Browser`], when the
 /// browser session held a live web MFA grant for `account`. Used for rendering only;
@@ -186,14 +187,45 @@ fn texts(language: &str, scope: &str) -> Result<[String; 5], Error> {
     }
     output.try_into().map_err(|_| Error::Unavailable)
 }
+/// A validated anonymous OAuth request that the web session adapter can retain.
+#[derive(Clone)]
+pub struct PendingLogin {
+    pub id: Uuid,
+    pub target: String,
+}
+impl std::fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingLogin([redacted])")
+    }
+}
+
 /// The existing sign-in page; the language is one of the two fixed site prefixes.
-fn sign_in(language: &str) -> Response {
-    let path = if language == "en" {
+fn sign_in(browser: &Browser, uri: Option<&Uri>) -> Response {
+    if !browser.login_enabled {
+        return response(Error::Unavailable);
+    }
+    let path = if browser.language == "en" {
         "/en/login"
     } else {
         "/pl/login"
     };
-    no_store(Redirect::to(path).into_response())
+    let Some(uri) = uri else {
+        return no_store(Redirect::to(path).into_response());
+    };
+    let Some(target) = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .filter(|t| t.len() <= 8192)
+    else {
+        return response(Error::InvalidRequest);
+    };
+    let id = Uuid::now_v7();
+    let mut response = no_store(Redirect::to(&format!("{path}?native_login={id}")).into_response());
+    response.extensions_mut().insert(PendingLogin {
+        id,
+        target: target.to_owned(),
+    });
+    response
 }
 /// True only for a server-supplied proof bound to the same account.
 fn mfa_proven(mfa: Option<Extension<MfaSession>>, account: Uuid) -> bool {
@@ -203,6 +235,7 @@ async fn show(
     State(state): State<HttpState>,
     Extension(browser): Extension<Browser>,
     mfa: Option<Extension<MfaSession>>,
+    OriginalUri(uri): OriginalUri,
     query: Result<Query<Authorization>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if !state.config.enabled {
@@ -215,10 +248,10 @@ async fn show(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     }
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return sign_in(&browser, Some(&uri));
     };
     let mfa = mfa_proven(mfa, account);
-    let language = browser.language.clone();
+    let login_browser = browser.clone();
     let result = async {
         let mut tx = state.pool.begin().await?;
         if step_up(&mut tx, account, mfa).await?.is_none() {
@@ -249,7 +282,7 @@ async fn show(
     .await;
     match result {
         Ok(Some(response)) => no_store(response),
-        Ok(None) => sign_in(&language),
+        Ok(None) => sign_in(&login_browser, None),
         Err(e) => refused(&state, Some(account), e).await,
     }
 }
@@ -305,7 +338,7 @@ async fn consent(
             return refused(&state, Some(account), Error::InvalidGrant).await;
         };
         match approve_browser(&state.pool, &state.config, account, &proof, &request).await {
-            Ok(None) => return sign_in(&browser.language),
+            Ok(None) => return sign_in(&browser, None),
             Ok(Some(code)) => {
                 redirect
                     .query_pairs_mut()
@@ -540,6 +573,7 @@ async fn show_challenge(
     State(state): State<HttpState>,
     Extension(browser): Extension<Browser>,
     proof: Option<Extension<BrowserProof>>,
+    OriginalUri(uri): OriginalUri,
     query: Result<Query<Attempt>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if challenge_off(&state) {
@@ -555,7 +589,7 @@ async fn show_challenge(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     };
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return sign_in(&browser, Some(&uri));
     };
     let Some(Extension(proof)) = proof else {
         return refused(&state, Some(account), Error::InvalidRequest).await;

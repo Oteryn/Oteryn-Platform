@@ -530,7 +530,7 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, false).await
+                    establish(&pool, Language::En, &session, proof, false, None).await
                 }
             }),
         )
@@ -685,7 +685,7 @@ async fn stale_logout_response_order(logout_first: bool) -> TestResult {
 }
 
 #[tokio::test]
-async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() -> TestResult {
+async fn r2_logout_storage_failure_allows_retry() -> TestResult {
     use sha2::{Digest, Sha256};
     let started = std::time::Instant::now();
     let database = database::Database::open()
@@ -710,11 +710,7 @@ async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() ->
             .await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            response
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .any(|v| v.to_str().is_ok_and(|s| s.contains("Max-Age=0"))),
+            !response.headers().contains_key(header::SET_COOKIE),
             "{path}"
         );
         assert_eq!(
@@ -724,9 +720,41 @@ async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() ->
             1
         );
     }
+    sqlx::query("DROP TRIGGER refuse_logout_delete ON web_sessions")
+        .execute(&pool)
+        .await?;
+    let app = router(pool.clone(), false, SessionLayer::new(pool.clone()));
+    let cookie = format!("{}={raw}", session::COOKIE_NAME);
+    let refused = app
+        .clone()
+        .oneshot(request("POST", "/en/logout", &cookie, "_csrf=invalid")?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/en/logout",
+            &cookie,
+            &format!("_csrf={csrf}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/");
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("Max-Age=0")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
     database.close().await?;
     eprintln!(
-        "logout_delete_failure_keeps_deletion_cookie_through_error_renderer duration: {:?}",
+        "r2_logout_storage_failure_allows_retry duration: {:?}",
         started.elapsed()
     );
     Ok(())
@@ -919,5 +947,164 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
         assert_eq!(html.contains("Your account has been recovered."), expected);
         assert!(html.contains("name=\"password\""));
     }
+    db.close().await
+}
+
+#[test]
+fn r2_concurrent_native_login_forms_bind_their_own_attempts() -> TestResult {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "login_http::tests::native_login_attempts_child", "--nocapture"])
+        .env("OTERYN_R2_NATIVE_LOGIN_CHILD", "true")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("PORTAL_OAUTH_CONFIG", serde_json::json!({
+            "enabled": true,
+            "clients": [{"client_id":"native-test","redirect_uris":["http://127.0.0.1:1234/callback"]}]
+        }).to_string())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_login_attempts_child() -> TestResult {
+    if std::env::var_os("OTERYN_R2_NATIVE_LOGIN_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts (email,password_hash,status,locale,email_verified_at)
+         VALUES('native-tabs@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = oteryn_web::router(
+        oteryn_web::AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .merge(router(
+        db.pool.clone(),
+        true,
+        SessionLayer::new(db.pool.clone()),
+    ));
+    let first_page = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&first_page)?;
+    let html = body(first_page).await?;
+    let csrf = csrf(&html)?;
+    let authorize = |port, state| -> Result<String, Box<dyn std::error::Error>> {
+        let callback = format!("http://127.0.0.1:{port}/callback");
+        Ok(format!(
+            "/oauth/authorize?{}",
+            serde_urlencoded::to_string([
+                ("response_type", "code"),
+                ("client_id", "native-test"),
+                ("redirect_uri", callback.as_str()),
+                ("scope", "game:ticket"),
+                ("state", state),
+                (
+                    "code_challenge",
+                    "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+                ),
+                ("code_challenge_method", "S256"),
+            ])?
+        ))
+    };
+    let first_target = authorize(40123, "first-native-state")?;
+    let second_target = authorize(40124, "second-native-state")?;
+    let checkout = format!(
+        "{}?lang=en&stripe_return=success",
+        oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7())
+    );
+    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)")
+        .bind(&checkout)
+        .execute(&db.pool)
+        .await?;
+    let mut actions = Vec::new();
+    for target in [&first_target, &second_target] {
+        let mut req = request("GET", target, &guest, "")?;
+        req.headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, "en".parse()?);
+        let response = app.clone().oneshot(req).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let action = response.headers()[header::LOCATION].to_str()?.to_owned();
+        assert!(action.starts_with("/en/login?native_login="));
+        let form = app
+            .clone()
+            .oneshot(request("GET", &action, &guest, "")?)
+            .await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        assert!(body(form).await?.contains(&format!("action=\"{action}\"")));
+        actions.push(action);
+    }
+    assert_ne!(actions[0], actions[1]);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT data->>'oauth_return' FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?,
+        checkout
+    );
+    let cross_browser = app
+        .clone()
+        .oneshot(request("GET", &actions[0], "", "")?)
+        .await?;
+    assert_eq!(cross_browser.status(), StatusCode::BAD_REQUEST);
+    let password = "email=native-tabs%40example.test&password=test+password";
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &actions[0],
+            &guest,
+            &format!("_csrf=wrong&{password}"),
+        )?)
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::FORBIDDEN);
+    let invalid_password = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &actions[0],
+            &guest,
+            &format!("_csrf={csrf}&email=native-tabs%40example.test&password=wrong"),
+        )?)
+        .await?;
+    assert_eq!(invalid_password.status(), StatusCode::FOUND);
+    assert_eq!(invalid_password.headers()[header::LOCATION], actions[0]);
+    let signed_in = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &actions[0],
+            &guest,
+            &format!("_csrf={csrf}&{password}"),
+        )?)
+        .await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    assert_eq!(signed_in.headers()[header::LOCATION], first_target);
+    let authenticated = cookie(&signed_in)?;
+    let resumed_second = app
+        .oneshot(request("GET", &actions[1], &authenticated, "")?)
+        .await?;
+    assert_eq!(resumed_second.status(), StatusCode::FOUND);
+    assert_eq!(resumed_second.headers()[header::LOCATION], second_target);
+    assert_eq!(
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT account_id FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?,
+        account
+    );
     db.close().await
 }

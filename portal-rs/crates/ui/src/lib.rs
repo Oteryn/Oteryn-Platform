@@ -657,6 +657,38 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn r2_logout_remains_visible_with_password_login_disabled() -> Result<(), askama::Error> {
+        for account_mounted in [false, true] {
+            let mut registry = Registry {
+                account: account_mounted,
+                ..Registry::default()
+            };
+            if account_mounted {
+                registry.section(
+                    true,
+                    "account-overview",
+                    "shell-account-overview",
+                    "/account",
+                    Group::Account,
+                    false,
+                );
+            }
+            let chrome = registry.chrome(
+                "en",
+                "/",
+                Account::SignedIn {
+                    csrf: "logout-csrf".into(),
+                    passkeys_eligible: false,
+                },
+            );
+            let html = Home::new(&chrome, &HomeData::default()).render()?;
+            assert!(html.contains("action=\"/en/logout\" method=\"post\""));
+            assert!(html.contains("name=\"_csrf\" value=\"logout-csrf\""));
+            assert!(!html.contains("href=\"/en/login\""));
+        }
+        Ok(())
+    }
+    #[test]
     fn home_character_creation_requires_a_session_or_a_login_route() -> Result<(), askama::Error> {
         for lang in ["pl", "en"] {
             for (login, signed_in, visible) in [

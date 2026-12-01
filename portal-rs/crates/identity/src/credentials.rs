@@ -168,14 +168,13 @@ pub async fn record_sudo_confirmation(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,
 ) -> Result<OffsetDateTime, sqlx::Error> {
-    let until = OffsetDateTime::now_utc() + std::time::Duration::from_secs(900);
-    sqlx::query(
-        "INSERT INTO credential_security_events(account_id,kind) VALUES($1,'sudo_confirmed')",
+    sqlx::query_scalar(
+        "INSERT INTO credential_security_events(account_id,kind) VALUES($1,'sudo_confirmed')
+         RETURNING clock_timestamp() + interval '15 minutes'",
     )
     .bind(account)
-    .execute(&mut **tx)
-    .await?;
-    Ok(until)
+    .fetch_one(&mut **tx)
+    .await
 }
 /// Shared with the binary sudo adapter. Hold this transaction's account lock until
 /// identifier/CSRF rotation completes so a password change cannot race confirmation.

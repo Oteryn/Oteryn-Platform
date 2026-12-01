@@ -101,9 +101,10 @@ pub async fn authenticate_authorized(
     }))
 }
 
-/// Session key of the post-login return target. The OAuth authorize adapter stores
-/// the signed-out authorize request there; the coin checkout stores its own path.
+/// Coin checkout and native continuations stored before per-attempt OAuth login.
 pub const RETURN_KEY: &str = "oauth_return";
+/// The most recent native attempt, used across signup and verification.
+pub const NATIVE_RETURN_KEY: &str = "native_oauth_return";
 /// The OAuth pages a login returns to: the authorize route and the native
 /// login challenge page (`OTERYN_NATIVE_LOGIN_CHALLENGE_V1`).
 const RETURNS: [&str; 2] = ["/oauth/authorize?", "/oauth/challenge?"];

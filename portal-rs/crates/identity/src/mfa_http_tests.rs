@@ -15,6 +15,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             mode: "challenge",
             failed: true,
             recovery_notice: String::new(),
+            native_query: String::new(),
             passkeys_enabled: false,
             recovery_enabled: false,
             secret: String::new(),
@@ -112,6 +113,9 @@ async fn browser_flow(
                 "_csrf={token}&email=browser%40example.test&password=test+password"
             )))?)
     };
+    let original_session: uuid::Uuid = sqlx::query_scalar("SELECT session_id FROM web_sessions")
+        .fetch_one(&db.pool)
+        .await?;
     // A stored authorize target survives the challenge rotation and is the
     // post-MFA destination, consumed once.
     let target = "/oauth/authorize?response_type=code&client_id=c&state=s";
@@ -148,6 +152,12 @@ async fn browser_flow(
     assert_eq!(
         response.headers().get(header::LOCATION).ok_or("location")?,
         "/en/mfa/challenge"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT session_id FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?,
+        original_session
     );
     let cookie = response
         .headers()
@@ -616,7 +626,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let app = oteryn_web::register::configured(configured(Router::new(), db.pool.clone())?);
+    let app = oteryn_web::register::configured(configured(Router::new(), db.pool.clone()).await?);
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
@@ -1192,5 +1202,21 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         assert_eq!(html.contains("Konto zostało odzyskane."), expected);
         assert!(html.contains("name=\"password\""));
     }
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_mfa_rollback_refuses_to_strand_enrolled_accounts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    assert!(!mfa_required(&db.pool, true, false).await?);
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,login_mfa_required)
+                  VALUES('rollback-mfa@example.test','unused','active','en',now(),true)")
+        .execute(&db.pool).await?;
+    assert!(mfa_required(&db.pool, true, false).await.is_err());
+    assert!(mfa_required(&db.pool, true, true).await?);
+    assert!(!mfa_required(&db.pool, false, false).await?);
     db.close().await
 }
