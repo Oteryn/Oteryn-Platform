@@ -58,30 +58,62 @@ pub fn status(error: Error) -> StatusCode {
         Error::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
-pub fn configured_router(_pool: PgPool) -> Router {
-    // Browser routes require account, public evidence and ledger adapters.
-    // The separately configured staff moderation router has its own authority.
-    Router::new()
+pub fn configured_router(pool: PgPool) -> Router {
+    // Proposed Game producers are not shipped. No runtime adapter grants authority.
+    router(
+        pool,
+        PendingIntegration,
+        PendingIntegration,
+        PendingIntegration,
+        Flags {
+            enabled: std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true"),
+            public_profiles: std::env::var("OTERYN_BAZAAR_PROFILES").as_deref() == Ok("true"),
+            promotions: std::env::var("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Ok("true"),
+        },
+    )
 }
+
 #[cfg(test)]
 mod configured_tests {
     use super::*;
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn unqualified_browser_moderation_routes_are_absent() -> Result<(), axum::http::Error> {
+    async fn browser_moderation_routes_follow_the_feature_flag() -> Result<(), axum::http::Error> {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
-        let app = configured_router(pool);
         let id = Uuid::now_v7();
-        for action in ["report", "promote"] {
-            for method in ["GET", "POST"] {
-                let request = axum::http::Request::builder()
-                    .method(method)
-                    .uri(format!("/en/account/bazaar/{id}/{action}"))
-                    .body(axum::body::Body::empty())?;
-                let Ok(response) = app.clone().oneshot(request).await;
-                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for enabled in [false, true] {
+            let app = router(
+                pool.clone(),
+                PendingIntegration,
+                PendingIntegration,
+                PendingIntegration,
+                Flags {
+                    enabled,
+                    public_profiles: false,
+                    promotions: false,
+                },
+            );
+            for lang in ["en", "pl"] {
+                for action in ["report", "promote"] {
+                    for (method, enabled_status) in [
+                        ("GET", StatusCode::SEE_OTHER),
+                        ("POST", StatusCode::FORBIDDEN),
+                    ] {
+                        let request = axum::http::Request::builder()
+                            .method(method)
+                            .uri(format!("/{lang}/account/bazaar/{id}/{action}"))
+                            .body(axum::body::Body::empty())?;
+                        let Ok(response) = app.clone().oneshot(request).await;
+                        let expected = if enabled {
+                            enabled_status
+                        } else {
+                            StatusCode::NOT_FOUND
+                        };
+                        assert_eq!(response.status(), expected);
+                    }
+                }
             }
         }
         Ok(())

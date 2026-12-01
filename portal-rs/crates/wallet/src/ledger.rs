@@ -1284,7 +1284,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         };
         if kind == "release" {
             Self::active_state(self.accounts.safe_return(&mut tx, account).await)?;
-        } else if kind != "settlement" {
+        } else {
             self.active(&mut tx, account).await?;
         }
         let result = if self.coin_maturity {
@@ -1561,10 +1561,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if seller == buyer {
             return Err(Refusal::SameAccount.into());
         }
-        if fresh {
-            for account in lock_order(seller, buyer) {
-                self.active(&mut tx, account).await?;
-            }
+        for account in lock_order(seller, buyer) {
+            self.active(&mut tx, account).await?;
         }
         for account in lock_order(seller, buyer) {
             lock(&mut tx, account).await?;
@@ -1600,9 +1598,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         .await?;
         self.check_wire_claim(&mut tx, trade, replayed, false, wire, legacy)
             .await?;
+        self.allowed(&mut tx, seller).await?;
+        self.allowed(&mut tx, buyer).await?;
         if !replayed {
-            self.allowed(&mut tx, seller).await?;
-            self.allowed(&mut tx, buyer).await?;
             market_inventory::check_account(&mut tx, seller).await?;
             market_inventory::check_account(&mut tx, buyer).await?;
             if let Some(wire) = wire {
@@ -2440,7 +2438,7 @@ mod coin_wire_tests {
     }
 
     #[tokio::test]
-    async fn legacy_market_settlement_replays_after_seller_suspension() -> TestResult {
+    async fn legacy_market_settlement_revalidates_seller_after_suspension() -> TestResult {
         let db = Fixture::open().await?;
         let router = db.router(false, false)?;
         let offer = Uuid::now_v7();
@@ -2471,10 +2469,6 @@ mod coin_wire_tests {
         let committed = call(&router, path, Some(&body), true).await?;
         assert_eq!(committed.0, StatusCode::OK);
 
-        sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
-            .bind(db.sender)
-            .execute(&db.pool)
-            .await?;
         let lookup = format!("/internal/v1/coins/operations/{trade}");
         assert_eq!(call(&router, &lookup, None, true).await?, committed);
         assert_eq!(
@@ -2484,9 +2478,22 @@ mod coin_wire_tests {
         let replay = call(&router, path, Some(&body), true).await?;
         assert_eq!(replay.0, StatusCode::OK);
         let replay = canonical::decode(&replay.1, 2048, 4)?;
-        let committed = canonical::decode(&committed.1, 2048, 4)?;
-        assert_eq!(replay.get("receipt"), committed.get("receipt"));
+        let receipt = canonical::decode(&committed.1, 2048, 4)?;
+        assert_eq!(replay.get("receipt"), receipt.get("receipt"));
         assert_eq!(replay.get("result"), Some(&text("replay")));
+
+        sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+            .bind(db.sender)
+            .execute(&db.pool)
+            .await?;
+        for (target, payload) in [(&*lookup, None), (path, Some(body.as_str()))] {
+            let (status, response) = call(&router, target, payload, true).await?;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(
+                canonical::decode(&response, 2048, 4)?.get("result"),
+                Some(&text("account_inactive"))
+            );
+        }
         assert_eq!(
             call(&router, path, Some(&settlement(trade, 6)), true)
                 .await?

@@ -72,12 +72,14 @@ pub async fn with_chrome(
     language: Option<crate::surface::Language>,
     customize: impl Fn(&mut oteryn_ui::Chrome),
 ) -> Response {
-    // ServeDir supplies the original representation for full and range reads.
-    if request.uri().path().starts_with("/static/") {
+    let path_language = crate::surface::path_language(request.uri().path());
+    // ServeDir keeps file bytes intact. Localized shop fallback pages are
+    // rendered dynamically under /static and still need the browser shell.
+    if request.uri().path().starts_with("/static/") && path_language.is_none() {
         return next.run(request).await;
     }
     let lang = language
-        .or_else(|| crate::surface::path_language(request.uri().path()))
+        .or(path_language)
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
         .code();
     let account = crate::session::chrome_account(&shell.sessions, &mut request).await;
