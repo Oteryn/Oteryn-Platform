@@ -1,5 +1,5 @@
 //! Host operator workflow for the local Platform restore queue.
-use crate::services::operator::allowed;
+use crate::services::{self, Services, operator::allowed};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -68,11 +68,17 @@ pub struct Review {
 pub struct Operator {
     pool: PgPool,
     enabled: bool,
+    services: Services,
 }
 
 impl Operator {
     pub fn new(pool: PgPool, enabled: bool) -> Self {
-        Self { pool, enabled }
+        let services = Services::new(pool.clone(), services::configured());
+        Self {
+            pool,
+            enabled,
+            services,
+        }
     }
 
     pub async fn inspect(&self, actor: Uuid, after: i64, limit: i64) -> Result<Vec<Review>, Error> {
@@ -85,7 +91,14 @@ impl Operator {
             .execute(&mut *tx)
             .await?;
         authorize(&mut tx, actor).await?;
-        let rows = reviews(&mut tx, after, i64::MAX, limit).await?;
+        let rows = reviews(
+            &mut tx,
+            after,
+            i64::MAX,
+            limit,
+            self.services.settings.wallet_enabled,
+        )
+        .await?;
         tx.commit().await?;
         Ok(rows)
     }
@@ -113,10 +126,17 @@ impl Operator {
         super::storage::lock(&mut tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
-        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "SELECT id FROM accounts WHERE id=$1 OR id=(
+                SELECT o.account_id FROM character_restore_queue q
+                JOIN character_service_orders o ON o.operation_id=q.operation_id
+                WHERE q.id=$2 AND q.reason='character_authority.operation_conflict'
+            ) ORDER BY id FOR SHARE",
+        )
+        .bind(actor)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
             .execute(&mut *tx)
             .await?;
@@ -145,17 +165,48 @@ impl Operator {
                 Err(Error::StaleReview)
             };
         }
-        let review = reviews(&mut tx, id - 1, id, 1)
-            .await?
-            .pop()
-            .filter(|review| review.version == version)
-            .ok_or(Error::StaleReview)?;
+        let review = reviews(
+            &mut tx,
+            id - 1,
+            id,
+            1,
+            self.services.settings.wallet_enabled,
+        )
+        .await?
+        .pop()
+        .filter(|review| review.version == version)
+        .ok_or(Error::StaleReview)?;
         match (decision, review.releasable) {
             (Decision::Resolve, false) => return Err(Error::MissingEvidence),
             (Decision::Retain, true) => return Err(Error::ReleaseEvidenceAvailable),
             _ => {}
         }
+        let mut financial_state = None;
         if decision == Decision::Resolve {
+            if let Some(receipt_id) = review.evidence_receipt_id {
+                // The review proved this replacement under the restore and issuance
+                // fences. Use its outcome and the original settlement key.
+                let reserved: Option<(Uuid, Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
+                    "SELECT o.operation_id,o.account_id,o.settlement_id,o.reservation_id,
+                            r.receipt_json::jsonb->>'outcome'='COMMITTED'
+                     FROM character_service_orders o
+                     JOIN character_restore_receipts r ON r.operation_id=o.operation_id
+                     WHERE r.id=$1 AND o.financial_state='RESERVED' FOR UPDATE OF o",
+                )
+                .bind(receipt_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((operation, payer, settlement, reservation, capture)) = reserved {
+                    let state = self
+                        .services
+                        .reconcile_reserved_in(&mut tx, settlement, payer, reservation, capture)
+                        .await
+                        .map_err(|_| Error::Unavailable)?;
+                    sqlx::query("UPDATE character_service_orders SET financial_state=$2,updated_at=now() WHERE operation_id=$1")
+                        .bind(operation).bind(state).execute(&mut *tx).await?;
+                    financial_state = Some(state);
+                }
+            }
             sqlx::query(
                 "UPDATE character_restore_queue SET resolved_at=clock_timestamp() WHERE id=$1",
             )
@@ -177,7 +228,10 @@ impl Operator {
             "release_evidence": review.releasable,
             "evidence_receipt_id": review.evidence_receipt_id,
         }))
-        .bind(json!({"decision": decision.key()}))
+        .bind(match financial_state {
+            Some(state) => json!({"decision": decision.key(), "financial_state": state}),
+            None => json!({"decision": decision.key()}),
+        })
         .bind(Uuid::now_v7())
         .fetch_one(&mut *tx)
         .await?;
@@ -217,10 +271,11 @@ async fn reviews(
     after: i64,
     through: i64,
     limit: i64,
+    wallet_enabled: bool,
 ) -> Result<Vec<Review>, Error> {
     // A completed restore proves exchange recovery for that event. A service
     // conflict requires a replacement receipt linked to the recorded conflict.
-    // Only free orders without recovery credits can be released by this path.
+    // A paid hold also needs its original, active Wallet reservation.
     Ok(sqlx::query_as(
         "WITH page AS MATERIALIZED (
              SELECT * FROM character_restore_queue
@@ -238,8 +293,13 @@ async fn reviews(
                         WHEN q.reason='character_authority.operation_conflict'
                           AND c.state='TERMINAL' AND c.receipt_json=r.receipt_json
                           AND r.recovery_generation>=latest.generation
-                          AND o.financial_state='FREE' AND o.reservation_id IS NULL
                           AND o.credit_from IS NULL AND o.credit_used_by IS NULL
+                          AND (
+                              (o.financial_state='FREE' AND o.reservation_id IS NULL)
+                              OR ($4 AND c.command='RenameCharacter' AND o.financial_state='RESERVED'
+                                  AND w.account_id=o.account_id AND w.amount=o.amount
+                                  AND w.status='active' AND w.consumed=0)
+                          )
                           AND CASE WHEN r.receipt_json IS JSON OBJECT
                               THEN r.receipt_json::jsonb->>'result_code'<>'CHAR_CMD_OPERATION_CONFLICT'
                                 AND r.receipt_json::jsonb->>'outcome' IN ('COMMITTED','REJECTED')
@@ -262,6 +322,7 @@ async fn reviews(
              LEFT JOIN character_restore_notices n ON n.restore_event_id=q.restore_event_id
              LEFT JOIN character_commands c ON c.id=q.operation_id
              LEFT JOIN character_service_orders o ON o.operation_id=q.operation_id
+             LEFT JOIN wallet_reservations w ON w.id=o.reservation_id
              LEFT JOIN character_restore_receipts r ON r.operation_id=q.operation_id AND r.superseded_at IS NULL
          ), versions AS (
              SELECT *, encode(sha256(convert_to(jsonb_build_array(
@@ -278,6 +339,7 @@ async fn reviews(
     .bind(after)
     .bind(through)
     .bind(limit)
+    .bind(wallet_enabled)
     .fetch_all(db)
     .await?)
 }

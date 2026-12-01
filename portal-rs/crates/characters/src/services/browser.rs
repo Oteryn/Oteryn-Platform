@@ -130,14 +130,13 @@ pub(super) async fn show_with(
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *tx)
             .await?;
-        if Authority.state(&mut tx, actor).await != oteryn_wallet::AccountState::Active {
-            return Err(Error::Denied);
-        }
-        let state = services.owner_state(&mut tx, actor, character).await?;
+        let state = services.owner_view(&mut tx, actor, character).await?;
         let current = services.latest_game_time(&mut tx).await?;
         let waiting = awaiting_projection(&mut tx, character, state.character_revision).await?;
         let blocked = waiting || has_conflicting_operation(&mut tx, character).await?;
-        let can_mutate = if sudo && services.settings.exchange_ready() && !blocked {
+        let can_mutate = if sudo && services.settings.exchange_ready() && !blocked
+            && oteryn_wallet::value_eligible_snapshot_in(&mut tx, actor).await?
+        {
             let generation: String = sqlx::query_scalar(
                 "SELECT recovery_generation::text FROM bazaar_game_issuer WHERE singleton",
             )
@@ -155,7 +154,7 @@ pub(super) async fn show_with(
         .bind(character)
         .fetch_one(&mut *tx)
         .await?;
-        let operations = history(&mut tx, actor, character).await?;
+        let operations = history(&mut tx, actor, character, lang).await?;
         let (deletion_id, effective) = state.deletion
             .map(|(id, _, effective)| (id, Some(effective)))
             .unwrap_or_default();
@@ -178,7 +177,7 @@ pub(super) async fn show_with(
             schedule: permits(&Action::Schedule),
             cancel: permits(&cancel_action),
             rename: permits(&rename_action) && (credit || price.is_some()),
-            deadline: effective.filter(|_| !waiting).map(deadline).transpose()?.unwrap_or_default(),
+            deadline: effective.filter(|_| !waiting).map(|value| deadline(lang, value)).unwrap_or_default(),
             remaining: effective.filter(|_| !waiting).map(|date| remaining(lang, current, date)).unwrap_or_default(),
             lifecycle: if waiting {
                 "awaiting-projection"
@@ -290,6 +289,7 @@ async fn history(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
     character: Uuid,
+    lang: &str,
 ) -> Result<Vec<Operation>, Error> {
     sqlx::query(
         "SELECT c.id,c.command,c.state,c.receipt_json,o.financial_state,o.amount,
@@ -298,7 +298,8 @@ async fn history(
                 OR EXISTS (SELECT 1 FROM character_restore_reopens r
                            WHERE r.operation_id=c.id AND r.new_receipt_id IS NULL)
                 OR EXISTS (SELECT 1 FROM character_restore_queue q
-                           WHERE q.operation_id=c.id AND q.resolved_at IS NULL) AS review
+                           WHERE q.operation_id=c.id AND q.resolved_at IS NULL
+                             AND q.reason<>'character_authority.command_receipt_lost_to_restore') AS review
          FROM character_service_orders o JOIN character_commands c ON c.id=o.operation_id
          WHERE o.account_id=$1 AND o.character_id=$2
          ORDER BY o.created_at DESC,o.operation_id DESC LIMIT 20",
@@ -326,10 +327,10 @@ async fn history(
             if wire::string(&receipt, "outcome")? == "COMMITTED" {
                 let detail = match command.as_str() {
                     wire::RENAME => Some(wire::string(&receipt, "name")?.to_owned()),
-                    wire::SCHEDULE => Some(deadline(wire::number(
-                        wire::string(&receipt, "deletion_effective_at")?,
-                        false,
-                    )?)?),
+                    wire::SCHEDULE => Some(deadline(
+                        lang,
+                        wire::number(wire::string(&receipt, "deletion_effective_at")?, false)?,
+                    )),
                     _ => None,
                 };
                 ("committed", detail)
@@ -554,11 +555,18 @@ fn price() -> Option<Price> {
     })
 }
 
-fn deadline(value: u64) -> Result<String, Error> {
-    let value = i64::try_from(value).map_err(|_| Error::Unavailable)?;
-    let date = sqlx::types::time::OffsetDateTime::from_unix_timestamp(value)
-        .map_err(|_| Error::Unavailable)?;
-    Ok(format!(
+fn deadline(lang: &str, value: u64) -> String {
+    let Some(date) = i64::try_from(value)
+        .ok()
+        .and_then(|seconds| sqlx::types::time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .filter(|date| date.year() <= 9999)
+    else {
+        return match lang {
+            "pl" => format!("{value} s od epoki Unix"),
+            _ => format!("{value} s since the Unix epoch"),
+        };
+    };
+    format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
         date.year(),
         u8::from(date.month()),
@@ -566,7 +574,7 @@ fn deadline(value: u64) -> Result<String, Error> {
         date.hour(),
         date.minute(),
         date.second()
-    ))
+    )
 }
 
 #[cfg(test)]

@@ -37,6 +37,18 @@ pub(super) fn mount(app: Router, pool: PgPool) -> Router {
     if let Some(outfit) = oteryn_community::families::configured_outfit_link(pool.clone()) {
         readers.outfit = Some(Arc::new(outfit));
     }
+    if oteryn_community::profiles::enabled() {
+        let directory = oteryn_community::profiles::Directory::configured(pool.clone());
+        readers.public_profile = Some(Arc::new(move |character, name| {
+            let directory = directory.clone();
+            Box::pin(async move {
+                directory
+                    .identity_by_name(&name)
+                    .await
+                    .is_ok_and(|profile| profile.is_some_and(|profile| profile.id == character))
+            })
+        }));
+    }
     if login_visible {
         let logins = logins.clone();
         readers.game_login = Some(Arc::new(move |account| {
@@ -134,7 +146,10 @@ mod tests {
     fn app(pool: PgPool) -> axum::Router {
         let app =
             oteryn_web::router_with_portal_entry_points(AppState { db: pool.clone() }, "static");
-        mount(app, pool)
+        mount(
+            app.merge(oteryn_community::profiles::configured_router(pool.clone())),
+            pool,
+        )
     }
 
     #[tokio::test]
@@ -157,6 +172,8 @@ mod tests {
                     .env("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED", flag)
                     .env("OTERYN_ENV", "testing")
                     .env("OTERYN_LCFA_ENABLED", "true")
+                    .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+                    .env("PORTAL_PUBLIC_PROFILES_ENABLED", "true")
                     .env("OTERYN_LCFA_SOURCE_AUTHORITY", SOURCE)
                     .env(PROGRESS_SOURCE, SOURCE)
                     .status()?;
@@ -257,6 +274,21 @@ mod tests {
         .bind(owner)
         .execute(pool)
         .await?;
+        sqlx::query("UPDATE public_projection_state SET highest_epoch=1 WHERE id=1")
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+             SELECT 'character_profile','',true,1,1,floor(extract(epoch FROM now())),'{}'
+             UNION ALL
+             SELECT 'character_profile',c.character_id::text,false,1,2,floor(extract(epoch FROM now())),
+                    jsonb_build_object('profile',jsonb_build_array(jsonb_build_object(
+                        'world_id',c.world_id::text,'name',c.name,'level','20','vocation',1)))
+             FROM account_characters c WHERE c.account_id=$1",
+        ).bind(owner).execute(pool).await?;
+        sqlx::query("INSERT INTO character_profiles(account_id,character_id,hidden)
+                     SELECT account_id,character_id,false FROM account_characters WHERE account_id=$1")
+            .bind(owner).execute(pool).await?;
         let stream = format!("{}:{SOURCE}|36:{owner}|1:1|10:game_login", SOURCE.len());
         sqlx::query(
             "INSERT INTO pd_streams(stream_key,authority,account_id,family,progress,
@@ -303,6 +335,26 @@ mod tests {
                     "{lang}: wrong consumed Premium total"
                 );
                 assert!(html.contains("Amber Reach"));
+            }
+            // The fixture's rate-limit clock starts at the end of the minute.
+            // Align it with the publication clock for the profile freshness fence.
+            sqlx::query("UPDATE audit_rate_clock SET instant=pg_catalog.statement_timestamp()")
+                .execute(pool)
+                .await?;
+            for (hidden, expected) in [(false, StatusCode::OK), (true, StatusCode::NOT_FOUND)] {
+                sqlx::query("UPDATE character_profiles SET hidden=$2 WHERE account_id=$1")
+                    .bind(owner)
+                    .bind(hidden)
+                    .execute(pool)
+                    .await?;
+                let profile = app
+                    .clone()
+                    .oneshot(Request::get("/en/characters/Aldric").body(Body::empty())?)
+                    .await?;
+                assert_eq!(profile.status(), expected);
+                let html = overview(&app, &cookie, "en").await?;
+                assert!(html.contains("Aldric"));
+                assert_eq!(html.contains("href=\"/en/characters/Aldric\""), !hidden);
             }
             sqlx::query("UPDATE pd_streams SET observed_ms=observed_ms-15000 WHERE stream_key=$1")
                 .bind(&stream)

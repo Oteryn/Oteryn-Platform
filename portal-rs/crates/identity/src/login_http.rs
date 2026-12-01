@@ -191,6 +191,14 @@ async fn show(
         }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
+    if staff.is_none() && uri.query() == Some(oteryn_characters::create_web::LOGIN_CONTINUATION) {
+        let target = format!("/{}/account/characters/new", language.code());
+        if create_return(&target) {
+            keep_return(&session, Some(target))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        }
+    }
     let failed = session
         .get(LOGIN_FAILED)
         .await
@@ -471,8 +479,8 @@ mod tests;
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
 /// The stored post-login target, read and cleared once a login has succeeded.
-/// Accept the native OAuth authorize route or a canonical coin checkout
-/// continuation with validated language and provider return mode.
+/// Accepted continuations are the native OAuth pages, canonical checkout,
+/// and the localized character creation form.
 pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
     let Some(target) = session.get(RETURN).await?.flatten() else {
         return Ok(None);
@@ -481,7 +489,16 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
     Ok(Some(target).filter(|t| accepted(t)))
 }
 fn accepted(target: &str) -> bool {
-    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
+    login::authorize_return(target)
+        || oteryn_payments::coin::is_checkout_return(target)
+        || create_return(target)
+}
+
+fn create_return(target: &str) -> bool {
+    matches!(
+        target,
+        "/en/account/characters/new" | "/pl/account/characters/new"
+    ) && oteryn_characters::create_web::Settings::configured().exchange_ready()
 }
 /// Reads the stored target before a session is replaced, so a challenge on
 /// the new session can still return to it.
