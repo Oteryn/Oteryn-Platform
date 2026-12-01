@@ -134,6 +134,7 @@ async fn exercise_review(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>
             enabled: true,
             deploy: false,
         }),
+        confirmation_enabled: true,
     };
     let proposer = staff(pool, 1).await?;
     let reviewer = staff(pool, 2).await?;

@@ -189,3 +189,9 @@ query-rejected = Query rejected
 query-expired = Query expired
 query-cancelled = Query cancelled
 retry-query = Retry query
+
+sanctions-password-title = Confirm your password
+sanctions-current-password = Current password
+sanctions-password-submit = Confirm
+sanctions-password-refused = The password could not be confirmed.
+sanctions-password-back = Back to sanctions

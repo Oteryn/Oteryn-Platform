@@ -27,11 +27,15 @@ fn panel(enabled: bool) -> PanelConfig {
 }
 
 fn browser_request(path: &str, host: &str) -> Builder {
+    localized_request(path, host, "en")
+}
+
+fn localized_request(path: &str, host: &str, lang: &str) -> Builder {
     Request::builder()
         .uri(path)
         .header(header::HOST, host)
         .header(header::ACCEPT, "text/html")
-        .header(header::ACCEPT_LANGUAGE, "en")
+        .header(header::ACCEPT_LANGUAGE, lang)
         .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
 }
 
@@ -369,3 +373,5 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
     assert!(!shares_public_host("staff.example", None));
     assert!(!shares_public_host("", Some("https://portal.example")));
 }
+
+mod sanctions;

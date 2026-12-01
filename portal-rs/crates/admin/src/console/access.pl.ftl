@@ -191,3 +191,9 @@ query-rejected = Zapytanie odrzucone
 query-expired = Zapytanie wygasło
 query-cancelled = Zapytanie anulowane
 retry-query = Ponów zapytanie
+
+sanctions-password-title = Potwierdź hasło
+sanctions-current-password = Obecne hasło
+sanctions-password-submit = Potwierdź
+sanctions-password-refused = Nie udało się potwierdzić hasła.
+sanctions-password-back = Wróć do sankcji

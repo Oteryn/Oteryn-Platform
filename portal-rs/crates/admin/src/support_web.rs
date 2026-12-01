@@ -1,6 +1,7 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
 use crate::console::enforcement::{Language as GameLanguage, StateLabel};
+use crate::sanction_confirmation::{self, Flow};
 use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
@@ -18,8 +19,13 @@ struct Panel<A, B> {
     auth: Authorizer<A>,
     backend: B,
     game_enforcement: bool,
+    password_confirmation: bool,
 }
 impl<A, B: Backend> Panel<A, B> {
+    fn game_confirmation(&self) -> bool {
+        self.password_confirmation && !self.game_profiles().is_empty()
+    }
+
     fn game_profiles(&self) -> &[GameSanctionProfile] {
         if self.game_enforcement
             && let Some(issuer) = self.backend.game_sanction_issuer()
@@ -48,6 +54,7 @@ struct RecordView {
     can_verify: bool,
     can_link: bool,
     character: Option<CharacterEnforcement>,
+    game_confirmation: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -108,9 +115,11 @@ pub fn configured_router_from<B: Backend>(
             auth: Authorizer::new(
                 pool.clone(),
                 web::PortalIdentity::configured_from(pool.clone(), lookup),
-            ),
+            )
+            .with_game_flags(game_permissions()),
             backend: backend.clone(),
             game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
+            password_confirmation: lookup("OTERYN_ACCOUNT_CREDENTIALS").as_deref() == Some("true"),
         });
         routes = routes.merge(web::configured_guard_any_from(
             area_routes(area, state, character_enabled),
@@ -133,10 +142,12 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         let state = Arc::new(Panel {
             pool: pool.clone(),
-            auth: Authorizer::new(pool.clone(), accounts.clone()),
+            auth: Authorizer::new(pool.clone(), accounts.clone())
+                .with_game_flags(game_permissions()),
             backend: backend.clone(),
             // The injected issuer supplies the configured profiles for this constructor.
             game_enforcement: true,
+            password_confirmation: oteryn_identity::navigation::sudo_enabled(),
         });
         routes = routes.merge(web::guarded_any(
             area_routes(area, state, false),
@@ -149,6 +160,13 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
     }
     routes
 }
+fn game_permissions() -> crate::rbac::GamePermissionFlags {
+    crate::rbac::GamePermissionFlags {
+        enabled: true,
+        deploy: false,
+    }
+}
+
 fn base(area: Area) -> &'static str {
     match area {
         Area::Tickets => "/admin/support/tickets",
@@ -166,7 +184,7 @@ pub fn with_browser_deadline(app: Router) -> Router {
     })
 }
 
-fn area_routes<A: AccountStateReader + 'static, B: Backend>(
+fn area_routes<A: AccountStateReader + Clone + 'static, B: Backend>(
     area: Area,
     state: Arc<Panel<A, B>>,
     character_enabled: bool,
@@ -187,7 +205,9 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     } else {
         routes.route(base(area), get(list::<A, B>))
     };
-    routes
+    let confirmation = (area == Area::Enforcement && state.game_confirmation())
+        .then(|| sanction_confirmation::routes(state.pool.clone(), state.auth.clone(), Flow::Game));
+    let routes = routes
         .route(
             &format!("{}/{{id}}", base(area)),
             get(show::<A, B>).post(change::<A, B>),
@@ -197,7 +217,12 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
             area,
             character_enabled,
         }))
-        .with_state(state)
+        .with_state(state);
+    if let Some(confirmation) = confirmation {
+        routes.merge(confirmation)
+    } else {
+        routes
+    }
 }
 fn valid_record(area: Area, record: &Record) -> bool {
     !record.id.is_nil()
@@ -614,11 +639,19 @@ async fn show<A: AccountStateReader, B: Backend>(
 }
 async fn create_page<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
+    Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     Extension(config): Extension<AreaConfig>,
     headers: HeaderMap,
 ) -> Response {
     let lang = language(&headers);
+    let game_profiles = s.game_profiles();
+    let game_profiles =
+        if !game_profiles.is_empty() && Flow::Game.check(&s.auth, actor).await.is_ok() {
+            game_profiles
+        } else {
+            &[]
+        };
     let record = Record {
         id: Uuid::now_v7(),
         version: 1,
@@ -639,9 +672,11 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         RecordView {
             create: true,
             character_enabled: config.character_enabled,
+            game_confirmation: (s.game_confirmation() && !game_profiles.is_empty())
+                .then(|| Flow::Game.link(lang, None)),
             ..Default::default()
         },
-        s.game_profiles(),
+        game_profiles,
     )
     .await
 }
@@ -662,6 +697,7 @@ async fn render_record(
         can_verify,
         can_link,
         character,
+        game_confirmation,
     } = view;
     let lang = language(&headers);
     let csrf = match session.csrf_token().await {
@@ -970,6 +1006,7 @@ async fn render_record(
             request_key: Uuid::now_v7(),
             version: 1,
             profiles: game_profiles,
+            confirmation: game_confirmation,
             csrf: &csrf,
         };
         let Ok(form) = form.render() else {
@@ -985,7 +1022,7 @@ async fn render_record(
     ext = "html",
     source = r#"
 <h3>{{ self.t("issue_game_sanction") }}</h3>
-<p><a href="/{{ lang }}/account/sudo">{{ self.t("password-confirmation") }}</a></p>
+{% if let Some(confirmation) = confirmation %}<p><a href="{{ confirmation }}">{{ self.t("password-confirmation") }}</a></p>{% endif %}
 <form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="lock_version" value="{{ version }}">
@@ -1014,6 +1051,7 @@ struct GameSanctionForm<'a> {
     request_key: Uuid,
     version: i64,
     profiles: &'a [GameSanctionProfile],
+    confirmation: Option<String>,
     csrf: &'a str,
 }
 

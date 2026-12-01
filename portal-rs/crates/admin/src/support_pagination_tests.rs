@@ -76,6 +76,7 @@ async fn pagination_admin_queue_caps_and_empty() -> Result<(), Box<dyn std::erro
         auth: Authorizer::new(pool, Active),
         backend: Queue(None),
         game_enforcement: false,
+        password_confirmation: false,
     });
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         for page in [1, 10000] {

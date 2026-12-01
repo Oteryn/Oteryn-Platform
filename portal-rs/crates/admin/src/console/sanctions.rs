@@ -4,6 +4,7 @@ use crate::{
     audit::{self, AuditContext, Entry},
     control::catalog::StaffOperation,
     rbac::{self, AccountStateReader, Authorizer, CheckContext, Permission},
+    sanction_confirmation::{self, Flow},
 };
 use askama::Template;
 use axum::{
@@ -271,20 +272,31 @@ impl Review {
 struct Service<A> {
     pool: PgPool,
     auth: Authorizer<A>,
+    confirmation_enabled: bool,
 }
 
-pub(super) fn routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> Router {
+pub(super) fn routes<A: AccountStateReader + Clone + 'static>(pool: PgPool, accounts: A) -> Router {
     let auth = Authorizer::new(pool.clone(), accounts).with_game_flags(rbac::GamePermissionFlags {
         enabled: true,
         deploy: false,
     });
-    Router::new()
+    let confirmation_enabled = oteryn_identity::navigation::sudo_enabled();
+    let routes = Router::new()
         .route(PATH, get(page::<A>).post(apply::<A>))
         .route(
             "/admin/console/sanctions/{id}",
             axum::routing::post(advance::<A>),
         )
-        .with_state(Arc::new(Service { pool, auth }))
+        .with_state(Arc::new(Service {
+            pool: pool.clone(),
+            auth: auth.clone(),
+            confirmation_enabled,
+        }));
+    if confirmation_enabled {
+        routes.merge(sanction_confirmation::routes(pool, auth, Flow::Review))
+    } else {
+        routes
+    }
 }
 
 fn locale(lang: Option<&str>) -> Result<&'static str, Error> {
@@ -710,6 +722,7 @@ struct Page {
     can_ban: bool,
     can_read_dossier: bool,
     confirmed: bool,
+    confirmation: Option<String>,
     csrf: String,
     next: Option<Uuid>,
 }
@@ -814,15 +827,21 @@ async fn page<A: AccountStateReader>(
             .get(&row.target_id)
             .ok_or(Error::Unavailable)?
             .clone();
-        let can_change = confirmed
-            && if row.kind == Kind::Ban {
-                can_ban
-            } else {
-                can_write
-            };
+        let can_change = if row.kind == Kind::Ban {
+            can_ban
+        } else {
+            can_write
+        };
         reviews.push(ReviewView::new(row, target, actor.account, now, can_change));
     }
     tx.commit().await?;
+    let can_act = if filter.id.is_some() {
+        reviews.iter().any(|review| review.approve || review.lift)
+    } else {
+        !targets.is_empty()
+    };
+    let confirmation = (service.confirmation_enabled && !confirmed && can_act)
+        .then(|| Flow::Review.link(lang, filter.id));
     let mut response = oteryn_web::render(&Page {
         lang,
         targets,
@@ -832,6 +851,7 @@ async fn page<A: AccountStateReader>(
         can_ban,
         can_read_dossier,
         confirmed,
+        confirmation,
         csrf,
         next,
     });
