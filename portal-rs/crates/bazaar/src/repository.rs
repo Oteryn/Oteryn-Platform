@@ -171,8 +171,16 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
             return Err(Error::InvalidInput);
         }
         let listing = locked(tx, id).await?;
+        if listing.currency == Currency::Coins
+            && let Some(outcome) = Self::prior_bid(tx, id, account, maximum, key).await?
+        {
+            self.authorize_many(tx, vec![(account, false)]).await?;
+            return Ok(outcome);
+        }
         self.authorize_bid(tx, &listing, account).await?;
-        if let Some(outcome) = Self::prior_bid(tx, id, account, maximum, key).await? {
+        if listing.currency != Currency::Coins
+            && let Some(outcome) = Self::prior_bid(tx, id, account, maximum, key).await?
+        {
             return Ok(outcome);
         }
         let now = clock(tx).await?;
@@ -272,10 +280,10 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
         if listing.owner == account || listing.currency != Currency::Coins {
             return Err(Error::Denied);
         }
-        self.authorize_bid(&mut tx, &listing, account).await?;
         Self::prior_bid(&mut tx, id, account, maximum, key)
             .await?
             .ok_or(Error::IllegalTransition)?;
+        self.authorize_many(&mut tx, vec![(account, false)]).await?;
         tx.commit().await?;
         Ok(())
     }

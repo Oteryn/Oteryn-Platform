@@ -126,8 +126,21 @@ impl Delivery {
         if refund_approved {
             return Err("top-up refund approved");
         }
-        let topup = sqlx::query("SELECT account_id,coins,minor_units,currency FROM store_web_topups WHERE payment_intent_id=$1 FOR SHARE")
-            .bind(payload.intent_id).fetch_optional(&mut *tx).await.map_err(|_| "top-up checkout unavailable")?.ok_or("top-up checkout missing")?;
+        let topup = sqlx::query(
+            "SELECT account_id,coins,minor_units,currency,payment_intent_id FROM store_web_topups
+             WHERE payment_intent_id=$1
+                OR (payment_intent_id IS NULL AND intended_payment_intent_id=$1)
+             LIMIT 2 FOR UPDATE",
+        )
+        .bind(payload.intent_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| "top-up checkout unavailable")?;
+        let topup = match topup.as_slice() {
+            [row] => row,
+            [] => return Err("top-up checkout missing"),
+            _ => return Err("top-up checkout ambiguous"),
+        };
         let matches = intent.try_get::<Uuid, _>("account_id").ok() == Some(payload.account_id)
             && topup.try_get::<Uuid, _>("account_id").ok() == Some(payload.account_id)
             && intent.try_get::<i64, _>("amount").ok() == Some(payload.amount)
@@ -143,6 +156,21 @@ impl Delivery {
         let coins: i64 = topup.try_get("coins").map_err(|_| "invalid top-up coins")?;
         if coins <= 0 {
             return Err("invalid top-up coins");
+        }
+        // Repair pre-existing interrupted checkouts before crediting so the
+        // refund rail can resolve the same link once delivery commits.
+        let linked: Option<Uuid> = topup
+            .try_get("payment_intent_id")
+            .map_err(|_| "top-up checkout link unavailable")?;
+        if linked.is_none() {
+            sqlx::query(
+                "UPDATE store_web_topups SET payment_intent_id=$1,updated_at=now()
+                 WHERE intended_payment_intent_id=$1 AND payment_intent_id IS NULL",
+            )
+            .bind(payload.intent_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| "top-up checkout link unavailable")?;
         }
         let ledger = Ledger::new(
             self.pool.clone(),

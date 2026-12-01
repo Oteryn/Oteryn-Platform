@@ -436,7 +436,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, R: AttemptHook>
                         },
                         &premium::Mutation {
                             account: request.account,
-                            request: request.key,
+                            request: id,
                             change: premium::Change::Grant(
                                 u16::try_from(amount).map_err(|_| Error::Unavailable)?,
                             ),

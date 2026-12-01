@@ -1284,7 +1284,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         };
         if kind == "release" {
             Self::active_state(self.accounts.safe_return(&mut tx, account).await)?;
-        } else {
+        } else if kind != "settlement" {
             self.active(&mut tx, account).await?;
         }
         let result = if self.coin_maturity {
@@ -1561,8 +1561,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if seller == buyer {
             return Err(Refusal::SameAccount.into());
         }
-        for account in lock_order(seller, buyer) {
-            self.active(&mut tx, account).await?;
+        if fresh {
+            for account in lock_order(seller, buyer) {
+                self.active(&mut tx, account).await?;
+            }
         }
         for account in lock_order(seller, buyer) {
             lock(&mut tx, account).await?;
@@ -1598,9 +1600,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         .await?;
         self.check_wire_claim(&mut tx, trade, replayed, false, wire, legacy)
             .await?;
-        self.allowed(&mut tx, seller).await?;
-        self.allowed(&mut tx, buyer).await?;
         if !replayed {
+            self.allowed(&mut tx, seller).await?;
+            self.allowed(&mut tx, buyer).await?;
             market_inventory::check_account(&mut tx, seller).await?;
             market_inventory::check_account(&mut tx, buyer).await?;
             if let Some(wire) = wire {
@@ -1681,15 +1683,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
     }
 }
 
-/// Capacity promised to irreversible incoming payouts. Caller holds the wallet
-/// row lock, as do all credits and reservation writers.
+/// Capacity promised to incoming payouts and succeeded browser top-ups. Caller
+/// holds the wallet row lock, as do credit and reservation writers.
 pub async fn incoming_capacity_in(db: &mut PgConnection, account: Uuid) -> Result<i64, Error> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1",
-    )
-    .bind(account)
-    .fetch_one(db)
-    .await?)
+    incoming_capacity_with_topup_in(db, account, 0).await
 }
 
 /// Project incoming capacity under the wallet lock, including a proposed
@@ -2046,6 +2043,76 @@ mod bazaar_disposition_tests {
     }
 
     #[tokio::test]
+    async fn paid_browser_topup_reserves_capacity_against_other_credits() {
+        let Some((pool, admin, schema)) = database().await else {
+            return;
+        };
+        let account = Uuid::now_v7();
+        let intent = Uuid::now_v7();
+        let mut tx = pool.begin().await.unwrap();
+        seed(&mut tx, account, MAX_BALANCE - 10).await;
+        sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES($1,$2,'test',$1::uuid::text,149,'EUR','succeeded')")
+            .bind(intent).bind(account).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'test-package',9,149,'EUR',$3)")
+            .bind(Uuid::now_v7()).bind(account).bind(intent).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        lock(&mut tx, account).await.unwrap();
+        assert!(matches!(
+            reserve_incoming_in(&mut tx, Uuid::now_v7(), account, 0).await,
+            Err(Error::Refused(Refusal::InvalidAmount))
+        ));
+        assert!(matches!(
+            reserve_incoming_in(&mut tx, Uuid::now_v7(), account, 2).await,
+            Err(Error::Refused(Refusal::Overflow))
+        ));
+        let credit_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'adjustment',$2,2)",
+        )
+        .bind(credit_id)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(matches!(
+            credit(&mut tx, credit_id, account, 2).await,
+            Err(Error::Refused(Refusal::Overflow))
+        ));
+        tx.rollback().await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        lock(&mut tx, account).await.unwrap();
+        let credit_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'adjustment',$2,1)",
+        )
+        .bind(credit_id)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        credit(&mut tx, credit_id, account, 1).await.unwrap();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,9)",
+        )
+        .bind(intent)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        credit(&mut tx, intent, account, 9).await.unwrap();
+        assert_eq!(
+            balance(&mut tx, account).await.unwrap().available,
+            MAX_BALANCE
+        );
+        assert_eq!(incoming_capacity_in(&mut tx, account).await.unwrap(), 0);
+        tx.commit().await.unwrap();
+        cleanup(pool, admin, schema).await;
+    }
+
+    #[tokio::test]
     async fn bazaar_house_forfeit_replay_binding_and_conservation() {
         let Some((pool, admin, schema)) = database().await else {
             return;
@@ -2370,6 +2437,75 @@ mod coin_wire_tests {
             response.status(),
             to_bytes(response.into_body(), 65536).await?.to_vec(),
         ))
+    }
+
+    #[tokio::test]
+    async fn legacy_market_settlement_replays_after_seller_suspension() -> TestResult {
+        let db = Fixture::open().await?;
+        let router = db.router(false, false)?;
+        let offer = Uuid::now_v7();
+        let reserve = format!(
+            r#"{{"operation_id":"{offer}","seller_account_id":"{}","amount":"10","gold_price":"15"}}"#,
+            db.sender
+        );
+        assert_eq!(
+            call(
+                &router,
+                "/internal/v1/coins/market/offers",
+                Some(&reserve),
+                true
+            )
+            .await?
+            .0,
+            StatusCode::OK
+        );
+        let trade = Uuid::now_v7();
+        let settlement = |key, amount| {
+            format!(
+                r#"{{"operation_id":"{key}","reservation_id":"{offer}","buyer_account_id":"{}","amount":"{amount}"}}"#,
+                db.buyer
+            )
+        };
+        let body = settlement(trade, 5);
+        let path = "/internal/v1/coins/market/settlements";
+        let committed = call(&router, path, Some(&body), true).await?;
+        assert_eq!(committed.0, StatusCode::OK);
+
+        sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+            .bind(db.sender)
+            .execute(&db.pool)
+            .await?;
+        let lookup = format!("/internal/v1/coins/operations/{trade}");
+        assert_eq!(call(&router, &lookup, None, true).await?, committed);
+        assert_eq!(
+            call(&router, &lookup, None, false).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let replay = call(&router, path, Some(&body), true).await?;
+        assert_eq!(replay.0, StatusCode::OK);
+        let replay = canonical::decode(&replay.1, 2048, 4)?;
+        let committed = canonical::decode(&committed.1, 2048, 4)?;
+        assert_eq!(replay.get("receipt"), committed.get("receipt"));
+        assert_eq!(replay.get("result"), Some(&text("replay")));
+        assert_eq!(
+            call(&router, path, Some(&settlement(trade, 6)), true)
+                .await?
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&router, path, Some(&settlement(Uuid::now_v7(), 1)), true)
+                .await?
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&router, path, Some(&settlement(Uuid::now_v7(), 0)), true)
+                .await?
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        db.close().await
     }
 
     #[tokio::test]

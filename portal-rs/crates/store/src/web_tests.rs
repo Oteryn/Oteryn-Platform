@@ -326,6 +326,27 @@ async fn postgres_pages_authentication_flags_and_pagination() -> TestResult {
             assert!(html.contains("width=device-width"));
         }
     }
+    let ledger = domain(db.pool.clone()).wallet;
+    let history = |path: String| {
+        app.clone().oneshot(
+            HttpRequest::get(path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for i in 0..=HISTORY_PAGE_SIZE {
+        ledger
+            .adjust(Uuid::now_v7(), account, 1, account, "test credit")
+            .await?;
+        if i + 1 >= HISTORY_PAGE_SIZE {
+            let html = body(history("/en/shop/history".into()).await?).await?;
+            assert_eq!(
+                html.contains("/en/shop/history?before="),
+                i == HISTORY_PAGE_SIZE
+            );
+        }
+    }
     for query in [
         "before=bad",
         "before=00000000-0000-0000-0000-000000000000",
