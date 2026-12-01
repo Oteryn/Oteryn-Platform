@@ -2305,6 +2305,332 @@ async fn kill_refund_job(h: &Harness, payment: Uuid) {
         .rows_affected();
     assert_eq!(killed, 1);
 }
+
+async fn refund_review_request(app: &axum::Router, uri: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            HttpRequest::get(uri)
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+fn review_field<'a>(html: &'a str, name: &str) -> &'a str {
+    html.split_once(&format!("name=\"{name}\" value=\""))
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_legacy_refund_review_expired_final_lease() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (operation, payment) = queued_refund(&h).await;
+    sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE kind='commerce.refund'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let jobs = oteryn_db::outbox::claim(&h.pool, 10, 60).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert_eq!(job.attempts, REFUND_MAX_ATTEMPTS);
+
+    let config = crate::web::PanelConfig {
+        admin_panel: true,
+        host: "staff.test".into(),
+    };
+    let off = router(
+        h.pool.clone(),
+        config.clone(),
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        Flags {
+            payments: false,
+            ..flags()
+        },
+    );
+    let home = payment_review_html(refund_review_request(&off, "/admin/commerce").await).await;
+    assert!(!home.contains("href=\"/admin/commerce/reconcile"));
+    assert_eq!(
+        refund_review_request(&off, "/admin/commerce/reconcile?queue=true")
+            .await
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let review_routes = || {
+        payment_review_app(&h).merge(crate::web::guarded(
+            panels::payments::routes(h.pool.clone()),
+            h.pool.clone(),
+            config.clone(),
+            Session(h.actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::ReconcilePayments,
+        ))
+    };
+    let app = review_routes();
+    let detail_query = format!("id={payment}");
+    let before = payment_review_html(payment_review_get(&app, &detail_query).await).await;
+    let queue_query = format!("{detail_query}&queue=true");
+    assert_eq!(
+        payment_review_get(&app, &queue_query).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let disabled = ["commerce.refund".to_owned()];
+    assert!(
+        oteryn_db::outbox::claim_excluding_with_deadline(
+            &h.pool,
+            10,
+            60,
+            std::time::Duration::from_secs(5),
+            &disabled,
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        refund_job(&h, payment).await,
+        ("running".into(), REFUND_MAX_ATTEMPTS)
+    );
+    assert!(
+        !oteryn_db::outbox::finish(&h.pool, job, None, false)
+            .await
+            .unwrap()
+    );
+    drop(app);
+    let app = review_routes();
+
+    for route in ["/admin/commerce/reconcile", "/admin/payment-review"] {
+        for (lang, exhaustion) in [
+            ("en", "Provider delivery attempts exhausted"),
+            ("pl", "Wyczerpano próby przekazania zwrotu operatorowi"),
+        ] {
+            let query = format!("{route}?lang={lang}");
+            let list = payment_review_html(
+                refund_review_request(&app, &format!("{query}&queue=true")).await,
+            )
+            .await;
+            assert!(list.contains(&format!("href=\"?lang={lang}&amp;id={payment}\"")));
+            let detail = payment_review_html(
+                refund_review_request(&app, &format!("{query}&{queue_query}")).await,
+            )
+            .await;
+            assert!(detail.contains(exhaustion));
+        }
+        let malformed = format!("{route}?id=invalid&queue=true");
+        assert_eq!(
+            refund_review_request(&app, &malformed).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    let detail = payment_review_get(&app, &queue_query).await;
+    let cookie = detail.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let detail = payment_review_html(detail).await;
+    let token = review_field(&detail, "_csrf");
+    let version = review_field(&detail, "version");
+    let review = Uuid::now_v7();
+    let post = |route, csrf, version| {
+        HttpRequest::post(format!("{route}?lang=en"))
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={csrf}&request_id={review}&id={payment}&version={version}&reason=evidence_reviewed")))
+            .unwrap()
+    };
+    for (route, csrf, version, expected) in [
+        (
+            "/admin/commerce/reconcile",
+            "bad",
+            version,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/admin/commerce/reconcile",
+            token,
+            review_field(&before, "version"),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/admin/commerce/reconcile",
+            token,
+            version,
+            StatusCode::SEE_OTHER,
+        ),
+        (
+            "/admin/payment-review",
+            token,
+            version,
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(post(route, csrf, version))
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    let (saved, audit): (String, i64) = sqlx::query_as(
+        "SELECT result->>'review_version', (SELECT count(*) FROM audit_log
+         WHERE action='commerce.payment.reviewed' AND request_id=$1)
+         FROM commerce_operations WHERE id=$1",
+    )
+    .bind(review)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!((saved.as_str(), audit), (version, 1));
+    assert_eq!(
+        refund_row(&h, operation).await,
+        ("pending".into(), None, None)
+    );
+    assert_eq!(
+        payment_review_get(&app, &queue_query).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn postgres_legacy_refund_review_prefers_durable_outcomes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (dispatch, dispatched) = queued_refund(&h).await;
+    let (refusal, refused) = queued_refund(&h).await;
+    let (_, refunded) = queued_refund(&h).await;
+    for (operation, refuse) in [(dispatch, false), (refusal, true)] {
+        let provider = RefundStub {
+            refuse,
+            ..Default::default()
+        };
+        h.effects()
+            .payments
+            .deliver_refund_with(&provider, &h.pool, operation)
+            .await
+            .unwrap();
+        h.effects()
+            .payments
+            .deliver_refund_with(&provider, &h.pool, operation)
+            .await
+            .unwrap();
+        assert_eq!(provider.keys().len(), 1);
+    }
+    sqlx::query("UPDATE payment_intents SET state='refunded' WHERE id=$1")
+        .bind(refunded)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    let app = payment_review_app(&h);
+    for (payment, status) in [
+        (
+            dispatched,
+            "Dispatched to provider, awaiting verified settlement",
+        ),
+        (refused, "Refund refused by provider"),
+        (refunded, "Refund settlement verified"),
+    ] {
+        let detail = format!("id={payment}");
+        let queue = format!("{detail}&queue=true");
+        sqlx::query(
+            "UPDATE outbox SET state='running',attempts=max_attempts,
+                     leased_until=now()-interval '1 second' WHERE idempotency_key=$1",
+        )
+        .bind(payment.to_string())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            payment_review_get(&app, &queue).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        kill_refund_job(&h, payment).await;
+        assert_eq!(
+            payment_review_get(&app, &queue).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let html = payment_review_html(payment_review_get(&app, &detail).await).await;
+        assert!(html.contains(status));
+    }
+    h.close().await;
+}
+
+#[tokio::test]
+async fn postgres_legacy_refund_operator_leaves_durable_outcomes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (operation, refused) = queued_refund(&h).await;
+    let provider = RefundStub {
+        refuse: true,
+        ..Default::default()
+    };
+    h.effects()
+        .payments
+        .deliver_refund_with(&provider, &h.pool, operation)
+        .await
+        .unwrap();
+    let (_, charged_back) = queued_refund(&h).await;
+    // A later chargeback preserves the older verified refund event.
+    sqlx::query(
+        "WITH intent AS (
+            UPDATE payment_intents SET state='chargeback' WHERE id=$1 RETURNING id
+         )
+         INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+         SELECT uuidv7(),'test','refund:' || id::text,id,'refunded' FROM intent",
+    )
+    .bind(charged_back)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    for payment in [refused, charged_back] {
+        kill_refund_job(&h, payment).await;
+    }
+    assert!(matches!(
+        reconcile_dead_refunds(&h.pool, Uuid::nil(), false).await,
+        Err(Error::Denied)
+    ));
+    for dry_run in [true, false] {
+        assert!(
+            reconcile_dead_refunds(&h.pool, h.actor, dry_run)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    for payment in [refused, charged_back] {
+        assert_eq!(
+            refund_job(&h, payment).await,
+            ("dead".into(), REFUND_MAX_ATTEMPTS)
+        );
+    }
+    assert_eq!(reconciled_audits(&h).await, 0);
+    h.close().await;
+}
+
 /// Moves the row to `refunding` under an attempt claimed `age` seconds ago.
 async fn claim_refund_row(h: &Harness, operation: Uuid, age: f64) -> Uuid {
     let attempt = Uuid::now_v7();
