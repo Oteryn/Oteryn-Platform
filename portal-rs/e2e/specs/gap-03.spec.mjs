@@ -61,7 +61,7 @@ async function publishFixtures() {
 }
 
 const copy = {
-  en: {home: 'Client downloads', download: 'Client downloads', guide: 'Client setup guide', update: 'Update or repair the client',
+  en: {home: 'Get the client', download: 'Client downloads', guide: 'Client setup guide', update: 'Update or repair the client',
     recovery: 'Account recovery and support', unavailable: 'No verified release is available for this channel.',
     package: 'Download Windows (x86_64)'},
   pl: {home: 'Pobierz klienta', download: 'Pobierz klienta', guide: 'Jak zainstalować klienta', update: 'Aktualizacja i naprawa klienta',
@@ -143,7 +143,7 @@ test('a new player finds the signed client and follows setup and recovery', asyn
 test('i18n-parity for the onboarding pages', async ({page}, info) => {
   const lang = info.project.metadata.locale;
   await publishFixtures();
-  for (const [route, heading] of [['download', copy[lang].home], ['start', lang === 'pl' ? 'Pierwsze kroki' : 'Getting started']]) {
+  for (const [route, heading] of [['download', copy[lang].download], ['start', lang === 'pl' ? 'Pierwsze kroki' : 'Getting started']]) {
     expect((await page.goto(`/${lang}/${route}`)).status()).toBe(200);
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     const main = page.getByRole('main');

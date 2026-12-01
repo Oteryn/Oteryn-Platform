@@ -215,7 +215,7 @@ test('character services retain pending commands, reconcile receipts and settle 
     );
     await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Zgłoszenie zapisane' : 'Request recorded');
     await expect(page.locator('main p')).toHaveText(id);
-    await expect(page.locator('main a[href$="#history"]')).toHaveAttribute('href', url + '#history');
+    await expect(page.locator('main a[href$="#history"]')).toHaveAttribute('href', url + '?view=history#history');
 
     const pending = await gameJson(command, `${commandPath}/pending`, {
       ...commandHead('ListPendingCharacterCommandsV2'),

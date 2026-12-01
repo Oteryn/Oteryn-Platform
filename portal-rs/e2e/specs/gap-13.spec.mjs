@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { test, expect } from '../fixtures.mjs';
 import { login, submit, waitForLoginBudget } from '../helpers.mjs';
-import { cookie, expectSession, otherBrowser, postForm, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
+import { cookie, expectPasswordRedirect, expectSession, otherBrowser, postForm, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
 
@@ -167,12 +167,12 @@ test('an unrecognized or used recovery code shows localized retry guidance', asy
     password: account.password,
   });
 
-  await login(page, lang, account);
+  await expectPasswordRedirect(page, lang, account, challenge);
   await expect(page).toHaveURL(challengeUrl);
   await submit(page, form, { code: used });
   await expect(page).toHaveURL(home);
 
-  await login(page, lang, account);
+  await expectPasswordRedirect(page, lang, account, challenge);
   await expect(page).toHaveURL(challengeUrl);
   const otherTab = await context.newPage();
   try {
