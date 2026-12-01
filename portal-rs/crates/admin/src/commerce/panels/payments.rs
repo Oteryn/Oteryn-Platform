@@ -71,6 +71,8 @@ struct Payment {
     refund_state: Option<String>,
     refund_exhausted: bool,
     refund_attempts: Option<i32>,
+    topup_delivery: Option<String>,
+    topup_attempts: Option<i32>,
     refund_requested: bool,
     credited: bool,
     reversal_kind: Option<String>,
@@ -131,6 +133,12 @@ impl Payment {
         }
     }
 
+    fn topup_delivery_key(&self) -> Option<String> {
+        self.topup_delivery
+            .as_ref()
+            .map(|state| format!("qualification-state-{state}"))
+    }
+
     fn reversal_kind_key(&self) -> Option<&'static str> {
         match self.reversal_kind.as_deref() {
             Some("refund") => Some("commerce-refund-reversal"),
@@ -185,6 +193,12 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         WHERE $3 AND job.kind='payments.coin_refund'
           AND (job.state='dead' OR (job.state='running' AND job.attempts>=job.max_attempts
                                    AND job.leased_until<=statement_timestamp()))
+        UNION
+        SELECT CASE WHEN pg_input_is_valid(job.idempotency_key,'uuid')
+                    THEN job.idempotency_key::uuid END
+        FROM outbox job
+        WHERE $3 AND job.kind='wallet.top_up' AND job.state='dead'
+          AND job.idempotency_key=job.payload->>'intent_id'
     )
     SELECT p.id,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,
         evidence.refund_settled,evidence.refund_refused,payout.paid_minor AS refund_paid_minor,
@@ -193,6 +207,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
         (native.exhausted OR job.state IS NOT DISTINCT FROM 'dead') AS refund_exhausted,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
+        topup_job.state AS topup_delivery,topup_job.attempts AS topup_attempts,
         evidence.refund_requested,evidence.credited,
         r.kind AS reversal_kind, r.outcome AS reversal_outcome, h.account_id IS NOT NULL AS purchase_hold,
         COALESCE(d.owed,0) AS outstanding_debt,
@@ -233,6 +248,15 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             OR (coin_job.state='running' AND coin_job.attempts>=coin_job.max_attempts
                 AND coin_job.leased_until<=statement_timestamp()),false) AS exhausted
     ) native
+    LEFT JOIN outbox topup_job ON topup_job.kind='wallet.top_up' AND topup_job.idempotency_key=p.id::text
+        AND topup_job.payload=jsonb_build_object('intent_id',p.id,'account_id',p.account_id,
+                                                  'amount',p.amount,'currency',p.currency)
+        AND EXISTS(
+            SELECT 1 FROM store_web_topups t
+            WHERE (t.payment_intent_id=p.id OR
+                   (t.payment_intent_id IS NULL AND t.intended_payment_intent_id=p.id))
+              AND t.account_id=p.account_id AND t.minor_units=p.amount AND t.currency=p.currency
+        )
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
     LEFT JOIN coin_purchase_holds h ON h.account_id=p.account_id
     LEFT JOIN coin_outstanding_debts d ON d.reversal_id=r.id
@@ -271,7 +295,9 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         ) || CASE WHEN booking.request_id IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(
             booking.request_id,booking.coins,payout.id,payout.action,payout.paid_minor,
             coin_job.max_attempts,extract(epoch FROM coin_job.leased_until),native.exhausted
-        ) END)::text,'UTF8')),'hex') AS observed
+        ) END || CASE WHEN topup_job.id IS NOT NULL THEN
+            jsonb_build_array(topup_job.id,topup_job.state,topup_job.attempts,extract(epoch FROM topup_job.updated_at))
+            ELSE '[]'::jsonb END)::text,'UTF8')),'hex') AS observed
     ) version
     LEFT JOIN LATERAL (
         SELECT updated_at,result->>'review_version' AS observed FROM commerce_operations
@@ -280,7 +306,8 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     ) review ON true
     CROSS JOIN LATERAL (
         SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead'
-            OR native.exhausted)
+            OR native.exhausted
+            OR (topup_job.state IS NOT DISTINCT FROM 'dead' AND p.state='succeeded' AND NOT evidence.credited))
             AND review.observed IS DISTINCT FROM version.observed AS pending
     ) needs_review
     WHERE ($1::uuid IS NULL OR p.id=$1) AND ($2::uuid IS NULL OR p.account_id=$2)
@@ -313,7 +340,7 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
     }
     crate::rbac::mutation_budget(conn).await?;
     sqlx::query(
-        "SELECT id FROM outbox WHERE (kind='commerce.refund' AND idempotency_key=$1)
+        "SELECT id FROM outbox WHERE (kind IN ('commerce.refund','wallet.top_up') AND idempotency_key=$1)
          OR (kind='payments.coin_refund' AND idempotency_key IN
             (SELECT id::text FROM coin_purchase_orders WHERE payment_intent_id=$2))
          ORDER BY id FOR UPDATE",
@@ -332,6 +359,7 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
 )]
 struct Page {
     chrome: Chrome,
+    locale: Locale,
     rows: Vec<Payment>,
     path: &'static str,
     detail: bool,
@@ -390,6 +418,7 @@ pub(in crate::commerce) async fn review(
     let refund_label =
         Locale(if chrome.lang == "en" { "en" } else { "pl" }).text("qualification-refund");
     render(&Page {
+        locale: Locale(if chrome.lang == "en" { "en" } else { "pl" }),
         chrome,
         rows,
         path: review_path(&uri),

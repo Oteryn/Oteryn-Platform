@@ -54,6 +54,7 @@ qualification-order-id = Identyfikator zamówienia coinów
 qualification-order = Stan zamówienia coinów
 qualification-credit = Przyznane coiny
 qualification-top-up-job = Zadanie doładowania portfela
+qualification-top-up-attempts = Próby dostarczenia do portfela
 qualification-refund = Zwrot
 qualification-refund-job = Zadanie realizacji zwrotu
 qualification-reversal = Cofnięcie doładowania
