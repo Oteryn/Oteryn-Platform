@@ -1265,6 +1265,142 @@ async fn postgres_disposal_erases_attributable_staff_invites() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_disposal_erases_staff_invites_issued_while_finalizer_waits() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let subject = db.account().await?;
+    let issuer = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, subject).await?;
+    db.due(closure.id).await?;
+    let address: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(subject)
+        .fetch_one(&db.pool)
+        .await?;
+
+    // Model the two admin writers at the point where their guarded inserts run.
+    let mut issue = db.pool.begin().await?;
+    let issuer_pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(71010)")
+            .fetch_one(&mut *issue)
+            .await?;
+    let worker = tokio::spawn(async move { service.clean().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity
+                 WHERE query='SELECT pg_advisory_xact_lock(71010)' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(issuer_pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    let (invite, legacy): (Uuid, Uuid) = sqlx::query_as(
+        "WITH modern AS (
+            INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+            SELECT $3,$1,ARRAY[id],$2,sha256(uuid_send($3)),'en',statement_timestamp(),
+                   statement_timestamp()+interval '48 hours'
+            FROM roles WHERE key='platform_admin' AND built_in RETURNING id
+         ), mail AS (
+            INSERT INTO outbox(kind,payload,idempotency_key)
+            SELECT 'email.staff-invite',jsonb_build_object('invite',id,'ciphertext',jsonb_build_array(0)),
+                   id::text FROM modern
+         ), issued AS (SELECT clock_timestamp() AS at), legacy AS (
+            INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at)
+            SELECT $2,$1,id,'pl',sha256(uuid_send(uuidv7())),at,at+interval '24 hours'
+            FROM roles CROSS JOIN issued WHERE key='platform_admin' AND built_in RETURNING id
+         )
+         SELECT modern.id,legacy.id FROM modern CROSS JOIN legacy",
+    )
+    .bind(&address)
+    .bind(issuer)
+    .bind(Uuid::now_v7())
+    .fetch_one(&mut *issue)
+    .await?;
+    issue.commit().await?;
+    worker.await??;
+
+    let after_closure = staff_invite_for_disposal(&db, &address, issuer, None, 0).await?;
+    let retention = retention::Retention(db.pool.clone());
+    retention.clean().await?;
+    assert_staff_invites(&db, &[invite, after_closure], true).await?;
+    // Age the closure and invites together to preserve their actual timestamp order.
+    sqlx::query(
+        "WITH age_closure AS (
+            UPDATE account_terminations SET finalized_at=finalized_at-interval '744 hours' WHERE id=$1
+         ), age_invites AS (
+            UPDATE staff_invites SET created_at=created_at-interval '744 hours',
+                                     expires_at=expires_at-interval '744 hours' WHERE id=ANY($2)
+         )
+         UPDATE staff_invitations SET created_at=created_at-interval '744 hours',
+                                      expires_at=expires_at-interval '744 hours' WHERE id=$3",
+    )
+    .bind(closure.id)
+    .bind([invite, after_closure].as_slice())
+    .bind(legacy)
+    .execute(&db.pool)
+    .await?;
+
+    // Run the scheduled job again on the durable rows and replay it.
+    for _ in 0..2 {
+        retention::Retention(db.pool.clone()).clean().await?;
+        let (modern_exists, legacy_exists, disposed): (bool, bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT FROM staff_invites WHERE id=$1),
+                    EXISTS(SELECT FROM staff_invitations WHERE id=$2),
+                    disposed_at IS NOT NULL AND disposal_addresses IS NULL
+             FROM account_terminations WHERE id=$3",
+        )
+        .bind(invite)
+        .bind(legacy)
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            (modern_exists, legacy_exists, disposed),
+            (false, false, true),
+            "disposal must erase both invites issued before the fence was released"
+        );
+        assert_staff_invites(&db, &[invite], false).await?;
+        assert_staff_invites(&db, &[after_closure], true).await?;
+    }
+
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions
+            (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES(sha256($1::text::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',
+                now()+interval '5 minutes')",
+    )
+    .bind(&token)
+    .bind(issuer)
+    .bind("b".repeat(64))
+    .execute(&db.pool)
+    .await?;
+    let export = crate::export::download(
+        &db.pool,
+        &crate::export::ExportConfig { enabled: true },
+        &token,
+    )
+    .await
+    .map_err(|status| status.to_string())?;
+    assert_eq!(
+        export["staff_invitations"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(export["staff_invites"].as_array().map(Vec::len), Some(1));
+    assert_eq!(export["staff_invites"][0]["id"], after_closure.to_string());
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_disposal_defers_for_staff_invite_delivery_lease() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let subject = db.account().await?;

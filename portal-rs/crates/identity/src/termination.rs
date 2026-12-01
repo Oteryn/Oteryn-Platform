@@ -382,8 +382,11 @@ impl Terminations {
         // Closed status and a non-PHC password prevent credential use even after a retry.
         sqlx::query("UPDATE accounts SET email=$2,password_hash='!closed',status='closed',email_verified_at=NULL,display_name='',profile_display_name='',public_account_association=false,public_status_visible=false,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
             .bind(account).bind(format!("terminated+{account}")).execute(&mut *tx).await?;
+        // Disposal uses this cutoff to attribute address-only invitations.
+        // Sample it after acquiring the RBAC fence shared with their issuers.
         sqlx::query(
-            "UPDATE account_terminations SET finalized_at=now(),updated_at=now() WHERE id=$1",
+            "UPDATE account_terminations SET finalized_at=statement_timestamp(),
+                                             updated_at=statement_timestamp() WHERE id=$1",
         )
         .bind(termination.id)
         .execute(&mut *tx)
