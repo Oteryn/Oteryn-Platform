@@ -559,6 +559,224 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
 }
 
 #[tokio::test]
+async fn daily_staff_invitation_denials_appear_in_both_inventory_routes() -> TestResult {
+    // The real POST handler reads delivery settings from the process environment.
+    // Configure a child test process so other tests never see these settings.
+    const CHILD: &str = "OTERYN_TEST_DAILY_INVITATION_QUOTA";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "operations::tests::daily_staff_invitation_denials_appear_in_both_inventory_routes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_MFA_KEY", "19".repeat(32))
+            .env("OTERYN_SMTP_HOST", "smtp.example.invalid")
+            .env("OTERYN_SMTP_USERNAME", "test")
+            .env("OTERYN_SMTP_PASSWORD", "unused")
+            .env("OTERYN_MAIL_FROM", "portal@example.invalid")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.invalid")
+            .status()?;
+        assert!(status.success(), "{status}");
+        return Ok(());
+    }
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let name = format!("invitation_quota_test_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let options = options.database(&name);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options.clone())
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    let actor: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('staff@quota.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let role: uuid::Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+        .fetch_one(&pool)
+        .await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO staff_invitations
+         (inviter,email,role_id,locale,token_hash,created_at,expires_at,accepted_at)
+         SELECT $1,'accepted-' || n || '@quota.test',$2,'en',sha256(uuid_send(uuidv7())),
+                now()-age,now()-age+interval '48 hours',now()-age+interval '1 minute'
+         FROM generate_series(0,49) AS n
+         CROSS JOIN LATERAL (SELECT CASE WHEN n=0 THEN interval '25 hours'
+                                       ELSE interval '2 hours' END) AS ages(age)",
+    )
+    .bind(actor)
+    .bind(role)
+    .execute(&pool)
+    .await?;
+
+    let compose = |pool: &PgPool, enabled: bool| -> TestResult<Router> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("19".repeat(32)),
+            _ => None,
+        };
+        let identity = web::PortalIdentity::configured_from(pool.clone(), &lookup);
+        let panel = web::router(
+            pool.clone(),
+            web::config_from(&lookup)?,
+            identity.clone(),
+            identity,
+        );
+        Ok(panel.merge(operations_router(
+            pool.clone(),
+            IngestAvailability(false),
+            &lookup,
+        )?))
+    };
+    let request = |method, path: &str, lang: &str, token: &str, body: Body| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "staff.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .header(header::ORIGIN, "https://staff.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("x-csrf-token", token)
+            .body(body)
+    };
+    let invite_path = "/admin/roles/invitations";
+    let post = |lang, token, email, days| {
+        request(
+            axum::http::Method::POST,
+            invite_path,
+            lang,
+            token,
+            Body::from(format!("email={email}&role={role}&days={days}")),
+        )
+    };
+    let html_path = ROUTES[1].0;
+    let csv_path = ROUTES[2].0;
+    let disabled = compose(&pool, false)?;
+    assert_eq!(
+        disabled
+            .clone()
+            .oneshot(post("en", &csrf, "new@quota.test", 1)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for path in ["/admin", invite_path, html_path, csv_path] {
+        let get = request(axum::http::Method::GET, path, "en", &csrf, Body::empty())?;
+        assert_eq!(
+            disabled.clone().oneshot(get).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    drop(disabled);
+
+    let app = compose(&pool, true)?;
+    for (token, days, expected) in [
+        ("invalid", 1, StatusCode::FORBIDDEN),
+        (csrf.as_str(), 0, StatusCode::BAD_REQUEST),
+        (csrf.as_str(), 1, StatusCode::SEE_OTHER),
+        (csrf.as_str(), 1, StatusCode::CONFLICT),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(post("en", token, "new@quota.test", days)?)
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    let durable = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM staff_invitations),
+                    (SELECT count(*) FROM outbox WHERE kind='email.staff_invitation'),
+                    (SELECT count(*) FROM audit_log WHERE action='rbac.invitation.created')",
+        )
+        .fetch_one(&pool)
+        .await
+    };
+    assert_eq!(durable(pool.clone()).await?, (51, 1, 1));
+    let observations =
+        |pool: PgPool| async move {
+            sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM web_rate_limits WHERE limiter_name='staff-invitation-issuance'
+             AND denied AND limit_threshold=50 AND count=51",
+        ).fetch_one(&pool).await
+        };
+    assert_eq!(observations(pool.clone()).await?, 0);
+    for lang in ["en", "pl"] {
+        let response = app
+            .clone()
+            .oneshot(post(lang, &csrf, "refused@quota.test", 1)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = to_bytes(response.into_body(), 256 * 1024).await?;
+        assert!(String::from_utf8_lossy(&body).contains(&web::text(lang, "invite-limit")));
+    }
+    drop(app);
+    pool.close().await;
+
+    // The reader and the worker each connect without the issuing app's state.
+    let worker = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options.clone())
+        .await?;
+    oteryn_web::ratelimit::RateLimitCleanup {
+        pool: worker.clone(),
+    }
+    .clean()
+    .await?;
+    worker.close().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await?;
+    assert_eq!(durable(pool.clone()).await?, (51, 1, 1));
+    let app = compose(&pool, true)?;
+    for lang in ["en", "pl"] {
+        for (path, expected) in [
+            ("/admin", "href=\"/admin/operations/rate-limits\""),
+            (
+                html_path,
+                "<th scope=\"row\">staff-invitation-issuance</th><td>50</td><td>86400</td><td>1</td>",
+            ),
+            (csv_path, "staff-invitation-issuance,50,86400,1\r\n"),
+        ] {
+            let get = request(axum::http::Method::GET, path, lang, &csrf, Body::empty())?;
+            let response = app.clone().oneshot(get).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 256 * 1024).await?;
+            assert!(
+                String::from_utf8_lossy(&body).contains(expected),
+                "{lang} {path}: missing {expected}"
+            );
+        }
+    }
+    drop(app);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn every_read_refuses_anonymous_sessions() -> TestResult {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;

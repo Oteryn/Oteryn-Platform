@@ -89,6 +89,7 @@ invite-unavailable = To zaproszenie nie jest już dostępne dla tego konta.
 invite-service-unavailable = Zaproszenia do zespołu są tymczasowo niedostępne. Spróbuj ponownie później.
 invite-duplicate = Zaproszenie dla tego adresu i tej roli już oczekuje.
 invite-limit = Możesz wysłać do 50 zaproszeń w ciągu 24 godzin i mieć jednocześnie do 50 oczekujących zaproszeń.
+ops-invitation-quota-note = Limit wysyłania zaproszeń do zespołu obejmuje ostatnie 24 godziny. Odmowy są grupowane według osoby zapraszającej i godziny UTC.
 invite-back = Wróć do zaproszeń
 invite-confirm-title = Zaproszenie do zespołu
 invite-sign-in = Zaloguj się lub załóż konto na adres e-mail, na który wysłano zaproszenie. Jeśli zakładasz konto, potwierdź adres e-mail.

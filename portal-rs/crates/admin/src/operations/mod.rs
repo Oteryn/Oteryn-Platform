@@ -103,6 +103,10 @@ impl Page {
         oteryn_ui::text(self.lang, key)
     }
 
+    fn invitation_quota_note(&self) -> String {
+        web::text(self.lang, "ops-invitation-quota-note")
+    }
+
     fn response(&self) -> ReadResult {
         let html = self.render().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         Ok(([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response())
@@ -348,6 +352,7 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
         .chain(staff)
+        .chain([staff_quotas::STAFF_INVITATION_ISSUANCE])
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();

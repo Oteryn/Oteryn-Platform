@@ -1,7 +1,9 @@
-//! Fixed one-minute quotas shared by staff handlers and the inventory.
+//! Quotas shared by staff handlers and the inventory.
 
 pub(crate) type MinuteQuota = (&'static str, i64);
 
+pub(crate) const STAFF_INVITATION_ISSUANCE: (&str, i64, i64) =
+    ("staff-invitation-issuance", 50, 86_400);
 pub(crate) const INCIDENT_READ: MinuteQuota = ("incident-read", 60);
 pub(crate) const INCIDENT_CHANGE: MinuteQuota = ("incident-change", 30);
 pub(crate) const CHARACTER_CASE_WRITE: MinuteQuota = ("staff-character-case-write", 30);

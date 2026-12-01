@@ -89,6 +89,7 @@ invite-unavailable = This invitation is no longer available for this account.
 invite-service-unavailable = Staff invitations are temporarily unavailable. Try again later.
 invite-duplicate = An invitation for this address and role is already pending.
 invite-limit = You can send up to 50 invitations in 24 hours and have up to 50 pending at a time.
+ops-invitation-quota-note = Staff invitation issuance uses a rolling 24-hour limit. Denials are grouped by issuer and UTC hour.
 invite-back = Back to staff invitations
 invite-confirm-title = Staff invitation
 invite-sign-in = Sign in or create an account with the email address that received the invitation. Verify the address if you create an account.

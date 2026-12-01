@@ -1,6 +1,7 @@
 //! Operator role grants and email-bound staff invitations.
 use super::{CheckContext, Error, MutationAuthorization, Permission, lock_accounts_and_mutation};
 use crate::audit::{self, AuditContext, Entry};
+use crate::staff_quotas::STAFF_INVITATION_ISSUANCE;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
 use oteryn_identity::{accounts::normalize_email, reset::valid_email, verify::token_hash};
@@ -11,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub const MAIL_JOB: &str = "email.staff_invitation";
-const INVITATION_LIMIT: i64 = 50;
+const PENDING_INVITATION_LIMIT: i64 = 50;
 
 // An administrator role requiring independent approval stays on that workflow.
 // For other staff roles the grantor must hold every permission in the role.
@@ -210,18 +211,40 @@ pub(crate) async fn create(
     if own_email == email || !can_delegate(&mut tx, actor.account, input.role).await? {
         return Err(Error::Denied.into());
     }
+    let (policy, limit, window_seconds) = STAFF_INVITATION_ISSUANCE;
     let (recent, pending, duplicate): (i64, i64, bool) = sqlx::query_as("SELECT
-        count(*) FILTER (WHERE created_at>clock_timestamp()-interval '24 hours'),
+        count(*) FILTER (WHERE created_at>clock_timestamp()-$4::bigint*interval '1 second'),
         count(*) FILTER (WHERE expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL),
         count(*) FILTER (WHERE expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL
             AND email=$2 AND role_id=$3)>0
-        FROM staff_invitations WHERE inviter=$1 AND (created_at>clock_timestamp()-interval '24 hours'
+        FROM staff_invitations WHERE inviter=$1 AND (created_at>clock_timestamp()-$4::bigint*interval '1 second'
             OR (expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL))")
-        .bind(actor.account).bind(&email).bind(input.role).fetch_one(&mut *tx).await?;
+        .bind(actor.account).bind(&email).bind(input.role).bind(window_seconds)
+        .fetch_one(&mut *tx).await?;
     if duplicate {
         return Err(InviteError::Duplicate);
     }
-    if recent >= INVITATION_LIMIT || pending >= INVITATION_LIMIT {
+    if recent >= limit {
+        // The issuance window rolls over with invitation age. Group its denials
+        // by issuer and UTC hour for the inventory's hourly retention.
+        sqlx::query(
+            "INSERT INTO web_rate_limits
+                 (limiter_name, key_hash, window_start, count, limit_threshold, denied)
+             VALUES ($1, sha256(uuid_send($2)), date_trunc('hour', statement_timestamp(), 'UTC'),
+                     $3::bigint + 1, $3, true)
+             ON CONFLICT (limiter_name, key_hash, window_start) DO NOTHING",
+        )
+        .bind(policy)
+        .bind(actor.account)
+        .bind(limit)
+        .execute(&mut *tx)
+        .await?;
+        crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite)
+            .await?;
+        tx.commit().await?;
+        return Err(InviteError::Limit);
+    }
+    if pending >= PENDING_INVITATION_LIMIT {
         return Err(InviteError::Limit);
     }
 
@@ -271,7 +294,7 @@ pub(crate) async fn pending(
         FROM staff_invitations i JOIN roles r ON r.id=i.role_id
         WHERE i.inviter=$1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp()
         ORDER BY i.created_at DESC,i.id DESC LIMIT $2")
-        .bind(actor).bind(INVITATION_LIMIT).fetch_all(pool).await
+        .bind(actor).bind(PENDING_INVITATION_LIMIT).fetch_all(pool).await
 }
 
 pub(crate) async fn revoke(
