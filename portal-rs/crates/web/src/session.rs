@@ -129,6 +129,7 @@ pub struct BrowserSession {
     config: SessionConfig,
     ip: Option<IpAddr>,
     agent: String,
+    login_return_at_resolution: Option<String>,
     inner: Arc<Mutex<Inner>>,
 }
 impl std::fmt::Debug for BrowserSession {
@@ -147,6 +148,7 @@ impl BrowserSession {
                 .filter(|c| !c.is_control())
                 .take(256)
                 .collect(),
+            login_return_at_resolution: None,
             inner: Arc::new(Mutex::new(Inner {
                 record: None,
                 cookie: None,
@@ -218,6 +220,11 @@ impl BrowserSession {
             .record
             .as_ref()
             .and_then(|r| r.account_id)
+    }
+    /// The unvalidated return target read with the guest token and CSRF state.
+    /// Only the request that resolved the old session can use this snapshot.
+    pub fn login_return_at_resolution(&self) -> Option<&str> {
+        self.login_return_at_resolution.as_deref()
     }
     /// Revalidate an authenticated browser on the mutation's transaction.
     /// Retain the account and session locks until that transaction ends.
@@ -554,7 +561,17 @@ pub async fn middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    with_session(layer, request, next, true).await
+    with_session(layer, request, next, true, false).await
+}
+
+/// Resolve a password submission with its pending guest return target. A
+/// concurrent email verification can delete the row once this request starts.
+pub async fn login_middleware(
+    State(layer): State<SessionLayer>,
+    request: Request,
+    next: Next,
+) -> Response {
+    with_session(layer, request, next, true, true).await
 }
 
 /// Resolve a background GET without extending the lifetime of an existing session.
@@ -563,7 +580,7 @@ pub async fn passive_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    with_session(layer, request, next, false).await
+    with_session(layer, request, next, false, false).await
 }
 
 async fn with_session(
@@ -571,6 +588,7 @@ async fn with_session(
     mut request: Request,
     next: Next,
     refresh: bool,
+    capture_login_return: bool,
 ) -> Response {
     let mut csrf = request
         .extensions()
@@ -609,7 +627,7 @@ async fn with_session(
     };
     let stale_cookie_must_not_rotate =
         !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
-    match run(&layer, &mut request, refresh).await {
+    match run(&layer, &mut request, refresh, capture_login_return).await {
         Ok(session) => {
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
                 return (
@@ -640,6 +658,7 @@ async fn run(
     layer: &SessionLayer,
     request: &mut Request,
     refresh: bool,
+    capture_login_return: bool,
 ) -> Result<BrowserSession, sqlx::Error> {
     layer.config.validate()?;
     let ip = request
@@ -653,23 +672,27 @@ async fn run(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
+    let mut session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
     if let Some(id) = cookie_id(request.headers())? {
-        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
+        let row: Option<(Uuid, String, Option<Uuid>, Option<String>)> = if refresh {
             sqlx::query_as(
                 "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
-             RETURNING session_id,csrf_token,account_id",
+             RETURNING session_id,csrf_token,account_id,
+                CASE WHEN $3 AND account_id IS NULL AND jsonb_typeof(data -> $4::text)='string'
+                     THEN data ->> $4::text END",
             )
             .bind(hash(id))
             .bind(f64::from(layer.config.idle_seconds))
+            .bind(capture_login_return)
+            .bind(oteryn_identity::login::RETURN_KEY)
             .fetch_optional(&layer.pool)
             .await?
         } else {
             sqlx::query_as(
-                "SELECT session_id,csrf_token,account_id FROM web_sessions
+                "SELECT session_id,csrf_token,account_id,NULL::text FROM web_sessions
                  WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                  AND absolute_expires_at>clock_timestamp()",
             )
@@ -677,7 +700,8 @@ async fn run(
             .fetch_optional(&layer.pool)
             .await?
         };
-        if let Some((session_id, csrf, account_id)) = row {
+        if let Some((session_id, csrf, account_id, login_return)) = row {
+            session.login_return_at_resolution = login_return;
             session.inner.lock().await.record = Some(Record {
                 session_id,
                 id: id.into(),

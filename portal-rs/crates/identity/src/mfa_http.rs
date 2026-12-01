@@ -139,6 +139,14 @@ async fn mfa_session(
         let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
         csrf.trusted_origins = vec![format!("https://{}", host.to_ascii_lowercase())];
     }
+    if request.method() == axum::http::Method::POST
+        && matches!(
+            request.uri().path(),
+            "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+        )
+    {
+        return session::login_middleware(State(layer), request, next).await;
+    }
     session::middleware(State(layer), request, next).await
 }
 async fn audit_account_refusal(
@@ -659,11 +667,12 @@ async fn login(
     if let Some(challenge) = challenge.map_err(unavailable)? {
         // Carry the selected post-login target across the anonymous reset.
         let target = if staff.is_some() {
-            staff_host::pending_return(&session).await
+            staff_host::pending_return(&session)
+                .await
+                .map_err(unavailable)?
         } else {
-            crate::login_http::pending_return(&session).await
-        }
-        .map_err(unavailable)?;
+            crate::login_http::pending_return(&session)
+        };
         let referral = if session.account_id().await.is_none() {
             session.get(REFERRAL).await.map_err(unavailable)?
         } else {

@@ -208,6 +208,51 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
 #[tokio::test]
 async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dyn std::error::Error>>
 {
+    const CHILD: &str = "PORTAL_MFA_VERIFICATION_FIRST_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in ["false", "true"] {
+            let oauth = serde_json::json!({
+                "enabled": enabled == "true",
+                "clients": [{"client_id": "native-test",
+                             "redirect_uris": ["http://127.0.0.1:50123/callback"]}]
+            });
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mfa_http::tests::postgres_mfa_login_survives_verification_winning",
+                    "--nocapture",
+                ])
+                .env(CHILD, enabled)
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("PORTAL_OAUTH_CONFIG", oauth.to_string())
+                .env(
+                    "PORTAL_NATIVE_LOGIN_CHALLENGE",
+                    format!(r#"{{"enabled":{enabled}}}"#),
+                )
+                .env(
+                    "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
+                    "k1=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+                )
+                .env("PORTAL_COIN_PURCHASES_ENABLED", enabled)
+                .env("OTERYN_STRIPE_ENABLED", "false")
+                .env_remove("PORTAL_COIN_PACKAGES")
+                .output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "features enabled={enabled}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    }
+    verification_first_flow(std::env::var(CHILD)? == "true").await
+}
+
+async fn verification_first_flow(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     use oteryn_identity::verify::token_hash;
     use std::time::Duration;
 
@@ -230,7 +275,47 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
         "static",
     );
 
-    for (index, lang) in ["en", "pl"].into_iter().enumerate() {
+    let authorize = concat!(
+        "/oauth/authorize?response_type=code&client_id=native-test",
+        "&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&scope=game%3Aticket",
+        "&state=random-state-for-test&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        "&code_challenge_method=S256",
+    );
+    let native = concat!(
+        "/oauth/challenge?client_id=native-test&challenge_id=019ad000-0000-7000-8000-000000000001",
+        "&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&state=Zm9yLXRoZS1uYXRpdmUtbG9naW4tY2hhbGxlbmdlLXRlc3Q",
+    );
+    let order = uuid::Uuid::now_v7();
+    let checkout = oteryn_payments::coin::checkout_path(order);
+    if enabled {
+        sqlx::query(
+            "WITH quote AS (
+                 INSERT INTO coin_purchase_quotes
+                     (id,payer_account_id,package_id,coins,minor_units,currency,exponent,
+                      environment,expires_at,consumed_at)
+                 VALUES(uuidv7(),$1,uuidv7(),1,100,'EUR',2,'testing',now(),now())
+                 RETURNING *
+             )
+             INSERT INTO coin_purchase_orders
+                 (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,
+                  currency,exponent,environment,payment_intent_id,state,code)
+             SELECT $2,payer_account_id,uuidv7(),id,package_id,coins,minor_units,currency,
+                    exponent,environment,uuidv7(),'processing','review' FROM quote",
+        )
+        .bind(account)
+        .bind(order)
+        .execute(&other_pool)
+        .await?;
+    }
+    let coins = crate::coin_purchases::configured_router(other_pool.clone());
+    let cases = [
+        ("en", authorize),
+        ("pl", native),
+        ("pl", checkout.as_str()),
+        ("en", "//foreign.example.test/path"),
+        ("pl", ""),
+    ];
+    for (index, (lang, target)) in cases.into_iter().enumerate() {
         let app = compose(
             Router::new(),
             db.pool.clone(),
@@ -251,7 +336,7 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
         let verifying_account: uuid::Uuid = sqlx::query_scalar(
             "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused',$2) RETURNING id",
         )
-        .bind(format!("verify-first-{lang}@example.test"))
+        .bind(format!("verify-first-{index}@example.test"))
         .bind(lang)
         .fetch_one(&other_pool)
         .await?;
@@ -266,7 +351,54 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
         .await?;
 
         let old_cookie = format!("{}={old_token}", session::COOKIE_NAME);
-        let peer = ConnectInfo("192.0.2.82:1234".parse::<SocketAddr>()?);
+        let peer = ConnectInfo(SocketAddr::from(([192, 0, 2, 82 + index as u8], 1234)));
+        let is_oauth = target.starts_with("/oauth/");
+        let is_checkout = target == checkout;
+        let destination = (enabled && (is_oauth || is_checkout)).then_some(target);
+        let mut expected_stored = destination;
+        let login_path = format!("/{lang}/login");
+        let request_target = |router_path: &str, cookie: &str| {
+            axum::http::Request::get(router_path)
+                .header(header::ACCEPT_LANGUAGE, lang)
+                .header(header::COOKIE, cookie)
+                .extension(peer)
+                .body(axum::body::Body::empty())
+        };
+        if is_oauth || is_checkout {
+            let (router, path, off) = if is_oauth {
+                (
+                    verification.clone(),
+                    target.to_owned(),
+                    StatusCode::NOT_FOUND,
+                )
+            } else {
+                (
+                    coins.clone(),
+                    format!("{target}?lang={lang}"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+            };
+            let entry = router.oneshot(request_target(&path, &old_cookie)?).await?;
+            if enabled {
+                assert_eq!(entry.status(), StatusCode::SEE_OTHER);
+                assert_eq!(entry.headers()[header::LOCATION], login_path);
+            } else {
+                assert_eq!(entry.status(), off);
+                assert!(!entry.headers().contains_key(header::LOCATION));
+            }
+        } else if !target.is_empty() {
+            // A malformed value in an older guest row must fall back to local home.
+            sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$2::text) WHERE session_id=$1")
+                .bind(old_id).bind(target).execute(&other_pool).await?;
+            expected_stored = Some(target);
+        }
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT data->>'oauth_return' FROM web_sessions WHERE session_id=$1",
+        )
+        .bind(old_id)
+        .fetch_one(&other_pool)
+        .await?;
+        assert_eq!(stored.as_deref(), expected_stored);
         let post = |path: &str, cookie: &str, token: &str| {
             axum::http::Request::post(path)
                 .header(header::COOKIE, cookie)
@@ -274,7 +406,7 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
                 .extension(peer)
         };
         let login = || {
-            post(&format!("/{lang}/login"), &old_cookie, &csrf)
+            post(&login_path, &old_cookie, &csrf)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(axum::body::Body::from(
                     "email=browser%40example.test&password=test+password",
@@ -333,14 +465,19 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
             .next()
             .ok_or("challenge cookie")?;
         let (_, challenge_token) = challenge_cookie.split_once('=').ok_or("session token")?;
-        let (new_id, new_csrf, anonymous, discarded): (uuid::Uuid, String, bool, bool) =
-            sqlx::query_as(
-                "SELECT session_id,csrf_token,account_id IS NULL,data ? 'discard'
+        let (new_id, new_csrf, anonymous, discarded, carried): (
+            uuid::Uuid,
+            String,
+            bool,
+            bool,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT session_id,csrf_token,account_id IS NULL,data ? 'discard',data->>'oauth_return'
                  FROM web_sessions WHERE id_hash=$1",
-            )
-            .bind(token_hash(challenge_token))
-            .fetch_one(&other_pool)
-            .await?;
+        )
+        .bind(token_hash(challenge_token))
+        .fetch_one(&other_pool)
+        .await?;
         assert_ne!(new_id, old_id);
         assert_ne!(new_csrf, csrf);
         assert!(anonymous && !discarded);
@@ -400,13 +537,45 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
             .oneshot(answer(&new_csrf, &codes[index])?)
             .await?;
         assert_eq!(accepted.status(), StatusCode::FOUND);
-        assert_eq!(accepted.headers()[header::LOCATION], format!("/{lang}/"));
-        let signed_in: Option<uuid::Uuid> =
-            sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE session_id=$1")
-                .bind(new_id)
-                .fetch_one(&other_pool)
-                .await?;
-        assert_eq!(signed_in, Some(account));
+        let home = format!("/{lang}/");
+        assert_eq!(
+            accepted.headers()[header::LOCATION],
+            destination.unwrap_or(&home)
+        );
+        assert_eq!(carried.as_deref(), destination);
+        let signed_in: (Option<uuid::Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT account_id,data->>'oauth_return' FROM web_sessions WHERE session_id=$1",
+        )
+        .bind(new_id)
+        .fetch_one(&other_pool)
+        .await?;
+        assert_eq!(signed_in, (Some(account), None));
+        if destination == Some(authorize) || destination == Some(checkout.as_str()) {
+            let cookie = accepted.headers()[header::SET_COOKIE]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("signed-in cookie")?;
+            let response = if target == authorize {
+                verification
+                    .clone()
+                    .oneshot(request_target(target, cookie)?)
+                    .await?
+            } else {
+                coins
+                    .clone()
+                    .oneshot(request_target(target, cookie)?)
+                    .await?
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 32768).await?;
+            let html = std::str::from_utf8(&bytes)?;
+            if target == authorize {
+                assert!(html.contains("name=\"decision\" value=\"approve\""));
+            } else {
+                assert!(html.contains(&order.to_string()));
+            }
+        }
         let replayed_code = worker.oneshot(answer(&new_csrf, &codes[index])?).await?;
         assert_eq!(replayed_code.status(), StatusCode::FORBIDDEN);
         assert!(!replayed_code.headers().contains_key(header::SET_COOKIE));

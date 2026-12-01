@@ -483,12 +483,13 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
 fn accepted(target: &str) -> bool {
     login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
 }
-/// Reads the stored target before a session is replaced, so a challenge on
-/// the new session can still return to it.
-pub(crate) async fn pending_return(
-    session: &BrowserSession,
-) -> Result<Option<String>, sqlx::Error> {
-    Ok(session.get(RETURN).await?.flatten().filter(|t| accepted(t)))
+/// Validates the target captured when the password submission resolved the
+/// guest session, even if verification has since deleted its row.
+pub(crate) fn pending_return(session: &BrowserSession) -> Option<String> {
+    session
+        .login_return_at_resolution()
+        .filter(|target| accepted(target))
+        .map(str::to_owned)
 }
 /// Stores a target kept by [`pending_return`] on the current session.
 pub(crate) async fn keep_return(
