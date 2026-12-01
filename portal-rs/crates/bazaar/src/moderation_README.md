@@ -38,8 +38,10 @@ trusting request headers or form-supplied actor identities.
 `OTERYN_BAZAAR_MODERATION`, `OTERYN_BAZAAR_PROFILES` and
 `OTERYN_BAZAAR_PROMOTIONS` require the exact value `true`; all default off.
 The first gates local moderation/reporting. The others independently gate
-public profiles and paid featuring. Approval can be recorded while the Game
-runtime is disabled. The immutable moderation outbox contains Platform work
+public profiles and paid featuring. The configured portal withholds the
+purchase form until account authority, the Wallet ledger and placement are
+integrated. Fee revisions remain available to staff. Approval can be recorded
+while the Game runtime is disabled. The immutable moderation outbox contains Platform work
 requests and is never dispatched to Game as a wire command.
 
 Suspension retains custody, reservations and proceeds. Database triggers fence

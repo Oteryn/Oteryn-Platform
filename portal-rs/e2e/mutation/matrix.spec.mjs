@@ -5779,13 +5779,26 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
     expect((await sendForm(buyer.screen, complaint.url, complaint.fields)).status()).toBe(403);
     expect(await effects()).toEqual(baseline);
 
-    expect((await page.goto(`/${lang}/account/bazaar/${lot.id}/promote`)).status()).toBe(200);
-    await expect(page.locator('main h2')).toHaveText(lang === 'pl' ? 'Wyróżnij ofertę' : 'Feature listing');
-    const promotion = await prepare(page, formSelector);
-    expect(promotion.fields.fee_revision).toBe(fee.fields.id);
-    expect(promotion.fields.amount).toBe('19');
+    const path = `/${lang}/account/bazaar/${lot.id}/promote`;
+    for (const target of [`/${lang}/bazaar`, lot.url]) {
+      expect((await page.goto(target)).status()).toBe(200);
+      await expect(page.locator('main a[href$="/promote"]')).toHaveCount(0);
+    }
+    const denied = lang === 'pl'
+      ? 'Nie masz uprawnień do wyświetlenia tej strony.'
+      : 'You do not have permission to view this page.';
+    for (const screen of [page, buyer.screen, unrelated.screen, admin.screen]) {
+      expect((await screen.goto(path)).status()).toBe(403);
+      await expect(screen.locator('main')).toContainText(denied);
+      await expect(screen.locator('main form')).toHaveCount(0);
+      await expect(screen.locator('main')).not.toContainText(fee.fields.id);
+    }
+    const promotion = {
+      url: page.url(),
+      fields: { _csrf: sellerToken, id: uuid7(), fee_revision: fee.fields.id, amount: '19' },
+    };
     await rejected({ page, ...promotion, snapshot: effects, baseline });
-    for (const { screen, csrf } of [buyer, unrelated]) {
+    for (const { screen, csrf } of [buyer, unrelated, admin]) {
       expect((await sendForm(screen, promotion.url, { ...promotion.fields, _csrf: csrf })).status()).toBe(403);
       expect(await effects()).toEqual(baseline);
     }
@@ -5795,9 +5808,9 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
       { name: 'wrong fee identifier type', patch: { fee_revision: 'text' } },
       { name: 'promotion identifier below the v7 boundary', patch: { id: '00000000-0000-0000-0000-000000000000' } },
     ] });
-    await submit(page, formSelector);
-    await expect(page.locator('main')).toContainText(lang === 'pl'
-      ? 'Nie masz uprawnień do wyświetlenia tej strony.' : 'You do not have permission to view this page.');
+    const refused = await sendForm(page, promotion.url, promotion.fields);
+    expect(refused.status()).toBe(403);
+    expect(await refused.text()).toContain(denied);
     expect(await effects()).toEqual(baseline);
     expect((await sendForm(page, promotion.url, promotion.fields)).status()).toBe(403);
     expect(await effects()).toEqual(baseline);

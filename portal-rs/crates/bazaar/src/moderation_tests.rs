@@ -416,8 +416,7 @@ async fn postgres_changed_hold_and_started_transfer_refuse_invalidation() -> Tes
     db.end().await;
     Ok(())
 }
-#[tokio::test]
-async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> TestResult {
+async fn promotion_actor(pool: &PgPool) -> TestResult<(Uuid, String, String)> {
     use axum::{
         Extension, Router,
         body::{Body, to_bytes},
@@ -439,33 +438,40 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         session.csrf_token().await.unwrap()
     }
 
-    async fn actor(pool: &PgPool) -> TestResult<(Uuid, String, String)> {
-        let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
-             VALUES($1,'unused','active',now(),'en') RETURNING id",
-        )
-        .bind(format!("{}@example.invalid", Uuid::now_v7()))
-        .fetch_one(pool)
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES($1,'unused','active',now(),'en') RETURNING id",
+    )
+    .bind(format!("{}@example.invalid", Uuid::now_v7()))
+    .fetch_one(pool)
+    .await?;
+    let response = Router::new()
+        .route("/test-login", get(login))
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            session::middleware,
+        ))
+        .with_state(id)
+        .oneshot(Request::get("/test-login").body(Body::empty())?)
         .await?;
-        let response = Router::new()
-            .route("/test-login", get(login))
-            .route_layer(middleware::from_fn_with_state(
-                SessionLayer::new(pool.clone()),
-                session::middleware,
-            ))
-            .with_state(id)
-            .oneshot(Request::get("/test-login").body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response.headers()[header::SET_COOKIE]
-            .to_str()?
-            .split(';')
-            .next()
-            .unwrap()
-            .into();
-        let csrf = String::from_utf8(to_bytes(response.into_body(), 128).await?.to_vec())?;
-        Ok((id, cookie, csrf))
-    }
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .into();
+    let csrf = String::from_utf8(to_bytes(response.into_body(), 128).await?.to_vec())?;
+    Ok((id, cookie, csrf))
+}
+
+#[tokio::test]
+async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
 
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::new().await? else {
@@ -495,8 +501,8 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         );
     }
 
-    let (owner, owner_cookie, owner_csrf) = actor(&db.pool).await?;
-    let (foreign, foreign_cookie, foreign_csrf) = actor(&db.pool).await?;
+    let (owner, owner_cookie, owner_csrf) = promotion_actor(&db.pool).await?;
+    let (foreign, foreign_cookie, foreign_csrf) = promotion_actor(&db.pool).await?;
     let other_listing = db.listing(foreign).await;
     let cases = [
         ("en", db.listing(owner).await, "Feature listing"),
@@ -606,6 +612,156 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
             (listing, owner, quote.revision, owner, quote.amount)
         );
         assert_eq!(effect_counts().await?, (promotions + 1, debits + 1));
+    }
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_configured_portal_never_offers_unavailable_promotion() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let (owner, owner_cookie, owner_csrf) = promotion_actor(&db.pool).await?;
+    let (_, foreign_cookie, foreign_csrf) = promotion_actor(&db.pool).await?;
+    let listing = db.listing(owner).await;
+    let fee = fees();
+    let StaffCommand::Fees {
+        id: revision,
+        promotion_price: amount,
+        ..
+    } = fee
+    else {
+        return Err("expected a fee revision fixture".into());
+    };
+    db.staff(Uuid::now_v7(), fee).await?;
+    let id = Uuid::now_v7();
+    let effects = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM bazaar_promotions),
+                    (SELECT count(*) FROM wallet_entries),
+                    (SELECT count(*) FROM bazaar_fee_revisions WHERE id=$1 AND promotion_price=$2)",
+        )
+        .bind(revision)
+        .bind(amount)
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert_eq!(effects().await?, (0, 0, 1));
+
+    for (enabled, promotions) in [(true, true), (true, false), (false, true)] {
+        let app = web::configured_router_with_flags(
+            db.pool.clone(),
+            Flags {
+                enabled,
+                promotions,
+                ..Flags::default()
+            },
+        );
+        let flags_on = enabled && promotions;
+        let refusal = if flags_on {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        for (lang, denied) in [
+            ("en", "You do not have permission to view this page."),
+            ("pl", "Nie masz uprawnień do wyświetlenia tej strony."),
+        ] {
+            let path = format!("/{lang}/account/bazaar/{listing}/promote");
+            for cookie in [&owner_cookie, &foreign_cookie] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(&path)
+                            .header(header::COOKIE, cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), refusal, "{path}");
+                let body = to_bytes(response.into_body(), 64 * 1024).await?;
+                let html = std::str::from_utf8(&body)?;
+                if flags_on {
+                    assert!(html.contains(denied));
+                }
+                assert!(!html.contains("<form"));
+                assert!(!html.contains(&revision.to_string()));
+            }
+            let guest = app
+                .clone()
+                .oneshot(Request::get(&path).body(Body::empty())?)
+                .await?;
+            if flags_on {
+                assert_eq!(guest.status(), StatusCode::SEE_OTHER);
+                assert_eq!(guest.headers()[header::LOCATION], format!("/{lang}/login"));
+            } else {
+                assert_eq!(guest.status(), StatusCode::NOT_FOUND);
+            }
+
+            // A stale or hand-crafted form still cannot spend, even on replay.
+            for (cookie, csrf, posted_amount, expected) in [
+                (
+                    &owner_cookie,
+                    owner_csrf.as_str(),
+                    amount.to_string(),
+                    refusal,
+                ),
+                (
+                    &owner_cookie,
+                    owner_csrf.as_str(),
+                    amount.to_string(),
+                    refusal,
+                ),
+                (
+                    &foreign_cookie,
+                    foreign_csrf.as_str(),
+                    amount.to_string(),
+                    refusal,
+                ),
+                (&owner_cookie, "invalid", amount.to_string(), refusal),
+                (
+                    &owner_cookie,
+                    owner_csrf.as_str(),
+                    "invalid".into(),
+                    if flags_on {
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    } else {
+                        refusal
+                    },
+                ),
+            ] {
+                let response = app.clone().oneshot(
+                    Request::post(&path)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "_csrf={csrf}&id={id}&fee_revision={revision}&amount={posted_amount}"
+                        )))?,
+                ).await?;
+                assert_eq!(response.status(), expected, "{path}");
+                assert_eq!(effects().await?, (0, 0, 1));
+            }
+            if enabled {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/{lang}/account/bazaar/{listing}/report"))
+                            .header(header::COOKIE, &foreign_cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 64 * 1024).await?;
+                assert!(!std::str::from_utf8(&body)?.contains("/promote"));
+            }
+        }
     }
     db.end().await;
     Ok(())

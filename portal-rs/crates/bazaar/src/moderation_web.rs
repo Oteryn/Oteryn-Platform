@@ -59,17 +59,26 @@ pub fn status(error: Error) -> StatusCode {
     }
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    // Proposed Game producers are not shipped. No runtime adapter grants authority.
-    router(
+    configured_router_with_flags(
         pool,
-        PendingIntegration,
-        PendingIntegration,
-        PendingIntegration,
         Flags {
             enabled: std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true"),
             public_profiles: std::env::var("OTERYN_BAZAAR_PROFILES").as_deref() == Ok("true"),
             promotions: std::env::var("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Ok("true"),
         },
+    )
+}
+pub(super) fn configured_router_with_flags(pool: PgPool, flags: Flags) -> Router {
+    // Only publish a purchase form after account authority, the wallet ledger,
+    // and placement are all integrated. Keep the configured POST fail-closed
+    // for clients that still have a previously rendered form.
+    router_with_promotion_form(
+        pool,
+        PendingIntegration,
+        PendingIntegration,
+        PendingIntegration,
+        flags,
+        false,
     )
 }
 pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(
@@ -79,32 +88,52 @@ pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedge
     ledger: L,
     flags: Flags,
 ) -> Router {
+    router_with_promotion_form(pool, accounts, views, ledger, flags, true)
+}
+fn router_with_promotion_form<
+    A: Accounts + 'static,
+    V: PublicViews + 'static,
+    L: PromotionLedger + 'static,
+>(
+    pool: PgPool,
+    accounts: A,
+    views: V,
+    ledger: L,
+    flags: Flags,
+    promotion_form_ready: bool,
+) -> Router {
     if !flags.enabled {
         return Router::new();
     }
-    Router::new()
+    let app = Router::new()
         .route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>))
         .route(
             "/{lang}/account/bazaar/{listing}/report",
             post(report::<A, V, L>)
                 .layer(middleware::from_fn(mutation_refusals))
                 .get(report_form),
-        )
-        .route(
+        );
+    let app = if flags.promotions {
+        app.route(
             "/{lang}/account/bazaar/{listing}/promote",
             post(promote::<A, V, L>)
                 .layer(middleware::from_fn(mutation_refusals))
-                .get(promotion_form::<A, V, L>),
+                .get(move |state, path, session| {
+                    promotion_form::<A, V, L>(state, path, session, promotion_form_ready)
+                }),
         )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(pool.clone()),
-            oteryn_web::session::middleware,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(8192))
-        .layer(middleware::from_fn(no_store))
-        .with_state(Arc::new(Moderation::new(
-            pool, accounts, views, ledger, flags,
-        )))
+    } else {
+        app
+    };
+    app.route_layer(middleware::from_fn_with_state(
+        SessionLayer::new(pool.clone()),
+        oteryn_web::session::middleware,
+    ))
+    .layer(axum::extract::DefaultBodyLimit::max(8192))
+    .layer(middleware::from_fn(no_store))
+    .with_state(Arc::new(Moderation::new(
+        pool, accounts, views, ledger, flags,
+    )))
 }
 async fn mutation_refusals(request: axum::extract::Request, next: middleware::Next) -> Response {
     let locale = Locale::parse(request.uri().path().split('/').nth(1).unwrap_or_default());
@@ -208,11 +237,15 @@ async fn promotion_form<A: Accounts, V: PublicViews, L: PromotionLedger>(
     State(api): State<Arc<Moderation<A, V, L>>>,
     Path((lang, listing)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
+    promotion_form_ready: bool,
 ) -> Result<Response, StatusCode> {
-    Locale::parse(&lang)?;
+    let locale = Locale::parse(&lang)?;
     let Some(actor) = session.account_id().await else {
         return Ok(Redirect::to(&format!("/{lang}/login")).into_response());
     };
+    if !promotion_form_ready {
+        return Ok(mutation_refusal(locale, StatusCode::FORBIDDEN));
+    }
     let quote = api.promotion_quote(actor, listing).await.map_err(status)?;
     form(lang, session, "promote", Some(quote)).await
 }
