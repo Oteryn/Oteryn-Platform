@@ -495,11 +495,12 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     if !(1..=MAX_PAGE).contains(&page) {
         return status(Error::Invalid, lang);
     }
+    // Use the enforcement list and detail projection, with appeal workflow ordering.
     let rows = sqlx::query_as::<_, QueueAppeal>(
-        "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
+        "SELECT q.id, q.public_reason AS title, a.status
          FROM support_appeal_workflows a
-         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
-         WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
+         JOIN support_staff_sanction_queue q ON q.id=a.sanction_id AND q.account_id=a.owner_id
+         WHERE a.status IN ('requested','reviewing') AND q.status<>'pending'
          ORDER BY a.created_at DESC, a.sanction_id DESC
          LIMIT $1 OFFSET $2",
     )

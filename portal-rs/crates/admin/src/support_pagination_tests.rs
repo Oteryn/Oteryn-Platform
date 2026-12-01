@@ -118,22 +118,11 @@ impl StaffSession for Staff {
     }
 }
 
-#[tokio::test]
-async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
--> Result<(), Box<dyn std::error::Error>> {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-
-    let Some(_database_guard) = oteryn_db::test_support::global_lock_guard().await? else {
-        eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
-        return Ok(());
-    };
+async fn appeal_queue_database() -> Result<(PgPool, String, PgPool), Box<dyn std::error::Error>> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("support_queue_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::create_fixture_schema(&root, &schema).await?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .after_connect({
             let schema = schema.clone();
@@ -150,6 +139,20 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    Ok((root, schema, pool))
+}
+
+#[tokio::test]
+async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let Some(_database_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+        eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let (root, schema, pool) = appeal_queue_database().await?;
 
     let staff = Uuid::now_v7();
     let owner = Uuid::now_v7();
@@ -162,8 +165,9 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
         .bind(staff).execute(&pool).await?;
     let rows = sqlx::query_as::<_, (Uuid, String)>(
         "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
-         SELECT $1,'restriction','active','Appeal ' || n,now(),now() + interval '1 hour',$2
-         FROM generate_series(1,33) n RETURNING id,public_reason",
+         SELECT $1,'restriction',CASE WHEN n=34 THEN 'pending' ELSE 'active' END,
+                'Appeal ' || n,now(),now() + interval '1 hour',$2
+         FROM generate_series(1,34) n RETURNING id,public_reason",
     )
     .bind(owner)
     .bind(staff)
@@ -247,7 +251,10 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             let link = format!("/admin/moderation/enforcement/{id}");
             assert_eq!(
                 first.contains(&link),
-                !matches!(title.as_str(), "Appeal 31" | "Appeal 32" | "Appeal 33")
+                !matches!(
+                    title.as_str(),
+                    "Appeal 31" | "Appeal 32" | "Appeal 33" | "Appeal 34"
+                )
             );
             assert_eq!(second.contains(&link), title == "Appeal 31");
         }
@@ -277,8 +284,181 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
     }
     .await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    results
+}
+
+#[tokio::test]
+async fn postgres_staff_appeal_queue_includes_typed_and_registered_n009()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let Some(_database_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+        eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let (root, schema, pool) = appeal_queue_database().await?;
+    let results = async {
+        let moderator = Uuid::now_v7();
+        let support = Uuid::now_v7();
+        let owner = Uuid::now_v7();
+        for id in [moderator, support, owner] {
+            sqlx::query(
+                "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,$2,'unused','active','en',now())",
+            )
+            .bind(id)
+            .bind(format!("{id}@local.test"))
+            .execute(&pool)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO account_roles(account_id,role_id)
+             SELECT CASE WHEN key='moderator' THEN $1::uuid ELSE $2::uuid END,id
+             FROM roles WHERE key IN ('moderator','support')",
+        )
+        .bind(moderator)
+        .bind(support)
+        .execute(&pool)
         .await?;
+
+        let typed = Uuid::now_v7();
+        let registered = Uuid::now_v7();
+        let other_owner = Uuid::now_v7();
+        let character = Uuid::now_v7();
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO support_enforcement_decisions
+             (id,account_id,character_id,profile,revision,command_revision,local_only,revoked,
+              effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+             VALUES($1,$2,$3,'MUTE',2,1,false,false,1794000000000,1794003600000,1,7,'Typed reason')",
+        )
+        .bind(typed)
+        .bind(owner)
+        .bind(character)
+        .execute(&mut *tx)
+        .await?;
+        for (id, reason) in [
+            (typed, "Superseded export reason"),
+            (registered, "Registered reason"),
+            (other_owner, "Mismatched owner reason"),
+        ] {
+            sqlx::query(
+                "SELECT support_sanction_export_append(
+                    $1,$2,$3,1::smallint,7,$4,1794000000000,1794003600000,false
+                 )",
+            )
+            .bind(id)
+            .bind(owner)
+            .bind(character)
+            .bind(reason)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO support_appeal_workflows
+             (sanction_id,owner_id,status,message,typed_enforcement,created_at)
+             VALUES ($1,$4,'requested','Please review',true,now()-interval '2 days'),
+                    ($2,$4,'reviewing','Please review',false,now()-interval '1 day'),
+                    ($3,$5,'requested','Please review',false,now())",
+        )
+        .bind(typed)
+        .bind(registered)
+        .bind(other_owner)
+        .bind(owner)
+        .bind(support)
+        .execute(&mut *tx)
+        .await?;
+        // Place legacy appeals between the registered and typed cases so the
+        // two kinds cross the same page boundary in appeal submission order.
+        sqlx::query(
+            "WITH legacy AS (
+                INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
+                SELECT $1,'restriction','active','Legacy appeal ' || n,now(),now()+interval '1 hour',$2
+                FROM generate_series(1,29) n RETURNING id
+             ) INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message,created_at)
+             SELECT id,$1,'requested','Please review',now()-interval '36 hours' FROM legacy",
+        )
+        .bind(owner)
+        .bind(moderator)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let (_, moderator_cookie) = crate::test_staff::proof_with_cookie(&pool, moderator).await?;
+        let (_, support_cookie) = crate::test_staff::proof_with_cookie(&pool, support).await?;
+        let make_app = |panel: bool, game: bool| {
+            configured_router_from(pool.clone(), Queue(None), &|key| match key {
+                "OTERYN_ADMIN_PANEL" if panel => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+                "PORTAL_GAME_ENFORCEMENT_ENABLED" | CHARACTER_ENFORCEMENT_FLAG if game => {
+                    Some("true".into())
+                }
+                _ => None,
+            })
+        };
+        let get = |path: &str, lang: &str, cookie: &str| {
+            Request::get(path)
+                .header("host", "staff.test")
+                .header("accept-language", lang)
+                .header("cookie", cookie)
+                .body(Body::empty())
+        };
+        for game in [false, true] {
+            let app = make_app(true, game)?;
+            for (lang, requested, reviewing) in [
+                ("en", "Appeal submitted", "Appeal under review"),
+                ("pl", "Odwołanie złożone", "Odwołanie w trakcie rozpatrywania"),
+            ] {
+                let read = |path| {
+                    let request = get(path, lang, &moderator_cookie);
+                    let app = app.clone();
+                    async move {
+                        let inbox = app.oneshot(request?).await?;
+                        assert_eq!(inbox.status(), StatusCode::OK);
+                        let body = axum::body::to_bytes(inbox.into_body(), 100_000).await?;
+                        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(body.to_vec())?)
+                    }
+                };
+                let first = read(APPEALS_PATH).await?;
+                let next_path = format!("{APPEALS_PATH}?page=2");
+                let second = read(&next_path).await?;
+                let base = base(Area::Enforcement);
+                let typed_link = format!("<a href=\"{base}/{typed}\">MUTE · Typed reason</a> · {requested}");
+                let registered_link = format!("<a href=\"{base}/{registered}\">Registered reason</a> · {reviewing}");
+                assert_eq!(
+                    (first.matches(&registered_link).count(), second.matches(&typed_link).count()),
+                    (1, 1),
+                    "missing registered case on page 1 or typed case on page 2"
+                );
+                assert!(first.contains(&next_path));
+                assert!(first.contains("Legacy appeal 29"));
+                assert!(!first.contains(&typed.to_string()));
+                assert!(!second.contains(&registered.to_string()));
+                assert!(!second.contains("Legacy appeal"));
+                assert!(!second.contains("Superseded export reason"));
+                for html in [&first, &second] {
+                    assert!(!html.contains(&other_owner.to_string()));
+                }
+            }
+            for path in [base(Area::Enforcement), APPEALS_PATH] {
+                let refused = app.clone().oneshot(get(path, "en", &support_cookie)?).await?;
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            }
+        }
+        let disabled = make_app(false, false)?;
+        for path in [base(Area::Enforcement), APPEALS_PATH] {
+            let response = disabled.clone().oneshot(get(path, "en", &moderator_cookie)?).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = axum::body::to_bytes(response.into_body(), 100_000).await?;
+            assert!(!std::str::from_utf8(&body)?.contains(APPEALS_PATH));
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     results
 }
