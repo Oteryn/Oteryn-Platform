@@ -1438,6 +1438,81 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
 }
 
 #[tokio::test]
+async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(3).await?;
+    let requester = db.actor.account;
+    let approver = Uuid::now_v7();
+    let target = Uuid::now_v7();
+    for account in [requester, approver, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(approver)
+    .execute(&db.pool)
+    .await?;
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let requester_app = enabled(requester);
+    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    crate::test_staff::recent_password(&db.pool, &cookie).await?;
+    let request_as_manager = |body| post_role(requester_app.clone(), &cookie, &csrf, body);
+    assert_eq!(
+        request_as_manager(
+            "action=create-grant-role&key=grant_only&permissions=admin.roles.grant&reason=role_assignment"
+                .into(),
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='grant_only'")
+        .fetch_one(&db.pool)
+        .await?;
+    let assignment =
+        |action| format!("action={action}&account={target}&role={role}&reason=role_assignment");
+    assert_eq!(
+        request_as_manager(assignment("grant")).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request_as_manager(assignment("request-grant")).await?,
+        StatusCode::SEE_OTHER
+    );
+
+    let approver_app = enabled(approver);
+    let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
+    let request: Uuid = html
+        .split("name=\"grant_request\" value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .ok_or("missing grant approval form")?
+        .parse()?;
+    let approve =
+        format!("action=approve-grant&grant_request={request}&version=1&reason=role_assignment");
+    assert_eq!(
+        request_as_manager(approve.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    let assigned = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+        )
+        .bind(target)
+        .bind(role)
+        .fetch_one(&db.pool)
+    };
+    assert!(!assigned().await?);
+    assert_eq!(
+        post_role(approver_app, &second_cookie, &second_csrf, approve).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert!(assigned().await?);
+    db.close().await
+}
+
+#[tokio::test]
 async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Fixture::open(4).await?;

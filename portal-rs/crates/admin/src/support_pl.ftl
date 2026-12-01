@@ -81,6 +81,7 @@ previous = Poprzednia strona
 filter = Filtruj sprawy
 all = Wszystkie
 account = Konto
+ticket-category-character = Postać
 technical = Techniczne
 payment = Płatność
 other = Inne

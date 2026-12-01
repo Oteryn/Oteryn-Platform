@@ -6,6 +6,8 @@
 //! unjustified reports. T33 is absent from the base; this module needs only the
 //! public account and browser-session APIs, not ticket internals.
 
+use crate::sanctions::enforcement::{Profile, Profiles};
+use oteryn_admin::support::Error as StaffError;
 use oteryn_identity::AccountId;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -156,10 +158,19 @@ pub enum Error {
 pub struct Reports {
     pool: PgPool,
     policy: Policy,
+    enforcement_profiles: Profiles,
 }
 impl Reports {
     pub fn new(pool: PgPool, policy: Policy) -> Self {
-        Self { pool, policy }
+        Self {
+            pool,
+            policy,
+            enforcement_profiles: Profiles::default(),
+        }
+    }
+    pub(crate) fn with_enforcement_profiles(mut self, profiles: Profiles) -> Self {
+        self.enforcement_profiles = profiles;
+        self
     }
     fn available(&self) -> Result<(), Error> {
         if !self.policy.enabled || !self.policy.valid() {
@@ -353,6 +364,30 @@ impl Reports {
 mod tests;
 
 #[derive(sqlx::FromRow)]
+pub(crate) struct ReportSanction {
+    pub(crate) account_id: Uuid,
+    profile: Option<String>,
+    pending: bool,
+    typed: bool,
+}
+
+impl ReportSanction {
+    pub(crate) async fn lock(&self, db: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+        let query = if self.typed {
+            "SELECT id FROM support_enforcement_decisions WHERE id=$1 AND account_id=$2 FOR SHARE"
+        } else {
+            "SELECT id FROM sanctions WHERE id=$1 AND account_id=$2 FOR SHARE"
+        };
+        sqlx::query(query)
+            .bind(id)
+            .bind(self.account_id)
+            .fetch_one(db)
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(sqlx::FromRow)]
 struct ModerationRecord {
     status: String,
     lock_version: i64,
@@ -383,6 +418,34 @@ impl ModerationRecord {
 }
 
 impl Reports {
+    pub(crate) async fn report_sanction(
+        &self,
+        db: &mut PgConnection,
+        id: Uuid,
+    ) -> Result<ReportSanction, StaffError> {
+        let mut matches: Vec<ReportSanction> = sqlx::query_as(
+            "SELECT account_id, enforcement_profile AS profile, status='pending' AS pending, false AS typed
+             FROM sanctions WHERE id=$1
+             UNION ALL
+             SELECT account_id, profile, false, true FROM support_enforcement_decisions WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_all(db)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+        let sanction = matches.pop().ok_or(StaffError::NotFound)?;
+        if !matches.is_empty() {
+            return Err(StaffError::Conflict);
+        }
+        if let Some(profile) = sanction.profile.as_deref()
+            && !Profile::parse(profile)
+                .is_some_and(|profile| self.enforcement_profiles.enabled(profile))
+        {
+            return Err(StaffError::NotFound);
+        }
+        Ok(sanction)
+    }
+
     /// Staff domain mutation in the caller's authorization/audit transaction.
     pub(crate) async fn staff_apply(
         &self,
@@ -392,7 +455,7 @@ impl Reports {
         command: &oteryn_admin::support::Command,
         notifications: &oteryn_notify::Notifications,
     ) -> Result<(serde_json::Value, serde_json::Value), oteryn_admin::support::Error> {
-        use oteryn_admin::support::{Command, Error as StaffError};
+        use oteryn_admin::support::Command;
         command.validate()?;
         let (id, version) = binding;
         let owner: Uuid =
@@ -420,7 +483,8 @@ impl Reports {
         }
         // The adapter locks the underlying report in prepare before authorization.
         let lookup = "SELECT q.status,q.lock_version,q.report_type,q.target_reference,
-            coalesce(p.assigned_to,a.assigned_to) AS assigned_to,p.sanction_id,p.verified_target_account_id,
+            coalesce(p.assigned_to,a.assigned_to) AS assigned_to,
+            coalesce(p.sanction_id,p.enforcement_decision_id) AS sanction_id,p.verified_target_account_id,
             q.public_outcome,q.moderator_notes FROM support_report_queue q
             LEFT JOIN player_reports p ON q.report_type<>'atlas' AND p.id=q.id
             LEFT JOIN atlas_map_reports a ON q.report_type='atlas' AND a.id=q.id WHERE q.id=$1";
@@ -496,22 +560,27 @@ impl Reports {
             ),
             _ => return Err(StaffError::Invalid),
         };
-        if let Some(sanction) = linked {
+        let (legacy_sanction, enforcement_decision) = if let Some(id) = linked {
             if before.report_type != "player" {
                 return Err(StaffError::Invalid);
             }
-            let account: Uuid = sqlx::query_scalar(
-                "SELECT account_id FROM sanctions WHERE id=$1 AND status<>'pending' FOR SHARE",
-            )
-            .bind(sanction)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|_| StaffError::Unavailable)?
-            .ok_or(StaffError::NotFound)?;
-            if before.verified_target_account_id != Some(account) {
+            // Preparation holds a share lock on the selected decision and an
+            // update lock on this report. Re-read the decision under those locks.
+            let sanction = self.report_sanction(tx, id).await?;
+            if sanction.pending {
+                return Err(StaffError::NotFound);
+            }
+            if before.verified_target_account_id != Some(sanction.account_id) {
                 return Err(StaffError::Invalid);
             }
-        }
+            if sanction.typed {
+                (None, Some(id))
+            } else {
+                (Some(id), None)
+            }
+        } else {
+            (None, None)
+        };
         let report_type = before.report_type.as_str();
         let update = if report_type == "atlas" {
             "UPDATE atlas_map_reports SET
@@ -527,7 +596,10 @@ impl Reports {
             "UPDATE player_reports SET
                 status=$2,public_outcome=nullif(btrim($3),''),
                 moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,
-                assigned_to=$5,sanction_id=coalesce($7,sanction_id),lock_version=lock_version+1,
+                assigned_to=$5,
+                sanction_id=CASE WHEN $8::uuid IS NULL THEN coalesce($7,sanction_id) END,
+                enforcement_decision_id=CASE WHEN $7::uuid IS NULL THEN coalesce($8,enforcement_decision_id) END,
+                lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
               WHERE id=$1"
@@ -542,7 +614,7 @@ impl Reports {
         let query = if report_type == "atlas" {
             query
         } else {
-            query.bind(linked)
+            query.bind(legacy_sanction).bind(enforcement_decision)
         };
         let updated = query
             .execute(&mut **tx)

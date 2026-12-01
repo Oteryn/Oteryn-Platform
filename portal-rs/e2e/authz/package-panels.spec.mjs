@@ -36,7 +36,7 @@ const staffWrites = [
 const ownerWrites = [
   ['POST', '/en/account/privacy/export', 403, {}],
   ['POST', '/pl/account/privacy/export', 403, {}],
-  ['POST', '/{lang}/support/appeals/{id}', 404, { version: '1', message: 'Review this decision' }],
+  ['POST', '/{lang}/support/appeals/{id}', 404, { sanction_version: '1', version: '1', message: 'Review this decision' }],
 ];
 const disabledGameConfirmation = [
   ['GET', '/en/admin/moderation/enforcement/confirm'],

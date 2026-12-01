@@ -1,4 +1,6 @@
 use super::*;
+use axum::{body::Body, http::Request};
+use tower::ServiceExt;
 #[derive(Clone)]
 struct Active;
 impl AccountStateReader for Active {
@@ -26,29 +28,31 @@ impl AccountStateReader for Active {
 struct Queue(Option<Record>);
 impl Backend for Queue {
     async fn list(&self, area: Area, page: u32) -> Result<Vec<Record>, Error> {
-        Ok(if page == 10000 {
-            (0..30)
-                .map(|_| Record {
-                    id: Uuid::now_v7(),
-                    version: 1,
-                    title: "Queue record".into(),
-                    status: match area {
-                        Area::Tickets => "open",
-                        Area::Reports => "submitted",
-                        Area::Enforcement => "active",
-                    }
-                    .into(),
-                    appeal_status: None,
-                    messages: vec![],
-                    next_message: None,
-                    forum_post: None,
-                    enforcement: None,
-                })
-                .collect()
-        } else {
-            vec![]
-        })
+        Ok(queue_records(area, if page == 10000 { 30 } else { 0 }))
     }
+
+    async fn list_filtered(
+        &self,
+        area: Area,
+        page: u32,
+        filter: &TicketFilter,
+    ) -> Result<Vec<Record>, Error> {
+        if filter.is_empty() {
+            return self.list(area, page).await;
+        }
+        assert_eq!(area, Area::Tickets);
+        assert_eq!(filter.status, "open");
+        assert_eq!(filter.category, "character");
+        Ok(queue_records(
+            area,
+            match page {
+                1 => 30,
+                2 => 1,
+                _ => 0,
+            },
+        ))
+    }
+
     async fn load(&self, area: Area, id: Uuid, _: Option<Uuid>) -> Result<Record, Error> {
         self.0
             .as_ref()
@@ -97,6 +101,91 @@ impl Backend for Queue {
         ))
     }
 }
+fn queue_records(area: Area, count: usize) -> Vec<Record> {
+    (0..count)
+        .map(|_| Record {
+            id: Uuid::now_v7(),
+            version: 1,
+            title: "Queue record".into(),
+            status: match area {
+                Area::Tickets => "open",
+                Area::Reports => "submitted",
+                Area::Enforcement => "active",
+            }
+            .into(),
+            appeal_status: None,
+            messages: vec![],
+            next_message: None,
+            forum_post: None,
+            enforcement: None,
+        })
+        .collect()
+}
+
+const FILTERED_TICKETS: &str = "/admin/support/tickets?status=open&category=character";
+
+fn staff_get(path: &str) -> Result<Request<Body>, axum::http::Error> {
+    Request::get(path)
+        .header("host", "staff.test")
+        .header("accept-language", "en")
+        .body(Body::empty())
+}
+
+#[tokio::test]
+async fn ticket_queue_renders_filters_and_preserves_them_on_every_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPool::connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")?;
+    let state = Arc::new(Panel {
+        pool: pool.clone(),
+        auth: Authorizer::new(pool, Active),
+        backend: Queue(None),
+        game_enforcement: false,
+    });
+    let app = area_routes(Area::Tickets, state, false);
+    let mut html_pages = Vec::new();
+    for (path, count) in [
+        ("/admin/support/tickets".to_owned(), 0),
+        (FILTERED_TICKETS.to_owned(), 30),
+        (format!("{FILTERED_TICKETS}&page=2"), 1),
+    ] {
+        let response = app.clone().oneshot(staff_get(&path)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&bytes)?;
+        assert!(html.contains(r#"<form method="get" action="/admin/support/tickets">"#));
+        assert!(html.contains(r#"name="status""#));
+        assert!(html.contains(r#"name="category""#));
+        assert_eq!(html.matches("Queue record").count(), count);
+        for option in [
+            r#"<option value="open" selected>Open</option>"#,
+            r#"<option value="character" selected>Character</option>"#,
+        ] {
+            assert_eq!(html.contains(option), count > 0);
+        }
+        html_pages.push(html.replace("&#38;", "&").replace("&amp;", "&"));
+    }
+    assert!(
+        html_pages[1]
+            .contains(r#"href="/admin/support/tickets?page=2&status=open&category=character""#)
+    );
+    assert!(
+        html_pages[2]
+            .contains(r#"href="/admin/support/tickets?page=1&status=open&category=character""#)
+    );
+    assert!(!html_pages[2].contains("?page=3"));
+
+    for (query, status) in [
+        ("status=invalid", StatusCode::UNPROCESSABLE_ENTITY),
+        ("category=invalid", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page=invalid", StatusCode::BAD_REQUEST),
+    ] {
+        let path = format!("/admin/support/tickets?{query}");
+        let response = app.clone().oneshot(staff_get(&path)?).await?;
+        assert_eq!(response.status(), status);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn pagination_admin_queue_caps_and_empty() -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -149,11 +238,53 @@ impl StaffSession for Staff {
 }
 
 #[tokio::test]
+async fn postgres_staff_ticket_filters_require_permission() -> Result<(), Box<dyn std::error::Error>>
+{
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((pool, root, schema)) = crate::audit::control_tests::database().await else {
+        return Ok(());
+    };
+    let results = async {
+        let actor = Uuid::now_v7();
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'unused','active','en',now())")
+            .bind(actor).bind(format!("{actor}@local.test")).execute(&pool).await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_support'")
+            .bind(actor).execute(&pool).await?;
+
+        let app = router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Staff(actor, pool.clone()),
+            Active,
+            Queue(None),
+        );
+        let denied = app.clone().oneshot(staff_get(FILTERED_TICKETS)?).await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+            .bind(actor).execute(&pool).await?;
+        let success = app.clone().oneshot(staff_get(FILTERED_TICKETS)?).await?;
+        assert_eq!(success.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(success.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&body)?.contains(r#"<option value="character" selected>"#));
+
+        let invalid = app
+            .oneshot(staff_get("/admin/support/tickets?status=invalid")?)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    crate::audit::control_tests::close(pool, root, schema).await;
+    results
+}
+
+#[tokio::test]
 async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
 -> Result<(), Box<dyn std::error::Error>> {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-
     let Some(_database_guard) = oteryn_db::test_support::global_lock_guard().await? else {
         eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());

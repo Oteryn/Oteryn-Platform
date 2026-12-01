@@ -1068,6 +1068,7 @@ mod tests;
 mod store_tests;
 
 impl Configuration {
+    /// Profiles available to the staff browser routes.
     pub fn enforcement_profiles(
         &self,
     ) -> Result<enforcement::Profiles, Box<dyn std::error::Error>> {
@@ -1100,5 +1101,29 @@ impl Configuration {
                     ),
                     bindings,
                 ))
+    }
+
+    /// Confirmed timers can publish when the internal exchange can carry their results.
+    pub fn enforcement_expiry_profiles(
+        &self,
+    ) -> Result<enforcement::Profiles, Box<dyn std::error::Error>> {
+        let Ok(bindings) = &self.registry else {
+            return Ok(enforcement::Profiles::default());
+        };
+        let get = |key: &str| self.values.get(key).cloned();
+        let enforcement = enforcement::Settings::from_lookup(get);
+        let restore_enabled = get("PORTAL_GAME_RESTORE_NOTICE_ENABLED").as_deref() == Some("true");
+        let restore = restore_settings(
+            &self.values,
+            restore_enabled,
+            qualified_configured_environment(&self.values),
+        );
+        let available = enforcement_exchange_configured(enforcement, bindings)
+            && (!restore.enabled || restore_notice_qualified(&restore, bindings));
+        if available && crate::internal_tls::Config::from_lookup(get)?.is_some() {
+            Ok(enforcement.profiles)
+        } else {
+            Ok(enforcement::Profiles::default())
+        }
     }
 }

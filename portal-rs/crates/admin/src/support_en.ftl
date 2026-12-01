@@ -81,6 +81,7 @@ previous = Previous page
 filter = Filter tickets
 all = All
 account = Account
+ticket-category-character = Character
 technical = Technical
 payment = Payment
 other = Other

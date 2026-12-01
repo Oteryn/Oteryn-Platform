@@ -81,7 +81,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         super::lock_accounts_and_mutation(&mut tx, &[context.account, target]).await?;
         self.check_grant_manager(&mut tx, context).await?;
         if !self.account_active_in(&mut tx, target).await
-            || !super::storage::is_protected_role(&mut tx, role).await?
+            || !super::requires_grant_approval(&mut tx, &[role]).await?
         {
             return Err(Error::Denied);
         }

@@ -61,6 +61,11 @@ impl StaffSupport {
         } else {
             None
         };
+        let enforcement_profiles = if enforcement.reader_enabled {
+            enforcement.profiles
+        } else {
+            Default::default()
+        };
         Ok(Self {
             reports: crate::reports::Reports::new(
                 pool.clone(),
@@ -69,7 +74,8 @@ impl StaffSupport {
                     pending_limit,
                     unjustified_limit,
                 },
-            ),
+            )
+            .with_enforcement_profiles(enforcement_profiles),
             sanctions: crate::sanctions::Service::new(
                 pool.clone(),
                 crate::sanctions::Features {
@@ -77,11 +83,7 @@ impl StaffSupport {
                     game_access: false,
                 },
             )
-            .with_enforcement_profiles(if enforcement.reader_enabled {
-                enforcement.profiles
-            } else {
-                Default::default()
-            })
+            .with_enforcement_profiles(enforcement_profiles)
             .with_staff_enforcement(enforcement),
             pool,
             tickets,
@@ -266,14 +268,9 @@ impl Backend for StaffSupport {
             accounts.push(*target);
         }
         let linked_sanction = if let Command::LinkSanction { sanction, .. } = command {
-            let target = sqlx::query_scalar("SELECT account_id FROM sanctions WHERE id=$1")
-                .bind(sanction)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|_| StaffError::Unavailable)?
-                .ok_or(StaffError::NotFound)?;
-            accounts.push(target);
-            Some(*sanction)
+            let decision = self.reports.report_sanction(tx, *sanction).await?;
+            accounts.push(decision.account_id);
+            Some((*sanction, decision))
         } else {
             None
         };
@@ -290,11 +287,8 @@ impl Backend for StaffSupport {
                         .bind(id)
                         .execute(&mut *connection)
                         .await?;
-                    if let Some(sanction) = linked_sanction {
-                        sqlx::query("SELECT id FROM sanctions WHERE id=$1 FOR SHARE")
-                            .bind(sanction)
-                            .execute(&mut *connection)
-                            .await?;
+                    if let Some((id, sanction)) = linked_sanction {
+                        sanction.lock(connection, id).await?;
                     }
                     if enforcement {
                         sqlx::query("SELECT id FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE")
@@ -311,6 +305,7 @@ impl Backend for StaffSupport {
         )
         .await
         .map_err(|error| match error {
+            oteryn_admin::rbac::Error::Storage(sqlx::Error::RowNotFound) => StaffError::NotFound,
             oteryn_admin::rbac::Error::Storage(_) => StaffError::Unavailable,
             _ => StaffError::Denied,
         })?;
@@ -379,7 +374,7 @@ impl Backend for StaffSupport {
                 "SELECT assigned_to,NULL::uuid,false FROM tickets WHERE id=$1 AND lock_version=$2"
             }
             Area::Reports => {
-                "SELECT p.sanction_id,p.verified_target_account_id,q.report_type='player'
+                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id),p.verified_target_account_id,q.report_type='player'
                  FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
                  WHERE q.id=$1 AND q.lock_version=$2"
             }
