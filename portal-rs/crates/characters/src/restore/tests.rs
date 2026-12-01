@@ -994,16 +994,18 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         Err(commands::Error::BacklogFull)
     ));
 
-    let app = app(pool.clone());
+    let exchange = app(pool.clone());
     let first = receipt(3);
     assert_eq!(
-        response(app.clone(), RECEIPT_PATH, &first, Some(2)).await.0,
+        response(exchange.clone(), RECEIPT_PATH, &first, Some(2))
+            .await
+            .0,
         StatusCode::OK
     );
     let event = wire::decode(NOTICE.as_bytes()).unwrap().id;
     for _ in 0..2 {
         assert_eq!(
-            response(app.clone(), PATH, NOTICE, Some(1)).await,
+            response(exchange.clone(), PATH, NOTICE, Some(1)).await,
             (StatusCode::SERVICE_UNAVAILABLE, String::new())
         );
     }
@@ -1026,12 +1028,14 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         .unwrap();
     assert_eq!(alarms.len(), 1);
     assert_eq!(alarms[0].event_id, Some(event));
+    assert_eq!(alarms[0].operation_id, Some(retired));
     assert_eq!(
         alarms[0].reason,
-        "character_authority.restore_notice_exchange_unavailable"
+        "character_authority.restore_retired_create_unavailable"
     );
 
-    // Reproduce an already-committed reopen from before the exchange check.
+    // Seed a pre-upgrade reopen. Game can still replace its receipt without
+    // fetching the retired intent.
     let mut tx = pool.begin().await.unwrap();
     sqlx::query(
         "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
@@ -1053,57 +1057,59 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+
+    // Reconstruct the handler from the persisted reopen before retrying.
+    drop(exchange);
+    let exchange = app(pool.clone());
     assert_eq!(
-        response(app.clone(), PATH, NOTICE, Some(1)).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
+        response(exchange.clone(), PATH, NOTICE, Some(1)).await,
+        (StatusCode::SERVICE_UNAVAILABLE, String::new())
     );
-    assert_eq!(
-        commands
-            .status(retired)
-            .await
-            .unwrap()
-            .receipt_json
-            .as_deref(),
-        Some(first.as_str())
-    );
-    let queued: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM character_restore_queue WHERE restore_event_id=$1
-                        AND operation_id=$2 AND reason='character_authority.restore_retired_create_unavailable')",
-    ).bind(event).bind(retired).fetch_one(&pool).await.unwrap();
-    assert!(queued);
-    // Simulate an already-open restore from before the upgrade. Game may still
-    // have the old result and can replace its receipt without a new intent.
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query(
-        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
-         VALUES ($1,$2,'00000000000000000004',1)",
-    ).bind(event).bind(NOTICE).execute(&mut *tx).await.unwrap();
-    sqlx::query(
-        "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
-         SELECT $1,operation_id,id FROM character_restore_receipts WHERE operation_id=$2",
-    )
-    .bind(event)
-    .bind(retired)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE character_commands SET state='PENDING', receipt_json=NULL WHERE id=$1")
-        .bind(retired)
-        .execute(&mut *tx)
+    let alarms = Restore::new(pool.clone(), settings())
+        .queue()
         .await
         .unwrap();
-    tx.commit().await.unwrap();
+    assert_eq!(alarms.len(), 2);
+    assert_eq!(alarms[1].event_id, Some(event));
+    assert_eq!(alarms[1].operation_id, None);
+    assert_eq!(
+        alarms[1].reason,
+        "character_authority.restore_notice_exchange_unavailable"
+    );
+
     let replacement = receipt(4);
-    assert_eq!(
-        response(app.clone(), RECEIPT_PATH, &replacement, Some(2))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        response(app, PATH, NOTICE, Some(1)).await,
-        (StatusCode::OK, wire::status(event, 1, 0))
-    );
+    for (raw, peer, status) in [
+        (&replacement, Some(1), StatusCode::UNAUTHORIZED),
+        (&first, Some(2), StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            response(exchange.clone(), RECEIPT_PATH, raw, peer).await.0,
+            status
+        );
+    }
+    assert_eq!(commands.status(retired).await.unwrap().receipt_json, None);
+    for _ in 0..2 {
+        assert_eq!(
+            response(exchange.clone(), RECEIPT_PATH, &replacement, Some(2))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            response(exchange.clone(), PATH, NOTICE, Some(1)).await,
+            (StatusCode::OK, wire::status(event, 1, 0))
+        );
+    }
+    let acknowledged: bool = sqlx::query_scalar(
+        "SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(acknowledged);
     let history: Vec<String> = sqlx::query_scalar(
         "SELECT receipt_json FROM character_restore_receipts WHERE operation_id=$1 ORDER BY id",
     )
@@ -1111,11 +1117,10 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(history, [first, replacement]);
-    assert_eq!(
-        commands.status(retired).await.unwrap().intent_json,
-        RETIRED_INTENT
-    );
+    assert_eq!(history, [first.as_str(), replacement.as_str()]);
+    let status = commands.status(retired).await.unwrap();
+    assert_eq!(status.intent_json, RETIRED_INTENT);
+    assert_eq!(status.receipt_json.as_deref(), Some(replacement.as_str()));
     cleanup(pool, admin, schema).await;
 }
 
