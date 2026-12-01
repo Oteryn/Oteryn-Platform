@@ -770,17 +770,14 @@ async fn postgres_worker_settles_fitting_overcommitted_checkout() -> TestResult 
     let mut registry = Registry::default();
     registry.register("wallet.top_up", Arc::new(delivery))?;
     assert_eq!(registry.batch(&worker).await?, 2);
-    let jobs: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT state,last_error FROM outbox WHERE kind='wallet.top_up' ORDER BY idempotency_key=$1",
+    let jobs: Vec<(String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT state,attempts,last_error FROM outbox WHERE kind='wallet.top_up' ORDER BY idempotency_key=$1",
     ).bind(small.to_string()).fetch_all(&pool).await?;
     assert_eq!(
         jobs,
         [
-            (
-                String::from("pending"),
-                Some(String::from("top-up wallet refused"))
-            ),
-            (String::from("done"), None)
+            (String::from("pending"), 0, None),
+            (String::from("done"), 1, None)
         ]
     );
     assert_eq!(ledger.balance(account).await?.available, max - 9);
@@ -876,21 +873,24 @@ async fn postgres_worker_settles_fitting_overcommitted_checkout() -> TestResult 
     // payout already has nine coins of capacity. A later debit frees that room.
     let mut registry = Registry::default();
     registry.register("wallet.top_up", Arc::new(delivery))?;
-    for (debit, attempts, state, available) in
-        [(-21_i64, 2, "pending", max - 30), (-9, 3, "done", max - 9)]
-    {
+    for (debit, retries, attempts, state, available) in [
+        (-21_i64, 11, 0, "pending", max - 30),
+        (-9, 1, 1, "done", max - 9),
+    ] {
         sqlx::query(adjustment)
             .bind(account)
             .bind(debit)
             .execute(&pool)
             .await?;
-        sqlx::query(
-            "UPDATE outbox SET run_after=now() WHERE kind='wallet.top_up' AND idempotency_key=$1",
-        )
-        .bind(large.to_string())
-        .execute(&pool)
-        .await?;
-        assert_eq!(registry.batch(&restarted).await?, 1);
+        for _ in 0..retries {
+            sqlx::query(
+                "UPDATE outbox SET run_after=now() WHERE kind='wallet.top_up' AND idempotency_key=$1",
+            )
+            .bind(large.to_string())
+            .execute(&pool)
+            .await?;
+            assert_eq!(registry.batch(&restarted).await?, 1);
+        }
         let row: (String, i32) = sqlx::query_as(
             "SELECT state,attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
         )
@@ -900,9 +900,141 @@ async fn postgres_worker_settles_fitting_overcommitted_checkout() -> TestResult 
         assert_eq!(row, (state.into(), attempts));
         assert_eq!(ledger.balance(account).await?.available, available);
     }
+    for (lang, credited) in [
+        ("en", "coins have been credited"),
+        ("pl", "coiny zostały zaksięgowane"),
+    ] {
+        let checkout = format!("/{lang}/shop/test-checkout/{large}");
+        let replay = app(true)
+            .oneshot(browser_post(
+                &checkout,
+                &cookie,
+                format!("_csrf={csrf}&action=pay"),
+            )?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+        let location = replay.headers()["location"].to_str()?;
+        let status = app(true).oneshot(get(location)?).await?;
+        assert_eq!(status.status(), StatusCode::OK);
+        let text = to_bytes(status.into_body(), 65536).await?;
+        assert!(String::from_utf8_lossy(&text).contains(credited));
+        let detail = app(true).oneshot(get(&checkout)?).await?;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let text = to_bytes(detail.into_body(), 65536).await?;
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.contains(credited));
+        assert!(!text.contains("name=\"action\" value=\"pay\""));
+        let history = app(false)
+            .oneshot(get(&format!("/{lang}/shop/history"))?)
+            .await?;
+        assert_eq!(history.status(), StatusCode::OK);
+        let text = to_bytes(history.into_body(), 65536).await?;
+        assert!(
+            String::from_utf8_lossy(&text).contains(&format!("data-wallet-operation=\"{large}\""))
+        );
+    }
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM payment_events WHERE intent_id=$1),
+                (SELECT count(*) FROM wallet_entries WHERE operation_id=$1),
+                (SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='wallet.top_up.credited')",
+    )
+    .bind(large)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(effects, (1, 1, 1));
+    assert_staff_topup_status(&pool, large, &cookie).await?;
     restarted.close().await;
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
+    Ok(())
+}
+
+async fn assert_staff_topup_status(pool: &PgPool, intent: Uuid, player_cookie: &str) -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_admin::{
+        commerce,
+        web::{PanelConfig, PortalIdentity, StaffIdentity, StaffSession},
+    };
+    use oteryn_web::session::BrowserSession;
+    use tower::ServiceExt;
+
+    #[derive(Clone)]
+    struct StaffMfaFixture;
+    impl StaffSession for StaffMfaFixture {
+        async fn resolve(&self, session: &BrowserSession) -> Option<StaffIdentity> {
+            Some(StaffIdentity {
+                account: session.account_id().await?,
+                mfa_satisfied: true,
+            })
+        }
+    }
+
+    let staff: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+         VALUES('recovery-staff@example.invalid',now(),'unused','active','en') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('test_recovery_reader') RETURNING id")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.access'),($1,'payments.reconcile')")
+        .bind(role).execute(pool).await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(staff)
+        .bind(role)
+        .execute(pool)
+        .await?;
+    let (staff_cookie, _) = browser_session(pool, staff).await?;
+    let flags = commerce::Flags {
+        enabled: true,
+        payments: true,
+        wallet: true,
+        ..Default::default()
+    };
+    let app = commerce::router(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        StaffMfaFixture,
+        PortalIdentity::configured(pool.clone()),
+        commerce::domain_effects(pool.clone(), flags, None),
+        flags,
+    );
+    for (lang, job, done) in [
+        ("en", "Wallet delivery job", "Completed"),
+        ("pl", "Zadanie doładowania portfela", "Zakończono"),
+    ] {
+        for (cookie, expected) in [
+            (staff_cookie.as_str(), StatusCode::OK),
+            (player_cookie, StatusCode::FORBIDDEN),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/commerce?intent={intent}"))
+                        .header("host", "staff.test")
+                        .header("accept-language", lang)
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                let html = to_bytes(response.into_body(), 200_000).await?;
+                assert!(
+                    String::from_utf8_lossy(&html)
+                        .contains(&format!("<dt>{job}</dt><dd>{done}</dd>"))
+                );
+            }
+        }
+    }
     Ok(())
 }
 

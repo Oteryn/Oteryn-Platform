@@ -881,6 +881,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         oteryn_payments::stripe::Recovery::JOB,
         oteryn_payments::stripe::Reconciliation::JOB,
         "wallet.top_up",
+        crate::wallet_topup::RECOVERY_JOB,
         "email.password-reset",
         "email.verify",
         "email.account_exists",

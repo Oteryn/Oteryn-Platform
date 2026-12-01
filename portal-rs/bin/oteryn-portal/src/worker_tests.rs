@@ -11,6 +11,10 @@ pub(super) struct Database {
 }
 impl Database {
     pub(super) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        Self::new_at(None).await
+    }
+
+    async fn new_at(version: Option<i64>) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -39,7 +43,11 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         Ok(Some(Self {
             pool,
             admin,
@@ -677,6 +685,247 @@ async fn paid_topup_survives_ten_deferrals_and_credits_once_after_unlock() -> Te
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(audits, (1, 0));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_worker_recovers_dead_paid_topups_on_the_original_claim() -> TestResult {
+    const RECOVERY_JOB: &str = "wallet.top_up.recover";
+    const TEST: &str =
+        "worker::tests::postgres_worker_recovers_dead_paid_topups_on_the_original_claim";
+    const SCHEMA: &str = "OTERYN_TEST_TOPUP_RECOVERY_SCHEMA";
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+        let pool = outbox::PgPoolOptions::new()
+            .connect_with(options.options([("search_path", schema)]))
+            .await?;
+        let mut registry = configured(pool.clone()).await?;
+        registry.schedules.retain(|kind, _| kind == RECOVERY_JOB);
+        let (first, second) = tokio::join!(registry.schedule(&pool), registry.schedule(&pool));
+        first?;
+        second?;
+        // Claims expire before the recovery slot runs. Two independent polls
+        // then contend for the original jobs that the slot made pending.
+        registry.batch(&pool).await?;
+        let (first, second) = tokio::join!(registry.batch(&pool), registry.batch(&pool));
+        first?;
+        second?;
+        return Ok(());
+    }
+    let db = Database::new_at(Some(20261202103000))
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (intent, lock) = locked_topup(&db).await?;
+    lock.commit().await?;
+    let (job_id, account): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT j.id,i.account_id FROM payment_intents i JOIN outbox j
+             ON j.kind='wallet.top_up' AND j.idempotency_key=i.id::text WHERE i.id=$1",
+    )
+    .bind(intent)
+    .fetch_one(&db.pool)
+    .await?;
+    let original = outbox::claim(&db.pool, 1, 60).await?.remove(0);
+    assert_eq!(original.id, job_id);
+    // Persist the result the old worker used to write at exhaustion.
+    query("UPDATE outbox SET max_attempts=1 WHERE id=$1")
+        .bind(job_id)
+        .execute(&db.pool)
+        .await?;
+    assert!(outbox::finish(&db.pool, &original, Some("top-up wallet refused"), false).await?);
+
+    // Old exhausted jobs can also exist beside the expiry of a crashed claim.
+    let mut sibling_jobs = Vec::new();
+    for case in [
+        "expired",
+        "live",
+        "refunded",
+        "malformed",
+        "wrong_key",
+        "refund",
+        "late_binding",
+    ] {
+        let sibling = Uuid::now_v7();
+        let state = if case == "refunded" {
+            "refunded"
+        } else {
+            "succeeded"
+        };
+        query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+               VALUES($1,$2,'test',$3,250,'PLN',$4)")
+            .bind(sibling).bind(account).bind(sibling.to_string()).bind(state).execute(&db.pool).await?;
+        query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+               VALUES(uuidv7(),$1,'fixed',1234,250,'PLN',$2)")
+            .bind(account).bind(sibling).execute(&db.pool).await?;
+        if case == "refund" {
+            let operation = Uuid::now_v7();
+            query("INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval)
+                   VALUES($1,$2,$3,'{}',repeat('0',64),false)")
+                .bind(operation).bind(account).bind(sibling).execute(&db.pool).await?;
+            query("INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,provider)
+                   VALUES($1,$2,$3,250,'PLN','test')")
+                .bind(operation).bind(sibling).bind(account).execute(&db.pool).await?;
+        }
+        let id: Uuid = query_scalar(
+            "INSERT INTO outbox (kind,idempotency_key,payload,state,attempts,max_attempts,last_error,leased_until)
+             VALUES('wallet.top_up',$1,jsonb_build_object('intent_id',$2::uuid,'account_id',$3::uuid,
+                'amount',$4::int,'currency','PLN'),$5,1,1,$6,
+                CASE $7 WHEN 'live' THEN now()+interval '1 hour'
+                        WHEN 'expired' THEN now()-interval '1 hour' END)
+             RETURNING id",
+        )
+        .bind(if case == "wrong_key" { "other".into() } else { sibling.to_string() })
+        .bind(sibling)
+        .bind(account)
+        .bind(if case == "malformed" { 999 } else { 250 })
+        .bind(if matches!(case, "live" | "expired") { "running" } else { "dead" })
+        .bind(match case {
+            "live" | "expired" => None,
+            "late_binding" => Some("top-up checkout missing"),
+            "refund" => Some("top-up refund approved"),
+            _ => Some("top-up wallet refused"),
+        })
+        .bind(case)
+        .fetch_one(&db.pool)
+        .await?;
+        sibling_jobs.push((case, sibling, id));
+    }
+    let run_worker = |payments, wallet| -> TestResult {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(SCHEMA, &db.schema)
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_PAYMENTS_ENABLED", payments)
+            .env("OTERYN_WALLET_ENABLED", wallet)
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&[result.stdout, result.stderr].concat())
+        );
+        Ok(())
+    };
+    let job_status = |id| {
+        sqlx::query_as::<_, (String, i32)>("SELECT state,attempts FROM outbox WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+    };
+    // Old retry backoff has elapsed. Fund to the ceiling as older adjustments could.
+    query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(job_id)
+        .execute(&db.pool)
+        .await?;
+    let max = oteryn_wallet::MAX_BALANCE;
+    let mut fund = db.pool.begin().await?;
+    query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(account)
+        .execute(&mut *fund)
+        .await?;
+    query(
+        "WITH op AS (
+             INSERT INTO wallet_operations(id,kind,account_id,amount)
+             VALUES(uuidv7(),'adjustment',$1,$2) RETURNING id)
+           INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+           SELECT uuidv7(),id,$1,$2,0 FROM op",
+    )
+    .bind(account)
+    .bind(max)
+    .execute(&mut *fund)
+    .await?;
+    fund.commit().await?;
+    // Apply the recovery index with exhausted jobs and posted wallet history present.
+    oteryn_db::migrate(&db.pool).await?;
+    for (payments, wallet) in [("false", "true"), ("true", "false")] {
+        run_worker(payments, wallet)?;
+        assert_eq!(job_status(job_id).await?, ("dead".into(), 1));
+        assert_eq!(
+            query_scalar::<_, i64>(
+                "SELECT count(*) FROM outbox WHERE kind=$1"
+            )
+            .bind(RECOVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?,
+            0
+        );
+    }
+    run_worker("true", "true")?;
+    assert_eq!(job_status(job_id).await?, ("pending".into(), 1));
+    let credit_count = || {
+        query_scalar::<_, i64>("SELECT count(*) FROM wallet_operations WHERE kind='top_up'")
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(
+        credit_count().await?,
+        0,
+        "capacity refusal rolled back all credit claims"
+    );
+    assert!(!outbox::renew(&db.pool, &original, 60).await?);
+    let (_, refund_intent, refund_job) = sibling_jobs
+        .iter()
+        .find(|(case, ..)| *case == "refund")
+        .copied()
+        .ok_or("missing refund fixture")?;
+    assert_eq!(job_status(refund_job).await?, ("dead".into(), 1));
+    query(
+        "UPDATE commerce_operations SET result=jsonb_build_object('refund_outcome','refused')
+           WHERE target_id=$1",
+    )
+    .bind(refund_intent)
+    .execute(&db.pool)
+    .await?;
+
+    let mut debit = db.pool.begin().await?;
+    query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *debit)
+        .await?;
+    let debit_id: Uuid = query_scalar(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount)
+               VALUES(uuidv7(),'adjustment',$1,-4936) RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&mut *debit)
+    .await?;
+    oteryn_wallet::debit_in(&mut debit, debit_id, account, 4936).await?;
+    debit.commit().await?;
+    query("UPDATE outbox SET run_after=now() WHERE kind='wallet.top_up' AND state='pending'")
+        .execute(&db.pool)
+        .await?;
+    // Queue another recovery run without waiting for the next schedule interval.
+    let recovery = db.enqueue(RECOVERY_JOB, "next-recovery-run", 5).await?;
+    run_worker("true", "false")?;
+    let waiting: bool = query_scalar(
+        "SELECT EXISTS(SELECT FROM outbox WHERE id=$1 AND state='pending' AND attempts=0)",
+    )
+    .bind(recovery)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(waiting, "disabled worker must preserve a pending recovery slot");
+    // Restart the worker after a debit frees space while the checkout remains paid.
+    run_worker("true", "true")?;
+    assert_eq!(job_status(job_id).await?, ("done".into(), 2));
+    for (case, _, job) in sibling_jobs {
+        let expected = match case {
+            "expired" | "late_binding" | "refund" => ("done".into(), 2),
+            "live" => ("running".into(), 1),
+            _ => ("dead".into(), 1),
+        };
+        assert_eq!(job_status(job).await?, expected, "{case}");
+    }
+    assert!(!outbox::finish(&db.pool, &original, Some("stale claim"), true).await?);
+    assert_eq!(credit_count().await?, 4);
+    let balance: i64 = query_scalar(
+        "SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(balance, max);
+    let audit: i64 =
+        query_scalar("SELECT count(*) FROM audit_log WHERE action='wallet.top_up.credited'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(audit, 4);
     db.close().await
 }
 

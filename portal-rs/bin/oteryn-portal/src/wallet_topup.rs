@@ -1,12 +1,14 @@
 //! Checkout-bound paid coin delivery. No conversion is inferred from money units.
 use crate::worker::{DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
-use oteryn_db::outbox::{Job, PgPool};
+use oteryn_db::outbox::{Cleanup, CleanupFuture, Job, PgPool};
 use oteryn_payments::TopUpJob;
 use oteryn_wallet::{self as wallet, AdjustmentKind, Ledger, WalletFlags};
 use serde_json::json;
 use sqlx::{Acquire, PgConnection, Row};
 use std::sync::Arc;
 use uuid::Uuid;
+
+pub(crate) const RECOVERY_JOB: &str = "wallet.top_up.recover";
 
 #[derive(Debug, Clone)]
 pub struct Delivery {
@@ -18,12 +20,60 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), String> {
     registry.register(
         "wallet.top_up",
         Arc::new(Delivery {
-            pool,
+            pool: pool.clone(),
             payments_enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
             wallet_enabled: std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true"),
         }),
-    )
+    )?;
+    registry.cleanup(RECOVERY_JOB, 60, Arc::new(Recovery(pool)))
 }
+
+#[derive(Debug)]
+struct Recovery(PgPool);
+
+impl Cleanup for Recovery {
+    fn clean(&self) -> CleanupFuture<'_> {
+        Box::pin(async { self.requeue().await.map_err(|error| error.to_string()) })
+    }
+}
+
+impl Recovery {
+    async fn requeue(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.0.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        // Keep each original job and its attempt counter, which fences old
+        // owners. The credit handler rechecks the intent, refund and capacity
+        // under their usual locks. A legacy generic refusal gets one new try.
+        sqlx::query(
+            "WITH eligible AS (
+                SELECT j.id FROM outbox j
+                JOIN payment_intents i ON i.id = CASE
+                    WHEN pg_input_is_valid(j.idempotency_key, 'uuid') THEN j.idempotency_key::uuid
+                END
+                JOIN store_web_topups t ON t.payment_intent_id=i.id
+                    AND (t.account_id,t.minor_units,t.currency)=(i.account_id,i.amount,i.currency)
+                WHERE j.kind='wallet.top_up' AND j.state='dead' AND j.run_after<=now()
+                  AND j.last_error IN ('top-up wallet refused', 'lease expired on final attempt',
+                                       'top-up checkout missing', 'top-up refund approved')
+                  AND i.state='succeeded' AND t.coins>0 AND j.idempotency_key=i.id::text
+                  AND j.payload=jsonb_build_object('intent_id',i.id,'account_id',i.account_id,
+                                                   'amount',i.amount,'currency',i.currency)
+                  AND NOT EXISTS (
+                      SELECT FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id
+                      WHERE r.intent_id=i.id AND
+                          (r.provider_reference IS NOT NULL OR o.result->>'refund_outcome' IS DISTINCT FROM 'refused')
+                  )
+                ORDER BY j.run_after,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED
+            )
+            UPDATE outbox j SET state='pending',run_after=now(),last_error=NULL,updated_at=now()
+            FROM eligible WHERE j.id=eligible.id",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+}
+
 impl Handler for Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move {
@@ -169,29 +219,32 @@ impl Delivery {
                 &format!("wallet-top-up:{}", payload.intent_id),
             )
             .await;
-        if matches!(
-            &credit,
-            Err(wallet::Error::Refused(wallet::Refusal::AccountDenied))
-        ) {
-            // Only new credits reach this gate. Read the shared policy reason
-            // under the retained identity lock, including a lock that just expired.
-            let restriction: Option<String> =
-                sqlx::query_scalar("SELECT account_value_restriction($1)")
-                    .bind(payload.account_id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|_| "top-up account restriction unavailable")?;
-            if matches!(
-                restriction.as_deref(),
-                None | Some("email_change_lock" | "termination_pending" | "sanction" | "ban")
-            ) {
-                tx.rollback()
-                    .await
-                    .map_err(|_| "top-up rollback unavailable")?;
-                return Ok(DeliveryOutcome::Deferred);
+        let defer = match &credit {
+            // A later debit or release of incoming capacity can make this fit.
+            Err(wallet::Error::Refused(wallet::Refusal::Overflow)) => true,
+            Err(wallet::Error::Refused(wallet::Refusal::AccountDenied)) => {
+                // Only new credits reach this gate. Read the shared policy
+                // reason under the identity lock, including a recent expiry.
+                let restriction: Option<String> =
+                    sqlx::query_scalar("SELECT account_value_restriction($1)")
+                        .bind(payload.account_id)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|_| "top-up account restriction unavailable")?;
+                matches!(
+                    restriction.as_deref(),
+                    None | Some("email_change_lock" | "termination_pending" | "sanction" | "ban")
+                )
             }
+            _ => false,
+        };
+        if defer {
+            tx.rollback()
+                .await
+                .map_err(|_| "top-up rollback unavailable")?;
+            return Ok(DeliveryOutcome::Deferred);
         }
-        credit.map_err(|_| "top-up wallet refused")?;
+        credit.map_err(|_| "top-up wallet delivery failed")?;
         tx.commit().await.map_err(|_| "top-up commit unavailable")?;
         Ok(DeliveryOutcome::Complete)
     }
