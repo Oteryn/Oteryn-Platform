@@ -142,7 +142,7 @@ impl RecoveryKeys {
         let actor = id.into();
         let id = actor.account;
         self.gate()?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, id, current).await?;
         if !actor.live(&mut tx).await? {
             return Err(Error::Rejected);
@@ -165,7 +165,7 @@ impl RecoveryKeys {
         let id = actor.account;
         self.gate()?;
         validate_key(raw)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, id, current).await?;
         if !actor.live(&mut tx).await? {
             return Err(Error::Rejected);
@@ -189,7 +189,7 @@ impl RecoveryKeys {
         let actor = id.into();
         let id = actor.account;
         self.gate()?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, id, current).await?;
         if !actor.live(&mut tx).await? {
             return Err(Error::Rejected);
@@ -234,7 +234,7 @@ impl RecoveryKeys {
         let hash = expensive(move || password::hash(&new_password))
             .await?
             .map_err(|_| Error::Unavailable)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         let id: Option<AccountId> =
             sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1 FOR UPDATE")
                 .bind(email)

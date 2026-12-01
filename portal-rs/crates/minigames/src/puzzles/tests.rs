@@ -1229,6 +1229,34 @@ async fn postgres_account_lock_wait_sheds_as_unavailable() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_answer_sheds_held_world_visibility_lock() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.publish(Kind::Quiz).await?;
+    let mut blocker = db.pool.begin().await?;
+    sqlx::query(
+        "SELECT key FROM world_visibility WHERE kind='synthetic-creature' AND key='wolf' FOR UPDATE",
+    )
+    .execute(&mut *blocker)
+    .await?;
+
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        db.service.answer(db.account, id, 1),
+    )
+    .await?;
+    assert!(matches!(answer, Err(Error::Unavailable)), "{answer:?}");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM puzzles_answers")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    blocker.rollback().await?;
+    assert!(db.service.answer(db.account, id, 1).await?.correct);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_answer_retains_visibility_fence_through_commit() -> TestResult {
     let started = std::time::Instant::now();
     let db = Database::new().await?.ok_or("PostgreSQL required")?;

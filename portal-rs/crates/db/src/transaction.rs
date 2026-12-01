@@ -43,17 +43,9 @@ where
     F: AsyncFnOnce(&mut BudgetTx) -> Result<T, E>,
     E: From<sqlx::Error>,
 {
-    let mut tx = pool.begin().await?;
-    crate::mutation_budget(&mut tx).await?;
-    sqlx::query(
-        "SELECT CASE WHEN current_setting('server_version_num')::integer >= 170000 \
-         THEN set_config('transaction_timeout', \
-         (greatest(1,ceil((current_setting('oteryn.mutation_deadline')::numeric-extract(epoch FROM clock_timestamp()))*1000))::bigint + $1)::text || 'ms', true) END",
-    )
-    .bind(TRANSACTION_GRACE_MS)
-    .execute(&mut *tx)
-    .await?;
-    let mut budget = BudgetTx { tx };
+    let mut budget = BudgetTx {
+        tx: begin_mutation(pool).await?,
+    };
     match work(&mut budget).await {
         Ok(value) => {
             budget.tx.commit().await?;
@@ -66,4 +58,27 @@ where
             Err(error)
         }
     }
+}
+
+/// Open a budgeted writer transaction for callers that manage commit and rollback.
+pub async fn begin_mutation(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    arm_mutation_budget(&mut tx).await?;
+    Ok(tx)
+}
+
+/// Start the shared mutation budget in a caller-owned transaction, including
+/// the server-side whole-transaction timeout where available. Call once before
+/// acquiring locks. Re-arm subsequent waits with `mutation_budget`.
+pub async fn arm_mutation_budget(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    crate::mutation_budget(tx).await?;
+    sqlx::query(
+        "SELECT CASE WHEN current_setting('server_version_num')::integer >= 170000 \
+         THEN set_config('transaction_timeout', \
+         (greatest(1,ceil((current_setting('oteryn.mutation_deadline')::numeric-extract(epoch FROM clock_timestamp()))*1000))::bigint + $1)::text || 'ms', true) END",
+    )
+    .bind(TRANSACTION_GRACE_MS)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
