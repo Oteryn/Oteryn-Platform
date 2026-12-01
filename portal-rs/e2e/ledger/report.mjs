@@ -65,12 +65,12 @@ for (const { crate, route, methods } of inventory.routes) {
   for (const method of methods) row('R', crate, [route, method], { method, route });
 }
 
-const formIdentity = ({action, method, operation}, button) =>
+const formIdentity = (action, method, button, operation) =>
   operation ? [action, method, button, operation.name, operation.value] : [action, method, button];
 
 for (const form of forms) {
   for (const button of form.buttons) {
-    const destination = row('F', form.crate, formIdentity(form, button), {
+    const destination = row('F', form.crate, formIdentity(form.action, form.method, button, form.operation), {
       method: form.method, route: form.route_pattern, action: form.action, button, templates: [],
       ...(form.operation && { operation: form.operation }),
     });
@@ -101,8 +101,9 @@ for (const file of hitFiles) {
     if (hit.status === null) continue;
     observe(rows.get(key('R', hit.route_pattern, hit.method)), hit);
     if (hit.form_action) {
-      for (const button of hit.form_action.buttons) {
-        observe(rows.get(key('F', hit.form_action.action, hit.method, button)), hit);
+      const { action, buttons, operation } = hit.form_action;
+      for (const button of buttons) {
+        observe(rows.get(key('F', ...formIdentity(action, hit.method, button, operation))), hit);
       }
     }
   }

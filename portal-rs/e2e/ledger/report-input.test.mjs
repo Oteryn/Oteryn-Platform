@@ -37,10 +37,11 @@ function fixture(t) {
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
   return {
     directory, env, capture,
-    run: () => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs')], { env, encoding: 'utf8' }),
+    run: (...args) => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs'), ...args], { env, encoding: 'utf8' }),
     saveResults: file => writeFileSync(file, JSON.stringify(results)),
-    saveHits: () => writeFileSync(join(directory, 'test-results/ledger/requests.jsonl'),
-      [200, 403].map(status => JSON.stringify({ ...hit, status })).join('\n') + '\n'),
+    saveHits: (rows = [{ status: 200 }, { status: 403 }], file = 'requests.jsonl') =>
+      writeFileSync(join(directory, 'test-results/ledger', file),
+        rows.map(row => JSON.stringify({ ...hit, ...row })).join('\n') + '\n'),
   };
 }
 
@@ -81,4 +82,61 @@ test('ledger reporter refuses missing Playwright results or request evidence', t
   assert.ok(report.stderr.includes(`No Playwright ledger evidence in ${join(directory, 'test-results/ledger')}`), report.stderr);
   assert.equal(existsSync(join(directory, 'ledger.json')), false);
   assert.equal(existsSync(join(directory, 'LEDGER.md')), false);
+});
+
+test('ledger reporter credits only the submitted operation in JSON, Markdown and the gate', t => {
+  const { directory, run, saveResults, saveHits } = fixture(t);
+  saveResults(join(directory, 'test-results/results.json'));
+
+  const forms = JSON.parse(readFileSync(new URL('./forms.json', import.meta.url)));
+  const operations = forms.filter(form => form.operation);
+  const submission = ({ action, method, route_pattern, buttons, operation }, status) => ({
+    method, route_pattern, status, form_action: { action, buttons, operation },
+  });
+  const loot = operations.find(form => form.operation.value === 'loot');
+  const assign = operations.find(form => form.operation.value === 'assign_ticket');
+  const missing = submission({ ...loot, operation: undefined }, 400);
+  const unknown = submission({ ...assign, operation: { ...assign.operation, value: 'unknown' } }, 422);
+  const report = () => JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8'));
+  const gate = () => {
+    const result = run('--gate');
+    assert.equal(result.status, 1, result.stderr);
+    return result.stderr.split('\n');
+  };
+  const operationRows = () => report().rows.filter(row => row.operation);
+
+  saveHits([missing, unknown, { status: 200, form_action: { action: '/search', buttons: [null] } }]);
+  const gaps = gate();
+  const search = report().rows.find(row => row.action === '/search' && row.button === null);
+  assert.deepEqual(search.evidence.map(hit => hit.status), [200]);
+  const originalRows = operationRows();
+  assert.ok(originalRows.length >= 15);
+  for (const row of originalRows) {
+    assert.deepEqual(row.evidence, [], row.id);
+    assert.ok(gaps.some(line => line.startsWith(`${row.id} `)), row.id);
+  }
+
+  saveHits([submission(loot, 200), submission(assign, 303), submission(assign, 403)], 'submissions.jsonl');
+  const remaining = gate();
+  const rows = operationRows();
+  assert.deepEqual(rows.map(row => row.id), originalRows.map(row => row.id));
+  const markdown = readFileSync(join(directory, 'LEDGER.md'), 'utf8').split('\n');
+  const expectedStatuses = new Map([['calculator=loot', [200]], ['action=assign_ticket', [303, 403]]]);
+  for (const row of rows) {
+    const label = `${row.operation.name}=${row.operation.value}`;
+    const statuses = expectedStatuses.get(label) ?? [];
+    assert.deepEqual(row.evidence.map(hit => hit.status), statuses, label);
+    assert.equal(row.hit, statuses.length > 0, label);
+    assert.equal(remaining.some(line => line.startsWith(`${row.id} `)), statuses.length === 0, label);
+    const entry = markdown.find(line => line.startsWith(`| ${row.id} |`));
+    assert.ok(entry.includes(label), label);
+    assert.ok(entry.endsWith(`| ${statuses.length ? 'Yes' : 'No'} | ${statuses.includes(403) ? 'Yes' : 'No'} |`), entry);
+  }
+
+  saveHits(operations.map(form => submission(form, 200)), 'submissions.jsonl');
+  const finalGaps = gate();
+  for (const row of operationRows()) {
+    assert.deepEqual(row.evidence.map(hit => hit.status), [200], row.id);
+    assert.ok(!finalGaps.some(line => line.startsWith(`${row.id} `)), row.id);
+  }
 });
