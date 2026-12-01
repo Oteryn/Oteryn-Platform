@@ -11,7 +11,7 @@
 <body class="op-theme" data-theme="dark">
 <main class="op-container op-stack">
   <h1>{{ self.t("operations") }}</h1>
-  <p><a href="/{{ lang }}/pass">{{ self.t("title") }}</a></p>
+  <p><a href="/admin?lang={{ lang }}">{{ self.t("staff-dashboard") }}</a></p>
   <section class="op-card op-stack">
     <h2>{{ self.t("availability") }}</h2>
     <dl>
@@ -40,7 +40,7 @@
   </section>
   <section class="op-card op-stack">
     <h2>{{ self.t("publish-season") }}</h2>
-    <form class="op-stack" method="post" action="/{{ lang }}/pass/operator">
+    <form class="op-stack" method="post" action="{{ action }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <label for="definition">{{ self.t("definition") }}</label>
       <textarea class="op-input" id="definition" name="definition" rows="10" spellcheck="false" required></textarea>

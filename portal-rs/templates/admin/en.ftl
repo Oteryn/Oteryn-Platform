@@ -634,3 +634,4 @@ hireling-status-intents = Unresolved Platform intents
 hireling-status-dispatch = Intents with a dead or missing outbox job
 hireling-status-note = A Platform intent or outbox state does not establish the outcome in Game.
 hireling-status-ledger-unavailable = Unavailable
+season-pass-operations = Season pass operations

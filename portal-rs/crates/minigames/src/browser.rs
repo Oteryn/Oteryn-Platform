@@ -85,10 +85,15 @@ pub(crate) async fn operation_deadline(
 ) -> axum::response::Response {
     let mut segments = req.uri().path().split('/').skip(1);
     let bounded = segments.next().is_some_and(|lang| !lang.is_empty())
-        && matches!(
-            segments.next(),
-            Some("puzzles" | "collection" | "collection-pvp" | "pass" | "league")
-        );
+        && match segments.next() {
+            Some("puzzles" | "collection" | "collection-pvp" | "pass" | "league") => true,
+            Some("admin") => {
+                segments.next() == Some("pass")
+                    && segments.next() == Some("operator")
+                    && segments.next().is_none()
+            }
+            _ => false,
+        };
     if bounded {
         deadline(req, next).await
     } else {
@@ -146,6 +151,10 @@ mod tests {
         let app = Router::new()
             .route("/{lang}/puzzles", get(|| async { StatusCode::OK }))
             .route("/{lang}/league", get(|| async { StatusCode::OK }))
+            .route(
+                "/{lang}/admin/pass/operator",
+                get(|| async { StatusCode::OK }),
+            )
             .layer(axum::middleware::from_fn(
                 |req: axum::extract::Request, next: axum::middleware::Next| async move {
                     // A stalled shared session/presentation dependency, outside the
@@ -159,12 +168,16 @@ mod tests {
         let puzzles = app
             .clone()
             .oneshot(Request::get("/invalid/puzzles").body(Body::empty())?);
-        let league = app.oneshot(Request::get("/en/league").body(Body::empty())?);
-        let (puzzles, league) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            tokio::try_join!(puzzles, league)
-        })
-        .await??;
-        for response in [puzzles, league] {
+        let league = app
+            .clone()
+            .oneshot(Request::get("/en/league").body(Body::empty())?);
+        let pass = app.oneshot(Request::get("/pl/admin/pass/operator").body(Body::empty())?);
+        let (puzzles, league, pass) =
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::try_join!(puzzles, league, pass)
+            })
+            .await??;
+        for response in [puzzles, league, pass] {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.headers()["cache-control"], "no-store");
         }

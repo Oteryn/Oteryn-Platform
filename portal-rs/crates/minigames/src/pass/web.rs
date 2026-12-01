@@ -4,7 +4,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{Method, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -39,7 +39,6 @@ struct Page {
     csrf: String,
     operation: Uuid,
     overview: Option<Overview>,
-    show_operator: bool,
     show_puzzles_link: bool,
 }
 pub(super) fn text(lang: &str, id: &str) -> String {
@@ -97,7 +96,6 @@ impl Page {
             csrf,
             operation: Uuid::now_v7(),
             overview,
-            show_operator: false,
             show_puzzles_link: crate::puzzles::configured_flags_from(lookup).daily_puzzles,
         }
     }
@@ -164,7 +162,8 @@ pub fn router<A: Authority + 'static, P: Payment + 'static, R: Rewards + 'static
 }
 /// Platform progress uses the account authority. Spending stays testing-only,
 /// and Game delivery stays unavailable until the Store adapter is qualified.
-pub fn configured_router(pool: PgPool) -> Router {
+/// The second result reports whether the staff publication route was mounted.
+pub fn configured_router(pool: PgPool) -> (Router, bool) {
     let enabled = std::env::var("OTERYN_SEASON_PASS_ENABLED").as_deref() == Ok("true");
     let testing = std::env::var("OTERYN_ENV").as_deref() == Ok("testing");
     let flags = Flags {
@@ -190,12 +189,11 @@ pub fn configured_router(pool: PgPool) -> Router {
         Unavailable,
     );
     let operator = operator::Operator::configured(pool.clone(), flags);
-    let player = router(pool, passes, flags, csrf.clone());
+    let player = router(pool, passes, flags, csrf);
     if let Some(operator) = operator {
-        let staff = operator.router(csrf);
-        player.layer(Extension(operator)).merge(staff)
+        (player.merge(operator.router()), true)
     } else {
-        player
+        (player, false)
     }
 }
 pub(super) async fn response_policy(
@@ -288,8 +286,6 @@ async fn page<A: Authority, P: Payment, R: Rewards>(
     Path(lang): Path<String>,
     State(passes): State<Arc<Passes<A, P, R>>>,
     session: Option<Extension<SignedInSession>>,
-    operator: Option<Extension<operator::Operator>>,
-    headers: HeaderMap,
 ) -> Response {
     if let Err(status) = locale(&lang) {
         return status.into_response();
@@ -302,11 +298,7 @@ async fn page<A: Authority, P: Payment, R: Rewards>(
         Err(Error::Unavailable) => (None, StatusCode::SERVICE_UNAVAILABLE),
         Err(error) => return refusal(lang, error),
     };
-    let mut page = Page::new(lang, session.csrf, overview);
-    if let Some(Extension(operator)) = operator {
-        page.show_operator = operator.show_link(&headers, session.account_id).await;
-    }
-    page.response(status)
+    Page::new(lang, session.csrf, overview).response(status)
 }
 
 #[derive(Debug, Deserialize)]

@@ -40,17 +40,20 @@ impl Operator {
         })
     }
 
-    pub(super) fn router(&self, mut csrf: CsrfConfig) -> Router {
-        csrf.trusted_origins
-            .push(format!("https://{}", self.host.to_ascii_lowercase()));
-        let mut sessions = SessionLayer::new(self.mfa.pool());
-        sessions.csrf = csrf;
+    pub(super) fn router(&self) -> Router {
+        let csrf = CsrfConfig {
+            trusted_origins: vec![format!("https://{}", self.host.to_ascii_lowercase())],
+            ..CsrfConfig::default()
+        };
+        let sessions = SessionLayer::new(self.mfa.pool());
         Router::new()
-            .route("/{lang}/pass/operator", get(status).post(publish))
+            .route("/{lang}/admin/pass/operator", get(status).post(publish))
             .layer(axum::middleware::from_fn_with_state(
                 sessions,
                 oteryn_web::session::middleware,
             ))
+            // The portal's outer browser configuration trusts the public origin.
+            .layer(Extension(csrf))
             .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
             .layer(tower_http::limit::RequestBodyLimitLayer::new(
                 MAX_FORM_BYTES,
@@ -71,19 +74,6 @@ impl Operator {
             .and_then(|host| host.to_str().ok())
             .is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
             && hosts.next().is_none()
-    }
-
-    pub(super) async fn show_link(&self, headers: &HeaderMap, account: Uuid) -> bool {
-        if !self.matches_host(headers) {
-            return false;
-        }
-        let pool = self.mfa.pool();
-        let Ok(mut connection) = pool.acquire().await else {
-            return false;
-        };
-        permitted(&mut connection, account, false)
-            .await
-            .unwrap_or(false)
     }
 
     async fn authorize(
@@ -108,7 +98,7 @@ impl Operator {
         .await?
         .flatten();
         let grant = grant.ok_or(Error::Denied)?;
-        if !permitted(tx, account, true).await?
+        if !permitted(tx, account).await?
             || !self
                 .mfa
                 .satisfied_in_transaction(tx, account, &grant)
@@ -120,26 +110,15 @@ impl Operator {
     }
 }
 
-async fn permitted(db: &mut PgConnection, account: Uuid, lock: bool) -> Result<bool> {
-    let permissions: Vec<String> = if lock {
-        sqlx::query_scalar(
-            "SELECT p.permission FROM account_roles r JOIN role_permissions p ON p.role_id=r.role_id
-             WHERE r.account_id=$1 AND p.permission=ANY($2) FOR SHARE OF r,p",
-        )
-        .bind(account)
-        .bind(&ACCESS[..])
-        .fetch_all(db)
-        .await?
-    } else {
-        sqlx::query_scalar(
-            "SELECT DISTINCT p.permission FROM account_roles r JOIN role_permissions p ON p.role_id=r.role_id
-             WHERE r.account_id=$1 AND p.permission=ANY($2)",
-        )
-        .bind(account)
-        .bind(&ACCESS[..])
-        .fetch_all(db)
-        .await?
-    };
+async fn permitted(db: &mut PgConnection, account: Uuid) -> Result<bool> {
+    let permissions: Vec<String> = sqlx::query_scalar(
+        "SELECT p.permission FROM account_roles r JOIN role_permissions p ON p.role_id=r.role_id
+         WHERE r.account_id=$1 AND p.permission=ANY($2) FOR SHARE OF r,p",
+    )
+    .bind(account)
+    .bind(&ACCESS[..])
+    .fetch_all(db)
+    .await?;
     Ok(ACCESS
         .iter()
         .all(|needed| permissions.iter().any(|p| p == needed)))
@@ -178,6 +157,7 @@ struct ScheduledSeason {
 )]
 struct StatusPage {
     lang: String,
+    action: String,
     csrf: String,
     paid: bool,
     seasons: Vec<ScheduledSeason>,
@@ -217,6 +197,7 @@ async fn status(
         tx.commit().await?;
         Ok::<_, Error>(StatusPage {
             lang: lang.clone(),
+            action: publication_path(&lang),
             csrf: session.csrf_token().await?,
             paid: operator.flags.paid,
             seasons,
@@ -242,9 +223,13 @@ async fn publish(
         return status.into_response();
     }
     match operator.publish(&session, &form.definition).await {
-        Ok(()) => Redirect::to(&format!("/{lang}/pass/operator")).into_response(),
+        Ok(()) => Redirect::to(&publication_path(&lang)).into_response(),
         Err(error) => web::refusal(lang, error),
     }
+}
+
+fn publication_path(lang: &str) -> String {
+    format!("/{lang}/admin/pass/operator")
 }
 
 impl Operator {
@@ -407,8 +392,8 @@ mod tests {
                 ..Flags::default()
             },
         };
-        let app = operator.router(CsrfConfig::default());
-        let path = "/en/pass/operator";
+        let app = operator.router();
+        let path = "/en/admin/pass/operator";
         let season = Uuid::now_v7();
         let start = OffsetDateTime::now_utc() + Duration::days(45);
         let definition = serde_json::json!({

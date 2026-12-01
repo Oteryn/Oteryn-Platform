@@ -197,12 +197,16 @@ struct PortalNavigation {
     console_enabled: bool,
     tickets_enabled: bool,
     commerce_enabled: bool,
+    season_pass_publication: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PrivilegedGrantsEnabled;
 
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+pub fn configured_router(
+    pool: PgPool,
+    season_pass_publication: bool,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let reports_enabled = std::env::var("OTERYN_REPORTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_REPORTS_PENDING_LIMIT").map_or(true, |v| {
             v.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
@@ -231,6 +235,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         console_enabled: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
         tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
         commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
+        season_pass_publication,
     })))
 }
 
@@ -1205,6 +1210,20 @@ async fn section_links<A: AccountStateReader>(
                 Err(Error::Denied) => (),
                 Err(error) => return Err(error),
             }
+        }
+    }
+    if nav.season_pass_publication {
+        match auth.check(context, Permission::PublishEvents).await {
+            Ok(()) => links.push((
+                if lang == "pl" {
+                    "/pl/admin/pass/operator"
+                } else {
+                    "/en/admin/pass/operator"
+                },
+                text(lang, "season-pass-operations"),
+            )),
+            Err(Error::Denied) => (),
+            Err(error) => return Err(error),
         }
     }
     if nav.tickets_enabled && support {

@@ -362,7 +362,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // module routes on the same paths never overlap with them.
             let app = app.merge(oteryn_web::seo::router(seo));
             let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
-            let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
+            let (admin, pass) = admin_and_pass_routes(db.clone())?;
+            let app = app.merge(admin);
             let app = app.merge(oteryn_admin::status::configured_router(db.clone())?);
             let app = app.merge(oteryn_downloads::admin::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::analytics::configured_router(db.clone())?);
@@ -575,7 +576,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
             ));
             let app = app.merge(oteryn_wiki::places::configured_with_catalog(db.clone()));
-            let app = app.merge(oteryn_minigames::pass::web::configured_router(db.clone()));
+            let app = app.merge(pass);
             let app = app.merge(oteryn_minigames::league::web::configured_router(db.clone()));
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
@@ -1175,6 +1176,16 @@ mod browser_configuration_tests {
 
 #[cfg(test)]
 mod large_pages_tests;
+
+fn admin_and_pass_routes(
+    pool: sqlx::PgPool,
+) -> Result<(axum::Router, axum::Router), Box<dyn std::error::Error>> {
+    let (pass, publication_mounted) = oteryn_minigames::pass::web::configured_router(pool.clone());
+    Ok((
+        oteryn_admin::web::configured_router(pool, publication_mounted)?,
+        pass,
+    ))
+}
 
 /// Last browser composition layer shares one validated policy across module adapters.
 fn with_proxy_policy(

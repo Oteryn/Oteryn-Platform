@@ -789,6 +789,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
             console_enabled: true,
             tickets_enabled: true,
             commerce_enabled: true,
+            season_pass_publication: false,
         }));
     let links = [
         ("/console/dashboard", Permission::GameOpsRead),

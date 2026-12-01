@@ -160,7 +160,6 @@ public G /{lang}/news
 public G /{lang}/news/rss.xml
 public G /{lang}/news/{slug}
 public G /{lang}/news/{slug}/discussion
-public G /{lang}/pass/operator
 public G /{lang}/start
 public G /{lang}/stats
 public G /{lang}/status
@@ -240,7 +239,6 @@ public P /{lang}/forum/actions/{action}
 public P /{lang}/league/prediction
 public P /{lang}/news/{slug}/discussion
 public P /{lang}/news/{slug}/discussion/{id}/edit
-public P /{lang}/pass/operator
 public P /{lang}/pass/{season}/progress
 public P /{lang}/status/notices
 public P /{lang}/support/tickets/{id}/attachments
