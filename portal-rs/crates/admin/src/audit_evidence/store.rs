@@ -225,10 +225,8 @@ pub(super) async fn export(
     read_committed.execute(&mut *tx).await?;
     rbac::mutation_budget(&mut tx).await?;
     const PERMISSIONS: &[Permission] = &[Permission::Access, Permission::ViewAudit];
-    for &permission in PERMISSIONS {
-        authority.check(&mut tx, actor, permission).await?;
-    }
     let locked_day = day.to_owned();
+    // Durable authorization locks credentials after the actor, evidence day and RBAC fence.
     rbac::authorize_mutation_with_resources_domain(
         &mut tx,
         &[],

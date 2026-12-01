@@ -1286,3 +1286,220 @@ async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestR
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     db.close().await
 }
+
+const EVIDENCE_PATH: &str = "/admin/audit-evidence";
+
+fn evidence_post(
+    cookie: &str,
+    csrf: &str,
+    day: &str,
+    lang: &str,
+) -> Result<Request<Body>, axum::http::Error> {
+    Request::post(EVIDENCE_PATH)
+        .header("host", "staff.test")
+        .header("origin", "https://staff.test")
+        .header("cookie", cookie)
+        .header("accept-language", lang)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("_csrf={csrf}&day={day}")))
+}
+
+async fn closed_evidence_day(pool: &PgPool) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT ((clock_timestamp() AT TIME ZONE 'UTC')::date - 1)::text")
+        .fetch_one(pool)
+        .await
+}
+
+async fn blocked_backend(db: &Fixture, blocker: i32) -> TestResult<i32> {
+    let waiter = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE application_name=$1 AND datname=current_database()
+                   AND wait_event_type='Lock' AND $2=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(&db.schema)
+            .bind(blocker)
+            .fetch_optional(&db.root)
+            .await?;
+            if let Some(pid) = pid {
+                return Ok::<_, sqlx::Error>(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| format!("no request in {} waited on backend {blocker}", db.schema))??;
+    Ok(waiter)
+}
+
+#[tokio::test]
+async fn postgres_evidence_export_serializes_with_same_session_role_edit() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(4).await?;
+    insert_account(&db, db.actor.account, "active").await?;
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('evidence_race') RETURNING id")
+            .fetch_one(&db.pool)
+            .await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let day = closed_evidence_day(&db.pool).await?;
+    let entry: Uuid = sqlx::query_scalar(
+        "INSERT INTO audit_log (action, target, before, after, request_id, created_at)
+         VALUES ('test.evidence', 'closed-day', '{}', '{}', uuidv7(),
+                 $1::text::date::timestamp AT TIME ZONE 'UTC') RETURNING id",
+    )
+    .bind(&day)
+    .fetch_one(&db.pool)
+    .await?;
+
+    // Pause the real role edit at its fence, with the actor account already locked.
+    let mut fence = db.root.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(71010)")
+        .execute(&mut *fence)
+        .await?;
+    let fence_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *fence)
+        .await?;
+    let edit = Request::post("/admin/roles")
+        .header("host", "staff.test")
+        .header("origin", "https://staff.test")
+        .header("cookie", &cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "_csrf={csrf}&action=set-permissions&role={role}&permissions=admin.access"
+        )))?;
+    let routes = app(&db);
+    let edit_task = tokio::spawn(routes.clone().oneshot(edit));
+    let editor_pid = blocked_backend(&db, fence_pid).await?;
+
+    let export_task = tokio::spawn(routes.oneshot(evidence_post(&cookie, &csrf, &day, "en")?));
+    blocked_backend(&db, editor_pid).await?;
+    fence.commit().await?;
+
+    let edit = edit_task.await??;
+    let export = export_task.await??;
+    assert_eq!(
+        (edit.status(), export.status()),
+        (StatusCode::SEE_OTHER, StatusCode::OK),
+        "both requests must complete without a lock failure"
+    );
+    let persisted_permission: String =
+        sqlx::query_scalar("SELECT permission FROM role_permissions WHERE role_id=$1")
+            .bind(role)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(persisted_permission, "admin.access");
+    let body = to_bytes(export.into_body(), 100_000).await?;
+    let evidence: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(evidence["entries"][0]["record"]["id"], entry.to_string());
+    let (head, count): (String, i32) = sqlx::query_as(
+        "SELECT encode(head, 'hex'), entry_count FROM audit_evidence_seals WHERE day=$1::text::date",
+    )
+    .bind(&day)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(count, 1);
+    assert_eq!(evidence["head"], head);
+
+    let replay = app(&db)
+        .oneshot(evidence_post(&cookie, &csrf, &day, "pl")?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(to_bytes(replay.into_body(), 100_000).await?, body);
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+         WHERE actor=$1 AND action='audit.evidence.exported' AND target=$2 AND after->>'head'=$3",
+    )
+    .bind(db.actor.account)
+    .bind(&day)
+    .bind(&head)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(audit_count, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_evidence_export_refuses_bad_input_and_revoked_session() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(4).await?;
+    insert_account(&db, db.actor.account, "active").await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let day = closed_evidence_day(&db.pool).await?;
+    let routes = app(&db);
+    let disabled = router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        Session(db.actor.account, db.pool.clone()),
+        PortalIdentity::configured(db.pool.clone()),
+    );
+
+    for lang in ["pl", "en"] {
+        for path in ["/admin", EVIDENCE_PATH] {
+            let request = || {
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .header("accept-language", lang)
+                    .body(Body::empty())
+            };
+            let off = disabled.clone().oneshot(request()?).await?;
+            assert_eq!(off.status(), StatusCode::NOT_FOUND);
+            let page = routes.clone().oneshot(request()?).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 200_000).await?.to_vec())?;
+            let link_attribute = if path == "/admin" { "href" } else { "action" };
+            assert!(html.contains(&format!("{link_attribute}=\"{EVIDENCE_PATH}\"")));
+            assert!(html.contains(&crate::web::text(lang, "audit-evidence-title")));
+        }
+        let bad_date = routes
+            .clone()
+            .oneshot(evidence_post(&cookie, &csrf, "2026-02-29", lang)?)
+            .await?;
+        assert_eq!(bad_date.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            to_bytes(bad_date.into_body(), 4096).await?,
+            crate::web::text(lang, "audit-evidence-invalid")
+        );
+        let off = disabled
+            .clone()
+            .oneshot(evidence_post(&cookie, &csrf, &day, lang)?)
+            .await?;
+        assert_eq!(off.status(), StatusCode::NOT_FOUND);
+    }
+
+    let bad_csrf = routes
+        .clone()
+        .oneshot(evidence_post(&cookie, "invalid", &day, "en")?)
+        .await?;
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+    let response = crate::test_staff::race_session_revocation(
+        &db.pool,
+        db.actor.account,
+        routes.oneshot(evidence_post(&cookie, &csrf, &day, "en")?),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        to_bytes(response.into_body(), 4096).await?,
+        crate::web::text("en", "audit-evidence-denied")
+    );
+    let writes: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_evidence_seals),
+                (SELECT count(*) FROM audit_log WHERE action='audit.evidence.exported')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(writes, (0, 0));
+
+    let (cookie, csrf) = browser(&db).await?;
+    let retry = app(&db)
+        .oneshot(evidence_post(&cookie, &csrf, &day, "en")?)
+        .await?;
+    assert_eq!(retry.status(), StatusCode::OK);
+    db.close().await
+}
