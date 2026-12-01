@@ -6,6 +6,7 @@ use crate::{
         AccountState, AccountStateReader, AccountStateUnavailable, Authorizer, Change,
         CheckContext, Error, Permission,
         privileged_grants::{self, PendingGrant},
+        staff::InvitationKey,
     },
 };
 use askama::Template;
@@ -167,6 +168,7 @@ pub(crate) struct Panel<I, A> {
     /// Set for feature routes wrapped by [`guarded`]; the panel itself picks per path.
     required: Vec<Permission>,
     players_enabled: bool,
+    invitation_key: Option<InvitationKey>,
     identity: I,
     pub(crate) auth: Arc<Authorizer<A>>,
     pub(crate) pool: PgPool,
@@ -327,6 +329,7 @@ fn guarded_with_authorizer<I: StaffSession, A: AccountStateReader + 'static>(
         config,
         required: permissions.to_vec(),
         players_enabled: false,
+        invitation_key: None,
         identity,
         auth: Arc::new(auth),
         pool,
@@ -363,10 +366,16 @@ fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![config.csrf_origin()];
     let admin_csrf = session.csrf.clone();
+    let invitation_key = if config.admin_panel {
+        invitations::configured_key()
+    } else {
+        None
+    };
     let state = Arc::new(Panel {
         config,
         required: Vec::new(),
         players_enabled,
+        invitation_key,
         identity,
         auth: Arc::new(Authorizer::new(pool.clone(), accounts)),
         pool: pool.clone(),
@@ -922,7 +931,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     };
     let invitations_label = match (
         invitations::allowed(&s, context, Permission::ListStaffInvites).await,
-        invitations::allowed(&s, context, Permission::CreateStaffInvite).await,
+        if s.invitation_key.is_some() {
+            invitations::allowed(&s, context, Permission::CreateStaffInvite).await
+        } else {
+            Ok(false)
+        },
     ) {
         (Ok(true), _) | (_, Ok(true)) => Some(text(lang, "invite-title")),
         (Ok(false), Ok(false)) => None,

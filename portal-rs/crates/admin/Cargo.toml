@@ -15,6 +15,7 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 uuid = { version = "1", features = ["v7", "serde"] }
 serde_json = "1"
 jsonschema = { version = "0.61.2", default-features = false }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "ring"] }
 thiserror = "2"
 tracing = "0.1.44"
 

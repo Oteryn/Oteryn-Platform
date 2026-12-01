@@ -2,7 +2,7 @@
 //! Delivery is at least once: a crash after SMTP acceptance and before outbox acknowledgement can resend the message.
 use crate::worker::{Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use oteryn_admin::rbac::staff::{self, InvitationKey};
+use oteryn_admin::rbac::staff::{self, InvitationKey, delivery::MailConfig};
 use oteryn_identity::verify::token_hash;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -18,50 +18,15 @@ impl std::fmt::Debug for Mailer {
         f.write_str("RegistrationMailer([redacted])")
     }
 }
-/// Mail settings whose presence means delivery is expected. With none of them
-/// registration delivery is off: serve refuses registration and the worker
-/// keeps queued verification jobs as a disabled consumer. Any partial set is a
-/// configuration error that refuses startup.
-const MAIL_SETTINGS: [&str; 7] = [
-    "OTERYN_SMTP_HOST",
-    "OTERYN_SMTP_PORT",
-    "OTERYN_SMTP_TLS_MODE",
-    "OTERYN_SMTP_USERNAME",
-    "OTERYN_SMTP_PASSWORD",
-    "OTERYN_SMTP_FROM",
-    "OTERYN_MAIL_FROM",
-];
-fn mail_configured() -> bool {
-    MAIL_SETTINGS
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
-}
 pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    if !mail_configured() {
+    let Some(MailConfig { smtp, from, origin }) = MailConfig::from_env()? else {
         return Ok(());
-    }
-    let host =
-        std::env::var("OTERYN_SMTP_HOST").map_err(|_| "registration SMTP host is required")?;
-    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
-    let uri: axum::http::Uri = origin.parse()?;
-    if uri.scheme_str() != Some("https")
-        || uri.authority().is_none()
-        || uri.path() != "/"
-        || uri.query().is_some()
-    {
-        return Err("registration mail origin must be an HTTPS origin".into());
-    }
-    let smtp = oteryn_notify::smtp::transport(
-        &host,
-        std::env::var("OTERYN_SMTP_USERNAME")?,
-        std::env::var("OTERYN_SMTP_PASSWORD")?,
-    )
-    .map_err(|_| "SMTP configuration invalid")?;
+    };
     let mailer = Arc::new(Mailer {
         pool,
         smtp,
-        from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
-        origin: origin.trim_end_matches('/').into(),
+        from,
+        origin,
     });
     registry.register("email.verify", mailer.clone())?;
     if InvitationKey::configured().is_some() {
@@ -216,6 +181,135 @@ impl Handler for Mailer {
 mod tests {
     use super::*;
     use crate::reset_http::tests::db;
+
+    #[tokio::test]
+    async fn registration_worker_admits_only_valid_mail_configuration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CASE: &str = "TEST_REGISTRATION_WORKER_MAIL_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
+            let mut registry = Registry::default();
+            assert_eq!(ready(pool.clone()), case == "valid");
+            assert_eq!(
+                register(&mut registry, pool.clone()).is_ok(),
+                matches!(case.as_str(), "valid" | "off")
+            );
+            if case == "valid" {
+                // A second registration collides only if the first call installed a consumer.
+                assert!(register(&mut registry, pool).is_err());
+            }
+            return Ok(());
+        }
+
+        for (case, setting, value) in [
+            ("off", "OTERYN_PUBLIC_ORIGIN", "https://portal.test/"),
+            ("tls", "OTERYN_SMTP_TLS_MODE", "plain"),
+            (
+                "fragment",
+                "OTERYN_PUBLIC_ORIGIN",
+                "https://portal.test/#fragment",
+            ),
+            ("credentials", "OTERYN_SMTP_PASSWORD", ""),
+            ("valid", "OTERYN_PUBLIC_ORIGIN", "https://portal.test/"),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", "registration_delivery::tests::registration_worker_admits_only_valid_mail_configuration", "--nocapture"])
+                .env(CASE, case)
+                .env_remove("OTERYN_SMTP_FROM")
+                .env_remove("OTERYN_SMTP_TLS_MODE")
+                .env_remove("OTERYN_SMTP_PORT")
+                .env_remove("OTERYN_SMTP_HOST")
+                .env_remove("OTERYN_SMTP_USERNAME")
+                .env_remove("OTERYN_SMTP_PASSWORD")
+                .env_remove("OTERYN_MAIL_FROM")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test/")
+                .env("OTERYN_MFA_KEY", "ab".repeat(32));
+            if case != "off" {
+                command.envs([
+                    ("OTERYN_SMTP_HOST", "smtp.example.test"),
+                    ("OTERYN_SMTP_USERNAME", "test-user"),
+                    ("OTERYN_SMTP_PASSWORD", "test-password"),
+                    ("OTERYN_MAIL_FROM", "portal@example.test"),
+                ]);
+            }
+            let status = command.env(setting, value).status()?;
+            assert!(status.success(), "registration worker mail case {case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registration_worker_reclaims_expired_invitation_job_after_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "TEST_REGISTRATION_WORKER_RESTART";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "registration_delivery::tests::registration_worker_reclaims_expired_invitation_job_after_restart", "--nocapture"])
+                .env(CHILD, "1")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test/")
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "test-user")
+                .env("OTERYN_SMTP_PASSWORD", "test-password")
+                .env("OTERYN_SMTP_TLS_MODE", "starttls")
+                .env_remove("OTERYN_SMTP_PORT")
+                .env("OTERYN_MAIL_FROM", "portal@example.test")
+                .env("OTERYN_MFA_KEY", "ab".repeat(32))
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let db = db::Database::open()
+            .await?
+            .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+        let inviter: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status)
+             VALUES ('inviter@example.test','unused','pl','active') RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+
+        // Restore the durable state left by a previous worker's abandoned lease.
+        let id = uuid::Uuid::parse_str("019ad000-0000-7000-8000-000000000001")?;
+        // Hash of the v1 token for this ID and the fixture's MFA key.
+        sqlx::query(
+            "INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,created_at,expires_at)
+             SELECT $1,$2,'recipient@example.test',id,'pl',
+                    decode('0f079ad481821941717427d26a1dbebc705871ecb7c963091fea632b3023088c','hex'),
+                    now()-interval '2 days',now()+interval '1 day'
+             FROM roles WHERE key='support'",
+        ).bind(id).bind(inviter).execute(&db.pool).await?;
+        let key = InvitationKey::configured().ok_or("fixture invitation key missing")?;
+        let mail = staff::mail(&db.pool, &key, id, "https://portal.test")
+            .await?
+            .ok_or("missing live fixture invitation")?;
+        assert!(
+            mail.body
+                .contains("https://portal.test/pl/staff-invitation?token=")
+        );
+        sqlx::query("UPDATE staff_invitations SET expires_at=now()-interval '1 day' WHERE id=$1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO outbox(kind,payload,idempotency_key,state,attempts,leased_until)
+             VALUES ($1,jsonb_build_object('invitation',$2::uuid),$2::uuid::text,'running',1,now()-interval '1 minute')",
+        ).bind(staff::MAIL_JOB).bind(id).execute(&db.pool).await?;
+        let mut registry = Registry::default();
+        register(&mut registry, db.pool.clone())?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+        assert_eq!(registry.batch(&db.pool).await?, 0);
+        let result: (String, i32) = sqlx::query_as(
+            "SELECT state,attempts FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+        )
+        .bind(staff::MAIL_JOB)
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(result, ("done".into(), 2));
+        db.close().await
+    }
 
     #[tokio::test]
     async fn unavailable_delivery_blocks_resend_aliases() -> Result<(), Box<dyn std::error::Error>>
@@ -484,7 +578,7 @@ mod account_exists_tests {
 }
 
 pub fn ready(pool: PgPool) -> bool {
-    mail_configured() && register(&mut Registry::default(), pool).is_ok()
+    MailConfig::configured() && register(&mut Registry::default(), pool).is_ok()
 }
 
 /// Apply the same startup decision used by navigation. Keep delivery-dependent

@@ -10,6 +10,8 @@ use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub mod delivery;
+
 pub const MAIL_JOB: &str = "email.staff_invitation";
 const INVITATION_LIMIT: i64 = 50;
 

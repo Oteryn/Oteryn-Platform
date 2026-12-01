@@ -24,6 +24,12 @@ use uuid::Uuid;
 
 pub(super) const PATH: &str = "/admin/roles/invitations";
 
+pub(super) fn configured_key() -> Option<InvitationKey> {
+    let key = InvitationKey::configured()?;
+    staff::delivery::MailConfig::from_env().ok().flatten()?;
+    Some(key)
+}
+
 pub(super) async fn allowed<A: AccountStateReader>(
     panel: &Panel<impl StaffSession, A>,
     actor: CheckContext,
@@ -72,12 +78,13 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
     let can_list = allowed(&panel, actor, Permission::ListStaffInvites)
         .await
         .map_err(unavailable)?;
-    let can_create = allowed(&panel, actor, Permission::CreateStaffInvite)
+    let may_create = allowed(&panel, actor, Permission::CreateStaffInvite)
         .await
         .map_err(unavailable)?;
-    if !can_list && !can_create {
+    if !can_list && !may_create {
         return Err(StatusCode::FORBIDDEN);
     }
+    let can_create = may_create && panel.invitation_key.is_some();
     let can_revoke = can_list
         && allowed(&panel, actor, Permission::RevokeStaffInvite)
             .await
@@ -103,6 +110,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
     let notice = match query.result.as_deref() {
         Some("created") => Some("invite-created"),
         Some("revoked") => Some("invite-revoked"),
+        _ if may_create && !can_create => Some("invite-service-unavailable"),
         _ => None,
     };
     Ok(oteryn_web::render(&ListPage {
@@ -142,16 +150,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
             return admin_notice(lang, status, "invite-invalid-input");
         }
     };
-    let mail_configured = [
-        "OTERYN_SMTP_HOST",
-        "OTERYN_SMTP_USERNAME",
-        "OTERYN_SMTP_PASSWORD",
-        "OTERYN_MAIL_FROM",
-        "OTERYN_PUBLIC_ORIGIN",
-    ]
-    .into_iter()
-    .all(|setting| std::env::var_os(setting).is_some_and(|value| !value.is_empty()));
-    let Some(key) = InvitationKey::configured().filter(|_| mail_configured) else {
+    let Some(key) = panel.invitation_key.as_ref() else {
         return admin_notice(
             lang,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -164,7 +163,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
         days: form.days,
         locale: lang,
     };
-    match staff::create(&panel.pool, &auth, actor, &key, input).await {
+    match staff::create(&panel.pool, &auth, actor, key, input).await {
         Ok(_) => Redirect::to("/admin/roles/invitations?result=created").into_response(),
         Err(error) => admin_error(lang, error),
     }

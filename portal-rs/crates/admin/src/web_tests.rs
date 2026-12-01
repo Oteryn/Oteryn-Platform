@@ -915,6 +915,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
         config: PanelConfig::default(),
         required: Vec::new(),
         players_enabled: false,
+        invitation_key: None,
         identity: Identity(identity),
         auth: Arc::new(Authorizer::new(pool.clone(), Identity(identity))),
         pool: pool.clone(),

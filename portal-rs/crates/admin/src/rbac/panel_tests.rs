@@ -1286,3 +1286,309 @@ async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestR
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     db.close().await
 }
+
+const STAFF_MAIL_CASE: &str = "TEST_STAFF_INVITATION_MAIL_CASE";
+
+fn run_staff_mail_cases(test: &str, cases: &[(&str, &str, &str)]) -> TestResult {
+    // Give each configuration its own process without mutating the test runner's environment.
+    for (case, setting, value) in cases {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(STAFF_MAIL_CASE, case)
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test/")
+            .env("OTERYN_SMTP_HOST", "smtp.example.test")
+            .env("OTERYN_SMTP_USERNAME", "test-user")
+            .env("OTERYN_SMTP_PASSWORD", "test-password")
+            .env("OTERYN_SMTP_TLS_MODE", "implicit")
+            .env("OTERYN_SMTP_PORT", "2465")
+            .env("OTERYN_MAIL_FROM", "portal@example.test")
+            .env("OTERYN_MFA_KEY", "ab".repeat(32))
+            .env(setting, value)
+            .status()?;
+        assert!(status.success(), "staff invitation mail case {case}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_invitation_requires_deliverable_mail() -> TestResult {
+    let Ok(case) = std::env::var(STAFF_MAIL_CASE) else {
+        return run_staff_mail_cases(
+            "rbac::panel_tests::postgres_staff_invitation_requires_deliverable_mail",
+            &[
+                ("http", "OTERYN_PUBLIC_ORIGIN", "http://portal.test"),
+                (
+                    "fragment",
+                    "OTERYN_PUBLIC_ORIGIN",
+                    "https://portal.test/#fragment",
+                ),
+                ("tls", "OTERYN_SMTP_TLS_MODE", "plain"),
+                ("port", "OTERYN_SMTP_PORT", "0"),
+                ("sender", "OTERYN_MAIL_FROM", "not-an-address"),
+                ("key", "OTERYN_MFA_KEY", "bad-key"),
+                ("valid", "OTERYN_SMTP_TLS_MODE", "implicit"),
+            ],
+        );
+    };
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(3).await?;
+    let actor = db.actor.account;
+    insert_account(&db, actor, "active").await?;
+    let support: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+        .fetch_one(&db.pool)
+        .await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let app = app(&db);
+    let path = "/admin/roles/invitations";
+    let post_invite = |routes: Router, lang: &str, role: Uuid, csrf: &str| {
+        let request = Request::post(path)
+            .header("host", "staff.test")
+            .header("cookie", &cookie)
+            .header("x-csrf-token", csrf)
+            .header("origin", "https://staff.test")
+            .header("accept-language", lang)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "email={lang}%40example.test&role={role}&days=7"
+            )));
+        async move { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(routes.oneshot(request?).await?) }
+    };
+
+    let valid = case == "valid";
+    for lang in ["en", "pl"] {
+        if valid {
+            let (first, second) = tokio::join!(
+                post_invite(app.clone(), lang, support, &csrf),
+                post_invite(app.clone(), lang, support, &csrf)
+            );
+            let (first, second) = (first?, second?);
+            let (response, duplicate) = if first.status() == StatusCode::SEE_OTHER {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.headers()["location"],
+                format!("{path}?result=created")
+            );
+            assert_eq!(
+                post_invite(app.clone(), lang, support, &csrf)
+                    .await?
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        } else {
+            let response = post_invite(app.clone(), lang, support, &csrf).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}/{lang}"
+            );
+            let body = to_bytes(response.into_body(), 100_000).await?;
+            let body = std::str::from_utf8(&body)?;
+            assert!(body.contains(&crate::web::text(lang, "invite-service-unavailable")));
+        }
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .header("accept-language", lang)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 100_000).await?;
+        let body = std::str::from_utf8(&body)?;
+        assert_eq!(body.contains(&format!("action=\"{path}\"")), valid);
+        if valid {
+            assert!(body.contains(&format!("{lang}@example.test")));
+        } else {
+            assert!(body.contains(&crate::web::text(lang, "invite-service-unavailable")));
+        }
+    }
+
+    if valid {
+        let disabled = router(
+            db.pool.clone(),
+            PanelConfig {
+                admin_panel: false,
+                host: "staff.test".into(),
+            },
+            Session(actor, db.pool.clone()),
+            PortalIdentity::configured(db.pool.clone()),
+        );
+        assert_eq!(
+            post_invite(disabled.clone(), "en", support, &csrf)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        for path in ["/admin/roles", path] {
+            assert_eq!(
+                disabled
+                    .clone()
+                    .oneshot(
+                        Request::get(path)
+                            .header("host", "staff.test")
+                            .header("cookie", &cookie)
+                            .body(Body::empty())?
+                    )
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            post_invite(app.clone(), "en", support, "invalid")
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let admin: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(
+            post_invite(app, "en", admin, &csrf).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM staff_invitations),
+                (SELECT count(*) FROM outbox WHERE kind = 'email.staff_invitation'),
+                (SELECT count(*) FROM audit_log WHERE action = 'rbac.invitation.created')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let expected = if valid { 2 } else { 0 };
+    assert_eq!(counts, (expected, expected, expected));
+    if valid {
+        let committed: Vec<(String, String)> = sqlx::query_as(
+            "SELECT i.locale, i.email FROM staff_invitations i
+             JOIN outbox o ON o.kind = 'email.staff_invitation'
+                 AND o.payload = jsonb_build_object('invitation', i.id)
+             JOIN audit_log a ON a.action = 'rbac.invitation.created' AND a.target = i.id::text
+             WHERE i.role_id = $1 AND i.expires_at = i.created_at + interval '168 hours'
+             ORDER BY i.locale",
+        )
+        .bind(support)
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(
+            committed,
+            [
+                ("en".into(), "en@example.test".into()),
+                ("pl".into(), "pl@example.test".into())
+            ]
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_invitation_views_preserve_existing_rows_when_delivery_is_unavailable()
+-> TestResult {
+    let Ok(case) = std::env::var(STAFF_MAIL_CASE) else {
+        return run_staff_mail_cases(
+            "rbac::panel_tests::postgres_invitation_views_preserve_existing_rows_when_delivery_is_unavailable",
+            &[
+                ("invalid", "OTERYN_SMTP_TLS_MODE", "plain"),
+                ("valid", "OTERYN_SMTP_TLS_MODE", "starttls"),
+            ],
+        );
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(3).await?;
+    let actor = db.actor.account;
+    insert_account(&db, actor, "active").await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let invites = app(&db);
+    let creator = Uuid::now_v7();
+    insert_account(&db, creator, "active").await?;
+    let creator_role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles (key) VALUES ('creator_fixture') RETURNING id")
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+         VALUES ($1,'admin.access'),($1,'admin.staff_invites.create')",
+    )
+    .bind(creator_role)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(creator)
+        .bind(creator_role)
+        .execute(&db.pool)
+        .await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at)
+         SELECT $1,'older@example.test',id,'pl',$2,now()-interval '2 days',now()+interval '1 day'
+         FROM roles WHERE key='support' RETURNING id",
+    ).bind(actor).bind(vec![0u8; 32]).fetch_one(&db.pool).await?;
+    let path = "/admin/roles/invitations";
+    let valid = case == "valid";
+    for lang in ["en", "pl"] {
+        for (routes, browser_cookie, expect_link) in [
+            (invites.clone(), cookie.as_str(), true),
+            (app_for(&db, creator), "", valid),
+        ] {
+            let page = routes
+                .oneshot(
+                    Request::get("/admin")
+                        .header("host", "staff.test")
+                        .header("cookie", browser_cookie)
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let body = to_bytes(page.into_body(), 100_000).await?;
+            assert_eq!(
+                std::str::from_utf8(&body)?.contains(&format!("href=\"{path}\"")),
+                expect_link
+            );
+        }
+        let page = invites
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .header("accept-language", lang)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 100_000).await?;
+        let body = std::str::from_utf8(&body)?;
+        assert!(body.contains("older@example.test"));
+        assert!(body.contains(&format!("{path}/{id}/revoke")));
+        assert_eq!(body.contains(&format!("action=\"{path}\"")), valid);
+    }
+    let response = invites
+        .oneshot(
+            Request::post(format!("{path}/{id}/revoke"))
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .header("origin", "https://staff.test")
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT revoked_at IS NOT NULL FROM staff_invitations WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    db.close().await
+}
