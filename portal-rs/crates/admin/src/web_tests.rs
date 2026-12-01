@@ -539,6 +539,53 @@ async fn database_navigation_authorization_csrf_and_owner() {
     assert!(!body.contains("href=\"/admin/roles\""));
     assert!(!body.contains("href=\"/admin/client-build\""));
     assert!(!body.contains("href=\"/admin/account-closure\""));
+    let operations_links = [
+        ("statistics", "Platform statistics", "Statystyki platformy"),
+        ("rate-limits", "Rate limits", "Limity żądań"),
+        (
+            "flags",
+            "Effective feature flags",
+            "Aktywne ustawienia funkcji",
+        ),
+        ("health", "System health", "Stan systemu"),
+    ];
+    for (path, ..) in operations_links {
+        assert!(!body.contains(&format!("href=\"/admin/operations/{path}")));
+    }
+    let platform_admin: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles
+         WHERE key='platform_admin' RETURNING role_id",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for lang in ["en", "pl"] {
+        let response = app(pool.clone(), identity, true)
+            .oneshot(
+                Request::get(format!("/admin?lang={lang}"))
+                    .header("host", "staff.test")
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 100_000).await.unwrap();
+        let html = String::from_utf8_lossy(&html);
+        for (path, english, polish) in operations_links {
+            let label = if lang == "en" { english } else { polish };
+            assert!(html.contains(&format!("/admin/operations/{path}")));
+            assert!(html.contains(&format!(">{label}</a>")), "{lang}: {label}");
+        }
+    }
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+        .bind(actor)
+        .bind(platform_admin)
+        .execute(&pool)
+        .await
+        .unwrap();
     let status_path = "/admin/native-login";
     assert!(!body.contains(status_path));
     assert_eq!(

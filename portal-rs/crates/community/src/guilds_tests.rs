@@ -108,6 +108,21 @@ async fn page_body(app: Router, path: &str) -> (StatusCode, String) {
     )
 }
 
+async fn legacy_english(app: Router, path: &str) -> (StatusCode, String) {
+    let response = app
+        .oneshot(
+            Request::get(path)
+                .header("accept-language", "en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
 async fn register_world(db: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO world_status(id,name) VALUES ('01934f10-7c02-7001-805b-3b1122334401','First World')",
@@ -214,6 +229,19 @@ async fn postgres_guild_ingest_privacy_replay_and_fence() -> TestResult {
     assert_eq!(status, StatusCode::OK);
     assert!(roster.contains("Aldric"));
     assert!(!roster.contains("Hidden Member"));
+    for (path, marker) in [
+        ("/guilds", "/en/guilds/Red%20Rose"),
+        ("/guilds/Red%20Rose", "Aldric"),
+    ] {
+        let (status, html) = legacy_english(pages(), path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(html.contains("<html lang=\"en\">"));
+        assert!(html.contains(marker));
+    }
+    assert_eq!(
+        legacy_english(pages(), "/guilds/Red%00Rose").await.0,
+        StatusCode::BAD_REQUEST
+    );
     for name in ["Red%20Rose", "Missing"] {
         assert_eq!(
             page_body(pages(), &format!("/en/guilds/{name}?world={foreign}"))

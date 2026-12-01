@@ -244,6 +244,18 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
+            let lcfa_settings = oteryn_characters::overview::configured_projection();
+            let lcfa_eligible = lcfa_settings.available();
+            let lcfa = game_login::lcfa_router(
+                db.clone(),
+                std::env::var(game_login::LCFA_IDENTITY).ok(),
+                lcfa_settings,
+            )?;
+            let enforcement_profiles = if lcfa_eligible && lcfa.is_some() {
+                internal_configuration.enforcement_profiles()?
+            } else {
+                oteryn_support::sanctions::enforcement::Profiles::default()
+            };
             let catalog_db = db.clone();
             let catalog_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let refresh_ready = catalog_ready.clone();
@@ -334,11 +346,15 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
             )?);
-            let app = if internal_configuration.enforcement_browser_available()
-                && internal_tls::Config::from_env()?.is_some()
+            let app = if enforcement_profiles
+                .enabled(oteryn_support::sanctions::enforcement::Profile::Mute)
+                || enforcement_profiles
+                    .enabled(oteryn_support::sanctions::enforcement::Profile::Jail)
             {
-                let enforcement =
-                    oteryn_support::sanctions::enforcement::configured_browser(db.clone(), true)?;
+                let enforcement = oteryn_support::sanctions::enforcement::configured_browser(
+                    db.clone(),
+                    enforcement_profiles,
+                )?;
                 if enforcement.has_routes() {
                     app.merge(enforcement).layer(axum::Extension(
                         oteryn_admin::console::enforcement::BrowserEnabled,
@@ -351,7 +367,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             };
             let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
-            let app = app.merge(oteryn_store::web::mount_order_history(db.clone()));
+            let app = app.merge(oteryn_store::web_orders::mount(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
             let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
             let app = app.merge(login_http::configured_router(db.clone()));
@@ -454,10 +470,13 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
-            let app = app.merge(oteryn_support::tickets::configured_support_router(
-                db.clone(),
-                &origin,
-            )?);
+            let app = app.merge(
+                oteryn_support::tickets::configured_support_router_with_enforcement(
+                    db.clone(),
+                    &origin,
+                    enforcement_profiles,
+                )?,
+            );
             let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
@@ -612,7 +631,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             oteryn_characters::navigation::register(&mut navigation);
             oteryn_characters::overview::register_navigation(&mut navigation);
             oteryn_store::navigation::register(&mut navigation);
-            oteryn_store::web::register_order_history(&mut navigation.panels);
+            oteryn_store::web_orders::register(&mut navigation.panels);
             oteryn_content::navigation::register(&mut navigation);
             oteryn_wiki::navigation::register(&mut navigation);
             oteryn_community::navigation::register(&mut navigation);
@@ -696,11 +715,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_store::loyalty::stream::http::configured_router(
                 db.clone(),
             ));
-            let app = match game_login::lcfa_router(
-                db.clone(),
-                std::env::var(game_login::LCFA_IDENTITY).ok(),
-                oteryn_characters::overview::configured_projection(),
-            )? {
+            let app = match lcfa {
                 Some(lcfa) => app.merge(lcfa),
                 None => app,
             };
@@ -733,7 +748,15 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener = internal_tls::start(app, game_ingress).await?;
-            let app = public_app;
+            let app = public_app
+                .layer(axum::Extension(
+                    oteryn_admin::operations::AccountExportReachable(
+                        export_enabled && password_confirmation,
+                    ),
+                ))
+                .layer(axum::Extension(
+                    oteryn_admin::operations::InternalListenerRunning(internal_listener.is_some()),
+                ));
             let native_listener = oteryn_gameauth::devices::tls::start(app.clone()).await?;
             #[cfg(test)]
             if native_listener.is_some() {

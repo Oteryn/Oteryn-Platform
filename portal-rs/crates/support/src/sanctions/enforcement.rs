@@ -1095,9 +1095,8 @@ async fn result(State(shared): State<Arc<Shared>>, request: Request) -> Response
 /// stream. The caller also verifies that both mTLS purposes are operational.
 pub fn configured_browser(
     pool: PgPool,
-    exchange_available: bool,
+    profiles: Profiles,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let profiles = Settings::from_lookup(|key| std::env::var(key).ok()).profiles;
     let authority = std::env::var("OTERYN_LCFA_SOURCE_AUTHORITY")
         .ok()
         .filter(|authority| {
@@ -1107,7 +1106,7 @@ pub fn configured_browser(
         pool,
         BrowserJournal {
             profiles,
-            exchange_available,
+            exchange_available: profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail),
             authority,
         },
     )
@@ -1122,6 +1121,196 @@ struct BrowserJournal {
     profiles: Profiles,
     exchange_available: bool,
     authority: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StaffIssuer {
+    pub pool: PgPool,
+    pub profiles: Profiles,
+}
+
+async fn staff_password_confirmation(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: oteryn_admin::rbac::CheckContext,
+) -> Result<(), StaffError> {
+    let proof = actor.session_proof.ok_or(StaffError::Denied)?;
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2
+             AND sudo_until>clock_timestamp())",
+    )
+    .bind(proof.session_hash.as_slice())
+    .bind(actor.account)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+    if confirmed {
+        Ok(())
+    } else {
+        Err(StaffError::Denied)
+    }
+}
+
+impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
+    fn profiles(&self) -> &[oteryn_admin::support::GameSanctionProfile] {
+        use oteryn_admin::support::GameSanctionProfile::{Jail, Mute};
+        match (
+            self.profiles.enabled(Profile::Mute),
+            self.profiles.enabled(Profile::Jail),
+        ) {
+            (true, true) => &[Mute, Jail],
+            (true, false) => &[Mute],
+            (false, true) => &[Jail],
+            (false, false) => &[],
+        }
+    }
+
+    fn issue<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        actor: oteryn_admin::rbac::CheckContext,
+        request_key: Uuid,
+        sanction: &'a oteryn_admin::support::GameSanction,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StaffError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            use oteryn_admin::{
+                audit::{self, AuditContext, Entry},
+                rbac::{Authorizer, Error as RbacError, GamePermissionFlags, Permission},
+                support::GameSanctionProfile,
+                web::PortalIdentity,
+            };
+            use serde_json::json;
+
+            let profile = match sanction.profile {
+                GameSanctionProfile::Mute => BrowserProfile::Mute,
+                GameSanctionProfile::Jail => BrowserProfile::Jail,
+            };
+            if !self.profiles.enabled(profile.into()) {
+                return Err(StaffError::NotFound);
+            }
+            let auth = Authorizer::new(
+                self.pool.clone(),
+                PortalIdentity::configured(self.pool.clone()),
+            )
+            .with_game_flags(GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            });
+            for permission in [
+                Permission::GameSanctionRead,
+                Permission::GameSanctionEnforce,
+            ] {
+                auth.check_in(tx, actor, permission)
+                    .await
+                    .map_err(|error| match error {
+                        RbacError::Storage(_) => StaffError::Unavailable,
+                        _ => StaffError::Denied,
+                    })?;
+            }
+            staff_password_confirmation(tx, actor).await?;
+            prove_ownership(tx, sanction.target, sanction.character)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            sqlx::query(
+                "SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE",
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+            lock_publication(tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            let reason = sanction.public_reason.trim();
+            let notes = sanction.moderator_notes.trim();
+            let fingerprint = format!(
+                "{:x}",
+                Sha256::digest(
+                    json!([
+                        sanction.target,
+                        sanction.character,
+                        profile.name(),
+                        sanction.reason_code.get(),
+                        sanction.effective_at,
+                        sanction.expires_at,
+                        reason,
+                        notes,
+                    ])
+                    .to_string()
+                    .as_bytes()
+                )
+            );
+            let replay: Option<bool> = sqlx::query_scalar(
+                "SELECT COALESCE(a.actor=$2 AND a.after->>'staff_request_digest'=$3,false)
+                 FROM support_enforcement_commands c LEFT JOIN audit_log a
+                   ON a.request_id=c.operation_id AND a.action='game.enforcement.requested'
+                 WHERE c.operation_id=$1",
+            )
+            .bind(request_key)
+            .bind(actor.account)
+            .bind(&fingerprint)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+            if let Some(replay) = replay {
+                return if replay {
+                    staff_password_confirmation(tx, actor).await
+                } else {
+                    Err(StaffError::Conflict)
+                };
+            }
+            let previous = latest(tx, sanction.target, sanction.character, profile)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            if previous.is_some_and(|row| !row.actions().contains(&Action::Apply)) {
+                return Err(StaffError::Conflict);
+            }
+            let now = database_now(tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            if sanction.expires_at * 1000 <= now {
+                return Err(StaffError::Invalid);
+            }
+            let mut command = Command {
+                operation_id: request_key,
+                sanction_stream_id: Uuid::now_v7(),
+                intent: Intent::Apply,
+                profile: profile.into(),
+                decision_revision: 1,
+                prior_decision_revision: None,
+                policy_revision: 1,
+                account_id: sanction.target,
+                character_id: sanction.character,
+                effective_at_ms: Some(sanction.effective_at * 1000),
+                expires_at_ms: Some(sanction.expires_at * 1000),
+                reason_code: Some(sanction.reason_code.get()),
+                decided_at_ms: now,
+                audit_ref: Uuid::nil(),
+                correlation_id: request_key,
+            };
+            command.decision_revision =
+                persist_platform_sanction(tx, &command, actor.account, Some((reason, notes)))
+                    .await
+                    .map_err(|_| StaffError::Unavailable)?;
+            command.audit_ref = audit::append(tx, Entry {
+                context: AuditContext { actor: Some(actor.account), request_id: request_key },
+                action: "game.enforcement.requested",
+                target: &command.sanction_stream_id.to_string(),
+                before: serde_json::Value::Null,
+                after: json!({"staff_request_digest":fingerprint,"operation_id":request_key,
+                    "character_id":sanction.character,"profile":profile.name(),"intent":"APPLY",
+                    "reason_code":sanction.reason_code.get(),"effective_until_ms":command.expires_at_ms,
+                    "decision_revision":command.decision_revision,"state":"pending"}),
+            }).await.map_err(|_| StaffError::Unavailable)?;
+            persist_typed_decision(tx, &command)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            match record(tx, &self.profiles, &command).await {
+                Ok(Some(_)) => staff_password_confirmation(tx, actor).await,
+                Err(Error::Conflict | Error::Stale) => Err(StaffError::Conflict),
+                _ => Err(StaffError::Unavailable),
+            }
+        })
+    }
 }
 
 impl From<BrowserProfile> for Profile {
@@ -1386,7 +1575,7 @@ fn utc(ms: Option<i64>) -> Option<String> {
 // Match the character receipt order (restore, issuance, feed, command rows).
 // The caller already holds the account locks. Shed on either fence rather than
 // wait behind a restore or transfer that may need an account lock in turn.
-pub(super) async fn lock_ownership(
+pub(crate) async fn lock_ownership(
     connection: &mut sqlx::PgConnection,
 ) -> Result<(), BrowserError> {
     let restore = sqlx::query_scalar::<_, i16>(
@@ -1639,7 +1828,7 @@ impl Backend for BrowserJournal {
             audit_ref: Uuid::nil(), // Set by the audit writer before publication.
             correlation_id: input.operation,
         };
-        let revision = persist_platform_sanction(tx, &command, input.actor).await?;
+        let revision = persist_platform_sanction(tx, &command, input.actor, None).await?;
         command.decision_revision = revision;
         let target_id = stream.to_string();
         let mut after = details;
@@ -1708,21 +1897,23 @@ async fn persist_platform_sanction(
     tx: &mut Transaction<'_, Postgres>,
     command: &Command,
     actor: Uuid,
+    staff_text: Option<(&str, &str)>,
 ) -> Result<i64, BrowserError> {
     let code = command.reason_code.ok_or(BrowserError::BadInput)?;
     let locale: String = sqlx::query_scalar("SELECT locale FROM accounts WHERE id=$1")
         .bind(command.account_id)
         .fetch_one(&mut **tx)
         .await?;
-    let reason = public_reason(code, &locale);
+    let reason = staff_text.map_or_else(|| public_reason(code, &locale), |(reason, _)| reason);
     let (starts, ends) = if command.intent == Intent::Apply {
         sqlx::query("INSERT INTO sanctions(id,account_id,category,status,public_reason,
-                        effective_at,expires_at,created_by,enforcement_profile,enforcement_character_id)
+                        effective_at,expires_at,created_by,enforcement_profile,enforcement_character_id,moderator_notes)
                      VALUES($1,$2,'restriction','active',$3,to_timestamp($4::bigint::float8/1000),
-                        to_timestamp($5::bigint::float8/1000),$6,$7,$8)")
+                        to_timestamp($5::bigint::float8/1000),$6,$7,$8,$9)")
             .bind(command.sanction_stream_id).bind(command.account_id).bind(reason)
             .bind(command.effective_at_ms).bind(command.expires_at_ms).bind(actor)
             .bind(command.profile.as_str()).bind(command.character_id)
+            .bind(staff_text.map(|(_, notes)| notes).filter(|notes| !notes.is_empty()))
             .execute(&mut **tx).await?;
         crate::appeals::Appeals { enabled: true }
             .register(tx, command.sanction_stream_id, command.account_id)

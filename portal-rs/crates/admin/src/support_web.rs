@@ -968,7 +968,7 @@ async fn render_record(
             lang,
             path: base(Area::Enforcement),
             request_key: Uuid::now_v7(),
-            version: record.version,
+            version: 1,
             profiles: game_profiles,
             csrf: &csrf,
         };
@@ -985,6 +985,7 @@ async fn render_record(
     ext = "html",
     source = r#"
 <h3>{{ self.t("issue_game_sanction") }}</h3>
+<p><a href="/{{ lang }}/account/sudo">{{ self.t("password-confirmation") }}</a></p>
 <form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="lock_version" value="{{ version }}">

@@ -1620,6 +1620,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
             .await?;
         let registry = configured(pool.clone()).await?;
         assert!(registry.handlers.contains_key("commerce.refund"));
+        assert!(registry.handlers.contains_key("operations.refresh-statistics"));
         registry.batch(&pool).await?;
         registry.batch(&pool).await?;
         pool.close().await;
@@ -1702,6 +1703,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         "email.password-reset",
         "email.verify",
         oteryn_admin::staff_invites::MAIL_KIND,
+        "operations.refresh-statistics",
         "email.account_exists",
         "notify.email",
         "bazaar.authority",
@@ -1744,6 +1746,10 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(invite, ("pending".into(), 0));
+    let statistics: (String, i32) = outbox::query_as(
+        "SELECT state,attempts FROM outbox WHERE kind='operations.refresh-statistics'",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(statistics, ("pending".into(), 0));
     let dead: i64 =
         query_scalar("SELECT count(*) FROM outbox WHERE state='dead' AND kind<>'unknown.audit3'")
             .fetch_one(&db.pool)
@@ -1759,6 +1765,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         ])
         .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
         .env("OTERYN_ADMIN_COMMERCE", "true")
+        .env("OTERYN_ADMIN_PANEL", "true")
         .env("OTERYN_REFUNDS_ENABLED", "true")
         .env("OTERYN_PAYMENTS_ENABLED", "true")
         .env("OTERYN_ENV", "testing")
@@ -1778,6 +1785,10 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(state, "done");
+    let statistics: (String, i32) = outbox::query_as(
+        "SELECT state,attempts FROM outbox WHERE kind='operations.refresh-statistics'",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(statistics, ("done".into(), 1));
     assert!(matches!(
         crate::account_lifecycle_http::request_test_termination(&db.pool, buyer).await?,
         Err(oteryn_identity::termination::Error::UnknownState)
@@ -2694,6 +2705,21 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
             .await?
             .is_some()
     );
+    let typed = Command {
+        operation_id: Uuid::now_v7(),
+        sanction_stream_id: Uuid::now_v7(),
+        account_id: Uuid::now_v7(),
+        ..commands[0].clone()
+    };
+    query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
+        .bind(typed.account_id).bind(format!("{}@fixture.test",typed.account_id))
+        .execute(&mut *tx).await?;
+    query("INSERT INTO support_enforcement_decisions
+           (id,account_id,character_id,profile,revision,command_revision,local_only,revoked,effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+           VALUES($1,$2,$3,'MUTE',2,2,false,false,$4,$5,1,1,'Rule violation')")
+        .bind(typed.sanction_stream_id).bind(typed.account_id).bind(typed.character_id)
+        .bind(typed.effective_at_ms).bind(typed.expires_at_ms).execute(&mut *tx).await?;
+    assert!(record(&mut tx, &fixture_profiles, &typed).await?.is_some());
     tx.commit().await?;
 
     let accepted = &commands[1];
@@ -2785,6 +2811,23 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
             .await?,
         1
     );
+    let confirmed = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","#,
+            r#""sanction_stream_id":"{}","command_digest":"{}","receipt_revision":1,"#,
+            r#""state":"APPLIED","result_code":"OK","accepted_decision_revision":2,"#,
+            r#""stream_state":"ACTIVE","effective_until_ms":{},"runtime_effect":"ONLINE_APPLIED","#,
+            r#""capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":{}}}"#,
+        ),
+        typed.operation_id, typed.sanction_stream_id, digest(&typed.encode()?), due_at, due_at - 30_000,
+    );
+    let receipt = Receipt::decode(&oteryn_internal_api::canonical::decode(confirmed.as_bytes(),1024,4)?)?;
+    ingest(&db.pool, &receipt, confirmed.as_bytes()).await?;
+    db.enqueue("support.enforcement.expire", "typed-expiry", 1).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert!(query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM support_enforcement_commands
+                          WHERE sanction_stream_id=$1 AND intent='EXPIRE' AND decision_revision=2)")
+        .bind(typed.sanction_stream_id).fetch_one(&db.pool).await?);
     db.close().await
 }
 

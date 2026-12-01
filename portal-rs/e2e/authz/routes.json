@@ -1273,7 +1273,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/characters/src/lcfa/http.rs:71",
+          "source": "crates/characters/src/lcfa/http.rs:72",
           "guard": {
             "kind": "mtls"
           },
@@ -1290,7 +1290,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/characters/src/lcfa/http.rs:71",
+          "source": "crates/characters/src/lcfa/http.rs:72",
           "guard": {
             "kind": "mtls"
           },

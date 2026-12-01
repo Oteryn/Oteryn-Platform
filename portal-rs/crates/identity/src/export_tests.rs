@@ -108,7 +108,7 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
-    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,profile_display_name) VALUES ('owner@example.invalid','private-password-hash','active','en',now(),'Żółty Lis') RETURNING id").fetch_one(&pool).await?;
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,display_name) VALUES ('owner@example.invalid','private-password-hash','active','en',now(),'Żółty Lis') RETURNING id").fetch_one(&pool).await?;
     sqlx::query("INSERT INTO accounts(email,password_hash,status,locale) VALUES ('other@example.invalid','other-private-hash','active','pl')").execute(&pool).await?;
     let token = "a".repeat(64);
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,data) VALUES ($1,$2,$3,'test browser',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes','{\"secret\":\"private-session-state\"}')")
@@ -494,6 +494,23 @@ async fn postgres_export_requires_account_attribution_for_invitations() -> TestR
     .execute(&pool)
     .await?;
 
+    let mut panel_ids = Vec::new();
+    for (sender, acceptor) in [
+        (current, None),
+        (inviter, Some(current)),
+        (inviter, Some(previous)),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,
+                                       created_at,expires_at,accepted_by,accepted_at)
+             SELECT $1,'reused@example.invalid',ARRAY[id],$2,sha256($1::uuid::text::bytea),'en',
+                    now(),now()+interval '1 day',$3::uuid,CASE WHEN $3::uuid IS NOT NULL THEN now() END
+             FROM roles WHERE key='support'",
+        ).bind(id).bind(sender).bind(acceptor).execute(&pool).await?;
+        panel_ids.push(id.to_string());
+    }
+
     let document = ordinary_browser_export(&pool, &token).await?;
     let records = |key: &str| {
         document[key]
@@ -522,6 +539,16 @@ async fn postgres_export_requires_account_attribution_for_invitations() -> TestR
         ),
     );
     assert!(!document.to_string().contains("third-party@example.invalid"));
+    let panel = records("staff_invites");
+    assert_eq!(panel.len(), 2);
+    for expected in &panel_ids[..2] {
+        assert!(panel.iter().any(|row| row["id"] == *expected));
+    }
+    assert!(
+        panel
+            .iter()
+            .all(|row| row.get("email").is_none() && row.get("token_hash").is_none())
+    );
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }

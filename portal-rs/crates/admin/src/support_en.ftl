@@ -1,4 +1,5 @@
 title = Support and moderation
+password-confirmation = Confirm your password
 next = Next page
 internal = Internal staff note
 public = Public message

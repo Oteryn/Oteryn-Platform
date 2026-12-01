@@ -137,6 +137,56 @@ async fn check_activity(pool: &PgPool) -> TestResult {
         }
     }
     sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
+         SELECT uuidv7(),$1,'character','auction','coins',100,false,now(),'awaiting_delivery'
+         FROM generate_series(1,$2)",
+    )
+    .bind(buyer)
+    .bind(PAGE_SIZE as i32 + 1)
+    .execute(pool)
+    .await?;
+    for (lang, bid, state, previous) in [
+        (
+            "en",
+            "Maximum bid 371 Coins",
+            "Settlement pending",
+            "Previous page",
+        ),
+        (
+            "pl",
+            "Maksymalna stawka 371 Monety",
+            "Oczekuje na rozliczenie",
+            "Poprzednia strona",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/bazaar/activity?listing={listing}"))
+                    .header(header::COOKIE, &buyer_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+        assert!(html.contains(bid), "{lang}: {bid}");
+        assert!(html.contains(state), "{lang}: {state}");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/bazaar/activity?page=1"))
+                    .header(header::COOKIE, &buyer_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+        assert!(
+            html.contains(&format!(r#"href="?page=0">{previous}</a>"#)),
+            "{lang}: {previous}"
+        );
+    }
+    sqlx::query(
         "INSERT INTO bazaar_authority_assets
          (listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,
           session_hash,quantity,publication_consent,input_binding,refusal_code)

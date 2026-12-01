@@ -1695,15 +1695,21 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
         "request-grant" | "approve-grant" if grant_flag.is_none() => {
             return StatusCode::NOT_FOUND.into_response();
         }
-        "request-grant" => {
-            s.auth
-                .request_privileged_grant(context, form.account, form.role)
-                .await
-        }
-        "approve-grant" => {
-            s.auth
-                .approve_privileged_grant(context, form.grant_request, form.version)
-                .await
+        "request-grant" | "approve-grant" => {
+            let reason =
+                match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
+                    Ok(reason) => reason,
+                    Err(error) => return error.response(chrome),
+                };
+            if form.action == "request-grant" {
+                s.auth
+                    .request_privileged_grant(context, form.account, form.role, reason)
+                    .await
+            } else {
+                s.auth
+                    .approve_privileged_grant(context, form.grant_request, form.version, reason)
+                    .await
+            }
         }
         "create" | "create-grant-role" | "set-permissions" => {
             let reason = if form.reason.trim().is_empty() {

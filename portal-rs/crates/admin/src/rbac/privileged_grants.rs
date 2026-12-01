@@ -68,6 +68,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         context: CheckContext,
         target: Uuid,
         role: Uuid,
+        reason: &'static str,
     ) -> Result<(), Error> {
         if target.is_nil() || role.is_nil() {
             return Err(Error::InvalidInput);
@@ -102,7 +103,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         if created.rows_affected() != 1 {
             return Err(Error::Denied);
         }
-        audit::append(
+        audit::append_with_reason(
             &mut tx,
             Entry {
                 context: AuditContext {
@@ -114,6 +115,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                 before: serde_json::Value::Null,
                 after: json!({"role": role, "permissions": permissions, "version": 1}),
             },
+            Some(reason),
         )
         .await?;
         self.check_grant_manager(&mut tx, context).await?;
@@ -126,6 +128,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         context: CheckContext,
         id: Uuid,
         version: i32,
+        reason: &'static str,
     ) -> Result<(), Error> {
         if id.is_nil() || version <= 0 {
             return Err(Error::InvalidInput);
@@ -176,7 +179,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         .bind(target)
         .execute(&mut *tx)
         .await?;
-        audit::append(
+        audit::append_with_reason(
             &mut tx,
             Entry {
                 context: AuditContext { actor: Some(context.account), request_id: id },
@@ -185,6 +188,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                 before: json!({"role": role, "assigned": false}),
                 after: json!({"role": role, "assigned": true, "requested_by": requester, "version": version + 1}),
             },
+            Some(reason),
         )
         .await?;
         self.check_grant_manager(&mut tx, context).await?;

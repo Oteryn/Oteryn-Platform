@@ -24,12 +24,16 @@ const ROUTES: &[(&str, &str, &str)] = &[
 ];
 
 async fn send(app: Router, path: &str, query: &str) -> TestResult<Response> {
+    send_language(app, path, query, "en").await
+}
+
+async fn send_language(app: Router, path: &str, query: &str, lang: &str) -> TestResult<Response> {
     Ok(app
         .oneshot(
             Request::builder()
                 .uri(format!("{path}?{query}"))
                 .header(header::HOST, "staff.test")
-                .header(header::ACCEPT_LANGUAGE, "en")
+                .header(header::ACCEPT_LANGUAGE, lang)
                 .body(Body::empty())?,
         )
         .await?)
@@ -89,16 +93,44 @@ async fn reads_success_and_bad_input() -> TestResult {
     .await
     ?;
     assert!(invalid);
+    let refused = oteryn_db::migrate(&pool)
+        .await
+        .err()
+        .ok_or("wrong index definition was accepted")?;
+    assert!(
+        refused
+            .to_string()
+            .contains("accounts_operations_created_at has a different definition")
+    );
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT NOT indisvalid AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version=20261202101300)
+         FROM pg_index WHERE indexrelid='accounts_operations_created_at'::regclass",
+    ).fetch_one(&pool).await?;
+    assert!(unchanged);
+    sqlx::raw_sql(
+        "DROP INDEX accounts_operations_created_at;
+        CREATE INDEX accounts_operations_created_at ON accounts (created_at);",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query(
         "CREATE INDEX CONCURRENTLY security_events_operations_login_created_at
          ON security_events (created_at) WHERE kind = 'login_succeeded'",
     )
     .execute(&pool)
     .await?;
+    let before_recovery: Vec<i64> = sqlx::query_scalar(
+        "SELECT oid::bigint FROM pg_class WHERE relname IN ('accounts_operations_created_at', 'security_events_operations_login_created_at') ORDER BY relname",
+    ).fetch_all(&pool).await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         tokio::try_join!(oteryn_db::migrate(&pool), oteryn_db::migrate(&pool))
     })
     .await??;
+    let recovered: Vec<i64> = sqlx::query_scalar(
+        "SELECT oid::bigint FROM pg_class WHERE relname IN ('accounts_operations_created_at', 'security_events_operations_login_created_at') ORDER BY relname",
+    ).fetch_all(&pool).await?;
+    assert_eq!(before_recovery.len(), 2);
+    assert_eq!(recovered, before_recovery);
     refresh_statistics(&pool).await?;
     sqlx::raw_sql("ANALYZE accounts; ANALYZE security_events")
         .execute(&pool)
@@ -196,6 +228,28 @@ async fn reads_success_and_bad_input() -> TestResult {
         .await
         .map_err(|status| status.to_string())?;
     assert_eq!(saturated(rate)?, before + 1);
+    sqlx::query("UPDATE registration_abuse_policy SET attempt_limit=5,challenge_limit=3,rate_window_seconds=120 WHERE singleton")
+        .execute(&pool).await?;
+    sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied) VALUES
+        ('identity-registration-attempt',decode(repeat('01',32),'hex'),now()-interval '4 minutes',3,2,true),
+        ('identity-registration-attempt',decode(repeat('02',32),'hex'),now()-interval '3 minutes',3,3,false),
+        ('identity-registration-attempt',decode(repeat('03',32),'hex'),now()-interval '2 minutes',3,2,false)")
+        .execute(&pool).await?;
+    let registration_rows = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    assert!(
+        registration_rows.contains(
+            &["identity-registration-attempt", "5", "120", "1"]
+                .map(str::to_owned)
+                .to_vec()
+        )
+    );
+    assert!(
+        registration_rows.contains(
+            &["identity-registration-challenge", "3", "120", "0"]
+                .map(str::to_owned)
+                .to_vec()
+        )
+    );
     sqlx::query(
         "INSERT INTO outbox(kind, payload, idempotency_key, state, attempts, max_attempts, last_error)
          VALUES ('fixture', '{}'::jsonb, $1, 'dead', 1, 5, 'private fixture failure detail')",
@@ -239,6 +293,12 @@ async fn reads_success_and_bad_input() -> TestResult {
         let body = to_bytes(response.into_body(), 256 * 1024).await?;
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains(expected), "{path}");
+        if path == "/admin/operations/rate-limits" {
+            assert!(html.contains("<th scope=\"row\">identity-registration-attempt</th><td>5</td><td>120</td><td>1</td>"));
+        }
+        if path == "/admin/operations/rate-limits.csv" {
+            assert!(html.contains("identity-registration-attempt,5,120,1"));
+        }
         if path == "/admin/operations/health" {
             assert!(html.contains("Scheduled cleanup completed in the last 5 minutes"));
             assert!(html.contains("Worker job failed permanently"));
@@ -249,6 +309,33 @@ async fn reads_success_and_bad_input() -> TestResult {
             StatusCode::BAD_REQUEST,
             "{path}"
         );
+    }
+    for (path, query, english, polish) in [
+        (
+            ROUTES[0].0,
+            "days=1",
+            "Platform statistics",
+            "Statystyki platformy",
+        ),
+        (ROUTES[1].0, "", "Rate limits", "Limity żądań"),
+        (
+            ROUTES[3].0,
+            "",
+            "Effective feature flags",
+            "Aktywne ustawienia funkcji",
+        ),
+        (ROUTES[4].0, "", "System health", "Stan systemu"),
+    ] {
+        for (lang, title) in [("en", english), ("pl", polish)] {
+            let response = send_language(app.clone(), path, query, lang).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 256 * 1024).await?;
+            let html = String::from_utf8_lossy(&bytes);
+            assert!(
+                html.contains(&format!("<h1>{title}</h1>")),
+                "{lang}: {title}"
+            );
+        }
     }
     drop(app);
     pool.close().await;

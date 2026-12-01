@@ -300,6 +300,50 @@ async fn all_migrations_apply_with_existing_purchase_reversals() -> TestResult {
     result
 }
 
+#[tokio::test]
+async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    MIGRATOR.run_to(20261202102800, &pool).await?;
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,status,locale,display_name,profile_display_name)
+         VALUES ('kept@example.test','fixture','active','en','Original',''),
+                ('panel@example.test','fixture','active','pl','Former','Żółty Lis'),
+                ('blank@example.test','fixture','active','en','Cleared by owner',''),
+                ('staff@example.test','fixture','active','en','Newer staff edit','Earlier profile edit'),
+                ('closed@example.test','fixture','closed','en','Canonical residue','Panel residue')",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         SELECT id,'account.profile.updated',id::text,'{}','{\"has_display_name\":false}',uuidv7()
+         FROM accounts WHERE email='blank@example.test'",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         SELECT id,'account.profile.updated',id::text,'{}'::jsonb,'{\"has_display_name\":true}'::jsonb,uuidv7(),now()-interval '1 day'
+         FROM accounts WHERE email='staff@example.test'
+         UNION ALL
+         SELECT uuidv7(),'players.account.edited',id::text,'{}'::jsonb,'{\"field\":\"display-name\"}'::jsonb,uuidv7(),now()
+         FROM accounts WHERE email='staff@example.test'",
+    )
+    .execute(&pool)
+    .await?;
+    migrate(&pool).await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT display_name,profile_display_name FROM accounts ORDER BY email")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        rows,
+        ["", "", "Original", "Żółty Lis", "Newer staff edit"]
+            .map(|name| (name.to_owned(), String::new()))
+    );
+    drop_migration_database(root, pool, database).await
+}
+
 async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
     MIGRATOR.run_to(20261129190000, pool).await?;
 

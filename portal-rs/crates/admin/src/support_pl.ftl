@@ -1,4 +1,5 @@
 title = Pomoc i moderacja
+password-confirmation = Potwierdź hasło
 next = Następna strona
 internal = Wewnętrzna notatka zespołu
 public = Wiadomość publiczna

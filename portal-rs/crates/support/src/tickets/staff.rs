@@ -2,7 +2,7 @@
 use super::*;
 use oteryn_admin::support::{
     Area, Backend, CharacterEnforcement, Command, Details, EnforcementDetails, Error as StaffError,
-    Message as StaffMessage, Record, TicketFilter,
+    GameSanctionIssuer, Message as StaffMessage, Record, TicketFilter,
 };
 use sqlx::Row;
 
@@ -15,6 +15,7 @@ pub struct StaffSupport {
     notifications: Option<Arc<Notifications>>,
     reports_enabled: bool,
     sanctions_enabled: bool,
+    issuer: Option<crate::sanctions::enforcement::StaffIssuer>,
 }
 impl StaffSupport {
     pub fn configured(pool: PgPool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -87,6 +88,7 @@ impl StaffSupport {
             notifications,
             reports_enabled,
             sanctions_enabled,
+            issuer: None,
         })
     }
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
@@ -126,12 +128,33 @@ pub fn configured_support_router(
     configured_support_router_from(pool, origin, &|key| std::env::var(key).ok())
 }
 
+pub fn configured_support_router_with_enforcement(
+    pool: PgPool,
+    origin: &str,
+    profiles: crate::sanctions::enforcement::Profiles,
+) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
+    compose_support_router(pool, origin, &|key| std::env::var(key).ok(), Some(profiles))
+}
+
 pub(crate) fn configured_support_router_from(
     pool: PgPool,
     origin: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
-    let staff = StaffSupport::configured_from(pool.clone(), lookup)?;
+    compose_support_router(pool, origin, lookup, None)
+}
+
+fn compose_support_router(
+    pool: PgPool,
+    origin: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    profiles: Option<crate::sanctions::enforcement::Profiles>,
+) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
+    let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
+    staff.issuer = profiles.map(|profiles| crate::sanctions::enforcement::StaffIssuer {
+        pool: pool.clone(),
+        profiles,
+    });
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
@@ -140,6 +163,12 @@ pub(crate) fn configured_support_router_from(
 }
 
 impl Backend for StaffSupport {
+    fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
+        self.issuer
+            .as_ref()
+            .map(|issuer| issuer as &dyn GameSanctionIssuer)
+    }
+
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -179,6 +208,7 @@ impl Backend for StaffSupport {
                 target,
                 ..
             } => *target,
+            Command::IssueGameSanction(sanction) => sanction.target,
             _ => sqlx::query_scalar(
                 "SELECT account_id FROM support_staff_sanction_queue WHERE id=$1",
             )
@@ -210,6 +240,7 @@ impl Backend for StaffSupport {
             _ => "SELECT id FROM sanctions WHERE id=$1 FOR UPDATE",
         };
         let enforcement = matches!(command.area(), Area::Enforcement);
+        let game_issuance = matches!(command, Command::IssueGameSanction(_));
         let mut accounts = vec![actor, owner];
         if let Command::AssignTicket {
             assignee: Some(assignee),
@@ -237,6 +268,10 @@ impl Backend for StaffSupport {
             &accounts,
             move |connection| {
                 Box::pin(async move {
+                    if game_issuance {
+                        crate::sanctions::enforcement::lock_ownership(connection).await
+                            .map_err(|_| sqlx::Error::Protocol("Game enforcement ownership unavailable".into()))?;
+                    }
                     sqlx::query(resource_query)
                         .bind(id)
                         .execute(&mut *connection)

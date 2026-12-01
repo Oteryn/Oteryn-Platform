@@ -385,22 +385,21 @@ async fn listing(
         && filters.kind.is_empty()
         && filters.category.is_empty()
         && filters.classification.is_empty();
-    let version = match state.active_version_id().await {
-        Ok(Some(version)) => version,
+    let unrestricted =
+        filters.kind.is_empty() && filters.category.is_empty() && filters.classification.is_empty();
+    let result = match state.active_version_id().await {
+        Ok(Some(version)) if empty_search => Ok(Some((version.to_string(), Vec::new()))),
+        Ok(Some(version)) => collect(state, &filters, lang, version).await.map(Some),
+        Ok(None) => Ok(None),
+        Err(status) => Err(status),
+    };
+    let (version, rows) = match result {
+        Ok(Some((version, rows))) => (Some(version), rows),
+        Ok(None) | Err(StatusCode::SERVICE_UNAVAILABLE) if unrestricted => (None, Vec::new()),
         Ok(None) => {
             return oteryn_ui::missing_game_data(error(StatusCode::SERVICE_UNAVAILABLE, lang));
         }
         Err(status) => return error(status, lang),
-    };
-    let result = if empty_search {
-        Ok((version.to_string(), Vec::new()))
-    } else {
-        collect(state, &filters, lang, version).await
-    };
-    let (version, rows) = match result {
-        Ok((version, rows)) => (Some(version), rows),
-        Err(StatusCode::SERVICE_UNAVAILABLE) if filters.kind.is_empty() => (None, Vec::new()),
-        Err(s) => return error(s, lang),
     };
     let number = filters.page.unwrap_or(1);
     let start = (number as usize - 1) * PAGE_SIZE;

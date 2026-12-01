@@ -304,11 +304,26 @@ async fn statistics(
 }
 
 async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
-    // These older identity adapters call abuse::http::budget directly.
+    let registration = bounded(pool, |connection| {
+        Box::pin(async {
+            Ok(oteryn_identity::abuse::policy::read(connection)
+                .await?
+                .values)
+        })
+    })
+    .await?;
     let identity = [
         ("identity-consent-mutation", 10, 60),
-        ("identity-registration-attempt", 5, 60),
-        ("identity-registration-challenge", 5, 60),
+        (
+            "identity-registration-attempt",
+            i64::from(registration.attempt_limit),
+            i64::from(registration.rate_window_seconds),
+        ),
+        (
+            "identity-registration-challenge",
+            i64::from(registration.challenge_limit),
+            i64::from(registration.rate_window_seconds),
+        ),
     ];
     let mut policies: Vec<_> = NamedPolicy::ALL
         .iter()
@@ -325,7 +340,8 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(r.limiter_name)
          FROM unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS p(name, threshold, ord)
-         LEFT JOIN web_rate_limits r ON r.limiter_name = p.name AND r.count > p.threshold
+         LEFT JOIN web_rate_limits r ON r.limiter_name = p.name
+           AND (r.denied OR (r.limit_threshold IS NULL AND r.count > p.threshold))
            AND r.window_start >= statement_timestamp() - interval '1 hour'
            AND r.window_start <= statement_timestamp()
          GROUP BY p.ord ORDER BY p.ord",

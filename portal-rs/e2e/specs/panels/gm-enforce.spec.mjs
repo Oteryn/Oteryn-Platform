@@ -497,6 +497,74 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
   await expectAccountEligible(false);
 });
 
+test('Staff moderation publishes a password-confirmed Game sanction once', async ({ page }, info) => {
+  const lang = info.project.metadata.locale;
+  const staff = await staffActor(page, lang, 'game_master_senior');
+  expect(await query(
+    "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator' RETURNING role_id",
+    [staff.account.id],
+  )).toHaveLength(1);
+  const owner = await seededAccount(lang);
+  const character = uuid7();
+  const world = uuid7();
+  await seedOwnershipBaseline(owner.id, character, world);
+  const lcfa = gamePeer('lcfa');
+  const binding = {
+    contract_version: 1, source_authority: process.env.OTERYN_LCFA_SOURCE_AUTHORITY, projection_epoch: '1',
+  };
+  await gameJson(lcfa, portfolio, {
+    ...binding, operation: 'PublishAccountCharactersV1', account_id: owner.id,
+    projection_revision: '1', source_observed_at: sourceTime(),
+    characters: [{ character_id: character, world_id: world, name: 'Staff sanction fixture', availability: 'AVAILABLE' }],
+  });
+  const at = sourceTime();
+  await gameJson(lcfa, `${portfolio}/watermark`, {
+    ...binding, operation: 'PublishProjectionWatermarkV1', complete_through: at, observed_at: at,
+  });
+
+  const create = '/admin/moderation/enforcement/create';
+  expect((await page.goto(create)).status()).toBe(200);
+  const form = page.locator('form').filter({ has: page.locator('[value=issue_game_sanction]') });
+  const { target, fields } = await formPayload(form);
+  const effective = Math.floor(Date.now() / 1000);
+  const input = {
+    ...fields, target: owner.id, character, profile: 'JAIL', effective_at: String(effective),
+    expires_at: String(effective + 15 * 60), reason_code: '42',
+    public_reason: 'Rule violation fixture', moderator_notes: 'Private investigation evidence',
+  };
+  const operation = target.split('/').at(-1);
+  expect((await post(page, target, input)).status()).toBe(403);
+  expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
+
+  const sudo = `/${lang}/account/sudo`;
+  await page.locator(`main a[href="${sudo}"]`).click();
+  const sudoForm = await formPayload(page.locator('form').filter({ has: page.locator('[name=current_password]') }));
+  const confirmed = await post(page, sudoForm.target ?? sudo, {
+    ...sudoForm.fields, current_password: staff.account.password,
+  });
+  expect(confirmed.status()).toBe(302);
+  expect(confirmed.headers()['location']).toBe(`/${lang}/account/security`);
+  expect((await page.goto(create)).status()).toBe(200);
+  input._csrf = (await formPayload(form)).fields._csrf;
+  expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);
+  expect((await post(page, target, input)).status()).toBe(303);
+  expect((await post(page, target, input)).status()).toBe(303);
+  expect((await post(page, target, { ...input, reason_code: '43' })).status()).toBe(409);
+
+  const readGame = enforcementGame();
+  const applied = await readGame(operation, {
+    account_id: owner.id, character_id: character, profile: 'JAIL', intent: 'APPLY', decision_revision: 1,
+  });
+  const stream = applied.command.sanction_stream_id;
+  expect(await query('SELECT operation_id FROM support_enforcement_commands WHERE sanction_stream_id=$1', [stream]))
+    .toEqual([{ operation_id: operation }]);
+  expect(await query("SELECT id FROM audit_log WHERE action='game.enforcement.requested' AND target=$1", [stream]))
+    .toHaveLength(1);
+  await applied.publish({ state: 'APPLIED' });
+  expect((await page.goto(`${path}?lang=${lang}&character=${character}`)).status()).toBe(200);
+  await expect(page.locator('[data-profile=JAIL]')).toContainText(messages[lang].applied);
+});
+
 test('An accepted appeal needs fresh step-up through the Game revoke audit write', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
   const gm = await staffActor(page, lang, 'game_master_senior');

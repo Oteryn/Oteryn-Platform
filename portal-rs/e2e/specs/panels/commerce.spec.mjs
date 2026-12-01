@@ -57,6 +57,8 @@ test('store orders and delivery are scoped to the signed-in buyer', async ({page
   const request = uuid7();
   const operation = uuid7();
   const line = uuid7();
+  const entitlement = uuid7();
+  const delivery = uuid7();
   const revision = digest(order).toString('hex');
   const offer = `test.order.${order}`;
   const db = pool();
@@ -70,7 +72,11 @@ test('store orders and delivery are scoped to the signed-in buyer', async ({page
     await conn.query("INSERT INTO store_offers(catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes) VALUES($1,$2,'COINS',17,1,true,'{}')", [revision, offer]);
     await conn.query("INSERT INTO store_orders(order_id,purchase_request_id,account_id,character_id,world_id,wallet_operation_id,wallet_idempotency_key,currency,total_price) VALUES($1,$2,$3,$4,$5,$6,$7,'COINS',17)", [order, request, buyer, uuid7(), uuid7(), operation, order]);
     await conn.query('INSERT INTO store_order_lines(line_id,order_id,catalog_revision,offer_key,quantity,unit_price) VALUES($1,$2,$3,$4,1,17)', [line, order, revision, offer]);
-    await conn.query("INSERT INTO store_fulfilment_units(entitlement_id,line_id,unit_index,account_id,product_id,product_version,unit_kind,grant_key,grant_revision,quantity) VALUES($1,$2,0,$3,'premium.test','1','PREMIUM_TIME','test','1',1)", [uuid7(), line, buyer]);
+    await conn.query("INSERT INTO store_fulfilment_units(entitlement_id,line_id,unit_index,account_id,product_id,product_version,unit_kind,grant_key,grant_revision,quantity) VALUES($1,$2,0,$3,'premium.test','1','PREMIUM_TIME','test','1',1)", [entitlement, line, buyer]);
+    await conn.query(`INSERT INTO store_operations(operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,state)
+      VALUES($1,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$2,'{}',$3,'REJECTED')`, [delivery, entitlement, revision]);
+    await conn.query(`INSERT INTO store_receipts(receipt_id,issuer_authority,operation_id,operation_kind,receipt_bytes,receipt_digest,binding_digest,outcome,result_code,recovery_generation,decided_at)
+      VALUES($1,'OTERYN_PLATFORM_STORE_AUTHORITY',$2,'DELIVER','{}',$3,$3,'REJECTED','test',1,1)`, [uuid7(), delivery, revision]);
     await conn.query('COMMIT');
     const base = `/${lang}/account/store-orders`;
     await open(page, '/account');
@@ -81,6 +87,7 @@ test('store orders and delivery are scoped to the signed-in buyer', async ({page
     await page.getByRole('link', {name: offer}).click();
     await expect(page.locator('main')).toContainText('premium.test');
     await expect(page.locator('main')).toContainText(lang === 'pl' ? 'Oczekuje na dostawę' : 'Awaiting delivery');
+    await expect(page.locator('main')).toContainText(lang === 'pl' ? 'Ostatnie potwierdzenie odrzucono' : 'Latest receipt rejected');
     await expect(page.locator('main')).toContainText(/\d{4}-\d{2}-\d{2} .*UTC/);
     await width(page);
     await open(page, `${base}/bad-id`, 422);
@@ -92,6 +99,12 @@ test('store orders and delivery are scoped to the signed-in buyer', async ({page
     await expect(other.locator('main')).not.toContainText(offer);
     await open(other, `${base}/${order}`, 404);
     await expect(other.locator('main')).not.toContainText(offer);
+    const disabledOrigin = process.env.PORTAL_E2E_NATIVE_PANEL_OFF_ORIGIN;
+    expect(disabledOrigin).toBeTruthy();
+    await open(page, `${disabledOrigin}/account`);
+    await expect(page.locator(`a[href="${base}"]`)).toHaveCount(0);
+    await open(page, `${disabledOrigin}${base}`, 404);
+    await open(page, `${disabledOrigin}${base}/${order}`, 404);
     await query('UPDATE accounts SET email_verified_at=NULL WHERE id=$1', [buyer]);
     for (const path of [base, `${base}/${order}`]) {
       const response = await page.goto(path, {waitUntil: 'domcontentloaded'});
@@ -151,6 +164,7 @@ test('staff stage proposals and activate verified Game revisions with replay fen
       : 'Browser Store checkout · Unavailable for purchase');
     await width(admin);
     const stage = admin.locator('main form');
+    await expect(item.getByRole('button', {name: lang === 'pl' ? 'Zapisz propozycję ceny' : 'Save price proposal'})).toBeVisible();
     const csrf = await stage.locator('[name=_csrf]').inputValue();
     const fields = {_csrf: csrf, current, offer, price: '31', reason: 'price_correction'};
     await csrfRejected(admin, offers, fields);
@@ -217,6 +231,7 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     await open(admin, '/admin');
     await expect(admin.locator(`nav[data-panel=admin] a[href="${base}"]`)).toBeVisible();
     await open(admin, `${base}&account=${account}`);
+    await expect(admin.getByRole('button', {name: lang === 'pl' ? 'Szukaj' : 'Search'})).toBeVisible();
     await expect(admin.getByRole('link', {name: intent})).toBeVisible();
     await width(admin);
     await admin.getByRole('link', {name: intent}).click();
@@ -227,7 +242,7 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     await open(admin, `${base}&id=${uuid7()}`, 404);
     await open(admin, `${base}&queue=true`);
     const state = lang === 'pl' ? 'chargeback' : 'refunded';
-    async function reverseOrder() {
+    async function createCoinOrder(state) {
       const reversed = uuid7();
       const quote = uuid7();
       const order = uuid7();
@@ -240,14 +255,33 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
       await query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at) VALUES($1,$2,$3,25,250,'EUR',3,'test',now())",
         [quote, account, packageId]);
       await query(`INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,receipt_id,review_required,code)
-        VALUES($1,$2,$3,$4,$5,25,250,'EUR',3,'test',$6,$7,$8,true,'review')`,
-        [order, account, uuid7(), quote, packageId, reversed, state, invoice]);
-      await query("INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES($1,$2,$3,$4,'test',$5,25,0,'held')",
-        [uuid7(), order, account, kind, reversed]);
+        VALUES($1,$2,$3,$4,$5,25,250,'EUR',3,'test',$6,$7,$8,$9,'review')`,
+        [order, account, uuid7(), quote, packageId, reversed, state === 'succeeded' ? 'paid' : state,
+          invoice, state !== 'succeeded']);
+      if (state !== 'succeeded') {
+        await query("INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES($1,$2,$3,$4,'test',$5,25,0,'held')",
+          [uuid7(), order, account, kind, reversed]);
+      }
       return {reversed, order};
     }
-    const firstReversal = await reverseOrder();
-    const {reversed, order} = await reverseOrder();
+    const nativeRefund = await createCoinOrder('succeeded');
+    const refundOperation = uuid7();
+    await query(`INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,review)
+      VALUES($1,$2,$3,'{"kind":"refund_coins","coins":25}',repeat('a',64),true,'{"amount":250,"currency":"EUR"}')`,
+      [refundOperation, reviewerId, nativeRefund.reversed]);
+    await open(admin, `${base}&id=${nativeRefund.reversed}`);
+    await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Oczekuje na drugą osobę zatwierdzającą' : 'Awaiting second reviewer');
+    const exactVersion = await admin.locator('input[name=version]').inputValue();
+    await query(`INSERT INTO outbox(kind,idempotency_key,state,attempts,payload)
+      VALUES('payments.coin_refund',$1,'dead',3,jsonb_build_object('order',$1::text,'intent',$2::uuid,
+        'request_id',$3::uuid,'coins',25,'amount',jsonb_build_object('minor_units',250,'currency','EUR')))`,
+      [nativeRefund.order, nativeRefund.reversed, refundOperation]);
+    await open(admin, `${base}&queue=true`);
+    await admin.getByRole('link', {name: nativeRefund.reversed}).click();
+    await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Wyczerpano próby przekazania zwrotu operatorowi' : 'Provider delivery attempts exhausted');
+    expect(await admin.locator('input[name=version]').inputValue()).not.toBe(exactVersion);
+    const firstReversal = await createCoinOrder(state);
+    const {reversed, order} = await createCoinOrder(state);
     const [{hold_id: hold}] = await query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance') RETURNING hold_id", [account, firstReversal.order]);
     // A review from the historical handler is visible, but has no evidence version.
     await query(`INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result)

@@ -1,4 +1,4 @@
-use super::private;
+use crate::web::private;
 use askama::Template;
 use axum::{
     Extension, Router,

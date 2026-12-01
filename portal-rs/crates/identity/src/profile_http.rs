@@ -97,7 +97,7 @@ async fn page(
 ) -> Result<Response, StatusCode> {
     let id = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
     let profile = sqlx::query_as(
-        "SELECT a.profile_display_name AS display_name,
+        "SELECT a.display_name AS display_name,
                 to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS created_at,
                 to_char(a.email_verified_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS verified_at,
                 (SELECT to_char(e.created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')
@@ -170,7 +170,7 @@ async fn save(
     };
     let session_hash = session.identity_hash().await.ok_or(StatusCode::FORBIDDEN)?;
     let mut tx = pool.begin().await.map_err(unavailable)?;
-    let old: String = sqlx::query_scalar("SELECT profile_display_name FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE")
+    let old: String = sqlx::query_scalar("SELECT display_name FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE")
         .bind(owner).fetch_optional(&mut *tx).await.map_err(unavailable)?.ok_or(StatusCode::FORBIDDEN)?;
     // Keep the initiating browser session locked until the profile and audit commit.
     sqlx::query_scalar::<_, Vec<u8>>(
@@ -185,14 +185,12 @@ async fn save(
     .map_err(unavailable)?
     .ok_or(StatusCode::FORBIDDEN)?;
     if old != name {
-        sqlx::query(
-            "UPDATE accounts SET profile_display_name=$2,updated_at=clock_timestamp() WHERE id=$1",
-        )
-        .bind(owner)
-        .bind(name)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
+        sqlx::query("UPDATE accounts SET display_name=$2,updated_at=clock_timestamp() WHERE id=$1")
+            .bind(owner)
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
         sqlx::query("INSERT INTO audit_log(actor,action,target,before,after,request_id) VALUES($1,'account.profile.updated',$2,jsonb_build_object('has_display_name',$3::boolean),jsonb_build_object('has_display_name',$4::boolean),$5)")
             .bind(owner).bind(owner.to_string()).bind(!old.is_empty()).bind(!name.is_empty()).bind(uuid::Uuid::now_v7())
             .execute(&mut *tx).await.map_err(unavailable)?;
@@ -285,17 +283,18 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
-            send(format!("display_name=Saved&_csrf={csrf}"))
-                .await?
-                .status(),
+            send(format!(
+                "display_name=%C5%BB%C3%B3%C5%82ty+Lis&_csrf={csrf}"
+            ))
+            .await?
+            .status(),
             StatusCode::SEE_OTHER
         );
-        let name: String =
-            sqlx::query_scalar("SELECT profile_display_name FROM accounts WHERE id=$1")
-                .bind(owner)
-                .fetch_one(&db.pool)
-                .await?;
-        assert_eq!(name, "Saved");
+        let name: String = sqlx::query_scalar("SELECT display_name FROM accounts WHERE id=$1")
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(name, "Żółty Lis");
         db.close().await?;
         Ok(())
     }
@@ -370,7 +369,7 @@ mod tests {
 
         assert_eq!(save.await??.status(), StatusCode::FORBIDDEN);
         let state: (String, bool) = sqlx::query_as(
-            "SELECT profile_display_name,
+            "SELECT display_name,
             EXISTS(SELECT 1 FROM audit_log WHERE actor=$1 AND action='account.profile.updated')
             FROM accounts WHERE id=$1",
         )

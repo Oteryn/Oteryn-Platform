@@ -164,6 +164,7 @@ async fn fixture(name: &str, mode: &str) -> Result {
         command
             .env("OTERYN_ACCOUNT_SESSIONS", "true")
             .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
+            .env("OTERYN_ADMIN_PANEL", "true")
             .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32));
     }
     if name == "production_suspended_report_notification" {
@@ -212,7 +213,12 @@ async fn fixture(name: &str, mode: &str) -> Result {
         );
     }
     if name == "production_smtp_senders_both_tls_modes" {
-        for fragment in ["/verify-email?token=", "/reset-password/", "123456"] {
+        for fragment in [
+            "/verify-email?token=",
+            "/reset-password/",
+            "123456",
+            "/staff-invite?token=",
+        ] {
             assert!(
                 emails
                     .iter()
@@ -226,7 +232,7 @@ async fn fixture(name: &str, mode: &str) -> Result {
         assert_eq!(count, 1);
     }
     if name == "production_smtp_senders_both_tls_modes" {
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
     }
     Ok(())
 }
@@ -997,7 +1003,40 @@ async fn production_smtp_senders_both_tls_modes() -> Result {
     tx.commit().await?;
     let key = oteryn_identity::reset::DeliveryKey::parse(&"11".repeat(32)).ok_or("reset key")?;
     oteryn_identity::reset::request(&db.pool, "smtp@example.test", &key).await?;
+    // An invitation retained while delivery was disabled has the same job and
+    // encrypted token when the keyed SMTP consumer becomes available again.
+    let staff = oteryn_admin::staff_invites::MAIL_KIND;
+    let invite = uuid::Uuid::now_v7();
+    let token = invite.simple().to_string().repeat(2);
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key IN ('platform_admin','support')",
+    )
+    .bind(active)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+                 SELECT $1,'staff-invite@example.test',ARRAY[id],$2,sha256($3::bytea),'en',now(),now()+interval '1 day'
+                 FROM roles WHERE key='support'")
+        .bind(invite).bind(active).bind(token.as_bytes()).execute(&mut *tx).await?;
+    let job = oteryn_db::outbox::enqueue(
+        &mut tx,
+        staff,
+        &serde_json::json!({"invite":invite,"ciphertext":key.seal(&token)?}).to_string(),
+        &invite.to_string(),
+        time::OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    tx.commit().await?;
     drain(&db.pool).await?;
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM outbox WHERE id=$1 AND state='done'")
+            .bind(job)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(attempts, 1);
     crate::mfa_http::send_email(
         "localhost",
         "portal@example.test",

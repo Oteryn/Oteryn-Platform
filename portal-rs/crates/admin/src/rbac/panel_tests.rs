@@ -358,6 +358,35 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
         account: target,
         ..db.actor
     };
+    let create_grant =
+        "action=create-grant-role&key=panel_grant_authority&permissions=admin.roles.grant";
+    assert_eq!(
+        post(&db, &cookie, &csrf, create_grant.into()).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
+        .bind(db.actor.account)
+        .execute(&db.pool)
+        .await?;
+    let create_grant = format!("{create_grant}&reason=role_assignment");
+    assert_eq!(
+        post(&db, &cookie, &csrf, create_grant.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    crate::test_staff::recent_password(&db.pool, &cookie).await?;
+    assert_eq!(
+        post(&db, &cookie, &csrf, create_grant).await?,
+        StatusCode::SEE_OTHER
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT a.staff_reason FROM audit_log a JOIN roles r ON a.target=r.id::text
+         JOIN role_permissions p ON p.role_id=r.id AND p.permission='admin.roles.grant'
+         WHERE r.key='panel_grant_authority' AND a.action='rbac.role.created' AND a.actor=$1",
+    )
+    .bind(db.actor.account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(reason, "role_assignment");
     let auth = Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()));
     assert!(matches!(
         auth.check(context, Permission::ManageWikiArticles).await,
@@ -1293,6 +1322,16 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
             submit("request-grant")
         )
         .await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post_role(
+            requester_app.clone(),
+            &cookie,
+            &csrf,
+            format!("{}&reason=role_assignment", submit("request-grant"))
+        )
+        .await?,
         StatusCode::SEE_OTHER
     );
     let assigned = || async {
@@ -1314,8 +1353,21 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         .and_then(|s| s.split('"').next())
         .ok_or("missing grant approval form")?
         .parse()?;
-    let approve =
-        |version| format!("action=approve-grant&grant_request={request}&version={version}");
+    let approve = |version| {
+        format!(
+            "action=approve-grant&grant_request={request}&version={version}&reason=role_assignment"
+        )
+    };
+    assert_eq!(
+        post_role(
+            approver_app.clone(),
+            &second_cookie,
+            &second_csrf,
+            format!("action=approve-grant&grant_request={request}&version=1")
+        )
+        .await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     assert_eq!(
         post_role(requester_app, &cookie, &csrf, approve(1)).await?,
         StatusCode::FORBIDDEN
@@ -1378,6 +1430,10 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(count, 1);
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT staff_reason FROM audit_log WHERE request_id=$1 AND action IN ('rbac.role.granted','rbac.role.grant_requested') ORDER BY action",
+    ).bind(request).fetch_all(&db.pool).await?;
+    assert_eq!(reasons, ["role_assignment", "role_assignment"]);
     db.close().await
 }
 

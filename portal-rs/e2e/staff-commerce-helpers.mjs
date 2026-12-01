@@ -1,4 +1,8 @@
 import crypto from "node:crypto";
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {expect} from '@playwright/test';
 import {submit} from './helpers.mjs';
 import {staffState} from './staff-rbac-helpers.mjs';

@@ -2509,6 +2509,7 @@
       "_csrf",
       "action",
       "grant_request",
+      "reason",
       "version"
     ],
     "buttons": [
@@ -2520,7 +2521,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 88,
+    "line": 89,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -2540,7 +2541,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 99,
+    "line": 100,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -2560,7 +2561,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 109,
+    "line": 110,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -6318,7 +6319,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 988,
+    "line": 989,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",

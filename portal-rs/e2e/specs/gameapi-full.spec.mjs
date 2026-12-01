@@ -239,6 +239,26 @@ apiTest('OAuth token throttles its source and returns the shared refusal envelop
   expect(Number(limited.headers()['retry-after'])).toBeLessThanOrEqual(60);
 });
 
+test('native bearer reads only its own characters in the client directory', async ({ page, request }, info) => {
+  const lang = info.project.metadata.locale;
+  const headers = requestSource(info, 14);
+  await page.setExtraHTTPHeaders(headers);
+  const player = seedPlayer(lang);
+  const other = seedPlayer(lang);
+  await signIn(page, lang, player);
+  const access = await grantAccess(page, request, 'game:ticket', headers);
+  const character = await publishCharacter(request, player, other);
+  const directory = await request.get('/v1/client/directory', { headers: bearer(access) });
+  expect(directory.status()).toBe(200);
+  expect(directory.headers()['cache-control']).toBe(noStore);
+  expect(directory.headers()['vary']).toContain('Authorization');
+  const ownerDirectory = await directory.json();
+  expect(ownerDirectory.worlds.flatMap(world => world.characters)).toEqual([
+    { id: character, name: `Fixture ${character.slice(-12)}` },
+  ]);
+  expect(ownerDirectory.worlds.find(world => world.id === worldId).characters).toHaveLength(1);
+});
+
 test('native bearer reads projected characters, validates and consumes a ticket, and enforces both budgets', async ({ page, request }, info) => {
   const lang = info.project.metadata.locale;
   const headers = requestSource(info, 4);

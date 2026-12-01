@@ -414,7 +414,7 @@ async fn page(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let search = search.trim().to_owned();
-    let prefix = if en {
+    let prefix = if uri.path().starts_with("/en/") {
         "/en/guilds"
     } else if uri.path().starts_with("/pl/") {
         "/pl/guilds"

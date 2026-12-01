@@ -162,33 +162,54 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
     let applied = connection
         .list_applied_migrations(&migrator.table_name)
         .await?;
-    for (version, index, drop_index) in [
+    for (version, index, table, predicate) in [
         (
             20261202101300,
             "accounts_operations_created_at",
-            "DROP INDEX accounts_operations_created_at",
+            "accounts",
+            None,
         ),
         (
             20261202101400,
             "security_events_operations_login_created_at",
-            "DROP INDEX security_events_operations_login_created_at",
+            "security_events",
+            Some("(kind = 'login_succeeded'::text)"),
         ),
     ] {
         if applied.iter().any(|migration| migration.version == version) {
             continue;
         }
-        let valid: Option<bool> = sqlx::query_scalar(
-            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        let existing: Option<(bool, bool, String)> = sqlx::query_as(
+            "SELECT i.indisvalid AND i.indisready,
+                i.indrelid = to_regclass(format('%I.%I', current_schema(), $2::text))
+                    AND m.amname = 'btree' AND op.opcdefault AND NOT i.indisunique
+                    AND i.indnkeyatts = 1 AND i.indnatts = 1 AND i.indoption[0] = 0
+                    AND pg_get_indexdef(i.indexrelid, 1, true) = 'created_at'
+                    AND pg_get_expr(i.indpred, i.indrelid) IS NOT DISTINCT FROM $3,
+                format('DROP INDEX %I.%I', current_schema(), c.relname)
+             FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             JOIN pg_am m ON m.oid = c.relam
+             LEFT JOIN pg_opclass op ON op.oid = i.indclass[0]
              WHERE c.relname = $1 AND c.relnamespace = to_regnamespace(current_schema())",
         )
         .bind(index)
+        .bind(table)
+        .bind(predicate)
         .fetch_optional(&mut *connection)
         .await?;
-        match valid {
-            Some(false) => {
-                sqlx::query(drop_index).execute(&mut *connection).await?;
+        match existing {
+            Some((_, false, _)) => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "migration {version}: index {index} has a different definition"
+                ))
+                .into());
             }
-            Some(true) => {
+            Some((false, true, drop_index)) => {
+                sqlx::query(sqlx::AssertSqlSafe(drop_index))
+                    .execute(&mut *connection)
+                    .await?;
+            }
+            Some((true, true, _)) => {
                 // The build finished before its migration receipt was written.
                 // Record the original checksum without rebuilding the index.
                 migrator

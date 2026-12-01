@@ -67,12 +67,43 @@ function publicRefusal(locale, status) {
   return { status, error: messages[locale][status] };
 }
 
-test('client directory and channel probes are absent on public listeners', async ({ request }, info) => {
+test('client directory serves the anonymous vector and refuses an invalid bearer', async ({ request }, info) => {
+  const headers = { accept: 'application/json', 'accept-language': info.project.metadata.locale };
+  for (const origin of ['', nativeTls]) {
+    const path = origin + '/v1/client/directory';
+    const response = await request.get(path, { headers });
+    expect(response.status()).toBe(200);
+    expect(response.headers()['cache-control']).toBe('no-store, private');
+    expect(response.headers()['vary']).toContain('Authorization');
+    const directory = await response.json();
+    expect(Object.keys(directory).sort()).toEqual(['epoch', 'worlds']);
+    expect(Number.isSafeInteger(directory.epoch)).toBe(true);
+    expect(directory.epoch).toBeGreaterThanOrEqual(0);
+    expect(directory.worlds.length).toBeGreaterThan(0);
+    for (const world of directory.worlds) {
+      expect(Object.keys(world).sort()).toEqual(['channels', 'characters', 'id', 'name']);
+      expect(world.characters).toEqual([]);
+    }
+    await json(await request.get(path, { headers: { ...headers, ...bearer('unknown') } }),
+      401, { error: 'unauthenticated' });
+  }
+});
+
+test('client directory is absent with the ticket feature off', async ({ request }, info) => {
+  const locale = info.project.metadata.locale;
+  const origin = process.env.PORTAL_E2E_NATIVE_PANEL_OFF_ORIGIN;
+  expect(origin).toBeTruthy();
+  const headers = { accept: 'application/json', 'accept-language': locale };
+  const response = await request.get(origin + '/v1/client/directory', { headers });
+  await empty(response, 404, 'no-store, private');
+  expect(response.headers()['vary']).toContain('Authorization');
+});
+
+test('channel probes are absent on public listeners', async ({ request }, info) => {
   const locale = info.project.metadata.locale;
   const headers = { accept: 'application/json', 'accept-language': locale };
   const missing = publicRefusal(locale, 404);
-  // The contracts are present in docs/contracts; the Platform has no handlers.
-  for (const path of ['/v1/client/directory', '/v1/client/channel-probes']) {
+  for (const path of ['/v1/client/channel-probes']) {
     const anonymous = await request.get(path, { headers });
     await json(anonymous, 404, missing);
     expect(anonymous.headers()['cache-control']).toBe('no-store');

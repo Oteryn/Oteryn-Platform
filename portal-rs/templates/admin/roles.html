@@ -77,6 +77,7 @@
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="grant_request" value="{{ grant.id }}">
 <input type="hidden" name="version" value="{{ grant.version }}">
+<label>{{ reason_label }} <select class="op-input" name="reason" required><option value=""></option><option value="role_assignment">{{ reason_assignment }}</option></select></label>
 <button class="op-button" name="action" value="approve-grant">{% if lang == "pl" %}Zatwierdź i nadaj rolę{% else %}Approve and grant role{% endif %}</button>
 </form>
 {% endif %}

@@ -166,12 +166,20 @@ pub(in crate::commerce) const PAYMENTS: &str = "
                              THEN job.idempotency_key::uuid END
          AND job.idempotency_key=f.intent_id::text AND job.payload->>'operation'=f.operation_id::text
         WHERE $3 AND job.kind='commerce.refund' AND job.state='dead'
+        UNION
+        SELECT o.payment_intent_id
+        FROM outbox job JOIN coin_purchase_orders o
+          ON o.id::text=job.idempotency_key AND job.payload->>'order'=o.id::text
+         AND job.payload->>'intent'=o.payment_intent_id::text
+        WHERE $3 AND job.kind='payments.coin_refund' AND job.state='dead'
     )
     SELECT p.id,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,
         evidence.refund_settled,evidence.refund_refused,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
         version.observed AS review_version,
-        f.state AS refund_state, job.state AS refund_delivery,job.attempts AS refund_attempts,
+        COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
+        COALESCE(coin_job.state, job.state) AS refund_delivery,
+        COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
         evidence.refund_requested,evidence.credited,
         r.kind AS reversal_kind, r.outcome AS reversal_outcome, h.account_id IS NOT NULL AS purchase_hold,
         COALESCE(d.owed,0) AS outstanding_debt,
@@ -189,6 +197,8 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     LEFT JOIN commerce_operations refund ON refund.id=f.operation_id
     LEFT JOIN outbox job ON job.kind='commerce.refund' AND job.idempotency_key=p.id::text AND job.payload->>'operation'=f.operation_id::text
     LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id
+    LEFT JOIN outbox coin_job ON coin_job.kind='payments.coin_refund' AND coin_job.idempotency_key=o.id::text
+        AND coin_job.payload->>'order'=o.id::text AND coin_job.payload->>'intent'=p.id::text
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
     LEFT JOIN coin_purchase_holds h ON h.account_id=p.account_id
     LEFT JOIN coin_outstanding_debts d ON d.reversal_id=r.id
@@ -198,7 +208,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     ) release ON true
     LEFT JOIN LATERAL (
         SELECT id,updated_at
-        FROM commerce_operations WHERE target_id=p.id AND command->>'kind'='refund'
+        FROM commerce_operations WHERE target_id=p.id AND command->>'kind' IN ('refund','refund_coins')
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) refund_request ON true
     CROSS JOIN LATERAL (
@@ -206,20 +216,22 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             (p.state='refunded' OR (p.state='chargeback' AND EXISTS(
                 SELECT 1 FROM payment_events WHERE intent_id=p.id AND state='refunded'
             ))) AS refund_settled,
-            COALESCE(refund.result->>'refund_outcome'='refused',false) AS refund_refused,
+            (COALESCE(refund.result->>'refund_outcome'='refused',false)
+                OR COALESCE(o.code='COIN_ORDER_REFUND_REFUSED',false)) AS refund_refused,
             EXISTS(SELECT 1 FROM commerce_operations
-                WHERE target_id=p.id AND command->>'kind'='refund' AND result IS NULL) AS refund_requested,
+                WHERE target_id=p.id AND command->>'kind' IN ('refund','refund_coins') AND result IS NULL) AS refund_requested,
             EXISTS(SELECT 1 FROM wallet_operations WHERE id=p.id AND kind='top_up') AS credited
     ) evidence
     CROSS JOIN LATERAL (
         SELECT encode(sha256(convert_to(jsonb_build_array(
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
-            extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,
+            extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
             r.id,r.kind,r.outcome,d.owed,h.hold_id,h.order_id,release.id,
             evidence.refund_settled,evidence.refund_refused,evidence.refund_requested,evidence.credited,
             refund_request.id,extract(epoch FROM refund_request.updated_at),
             f.operation_id,f.state,extract(epoch FROM f.updated_at),
-            job.id,job.state,job.attempts,extract(epoch FROM job.updated_at)
+            job.id,job.state,job.attempts,extract(epoch FROM job.updated_at),
+            coin_job.id,coin_job.state,coin_job.attempts,extract(epoch FROM coin_job.updated_at)
         )::text,'UTF8')),'hex') AS observed
     ) version
     LEFT JOIN LATERAL (
@@ -228,7 +240,8 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) review ON true
     CROSS JOIN LATERAL (
-        SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead')
+        SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead'
+            OR coin_job.state IS NOT DISTINCT FROM 'dead')
             AND review.observed IS DISTINCT FROM version.observed AS pending
     ) needs_review
     WHERE ($1::uuid IS NULL OR p.id=$1) AND ($2::uuid IS NULL OR p.account_id=$2)
@@ -260,9 +273,13 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
     }
     crate::rbac::mutation_budget(conn).await?;
     sqlx::query(
-        "SELECT id FROM outbox WHERE kind='commerce.refund' AND idempotency_key=$1 FOR UPDATE",
+        "SELECT id FROM outbox WHERE (kind='commerce.refund' AND idempotency_key=$1)
+         OR (kind='payments.coin_refund' AND idempotency_key IN
+            (SELECT id::text FROM coin_purchase_orders WHERE payment_intent_id=$2))
+         ORDER BY id FOR UPDATE",
     )
     .bind(id.to_string())
+    .bind(id)
     .execute(&mut *conn)
     .await?;
     Ok(())
