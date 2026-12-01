@@ -12,6 +12,10 @@ use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 
 use uuid::Uuid;
 
+mod operator;
+pub(crate) use operator::UNPAID_CODE;
+pub use operator::{ExpiredRefund, validate_evidence_reference};
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("purchase refunds are disabled")]

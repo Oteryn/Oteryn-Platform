@@ -73,3 +73,4 @@ coin-refund-unavailable = Ten zakup nie kwalifikuje się do zwrotu.
 coin-refund-invalid = Podaj dodatnią liczbę monet o wartości co najmniej najmniejszej jednostki waluty.
 coin-refund-details = Szczegóły zwrotu
 coin-refund-refused = Operator płatności odmówił zwrotu. Monety wróciły do portfela.
+coin-refund-unpaid = Zwrot zamknięto bez wypłaty.

@@ -41,7 +41,7 @@ pub fn router(pool: PgPool, flags: Flags) -> Router {
 
 type RefundSurface = Option<(String, &'static str)>;
 
-fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
+pub(super) fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
@@ -381,6 +381,7 @@ async fn entries(
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
              WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
+             WHEN o.code='COIN_ORDER_REFUND_UNPAID' THEN 'coin-refund-unpaid'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
         (SELECT l.order_id FROM refundable_coin_purchase_lots l
          WHERE l.order_id=o.id AND l.environment=$3 AND l.provider=$4) AS refund_order

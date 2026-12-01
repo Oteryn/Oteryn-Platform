@@ -73,3 +73,4 @@ coin-refund-unavailable = This purchase is unavailable for refund.
 coin-refund-invalid = Enter a positive coin amount worth at least one currency minor unit.
 coin-refund-details = Refund details
 coin-refund-refused = Refund refused by the payment provider. Coins returned.
+coin-refund-unpaid = Refund closed without a payout.

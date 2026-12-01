@@ -148,6 +148,7 @@ impl CoinOrder {
             crate::refund_policy::QUEUED_CODE => "coin-refund-queued",
             crate::refund_policy::PARTIAL_CODE => "coin-refund-partial",
             crate::refund_policy::REFUSED_CODE => "coin-refund-refused",
+            crate::refund_policy::UNPAID_CODE => "coin-refund-unpaid",
             _ => self.state.as_str(),
         }
     }

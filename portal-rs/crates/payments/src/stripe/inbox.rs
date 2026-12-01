@@ -1173,7 +1173,7 @@ async fn bind_payment_intent(
 }
 
 /// The worker builds this input from the existing merchant-bound capture.
-#[derive(sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct RefundReadback {
     pub capture_id: String,
     pub payment_intent: String,

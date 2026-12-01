@@ -33,15 +33,7 @@ pub async fn reconcile_dead_refunds(
     let mut tx = pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
     rbac::lock_accounts_and_mutation(&mut tx, &[actor]).await?;
-    let permissions = [
-        rbac::Permission::Access.as_str(),
-        rbac::Permission::ReconcilePayments.as_str(),
-    ];
-    let permitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND status='active') AND (SELECT count(DISTINCT rp.permission) FROM account_roles ar JOIN role_permissions rp ON rp.role_id=ar.role_id WHERE ar.account_id=$1 AND rp.permission=ANY($2))=cardinality($2)")
-        .bind(actor).bind(&permissions[..]).fetch_one(&mut *tx).await?;
-    if !permitted {
-        return Err(Error::Denied);
-    }
+    authorize_operator(&mut tx, actor).await?;
     let found: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as("SELECT r.operation_id,o.id,r.state,r.attempt_id FROM commerce_refunds r JOIN outbox o ON o.kind='commerce.refund' AND o.idempotency_key=r.intent_id::text AND o.payload->>'operation'=r.operation_id::text WHERE o.state='dead' AND r.provider_reference IS NULL AND NOT EXISTS(SELECT 1 FROM payment_intents i WHERE i.id=r.intent_id AND i.state='refunded') AND NOT (r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $1)) ORDER BY r.operation_id LIMIT $2 FOR UPDATE OF r,o")
         .bind(REFUND_CLAIM_STALE_AFTER.as_secs_f64()).bind(RECONCILE_BATCH).fetch_all(&mut *tx).await?;
     let found: Vec<DeadRefund> = found
@@ -77,4 +69,61 @@ pub async fn reconcile_dead_refunds(
     }
     tx.commit().await?;
     Ok(found)
+}
+
+async fn authorize_operator(db: &mut sqlx::PgConnection, actor: Uuid) -> Result<(), Error> {
+    let permissions = [
+        rbac::Permission::Access.as_str(),
+        rbac::Permission::ReconcilePayments.as_str(),
+    ];
+    let permitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND status='active') AND (SELECT count(DISTINCT rp.permission) FROM account_roles ar JOIN role_permissions rp ON rp.role_id=ar.role_id WHERE ar.account_id=$1 AND rp.permission=ANY($2))=cardinality($2)")
+        .bind(actor).bind(&permissions[..]).fetch_one(db).await?;
+    if !permitted {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
+/// The operator has checked the original request with Stripe support. A fresh
+/// provider readback and the unchanged expired booking must corroborate it.
+pub async fn close_expired_coin_refund(
+    pool: &PgPool,
+    actor: Uuid,
+    job: Uuid,
+    evidence: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(), Error> {
+    use oteryn_payments::{Error as PaymentError, refund_policy};
+
+    fn map_error(error: PaymentError) -> Error {
+        match error {
+            PaymentError::Disabled => Error::Disabled,
+            PaymentError::AccountDenied => Error::Denied,
+            PaymentError::InvalidInput => Error::Invalid,
+            PaymentError::IllegalTransition => Error::Conflict,
+            PaymentError::Database(error) => Error::Storage(error),
+            _ => Error::Unavailable,
+        }
+    }
+
+    refund_policy::validate_evidence_reference(evidence).map_err(map_error)?;
+    let dispatch = refund_policy::Dispatch::configured_operator(pool.clone(), lookup)
+        .ok_or(Error::Disabled)?;
+    let mut db = pool.acquire().await?;
+    authorize_operator(&mut db, actor).await?;
+    drop(db);
+    let proof = dispatch
+        .verify_expired_unpaid(job)
+        .await
+        .map_err(map_error)?;
+
+    let mut tx = pool.begin().await?;
+    rbac::lock_accounts_and_mutation(&mut tx, &[actor, proof.payer()]).await?;
+    authorize_operator(&mut tx, actor).await?;
+    dispatch
+        .close_expired_unpaid_in(&mut tx, proof, actor, evidence)
+        .await
+        .map_err(map_error)?;
+    tx.commit().await?;
+    Ok(())
 }

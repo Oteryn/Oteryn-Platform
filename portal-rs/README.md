@@ -114,6 +114,25 @@ from the directory. The command returns the five fields with the tag
 
 Operators can run `oteryn-portal commerce-refunds-reconcile [--dry-run] --actor <account-uuid>` for refunds whose `commerce.refund` outbox job is dead: it returns that same job to pending (same key, so the provider sees the same intent-id refund key) for each unsettled refund whose claim is not live and whose intent the payment ledger does not already show refunded, prints one line per refund and audits each revival as `commerce.refund.reconciled`. `--dry-run` only lists them. The active account needs `admin.access` and `payments.reconcile`.
 
+For an expired Stripe coin refund, verify with Stripe support that the original
+request produced no payout. Look up the dead `payments.coin_refund` outbox row
+using the coin purchase order UUID as its `idempotency_key`. Run the command
+with the row's `id` and the non-secret support case reference.
+
+```sh
+oteryn-portal commerce-refunds-reconcile confirm-unpaid --actor <account-uuid> --job <job-uuid> --evidence <stripe-support-case-reference>
+```
+
+This requires `OTERYN_PAYMENTS_ENABLED=true`, `OTERYN_REFUNDS_ENABLED=true`,
+qualified Stripe settlement configuration and an active staff account with
+`admin.access` and `payments.reconcile`. Staff cannot close their own refunds.
+The booking must have a recorded provider attempt at least 24 hours old and no
+live delivery lease. The command reads the bound Stripe charge's refund history
+and refuses ambiguous, pending or contradictory evidence. It closes the job and
+releases any reserved coins in the same transaction as the operator audit.
+Repeat the same command to confirm a committed result. If Stripe shows a
+terminal attributable refund, the ordinary worker recovery settles it.
+
 G-9 revision 3 uses `PORTAL_PLAYERDATA_G9_INGEST_ENABLED` and
 `PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED` (both default false), with
 `PORTAL_PLAYERDATA_JOURNAL_SESSIONS_SAN` and
