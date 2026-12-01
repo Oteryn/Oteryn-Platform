@@ -1352,21 +1352,89 @@ async fn edit_form_saves_and_validates_entity_binding() {
 #[tokio::test]
 async fn game_evidence_status_uses_the_wiki_staff_guard() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some(mut db) = Database::open().await else {
-        return;
-    };
+    let mut db = Database::open().await.expect("disposable PostgreSQL");
     let path = "/admin/wiki/game-evidence";
-    let listed = get(db.app(), "/admin/wiki").await;
-    assert_eq!(listed.status(), StatusCode::OK);
-    assert!(body(listed).await.contains(path));
-
-    let response = get(db.app(), path).await;
+    let app = db.app();
+    let response = get(app.clone(), path).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert!(body(response).await.contains("Game evidence status"));
+    let html = body(response).await;
+    assert!(html.contains("Game evidence status"));
+    for public in ["/en/wiki", "/pl/wiki"] {
+        assert!(!html.contains(&format!(r#"href="{public}""#)));
+    }
+
+    for (lang, other, title) in [
+        ("en", "pl", "Game evidence status"),
+        ("pl", "en", "Stan danych z gry"),
+    ] {
+        let home = format!("/admin/wiki/articles?lang={lang}");
+        let evidence = format!("{path}?lang={lang}");
+        let alternate = format!("{path}?lang={other}");
+        let response = get(app.clone(), &evidence).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<oteryn_web::chrome::AlternateUrl>()
+                .map(|url| url.0.as_str()),
+            Some(alternate.as_str())
+        );
+        let html = body(response).await;
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!(r#"href="{alternate}" lang="{other}""#)));
+        assert!(html.contains(&format!(r#"href="{home}">Oteryn Wiki</a>"#)));
+        assert!(html.contains(&format!(r#"href="/admin/wiki?lang={lang}""#)));
+        for public in ["/en/wiki", "/pl/wiki"] {
+            assert!(!html.contains(&format!(r#"href="{public}""#)));
+        }
+
+        for list in [home, format!("/admin/wiki?lang={lang}")] {
+            let listed = get(app.clone(), &list).await;
+            assert_eq!(listed.status(), StatusCode::OK);
+            assert!(
+                body(listed)
+                    .await
+                    .contains(&format!(r#"href="{evidence}""#))
+            );
+        }
+    }
+
+    let invalid = get(app, &format!("{path}?lang=https%3A%2F%2Fexample.invalid")).await;
+    assert_eq!(invalid.status(), StatusCode::OK);
+    let html = body(invalid).await;
+    assert!(html.contains(r#"<html lang="en">"#));
+    assert!(html.contains(&format!(r#"href="{path}?lang=pl""#)));
+    assert!(!html.contains("example.invalid"));
+
+    let disabled = public_router(db.pool.clone()).merge(staff_router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        db.identity.clone(),
+        db.identity.clone(),
+    ));
+    for lang in ["en", "pl"] {
+        for admin in ["/admin/wiki", "/admin/wiki/articles", path] {
+            let response = get(disabled.clone(), &format!("{admin}?lang={lang}")).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!body(response).await.contains(path));
+        }
+        let public = get(disabled.clone(), &format!("/{lang}/wiki")).await;
+        assert_eq!(public.status(), StatusCode::OK);
+        let html = body(public).await;
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        assert!(!html.contains(path));
+    }
 
     db.identity.actor = Uuid::now_v7();
-    assert_eq!(get(db.app(), path).await.status(), StatusCode::FORBIDDEN);
+    for lang in ["en", "pl"] {
+        let response = get(db.app(), &format!("{path}?lang={lang}")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
     db.close().await;
 }
 

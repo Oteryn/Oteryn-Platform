@@ -192,9 +192,9 @@ fn other_language(lang: &str) -> &'static str {
     if lang == "en" { "pl" } else { "en" }
 }
 
-struct StaffLocale {
-    lang: &'static str,
-    alternate: String,
+pub(crate) struct StaffLocale {
+    pub(crate) lang: &'static str,
+    pub(crate) alternate: String,
 }
 
 impl<S: Sync> FromRequestParts<S> for StaffLocale {
@@ -224,7 +224,7 @@ impl<S: Sync> FromRequestParts<S> for StaffLocale {
     }
 }
 
-fn language_page(template: impl Template, alternate: String) -> Response {
+pub(crate) fn language_page(template: impl Template, alternate: String) -> Response {
     let mut response = page(template);
     response
         .extensions_mut()

@@ -2,11 +2,12 @@
 //!
 //! T81 currently exposes authenticated solo cohorts only. Public cohorts, party
 //! sizes and kill rates need a qualified adapter; G-9 v1 forbids session sharing.
+use crate::web::{StaffLocale, language_page};
 use askama::Template;
 use axum::{
     Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{Html, IntoResponse, Response},
     routing::get,
 };
@@ -314,14 +315,15 @@ fn render(status: StatusCode, page: impl Template) -> Response {
 
 #[derive(Template)]
 #[template(path = "admin/wiki/game_evidence.html", config = "wiki_askama.toml")]
-struct Operator {
+struct Operator<'a> {
     lang: &'static str,
+    alternate: &'a str,
     text: Text,
     bestiary_enabled: bool,
     places_enabled: bool,
 }
 
-impl Operator {
+impl Operator<'_> {
     fn t(&self, key: &str) -> Result<String, askama::Error> {
         self.text.get(key)
     }
@@ -335,17 +337,17 @@ impl Operator {
     }
 }
 
-pub(crate) async fn operator(headers: HeaderMap) -> Response {
-    let lang = crate::web::language(&headers);
+pub(crate) async fn operator(StaffLocale { lang, alternate }: StaffLocale) -> Response {
     match Text::new(lang) {
-        Ok(text) => render(
-            StatusCode::OK,
+        Ok(text) => language_page(
             Operator {
                 lang,
+                alternate: &alternate,
                 text,
                 bestiary_enabled: oteryn_atlas::bestiary::web::enabled(),
                 places_enabled: enabled(),
             },
+            alternate.clone(),
         ),
         Err(status) => status.into_response(),
     }
