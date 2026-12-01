@@ -1688,6 +1688,86 @@ async fn postgres_round_three_capture_backfill_requeues_only_small_clock_skew() 
 }
 
 #[tokio::test]
+async fn postgres_capture_backfill_uses_review_insert_time() -> TestResult {
+    let (h, provider) =
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261203150001)).await?;
+    let timestamp = webhook::now()? - 10;
+    let order = h.new_order().await?;
+    let refused_order = h.new_order().await?;
+    let capture = charge_capture(&order, "near_cutoff", timestamp, authenticated_card());
+    let refused = charge_capture(
+        &refused_order,
+        "beyond_cutoff",
+        timestamp,
+        authenticated_card(),
+    );
+    for (order, delivery, review_seconds, review_nanos) in [
+        (&order, &capture, timestamp - 5, 200_000_000),
+        (&refused_order, &refused, timestamp - 6, 975_000_000),
+    ] {
+        h.start(order).await?;
+        h.deliver(delivery, StatusCode::ACCEPTED).await?;
+        bind_qualified_order(&h, order, true).await?;
+
+        // Recreate an old rejection after signed intake. The capture is 5.05 s
+        // ahead of transaction start. The first review is made 4.8 s before
+        // the capture, the second 5.025 s before it.
+        let event_id = delivery["id"].as_str().ok_or("missing event id")?;
+        let review_time =
+            uuid::Timestamp::from_unix(uuid::NoContext, review_seconds.try_into()?, review_nanos);
+        let mut tx = h.pool.begin().await?;
+        sqlx::query("UPDATE stripe_verified_events SET outcome='rejected' WHERE event_id=$1")
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO audit_log(id,action,target,before,after,request_id,created_at)
+             VALUES($1,'stripe.payment_review',$2,'null',$3,$4,
+                    to_timestamp($5::bigint)-interval '5.05 seconds')",
+        )
+        .bind(Uuid::new_v7(review_time))
+        .bind(event_id)
+        .bind(json!({
+            "environment": &provider.environment,
+            "merchant": MERCHANT,
+            "type": "charge.succeeded",
+            "reason": "capture_time_in_future"
+        }))
+        .bind(Uuid::now_v7())
+        .bind(timestamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    oteryn_db::MIGRATOR.run_to(20261205041100, &h.pool).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_near_cutoff").await?, "rejected");
+    assert_eq!(h.journal_status("evt_beyond_cutoff").await?, "rejected");
+
+    oteryn_db::migrate(&h.pool).await?;
+    assert_eq!(h.journal_status("evt_near_cutoff").await?, "pending");
+    assert_eq!(h.journal_status("evt_beyond_cutoff").await?, "rejected");
+    h.assert_state(&order, OrderState::AwaitingPayment, 0)
+        .await?;
+
+    h.run_recovery(&provider).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_near_cutoff").await?, "applied");
+    assert_eq!(h.journal_status("evt_beyond_cutoff").await?, "rejected");
+    assert_eq!(h.deliver(&capture, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    h.assert_state(&refused_order, OrderState::AwaitingPayment, 100)
+        .await?;
+    let captures: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT order_id,extract(epoch FROM captured_at)::bigint FROM stripe_capture_evidence",
+    )
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(captures, vec![(order.order_id, timestamp)]);
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_stripe_review_fences_wrong_merchant_and_dead_inbox_entries() -> TestResult {
     let remote = Arc::new(QualifiedRemote {
         merchant: Some("acct_wrong"),
