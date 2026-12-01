@@ -976,6 +976,104 @@ async fn postgres_landing_pages_hide_only_the_puzzle_with_a_withdrawn_source() -
 }
 
 #[tokio::test]
+async fn postgres_landing_pages_show_saved_progress_when_all_puzzles_are_withdrawn() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query("INSERT INTO puzzles_streaks (account_id,last_completed,current_streak,best_streak) VALUES ($1,$2-1,6,6)")
+        .bind(db.account)
+        .bind(db.today)
+        .execute(&db.pool)
+        .await?;
+    let (cookie, csrf) = db.login().await?;
+    let quiz = db.publish(Kind::Quiz).await?;
+
+    for multiple in [false, true] {
+        let mut ids = vec![quiz];
+        if multiple {
+            ids.push(db.publish(Kind::Monster).await?);
+            ids.push(db.publish(Kind::Atlas).await?);
+            for id in &ids {
+                let response = db
+                    .router()
+                    .oneshot(
+                        Request::post(format!("/en/puzzles/{id}/answer"))
+                            .header(header::COOKIE, &cookie)
+                            .header(header::ORIGIN, "https://portal.example.invalid")
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(format!("choice=1&_csrf={csrf}")))?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            }
+        }
+        let streak = if multiple { 7 } else { 6 };
+        for withdrawn in [false, true, false] {
+            if withdrawn {
+                db.world.deny("synthetic-creature", "wolf").await?;
+            } else {
+                db.world.allow("synthetic-creature", "wolf").await?;
+            }
+            for (lang, current, best, badge3, badge7, empty) in [
+                (
+                    "en",
+                    "Current streak in days",
+                    "Best streak in days",
+                    "Explorer — 3 days",
+                    "Expert — 7 days",
+                    "puzzles are unavailable.",
+                ),
+                (
+                    "pl",
+                    "Obecna seria dni",
+                    "Najlepsza seria dni",
+                    "Odkrywca — 3 dni",
+                    "Znawca — 7 dni",
+                    "Dzisiejsze zagadki są niedostępne.",
+                ),
+            ] {
+                let response = db
+                    .router()
+                    .oneshot(
+                        Request::get(format!("/{lang}/puzzles"))
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{lang}, multiple={multiple}, withdrawn={withdrawn}"
+                );
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "private, no-store"
+                );
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+                assert!(html.contains(&format!("{current}: {streak}")));
+                assert!(html.contains(&format!("{best}: {streak}")));
+                assert!(html.contains(badge3));
+                assert_eq!(html.contains(badge7), multiple);
+                assert_eq!(html.contains(empty), withdrawn);
+                assert_eq!(html.contains("Which creature lives here?"), !withdrawn);
+                for id in &ids {
+                    assert_eq!(html.contains(&id.to_string()), !withdrawn);
+                }
+            }
+        }
+        assert_eq!(
+            db.service.progress(db.account).await?,
+            Progress {
+                current: streak,
+                best: streak,
+            }
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_browser_flow_localization_csrf_bad_input_and_replay() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());

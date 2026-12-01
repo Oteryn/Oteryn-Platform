@@ -154,6 +154,16 @@ impl Puzzles {
         Ok(id)
     }
     pub async fn today(&self, account: Uuid) -> Result<Vec<Daily>, Error> {
+        self.today_with_availability(account)
+            .await?
+            .ok_or(Error::Unavailable)
+    }
+
+    /// Returns `None` when puzzles were scheduled but all their cards are hidden.
+    pub(super) async fn today_with_availability(
+        &self,
+        account: Uuid,
+    ) -> Result<Option<Vec<Daily>>, Error> {
         self.eligible(account).await?;
         let rows = sqlx::query("SELECT p.id,p.day,p.definition,p.image IS NOT NULL AS has_image,a.choice,a.correct FROM puzzles_daily p LEFT JOIN puzzles_answers a ON a.puzzle_id=p.id AND a.account_id=$1 WHERE p.day=(clock_timestamp() AT TIME ZONE 'UTC')::date ORDER BY p.kind")
             .bind(account).fetch_all(&self.pool).await?;
@@ -189,9 +199,9 @@ impl Puzzles {
             });
         }
         if has_scheduled_puzzles && daily.is_empty() {
-            return Err(Error::Unavailable);
+            return Ok(None);
         }
-        Ok(daily)
+        Ok(Some(daily))
     }
     pub async fn image(&self, account: Uuid, id: Uuid) -> Result<Vec<u8>, Error> {
         self.eligible(account).await?;

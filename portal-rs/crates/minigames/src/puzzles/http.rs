@@ -215,7 +215,12 @@ async fn page(
 ) -> Result<Response, StatusCode> {
     locale(&lang)?;
     let account = account(&session).await?;
-    let daily = state.puzzles.today(account).await.map_err(status)?;
+    let daily = state
+        .puzzles
+        .today_with_availability(account)
+        .await
+        .map_err(status)?
+        .unwrap_or_default();
     let progress = state.puzzles.progress(account).await.map_err(status)?;
     let csrf = session
         .csrf_token()
