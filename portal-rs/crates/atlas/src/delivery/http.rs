@@ -1,6 +1,7 @@
 use super::*;
+use crate::wiki_links::{self, WikiLinks};
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -16,11 +17,10 @@ struct Service {
     store: WorldStore,
     static_dir: PathBuf,
     atlas_directory: Option<PathBuf>,
-    wiki_entities: bool,
     options: Options,
     computation: std::sync::Arc<tokio::sync::Semaphore>,
 }
-pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
+pub fn configured_router(pool: PgPool) -> Router {
     let flags = crate::config::Flags::configured();
     with_static(
         pool,
@@ -34,11 +34,10 @@ pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
         std::env::var_os("OTERYN_ATLAS_DIRECTORY")
             .filter(|directory| flags.viewer && !directory.is_empty())
             .map(PathBuf::from),
-        wiki_entities,
     )
 }
 pub fn router(pool: PgPool, options: Options, world: WorldOptions) -> Router {
-    with_static(pool, options, world, "static".into(), None, false)
+    with_static(pool, options, world, "static".into(), None)
 }
 pub(super) fn with_static(
     pool: PgPool,
@@ -46,7 +45,6 @@ pub(super) fn with_static(
     world: WorldOptions,
     static_dir: PathBuf,
     atlas_directory: Option<PathBuf>,
-    wiki_entities: bool,
 ) -> Router {
     let mut app = Router::new().route("/{lang}/atlas/delivery", get(page));
     if options.enabled {
@@ -56,7 +54,6 @@ pub(super) fn with_static(
         store: WorldStore::new(pool, world),
         static_dir,
         atlas_directory,
-        wiki_entities,
         options,
         computation: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     })
@@ -105,6 +102,7 @@ impl Messages {
 }
 async fn page(
     State(service): State<Service>,
+    wiki: Option<Extension<WikiLinks>>,
     Path(lang): Path<String>,
     query: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
@@ -384,9 +382,16 @@ async fn page(
         if data.sources.is_empty() {
             body += &format!("<p>{}</p>", t.text("unavailable"));
         }
+        let visible = wiki_links::visible_keys(
+            wiki.as_deref(),
+            "Creature",
+            data.version,
+            data.sources.iter().map(|source| source.creature.as_str()),
+        )
+        .await;
         for s in data.sources {
             let name = escape(&s.creature);
-            let creature = if service.wiki_entities {
+            let creature = if visible.contains(&s.creature) {
                 format!(
                     "<a href=\"/{lang}/wiki/creatures/{}\">{name}</a>",
                     encode(&s.creature)
@@ -460,7 +465,6 @@ mod computation_tests {
             computation: computation.clone(),
             static_dir: "static".into(),
             atlas_directory: None,
-            wiki_entities: false,
         };
         let app = Router::new()
             .route("/{lang}/atlas/delivery", get(page))

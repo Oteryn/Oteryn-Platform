@@ -709,16 +709,25 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         eprintln!("SKIPPED PostgreSQL bestiary overlay: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
     };
+    let schema = format!("bestiary_overlay_{}", Uuid::now_v7().simple());
+    let admin = sqlx::PgPool::connect(&url).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let search_path = schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(&url)
-        .await?;
-    let schema = format!("bestiary_overlay_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&pool)
-        .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
-        .execute(&pool)
         .await?;
     oteryn_db::migrate(&pool).await?;
 
@@ -871,12 +880,13 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         }
     }
 
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
     pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
     let html = qualified.ok_or("missing owner response")?;
-    assert!(html.contains("/static/atlas/viewer.js"));
+    assert!(html.contains("/static/atlas/viewer.js?v=2"));
     assert!(html.contains("&#34;x&#34;:125"));
     if let Ok(directory) = std::env::var("PORTAL_BESTIARY_TEST_OUTPUT") {
         let directory = std::path::Path::new(&directory);

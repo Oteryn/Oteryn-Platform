@@ -483,4 +483,27 @@ impl CatalogStore {
         }
         Ok(entity)
     }
+
+    /// Qualified detail targets from one selected Wiki catalogue version.
+    pub async fn visible_entity_keys(&self, kind: &str, keys: &[&str]) -> Result<Vec<String>> {
+        let version = self.selected_kind(kind).await?;
+        let keys = sqlx::query_scalar(
+            "SELECT e.key FROM world_entities e
+             JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+             JOIN world_catalog_versions cv ON cv.version_id=e.version_id
+             JOIN world_catalog_publication p ON p.snapshot_id=cv.snapshot_id
+             WHERE p.singleton AND e.version_id=$1 AND e.kind=$2
+               AND e.key=ANY($3) AND e.publishable",
+        )
+        .bind(version)
+        .bind(kind)
+        .bind(keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if self.active_version_id().await? != Some(version) {
+            return Err(Error::Unavailable);
+        }
+        Ok(keys)
+    }
 }

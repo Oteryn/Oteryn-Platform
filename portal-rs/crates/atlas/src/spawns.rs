@@ -1,5 +1,8 @@
 //! Spawn overlay and owner-only annotations, disabled by default.
-use crate::web::{active_world, configured_directory, contains, manifest};
+use crate::{
+    web::{active_world, configured_directory, contains, manifest},
+    wiki_links::{self, WikiLinks},
+};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRef, Path, Query, State},
@@ -16,7 +19,7 @@ use std::{collections::HashMap, path::PathBuf};
 fn unavailable(_: impl std::fmt::Display) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
-pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
+pub fn configured_router(pool: PgPool) -> Router {
     let flag = |name| std::env::var(name).is_ok_and(|v| v == "true");
     let flags = crate::config::Flags::configured();
     router_with_directory(
@@ -24,7 +27,6 @@ pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
         flag("OTERYN_ATLAS_SPAWNS_ENABLED"),
         flags.viewer && flags.world,
         configured_directory(),
-        wiki_entities,
     )
     .layer(Extension(oteryn_web::csrf::CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
@@ -35,7 +37,7 @@ pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
     }))
 }
 pub fn router(pool: PgPool, enabled: bool, world_enabled: bool) -> Router {
-    router_with_directory(pool, enabled, world_enabled, configured_directory(), false)
+    router_with_directory(pool, enabled, world_enabled, configured_directory())
 }
 
 #[derive(Clone)]
@@ -55,20 +57,12 @@ fn router_with_directory(
     enabled: bool,
     world_enabled: bool,
     directory: PathBuf,
-    wiki_entities: bool,
 ) -> Router {
     if !enabled || !world_enabled {
         return Router::new();
     }
     Router::new()
-        .route(
-            "/atlas/spawns-text/{lang}",
-            get(move |lang| async move {
-                let text = texts(lang).await?;
-                let enabled = if wiki_entities { "true" } else { "false" };
-                Ok::<_, StatusCode>(([("x-atlas-wiki-creatures", enabled)], text))
-            }),
-        )
+        .route("/atlas/spawns-text/{lang}", get(texts))
         .route("/atlas/spawns", get(spawn_layer))
         .route("/atlas/private-markers", get(markers).post(add_marker))
         .route(
@@ -122,6 +116,7 @@ pub struct SpawnPoint {
     pub spawn: String,
     #[serde(flatten)]
     pub point: Point,
+    pub wiki_link: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +140,7 @@ impl Viewport {
 }
 async fn spawn_layer(
     State(pool): State<PgPool>,
+    wiki: Option<Extension<WikiLinks>>,
     Query(view): Query<Viewport>,
 ) -> Result<Json<Vec<SpawnPoint>>, StatusCode> {
     if view.min_x > view.max_x || view.min_y > view.max_y {
@@ -196,6 +192,7 @@ async fn spawn_layer(
                     output.push(SpawnPoint {
                         spawn: entity.key.clone(),
                         point,
+                        wiki_link: false,
                     });
                     if output.len() > 100_000 {
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -206,6 +203,16 @@ async fn spawn_layer(
         if count < 1000 {
             break;
         }
+    }
+    let visible = wiki_links::visible_keys(
+        wiki.as_deref(),
+        "Creature",
+        version,
+        output.iter().map(|spawn| spawn.point.creature.as_str()),
+    )
+    .await;
+    for spawn in &mut output {
+        spawn.wiki_link = visible.contains(&spawn.point.creature);
     }
     if world.active_version_id().await.map_err(unavailable)? != Some(version) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);

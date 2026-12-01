@@ -250,6 +250,32 @@ impl WorldStore {
         .await?)
     }
 
+    /// Batch the public entity lookup for links derived from this active version.
+    pub async fn visible_entity_keys(
+        &self,
+        kind: &str,
+        version: Uuid,
+        keys: &[&str],
+    ) -> Result<Vec<String>, WorldError> {
+        self.check_enabled()?;
+        let kind = crate::canonical_kind(kind);
+        validate_label(kind, "kind")?;
+        for key in keys {
+            validate_label(key, "key")?;
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT e.key FROM world_entities e
+             JOIN world_active_version a ON a.version_id = e.version_id
+             JOIN world_visibility v ON v.kind = e.kind AND v.key = e.key AND v.allowed
+             WHERE e.version_id = $1 AND e.kind = $2 AND e.key = ANY($3) AND e.publishable",
+        )
+        .bind(version)
+        .bind(kind)
+        .bind(keys)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Validate on the caller's mutation transaction. Share locks retain the
     /// active publication pointer and allow-list decision through commit.
     pub async fn get_entity_locked(

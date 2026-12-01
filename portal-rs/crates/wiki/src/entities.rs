@@ -66,6 +66,14 @@ impl EntityState {
         self.enabled
     }
 
+    pub fn atlas_links(&self) -> Option<oteryn_atlas::wiki_links::WikiLinks> {
+        use oteryn_atlas::wiki_links::WikiLinks;
+        self.enabled.then(|| match &self.catalog {
+            Some(catalog) => WikiLinks::Catalogue(std::sync::Arc::new(catalog.clone())),
+            None => WikiLinks::Legacy(self.world.clone()),
+        })
+    }
+
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
         match &self.catalog {
             Some(c) => c

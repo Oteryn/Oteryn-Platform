@@ -933,6 +933,7 @@ async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200()
     db.close().await;
 }
 
+mod atlas_links;
 #[path = "../../../world/tests/support/catalog.rs"]
 mod catalog_fixture;
 

@@ -396,8 +396,10 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        true,
     )
+    .layer(axum::Extension(crate::wiki_links::WikiLinks::Legacy(
+        WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true }),
+    )))
     .oneshot(
         Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
             .body(Body::empty())
@@ -497,7 +499,6 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         Some(directory.path().into()),
-        false,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -691,7 +692,6 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
-        false,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,

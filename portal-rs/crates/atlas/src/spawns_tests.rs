@@ -25,22 +25,27 @@ async fn flags_deny_and_locales_are_complete() -> TestResult {
     }
     assert!(texts(Path("unknown".into())).await.is_err());
     for wiki_entities in [false, true] {
-        let app = router_with_directory(
-            pool.clone(),
-            true,
-            true,
-            configured_directory(),
-            wiki_entities,
-        );
+        let mut app = router_with_directory(pool.clone(), true, true, configured_directory());
+        if wiki_entities {
+            app = app.layer(Extension(WikiLinks::Legacy(WorldStore::new(
+                pool.clone(),
+                WorldOptions { enabled: true },
+            ))));
+        }
         for lang in ["en", "pl"] {
             let response = app
                 .clone()
                 .oneshot(Request::get(format!("/atlas/spawns-text/{lang}")).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key("x-atlas-wiki-creatures"));
             assert_eq!(
-                response.headers()["x-atlas-wiki-creatures"],
-                wiki_entities.to_string()
+                json(response)
+                    .await?
+                    .as_object()
+                    .ok_or("translations")?
+                    .len(),
+                20
             );
         }
     }
@@ -112,7 +117,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
-    let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
     let first = Uuid::now_v7();
     let second = Uuid::now_v7();
     let token = "a".repeat(64);
@@ -422,6 +427,20 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         ("spawns", "secret", spawn, false),
         ("creatures", "visible", serde_json::json!({}), true),
         ("creatures", "hidden", serde_json::json!({}), false),
+        (
+            "NPC",
+            "map-guide",
+            serde_json::json!({"name":"Guide"}),
+            true,
+        ),
+        (
+            "npc-placements",
+            "map-guide-placement",
+            serde_json::json!({
+                "declaration":{"npc":"map-guide","cell":{"x":100,"y":200,"floor":7}}
+            }),
+            true,
+        ),
     ] {
         sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ($1,$2,$3,$4,true)").bind(version).bind(oteryn_world::canonical_kind(kind)).bind(key).bind(data).execute(&pool).await?;
         if allowed {
@@ -440,6 +459,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     assert_eq!(points.as_array().ok_or("points")?.len(), 2);
     assert_eq!(points[0]["respawn_ms"], 90000);
     assert_eq!(points[0]["spawn"], "public");
+    assert_eq!(points[0]["wiki_link"], false);
     for path in [
         "/atlas/spawns?floor=7&min_x=101&min_y=200&max_x=100&max_y=200",
         "/atlas/spawns?floor=999",
@@ -563,7 +583,8 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "spawn": "public",
             "cell": {"x": 102, "y": 200, "floor": 7},
             "creature": "visible",
-            "respawn_ms": null
+            "respawn_ms": null,
+            "wiki_link": false
         }])
     );
 
@@ -653,12 +674,15 @@ async fn browser_check(
         .await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
+    let linked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let linked_origin = format!("http://{}", linked_listener.local_addr()?);
+    let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
     let app = app
         .clone()
         .merge(crate::web::router(crate::web::Viewer {
             enabled: true,
             directory: directory.into(),
-            world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+            world: world.clone(),
         }))
         .nest_service(
             "/static",
@@ -672,6 +696,8 @@ async fn browser_check(
             ..Default::default()
         }))
         .layer(middleware::from_fn(viewer_policy));
+    let linked_app = app.clone().layer(Extension(WikiLinks::Legacy(world)));
+    let linked_server = tokio::spawn(async move { axum::serve(linked_listener, linked_app).await });
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let token = token.to_owned();
     let output = tokio::task::spawn_blocking(move || {
@@ -682,10 +708,12 @@ async fn browser_check(
             ))
             .arg(origin)
             .arg(token)
+            .arg(linked_origin)
             .output()
     })
     .await??;
     server.abort();
+    linked_server.abort();
     eprintln!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(
         output.status.success(),
@@ -723,7 +751,7 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
-    let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
     let account = Uuid::now_v7();
     let token = "a".repeat(64);
     let csrf = "c".repeat(64);

@@ -104,6 +104,12 @@ async fn postgres_viewer_routes() -> TestResult {
             serde_json::json!({"declaration":{"npc":"a-keeper","cell":{"x":101,"y":200,"floor":7}}}),
         ),
         (
+            "npc-placements",
+            "dot-segment",
+            serde_json::json!({"declaration":{"npc":"..","cell":{"x":100,"y":200,"floor":7}}}),
+        ),
+        ("npcs", "..", serde_json::json!({"name":"Dot segment"})),
+        (
             "npcs",
             "a-keeper",
             serde_json::json!({"definition":{"name":"Keeper of Keys"}}),
@@ -175,7 +181,25 @@ async fn postgres_viewer_routes() -> TestResult {
         assert!(body.contains(&translate(lang, "controls")));
         assert!(body.contains(&translate(lang, "position")));
         assert!(body.contains("public-npc"));
+        assert!(body.contains("&#34;wiki_npcs&#34;:[]"));
+        assert!(body.contains("/static/atlas/viewer.js?v=2"));
         assert!(!body.contains("hidden-npc"));
+    }
+    let linked = app
+        .clone()
+        .layer(Extension(WikiLinks::Legacy(WorldStore::new(
+            pool.clone(),
+            WorldOptions { enabled: true },
+        ))));
+    for lang in ["pl", "en"] {
+        let response = linked
+            .clone()
+            .oneshot(Request::get(format!("/{lang}/atlas")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+        assert!(body.contains("&#34;entity_key&#34;:&#34;..&#34;"));
+        assert!(body.contains("&#34;wiki_npcs&#34;:[&#34;a-keeper&#34;,&#34;public-npc&#34;]"));
     }
     let mut bodies = Vec::new();
     for path in [

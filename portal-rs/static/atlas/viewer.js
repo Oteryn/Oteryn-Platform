@@ -3,6 +3,7 @@
   const view = document.getElementById('atlas');
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
+  const wikiNpcs = new Set(data.wiki_npcs);
   const atlasPath = `/${document.documentElement.lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
@@ -60,10 +61,10 @@
       ctx.fillStyle = '#ffdc78'; ctx.beginPath();
       ctx.arc((marker.x-m.bounds.min_x)/scale-left,(marker.y-m.bounds.min_y)/scale-top,6,0,2*Math.PI); ctx.fill();
       if (updateMarkerList) {
-        const li = document.createElement('li'), link = document.createElement('a');
-        link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
-        link.textContent = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        li.append(link); list.append(li);
+        const li = document.createElement('li');
+        const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
+        li.append(wikiLabel('npcs', marker.entity_key, label, wikiNpcs.has(marker.entity_key)));
+        list.append(li);
       }
     }
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
@@ -119,14 +120,21 @@ function announce(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 
+function wikiLabel(kind, key, label, linked) {
+  if (!linked) return document.createTextNode(label);
+  const link = document.createElement('a');
+  link.href = `/${document.documentElement.lang}/wiki/${kind}/${encodeURIComponent(key)}`;
+  link.textContent = label;
+  return link;
+}
+
 // Uses the shared viewer coordinate frame and its keyboard navigation.
 async function atlasSpawns(publication, redraw, install) {
   const lang = document.documentElement.lang;
-  let text, wikiCreatures;
+  let text;
   try {
     const response = await fetch(`/atlas/spawns-text/${lang}`, {cache:'no-store'});
     if (!response.ok) return;
-    wikiCreatures = response.headers.get('x-atlas-wiki-creatures') === 'true';
     text = await response.json();
   } catch { return; }
   const element = (tag, content) => {
@@ -251,8 +259,7 @@ async function atlasSpawns(publication, redraw, install) {
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
         const row=element('p');
-        const creature = wikiCreatures ? element('a', point.creature) : document.createTextNode(point.creature);
-        if (wikiCreatures) creature.href = `/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
+        const creature = wikiLabel('creatures', point.creature, point.creature, point.wiki_link);
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;

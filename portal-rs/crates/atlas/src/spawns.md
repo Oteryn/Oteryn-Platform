@@ -9,6 +9,7 @@ or `/{lang}/atlas/{floor}/{x}/{y}`. Its `q` search ranks approved NPC marker
 names and keys by exact, prefix, then substring match, case-insensitively.
 Search results and browser tile and spawn requests retain the page's publication
 UUID so a reimport of the same commit cannot replace part of the open map.
+NPC markers link to Wiki when its selected publication can serve the target.
 
 The read-only Game reference is pinned at
 `857f15f376907c592bb28d854fccff18a15cdf87`. Import `Spawn.Source` records as
@@ -20,8 +21,10 @@ Laravel support ownership and pending-report limits inform the local seam.
 
 `GET /atlas/spawns` requires `version` (full source commit), `floor` and inclusive
 `min_x,min_y,max_x,max_y`. The viewer supplies the publication UUID as
-`publication` alongside the source commit. It returns one `{spawn,cell,creature,respawn_ms}` per
-visible monster point. A point without an ordinary respawn timer returns
+`publication` alongside the source commit. It returns one
+`{spawn,cell,creature,respawn_ms,wiki_link}` per visible monster point.
+`wiki_link` is true when Wiki entities are enabled and the current Wiki
+publication can serve the creature. A point without an ordinary respawn timer returns
 `respawn_ms: null`. Missing or mismatched world state is unavailable, and
 malformed queries are 400. The viewer groups points in a screen-space grid when zoomed out,
 counts distinct source spawns separately from monsters, and exposes floor,
