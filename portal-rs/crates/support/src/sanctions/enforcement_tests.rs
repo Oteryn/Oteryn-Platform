@@ -861,6 +861,411 @@ async fn first_apply_expiry(db: &Database) -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_late_apply_refusal_allows_new_stream_during_pending_expiry() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_LATE_APPLY_REFUSAL";
+    if std::env::var_os(CHILD).is_none() {
+        // The real browser composition reads its configuration from the process.
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "sanctions::enforcement::enforcement_tests::postgres_late_apply_refusal_allows_new_stream_during_pending_expiry",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "f".repeat(32))
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                "https://portal.example.test/unsubscribe",
+            )
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.example.test")
+            .env("OTERYN_ADMIN_CONSOLE", "true")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_LCFA_ENABLED", "true")
+            .env("OTERYN_LCFA_SOURCE_AUTHORITY", "game")
+            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .status()?;
+        assert!(child.success());
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let result = late_apply_refusal(&db).await;
+    db.cleanup().await?;
+    result
+}
+
+async fn late_apply_refusal(db: &Database) -> TestResult {
+    let pool = &db.pool;
+    oteryn_db::migrate(pool).await?;
+    let (staff, owner, character, world) = (id(1), id(2), id(0x301), id(0x501));
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+        VALUES ($1,'staff@example.invalid','fixture','active','en',now()),
+               ($2,'owner@example.invalid','fixture','active','pl',now())",
+    )
+    .bind(staff)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+        SELECT $1,id FROM roles WHERE key IN ('moderator','game_master_senior')",
+    )
+    .bind(staff)
+    .execute(pool)
+    .await?;
+    let (session, cookie) = crate::test_staff::proof_with_cookie(pool, staff).await?;
+    crate::test_staff::recent_password(pool, &cookie).await?;
+    let csrf: String = sqlx::query_scalar("UPDATE web_sessions
+        SET data=data || jsonb_build_object('admin_control_step_up',
+            jsonb_build_object('account',account_id,'step_up_at',floor(extract(epoch FROM clock_timestamp()))::bigint))
+        WHERE id_hash=$1 RETURNING csrf_token")
+        .bind(session.session_hash.as_slice()).fetch_one(pool).await?;
+
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='game',
+        complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint,
+        observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint WHERE id=1")
+        .execute(pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots
+        (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+        VALUES ($1,'game','1','1',0,decode(repeat('00',32),'hex'))")
+        .bind(owner).execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+        VALUES ($1,$2,$3,'Test Character','AVAILABLE')",
+    )
+    .bind(owner)
+    .bind(character)
+    .bind(world)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+        from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
+        VALUES ($1,$2,$3,1,1,1,1,1)",
+    )
+    .bind(character)
+    .bind(owner)
+    .bind(world)
+    .execute(pool)
+    .await?;
+
+    let profiles = Profiles {
+        mute: true,
+        jail: true,
+    };
+    let mut tx = pool.begin().await?;
+    let old = [
+        apply(),
+        Command {
+            operation_id: id(0x102),
+            sanction_stream_id: id(0x202),
+            profile: Profile::Jail,
+            ..apply()
+        },
+    ];
+    for command in &old {
+        persist_platform_sanction(&mut tx, command, staff, None)
+            .await
+            .map_err(|error| format!("persist original sanction: {error:?}"))?;
+        persist_typed_decision(&mut tx, command).await?;
+        record(&mut tx, &profiles, command)
+            .await?
+            .ok_or("missing APPLY")?;
+    }
+    tx.commit().await?;
+
+    let expiries = || async {
+        sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT sanction_stream_id,operation_id
+            FROM support_enforcement_commands WHERE intent='EXPIRE' ORDER BY sanction_stream_id",
+        )
+        .fetch_all(pool)
+        .await
+    };
+    Expiry::new(pool.clone(), Profiles::default())
+        .reconcile()
+        .await?;
+    assert!(expiries().await?.is_empty());
+    Expiry::new(pool.clone(), profiles).reconcile().await?;
+    let pending = expiries().await?;
+    assert_eq!(
+        pending.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [id(0x201), id(0x202)]
+    );
+
+    let origin = "https://staff.example.test";
+    let console = oteryn_admin::console::access::configured_router(pool.clone())?;
+    let app =
+        crate::tickets::configured_support_router_with_enforcement(pool.clone(), origin, profiles)?
+            .merge(configured_browser(pool.clone(), profiles)?)
+            .merge(console.clone())
+            .layer(axum::Extension(
+                oteryn_admin::console::enforcement::BrowserEnabled,
+            ));
+    let off = crate::tickets::configured_support_router(pool.clone(), origin)?.merge(console);
+    let receipts = router(
+        pool.clone(),
+        Settings {
+            profiles,
+            ..on(6000)
+        },
+        identities()?,
+    );
+    let call = |app: Router, method, path: String, lang, body: String| {
+        let cookie = cookie.as_str();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::HOST, "staff.example.test")
+                        .header(header::ORIGIN, origin)
+                        .header(header::ACCEPT_LANGUAGE, lang)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))?,
+                )
+                .await?;
+            let status = response.status();
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            Ok::<_, Box<dyn std::error::Error>>((status, html))
+        }
+    };
+    let dossier = |app: &Router, lang| {
+        call(
+            app.clone(),
+            "GET",
+            format!("/admin/console/enforcement?lang={lang}&character={character}"),
+            lang,
+            String::new(),
+        )
+    };
+    let sanction_form = |app: &Router, lang| {
+        call(
+            app.clone(),
+            "GET",
+            "/admin/moderation/enforcement/create".into(),
+            lang,
+            String::new(),
+        )
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let issue = |app: &Router, key, token: &str, reason, target| {
+        call(
+            app.clone(),
+            "POST",
+            format!("/admin/moderation/enforcement/{key}"),
+            "en",
+            format!(
+                "_csrf={token}&lock_version=1&action=issue_game_sanction&profile=MUTE&target={target}&character={character}&reason_code={reason}&public_reason=Review&moderator_notes=&effective_at={}&expires_at={}",
+                now - 1,
+                now + 3600,
+            ),
+        )
+    };
+    for lang in ["en", "pl"] {
+        let players = |app: &Router| {
+            call(
+                app.clone(),
+                "GET",
+                format!("/admin/console/players?lang={lang}"),
+                lang,
+                String::new(),
+            )
+        };
+        let link = format!(r#"href="/admin/console/enforcement?lang={lang}""#);
+        let (code, html) = players(&off).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert!(!html.contains(&link));
+        let (code, html) = players(&app).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert!(html.contains(&link));
+        assert_eq!(dossier(&off, lang).await?.0, StatusCode::NOT_FOUND);
+        let (code, html) = sanction_form(&off, lang).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert!(!html.contains("issue_game_sanction"));
+        let (code, html) = sanction_form(&app, lang).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert!(html.contains("issue_game_sanction"));
+        let (code, html) = dossier(&app, lang).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(html.matches("data-expiry-pending").count(), 2);
+        assert!(!html.contains("data-action="));
+    }
+    let fresh = Uuid::now_v7();
+    assert_eq!(
+        issue(&off, fresh, &csrf, 7, owner).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        issue(&app, fresh, &csrf, 7, owner).await?.0,
+        StatusCode::CONFLICT
+    );
+
+    let refused_receipt = |command: &Command, generation| -> TestResult<String> {
+        Ok(format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+                r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"#,
+                r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":{},"decided_at_ms":1700000000500}}"#,
+            ),
+            command.operation_id,
+            command.sanction_stream_id,
+            digest(&command.encode()?),
+            generation,
+        ))
+    };
+    let game_result = |body: String| status(&receipts, request(RESULTS_PATH, body, Some(RESULTS)));
+    for command in &old {
+        let receipt = refused_receipt(command, 1)?;
+        let bad_digest = receipt.replace(&digest(&command.encode()?), &"00".repeat(32));
+        assert_eq!(game_result(bad_digest).await?, StatusCode::CONFLICT);
+        assert_eq!(game_result(receipt.clone()).await?, StatusCode::OK);
+        assert_eq!(game_result(receipt).await?, StatusCode::OK);
+    }
+    // The same historical commands must still be pending after a worker restart.
+    Expiry::new(pool.clone(), profiles).reconcile().await?;
+    assert_eq!(expiries().await?, pending);
+    let (_, html) = dossier(&app, "en").await?;
+    assert_eq!(html.matches(r#"data-action="apply""#).count(), 2);
+
+    // Restore supersedes the refusal evidence until Game republishes it.
+    let event = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    insert_restore_notice(&mut tx, event, 1, 2).await?;
+    assert_eq!(reopen_in_tx(&mut tx, event, 1, 2).await?, 2);
+    tx.commit().await?;
+    let (code, html) = dossier(&app, "en").await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(html.matches("data-expiry-pending").count(), 2);
+    assert!(!html.contains("data-action="));
+    for command in &old {
+        assert_eq!(
+            game_result(refused_receipt(command, 1)?).await?,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            game_result(refused_receipt(command, 2)?).await?,
+            StatusCode::OK
+        );
+    }
+    let mut tx = pool.begin().await?;
+    assert_eq!(outstanding_count_in_tx(&mut tx, event).await?, 0);
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=clock_timestamp()
+        WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut jail_form = String::new();
+    for (lang, label) in [("pl", "Nałóż"), ("en", "Apply")] {
+        let (code, html) = dossier(&app, lang).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(html.matches("data-expiry-pending").count(), 2);
+        assert_eq!(html.matches(&format!(">{label}</button>")).count(), 2);
+        assert_eq!(html.matches(r#"data-action="apply""#).count(), 2);
+        assert!(!html.contains(r#"data-action="replace""#));
+        assert!(!html.contains(r#"data-action="revoke""#));
+        jail_form = html
+            .split_once(r#"data-profile="JAIL""#)
+            .ok_or("JAIL panel missing")?
+            .1
+            .to_owned();
+    }
+    let field = |name| -> TestResult<&str> {
+        Ok(jail_form
+            .split_once(&format!("name=\"{name}\" value=\""))
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .ok_or("missing Apply form field")?
+            .0)
+    };
+    assert_eq!(
+        issue(&app, fresh, "bad", 7, owner).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        issue(&app, fresh, &csrf, 0, owner).await?.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        issue(&app, fresh, &csrf, 7, staff).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(db.count("support_enforcement_commands").await?, 4);
+    for _ in 0..2 {
+        assert_eq!(
+            issue(&app, fresh, &csrf, 7, owner).await?.0,
+            StatusCode::SEE_OTHER
+        );
+    }
+
+    let operation: Uuid = field("operation")?.parse()?;
+    let post = |minutes| -> TestResult<_> {
+        Ok(call(
+            app.clone(),
+            "POST",
+            format!("/admin/console/enforcement?lang=en&character={character}"),
+            "en",
+            format!(
+                "_csrf={csrf}&profile=JAIL&intent=apply&operation={operation}&proof={}&version={}&minutes={minutes}&reason=rule_violation",
+                field("proof")?,
+                field("version")?
+            ),
+        ))
+    };
+    assert_eq!(post(0)?.await?.0, StatusCode::BAD_REQUEST);
+    for _ in 0..2 {
+        assert_eq!(post(30)?.await?.0, StatusCode::SEE_OTHER);
+    }
+    let issued: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT c.operation_id,c.sanction_stream_id,c.profile
+         FROM support_enforcement_commands c
+         JOIN support_character_enforcement_decisions d ON d.operation_id=c.operation_id
+         JOIN support_sanction_export_revisions n ON n.sanction_stream_id=d.sanction_id
+              AND n.decision_revision=d.decision_revision AND NOT n.revoked
+         JOIN audit_log a ON a.request_id=c.operation_id AND a.action='game.enforcement.requested'
+         WHERE c.intent='APPLY' AND c.decision_revision=1 AND a.actor=$1 ORDER BY c.position",
+    )
+    .bind(staff)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(issued.len(), 2);
+    for ((key, stream, profile), (expected, old_command)) in
+        issued.iter().zip([(fresh, &old[0]), (operation, &old[1])])
+    {
+        assert_eq!(*key, expected);
+        assert_ne!(*stream, old_command.sanction_stream_id);
+        assert_eq!(profile, old_command.profile.as_str());
+    }
+    let items = reconcile_items(&receipts).await?;
+    for (i, (stream, operation)) in pending.iter().enumerate() {
+        assert_eq!(items[i]["state"], "REJECTED");
+        assert_eq!(items[i + 2]["operation_id"], operation.to_string());
+        assert_eq!(items[i + 2]["sanction_stream_id"], stream.to_string());
+        assert_eq!(items[i + 2]["state"], "PENDING");
+    }
+    assert_eq!(expiries().await?, pending);
+    assert_eq!(db.count("support_enforcement_commands").await?, 6);
+    assert_eq!(db.count("support_enforcement_current_results").await?, 2);
+    assert_eq!(
+        issue(&app, Uuid::now_v7(), &csrf, 7, owner).await?.0,
+        StatusCode::CONFLICT
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn routes_serve_fixture_bytes_on_postgres() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
