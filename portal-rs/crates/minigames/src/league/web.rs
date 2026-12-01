@@ -359,14 +359,11 @@ async fn page<A: Authority>(
         .league
         .overview(session.as_ref().map(|s| s.account_id))
         .await;
-    if state.sample
-        && !matches!(&overview, Err(Error::InvalidPolicy))
-        && let Ok(samples) = read_samples(&state.league.pool, now).await
-        && !samples.is_empty()
-    {
-        match &mut overview {
-            Ok(overview) => overview.decisions.extend(samples),
-            Err(_) => {
+    if state.sample && !matches!(&overview, Err(Error::InvalidPolicy)) {
+        let samples = read_samples(&state.league.pool, now).await;
+        match (&mut overview, samples) {
+            (Ok(overview), Ok(samples)) => overview.decisions.extend(samples),
+            (Err(_), Ok(samples)) if !samples.is_empty() => {
                 overview = Ok(Overview {
                     decisions: samples,
                     active: Vec::new(),
@@ -376,6 +373,8 @@ async fn page<A: Authority>(
                     generation: 0,
                 });
             }
+            (Err(Error::MissingGameData), Err(_)) => overview = Err(Error::Unavailable),
+            _ => {}
         }
     }
     match overview {
@@ -425,11 +424,13 @@ async fn submit<A: Authority>(
 // Sample results do not attest to a live Game feed. They cannot use its
 // recovery witness or verified audit path.
 async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::Snapshot>> {
+    // Retention clears the payload and leaves the subject row in place.
     let rows: Vec<Vec<u8>> = tokio::time::timeout(
         Duration::from_secs(2),
         sqlx::query_scalar(
             "SELECT wire FROM league_subjects WHERE authority='staging-sample'
          AND family='guild_season' AND final_state AND NOT quarantined
+         AND octet_length(wire)>0
          ORDER BY world_id, subject_id LIMIT 16",
         )
         .fetch_all(pool),

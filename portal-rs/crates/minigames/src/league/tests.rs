@@ -603,6 +603,149 @@ async fn postgres_league_missing_feed_response_requires_working_database() -> Te
 }
 
 #[tokio::test]
+async fn postgres_league_sample_lookup_qualifies_only_confirmed_absence() -> TestResult {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let config = real_config(dir.path());
+    write_recovery(&config, "1")?;
+    let league = |flags| {
+        League::new(
+            db.pool.clone(),
+            flags,
+            runtime::GameAuthority::new(config.clone()),
+        )
+    };
+    let app = |flags, samples| web::public_router(league(flags), || NOW as i64, samples);
+    let page = |app: Router, status, qualified: bool| async move {
+        let marker = qualified.then_some(axum::http::HeaderValue::from_static("unavailable"));
+        for lang in ["pl", "en"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/{lang}/league")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), status, "{lang}");
+            assert_eq!(
+                response.headers().get("x-oteryn-game-data"),
+                marker.as_ref(),
+                "{lang}"
+            );
+            if status != StatusCode::NOT_FOUND {
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let body = to_bytes(response.into_body(), 100_000).await?;
+                let html = std::str::from_utf8(&body)?;
+                assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+                assert_eq!(html.contains("Aldric Guild"), status == StatusCode::OK);
+                assert!(!html.contains("<form"));
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+
+    let mut sample: schema::SeasonSnapshot = serde_json::from_slice(&wire("tied_guilds_frozen")?)?;
+    sample.source_authority = "staging-sample".into();
+    let world = schema::id(&sample.world_id)?;
+    let fresh = schema::id(&sample.season_id)?;
+    let expired = Uuid::now_v7();
+    for (id, wire, finalized_at) in [
+        (fresh, serde_json::to_vec(&sample)?, runtime::now()? as i64),
+        (expired, b"{".to_vec(), 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO league_subjects(authority,family,world_id,subject_id,epoch,revision,
+             recovery_generation,wire,content_hash,record_hash,final_state,finalized_at)
+             VALUES ('staging-sample','guild_season',$1,$2,1,1,1,$3,repeat('0',64),repeat('0',64),true,$4)",
+        )
+        .bind(world)
+        .bind(id)
+        .bind(wire)
+        .bind(finalized_at)
+        .execute(&db.pool)
+        .await?;
+    }
+
+    let samples = app(flags(), true);
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    page(app(Flags::default(), true), StatusCode::NOT_FOUND, false).await?;
+    page(app(flags(), false), unavailable, true).await?;
+    page(samples.clone(), unavailable, false).await?;
+
+    let retention = runtime::Retention {
+        pool: db.pool.clone(),
+    };
+    retention.run().await?;
+    page(samples.clone(), StatusCode::OK, false).await?;
+
+    let mut lock = db.pool.begin().await?;
+    sqlx::query("LOCK TABLE league_subjects IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    assert!(matches!(
+        league(flags()).overview(None).await,
+        Err(Error::MissingGameData)
+    ));
+    page(samples.clone(), unavailable, false).await?;
+    lock.rollback().await?;
+    page(samples, StatusCode::OK, false).await?;
+
+    sqlx::query("UPDATE league_subjects SET finalized_at=1 WHERE subject_id=$1")
+        .bind(fresh)
+        .execute(&db.pool)
+        .await?;
+    retention.run().await?;
+    let retained_lengths: Vec<i32> = sqlx::query_scalar(
+        "SELECT octet_length(wire) FROM league_subjects WHERE authority='staging-sample'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(retained_lengths, [0, 0]);
+    page(app(flags(), true), unavailable, true).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn configured_league_link_and_route_follow_feature_flag() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let enabled = std::env::var("OTERYN_LEAGUE_ENABLED").as_deref() == Ok("true");
+    let expected = if enabled {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    pool.close().await;
+    let app = web::configured_router(pool);
+    let mut navigation = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut navigation);
+
+    for lang in ["pl", "en"] {
+        let url = format!("/{lang}/league");
+        let chrome = navigation.chrome(lang, &format!("/{lang}"), oteryn_ui::Account::Anonymous);
+        assert_eq!(chrome.entries.iter().any(|entry| entry.url == url), enabled);
+        let response = app
+            .clone()
+            .oneshot(Request::get(url).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn database_bad_evidence_rolls_back_and_pair_conflict_quarantines() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Db::new().await? else {
