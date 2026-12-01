@@ -706,6 +706,17 @@ async fn last_admin_cannot_terminate() -> TestResult {
     let other = db.account().await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(other).execute(&db.pool).await?;
+    let enroll = || {
+        sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+            .bind(other)
+            .bind([0u8; 32].as_slice())
+            .execute(&db.pool)
+    };
+    assert!(matches!(
+        request(&s, account).await,
+        Err(Error::UnknownState)
+    ));
+    enroll().await?;
     sqlx::query("UPDATE accounts SET email_verified_at=NULL WHERE id=$1")
         .bind(other)
         .execute(&db.pool)
@@ -718,7 +729,29 @@ async fn last_admin_cannot_terminate() -> TestResult {
         .bind(other)
         .execute(&db.pool)
         .await?;
-    db.due(request(&s, account).await?.id).await?;
+    let pending = request(&s, account).await?;
+    db.due(pending.id).await?;
+    sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+        .bind(other)
+        .execute(&db.pool)
+        .await?;
+    let worker = service(&db, Arc::new(BoundaryFixture::default()))?;
+    assert_eq!(
+        worker.run_worker(1).await?,
+        WorkerResult {
+            finalized: 0,
+            blocked: 1
+        }
+    );
+    assert_eq!(
+        worker
+            .latest_status(account)
+            .await?
+            .ok_or("missing closure")?
+            .platform,
+        super::status::PlatformState::Pending
+    );
+    enroll().await?;
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(other)
         .execute(&db.pool)
@@ -727,6 +760,24 @@ async fn last_admin_cannot_terminate() -> TestResult {
         s.finalize(account).await,
         Err(Error::UnknownState)
     ));
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(other).execute(&db.pool).await?;
+    assert_eq!(
+        worker.run_worker(1).await?,
+        WorkerResult {
+            finalized: 1,
+            blocked: 0
+        }
+    );
+    assert_eq!(
+        worker
+            .latest_status(account)
+            .await?
+            .ok_or("missing closure")?
+            .platform,
+        super::status::PlatformState::Finalized
+    );
+    assert_eq!(worker.run_worker(1).await?, WorkerResult::default());
     db.close().await
 }
 
