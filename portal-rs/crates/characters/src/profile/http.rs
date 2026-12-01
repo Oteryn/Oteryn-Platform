@@ -240,6 +240,7 @@ pub(super) async fn save_form(
     name: &str,
     body: &[u8],
     now: i64,
+    session_hash: Option<&[u8]>,
 ) -> Result<(), Error> {
     let form = parse(body)?;
     let submitted = form.preferences.hide_all_characters;
@@ -249,7 +250,14 @@ pub(super) async fn save_form(
         .filter(|&rendered| rendered != submitted)
         .map(|_| submitted);
     service
-        .update_with_account_hide(account, name, form.preferences, account_hide, now)
+        .update_with_account_hide(
+            account,
+            name,
+            form.preferences,
+            account_hide,
+            now,
+            session_hash,
+        )
         .await
 }
 /// Verify ownership before spending a shared HTTP quota. The save transaction
@@ -268,18 +276,21 @@ pub async fn authorize_update(
     result.map_err(|error| Box::new(private(failure(error, lang))))
 }
 
-/// The mounting router must enforce session CSRF before this browser mutation.
+/// The mounting router must enforce session CSRF and supply the hash of that
+/// browser session before this mutation.
 pub async fn update(
     pool: &PgPool,
     account: Option<Uuid>,
     lang: &str,
     name: &str,
     body: Bytes,
+    session_hash: Option<&[u8]>,
 ) -> Response {
     let result = async {
         let account = preflight(account, lang).map_err(|r| *r)?;
+        let hash = session_hash.ok_or_else(|| failure(Error::NotFound, lang))?;
         let time = now().map_err(|e| failure(e, lang))?;
-        save_form(&service(pool), account, name, &body, time)
+        save_form(&service(pool), account, name, &body, time, Some(hash))
             .await
             .map_err(|e| failure(e, lang))?;
         let segment: String = name

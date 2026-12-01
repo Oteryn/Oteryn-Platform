@@ -286,7 +286,16 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     return error.response(lang, false);
                 }
             }
-            oteryn_characters::profile::update(&state.db, account, lang.code(), &name, body).await
+            let session_hash = session.identity_hash().await;
+            oteryn_characters::profile::update(
+                &state.db,
+                account,
+                lang.code(),
+                &name,
+                body,
+                session_hash.as_deref(),
+            )
+            .await
         },
     );
     let badge_routes = get(
@@ -903,3 +912,6 @@ pub mod decoration;
 #[cfg(test)]
 #[path = "routes/verify_budget_db.rs"]
 mod auth_test_database;
+
+#[cfg(test)]
+mod profile_tests;

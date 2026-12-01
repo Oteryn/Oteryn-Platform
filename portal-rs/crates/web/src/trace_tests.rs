@@ -37,7 +37,7 @@ async fn credential_aliases_never_enter_debug_traces() -> Result<(), Box<dyn std
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     let db = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
-    let app = router(AppState { db }, "static");
+    let app = router_with_portal_entry_points(AppState { db }, "static");
     for prefix in [
         "/reset-password/",
         "/email-change/recover/",
@@ -53,6 +53,7 @@ async fn credential_aliases_never_enter_debug_traces() -> Result<(), Box<dyn std
             )
             .await?;
         assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
     // Exercise matched templates as well as the binary router's unmatched fallback.
     let aliases =

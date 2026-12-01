@@ -367,7 +367,7 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         "rendered_hide_all_characters={}&comment=Saved+from+an+older+form",
         u8::from(stale_form.hide_all_characters)
     );
-    http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
+    http::save_form(&service, account, "Belric", body.as_bytes(), 1000, None)
         .await
         .map_err(|error| format!("save Belric form: {error:?}"))?;
     let (_, saved) = service
@@ -384,7 +384,7 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         ("rendered_hide_all_characters=1", false),
         ("rendered_hide_all_characters=0&hide_all_characters=1", true),
     ] {
-        http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
+        http::save_form(&service, account, "Belric", body.as_bytes(), 1000, None)
             .await
             .map_err(|error| format!("save Belric form: {error:?}"))?;
         let (_, saved) = service
@@ -509,7 +509,7 @@ async fn postgres_profile_takes_account_before_feed_like_termination()
                     };
                     let account_hide = Some(value.hide_all_characters);
                     service
-                        .save(account, "Aldric", value, account_hide, 1000)
+                        .save(account, "Aldric", value, account_hide, 1000, None)
                         .await
                         .is_ok()
                 }
@@ -676,6 +676,7 @@ async fn public_profile_waits_for_committed_transfer_projection()
         "Aldric",
         b"comment=Seller&show_guild=true",
         1000,
+        None,
     )
     .await
     .map_err(|e| format!("{e:?}"))?;
@@ -728,7 +729,7 @@ async fn public_profile_waits_for_committed_transfer_projection()
         .bind(character)
         .execute(&pool)
         .await?;
-    http::save_form(&service, buyer, "Aldric", b"comment=Buyer", 1000)
+    http::save_form(&service, buyer, "Aldric", b"comment=Buyer", 1000, None)
         .await
         .map_err(|e| format!("{e:?}"))?;
     assert!(
@@ -786,7 +787,9 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
         .await?;
     let initial = tokio::spawn({
         let service = service.clone();
-        async move { http::save_form(&service, account, "Belric", b"comment=Original", 1000).await }
+        async move {
+            http::save_form(&service, account, "Belric", b"comment=Original", 1000, None).await
+        }
     });
     wait_for_profile_lock(&admin, holder).await?;
     let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
@@ -817,6 +820,7 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
             "Belric",
             b"comment=Changed&hidden=1",
             1000,
+            None,
         )
         .await
     });

@@ -275,7 +275,7 @@ impl Service {
         now: i64,
     ) -> Result<(), Error> {
         let account_hide = Some(value.hide_all_characters);
-        self.update_with_account_hide(account, name, value, account_hide, now)
+        self.update_with_account_hide(account, name, value, account_hide, now, None)
             .await
     }
 
@@ -286,6 +286,7 @@ impl Service {
         value: Preferences,
         account_hide: Option<bool>,
         now: i64,
+        session_hash: Option<&[u8]>,
     ) -> Result<(), Error> {
         if value.comment.chars().count() > 500
             || value.comment.chars().any(|c| c.is_control() && c != '\n')
@@ -295,7 +296,14 @@ impl Service {
         // Retry only rolled-back serialization/deadlock failures, with bounded attempts.
         for attempt in 0..3 {
             match self
-                .save(account, name, value.clone(), account_hide, now)
+                .save(
+                    account,
+                    name,
+                    value.clone(),
+                    account_hide,
+                    now,
+                    session_hash,
+                )
                 .await
             {
                 Err(SaveError::Sql(e))
@@ -320,6 +328,7 @@ impl Service {
         value: Preferences,
         account_hide: Option<bool>,
         now: i64,
+        session_hash: Option<&[u8]>,
     ) -> Result<(), SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Domain)?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -344,6 +353,25 @@ impl Service {
         let previous = Self::preferences(&mut tx, account, id)
             .await
             .map_err(SaveError::Domain)?;
+        if let Some(hash) = session_hash {
+            // Lock the exact browser identity through commit. Evaluate expiry
+            // after the row lock is granted, including time spent waiting.
+            let live: bool = sqlx::query_scalar(
+                "WITH locked AS MATERIALIZED (
+                     SELECT idle_expires_at, absolute_expires_at
+                     FROM web_sessions WHERE id_hash=$1 AND account_id=$2 FOR SHARE
+                 )
+                 SELECT EXISTS(SELECT 1 FROM locked
+                     WHERE idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp())",
+            )
+            .bind(hash)
+            .bind(account)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !live {
+                return Err(SaveError::Domain(Error::NotFound));
+            }
+        }
         if value.is_main_character {
             sqlx::query("UPDATE character_profiles SET is_main_character=false,updated_at=now() WHERE account_id=$1 AND is_main_character AND character_id IS DISTINCT FROM $2").bind(account).bind(id).execute(&mut *tx).await?;
         }
