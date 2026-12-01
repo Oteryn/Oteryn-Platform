@@ -393,28 +393,37 @@ fn native_refund_dispatch(h: &Harness) -> Option<oteryn_payments::refund_policy:
     oteryn_payments::refund_policy::Dispatch::configured(h.pool.clone(), settings)
 }
 
-async fn paid_coin_purchase(h: &Harness) -> Result<(Uuid, Uuid), sqlx::Error> {
+async fn paid_coin_purchase(
+    h: &Harness,
+    minor_units: i64,
+    currency: &str,
+    exponent: i16,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
     let intent = Uuid::now_v7();
     let order = Uuid::now_v7();
     let invoice = Uuid::now_v7();
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
-                 VALUES($1,$2,'test',$1::uuid::text,499,'PLN','succeeded')")
-        .bind(intent).bind(h.target).execute(&h.pool).await?;
+                 VALUES($1,$2,'test',$1::uuid::text,$3,$4,'succeeded')")
+        .bind(intent).bind(h.target).bind(minor_units).bind(currency).execute(&h.pool).await?;
     sqlx::query(
-        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,499,'PLN')",
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,$4,$5)",
     )
     .bind(invoice)
     .bind(intent)
     .bind(h.target)
+    .bind(minor_units)
+    .bind(currency)
     .execute(&h.pool)
     .await?;
     sqlx::query("WITH quote AS (
         INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
-        VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,'testing',now()) RETURNING id,package_id
+        VALUES(uuidv7(),$1,uuidv7(),100,$5,$6,$7,'testing',now())
+        RETURNING id,package_id,minor_units,currency,exponent
     ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
               minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
-      SELECT $2,$1,uuidv7(),id,package_id,100,499,'PLN',2,'testing',$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
-        .bind(h.target).bind(order).bind(intent).bind(invoice).execute(&h.pool).await?;
+      SELECT $2,$1,uuidv7(),id,package_id,100,minor_units,currency,exponent,'testing',$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
+        .bind(h.target).bind(order).bind(intent).bind(invoice)
+        .bind(minor_units).bind(currency).bind(exponent).execute(&h.pool).await?;
     let mut tx = h.pool.begin().await?;
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
         .bind(h.target)
@@ -475,11 +484,152 @@ async fn payment_review_html(response: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn postgres_native_refund_approval_displays_stored_exponent() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (intent, order) = paid_coin_purchase(&h, 250, "EUR", 3).await.unwrap();
+    let app = |actor, flags| {
+        let mut effects = domain_effects(h.pool.clone(), flags, None);
+        effects.payments.coin_refunds = Some(native_refund_dispatch(&h).unwrap());
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            effects,
+            flags,
+        )
+    };
+    let post = |path: &str, cookie: &str, fields| {
+        HttpRequest::post(path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(fields))
+            .unwrap()
+    };
+    let get = |language: &str| {
+        HttpRequest::get("/admin/commerce")
+            .header("host", "staff.test")
+            .header("accept-language", language)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let proposer = app(h.actor, flags());
+    let (cookie, csrf) = login(proposer.clone()).await;
+    let id = Uuid::now_v7();
+    assert_eq!(
+        proposer
+            .oneshot(post(
+                "/admin/commerce/refund-coins",
+                &cookie,
+                format!("_csrf={csrf}&target={intent}&request_id={id}&amount=100&reason=refund_requested"),
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let approval = format!("/admin/commerce/approvals/{id}");
+    let form = format!(r#"action="{approval}""#);
+    let reviewer = app(h.second, flags());
+    let disabled = app(
+        h.second,
+        Flags {
+            refunds: false,
+            ..flags()
+        },
+    );
+    for (language, label) in [("en", "Refund amount"), ("pl", "Kwota zwrotu")] {
+        let html =
+            payment_review_html(reviewer.clone().oneshot(get(language)).await.unwrap()).await;
+        let approval_form = html
+            .split_once(&form)
+            .unwrap()
+            .1
+            .split_once("</form>")
+            .unwrap()
+            .0;
+        assert!(
+            approval_form.contains(&format!("<p>{label}: 0.250 EUR</p>")),
+            "missing {label}: 0.250 EUR in the {language} approval form"
+        );
+        let html =
+            payment_review_html(disabled.clone().oneshot(get(language)).await.unwrap()).await;
+        assert!(!html.contains(&form));
+        assert!(!html.contains(r#"action="/admin/commerce/refund-coins""#));
+        assert!(html.contains(r#"action="/admin/commerce/grant""#));
+    }
+    let (cookie, csrf) = login(reviewer.clone()).await;
+    let decision = format!("_csrf={csrf}&reason=refund_verified");
+    let (disabled_cookie, disabled_csrf) = login(disabled.clone()).await;
+    assert_eq!(
+        disabled
+            .oneshot(post(
+                &approval,
+                &disabled_cookie,
+                format!("_csrf={disabled_csrf}&reason=refund_verified")
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for (fields, expected) in [
+        ("reason=refund_verified".to_owned(), StatusCode::FORBIDDEN),
+        (
+            format!("_csrf={csrf}&reason=refund_withdrawn"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let response = reviewer
+            .clone()
+            .oneshot(post(&approval, &cookie, fields))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(h.count("outbox").await, 0);
+
+    // Recreate the router against the same database before consuming the pending row.
+    let reviewer = app(h.second, flags());
+    for _ in 0..2 {
+        let response = reviewer
+            .clone()
+            .oneshot(post(&approval, &cookie, decision.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    let result: (Uuid, i64, i64, i64) = sqlx::query_as(
+        "SELECT op.approved_by, (op.result->>'amount')::bigint, lot.remaining,
+                (SELECT count(*) FROM outbox WHERE kind='payments.coin_refund'
+                    AND idempotency_key=lot.purchase_id::text AND payload->>'request_id'=op.id::text)
+         FROM commerce_operations op CROSS JOIN wallet_purchase_lots lot
+         WHERE op.id=$1 AND lot.purchase_id=$2",
+    )
+    .bind(id)
+    .bind(order)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(result, (h.second, 250, 0, 1));
+    let html = payment_review_html(reviewer.oneshot(get("en")).await.unwrap()).await;
+    assert!(!html.contains(&form));
+    h.close().await;
+}
+
+#[tokio::test]
 async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
 -> Result<(), Box<dyn std::error::Error>> {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
-    let (intent, order) = paid_coin_purchase(&h).await?;
+    let (intent, order) = paid_coin_purchase(&h, 499, "PLN", 2).await?;
     let dispatch = native_refund_dispatch(&h).ok_or("coin refund fixture must be enabled")?;
     let mut effects = domain_effects(h.pool.clone(), flags(), None);
     effects.payments.coin_refunds = Some(dispatch.clone());
@@ -569,7 +719,7 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
 async fn postgres_native_refund_review_rejects_stale_disposition_evidence() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PostgreSQL required");
-    let (intent, order) = paid_coin_purchase(&h).await.unwrap();
+    let (intent, order) = paid_coin_purchase(&h, 499, "PLN", 2).await.unwrap();
     let dispatch = native_refund_dispatch(&h).unwrap();
     let request = Uuid::now_v7();
     let mut tx = h.pool.begin().await.unwrap();

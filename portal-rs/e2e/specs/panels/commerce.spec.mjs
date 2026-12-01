@@ -289,11 +289,15 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     await post(page, nativeRequest, {...nativeFields, _csrf: refusedCsrf}, 403);
     await post(admin, nativeRequest, nativeFields, 303);
     await open(admin, `${base}&id=${nativeRefund.reversed}`);
+    await expect(admin.locator('main')).toContainText('0.250 EUR');
     await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Oczekuje na drugą osobę zatwierdzającą' : 'Awaiting second reviewer');
     const exactVersion = await admin.locator('input[name=version]').inputValue();
     const nativeApproval = `/admin/commerce/approvals/${refundOperation}`;
     const nativeDecision = {reason: 'refund_verified', _csrf: reviewerCsrf};
     await open(second, '/admin/commerce');
+    const nativeApprovalForm = second.locator(`form[action="${nativeApproval}"]`);
+    const refundAmountLabel = lang === 'pl' ? 'Kwota zwrotu' : 'Refund amount';
+    await expect(nativeApprovalForm.getByText(`${refundAmountLabel}: 0.250 EUR`, {exact: true})).toBeVisible();
     await csrfRejected(second, nativeApproval, nativeDecision);
     await post(admin, nativeApproval, {...nativeDecision, _csrf: csrf}, 403);
     // Defer only this order's new job before it can be claimed by the separate worker.

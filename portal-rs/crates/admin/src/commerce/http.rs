@@ -447,8 +447,25 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         Err(error) => return failure(locale, error),
     };
     // Apply permission predicates in SQL before exposing any queue entries.
-    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
-        .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
+    let rows = sqlx::query(
+        "SELECT op.id,op.target_id,op.actor_id,op.command,op.review,coin.exponent
+         FROM commerce_operations op
+         LEFT JOIN coin_purchase_orders coin ON coin.payment_intent_id=op.target_id
+             AND op.command->>'kind' IN ('refund','refund_coins')
+         WHERE op.result IS NULL
+           AND ($3::uuid IS NULL OR (op.created_at,op.id)>(
+               SELECT created_at,id FROM commerce_operations WHERE id=$3))
+           AND ((op.command->>'kind'='adjust' AND $1)
+                OR (op.command->>'kind' IN ('refund','refund_coins') AND $2)
+                OR (op.command->>'kind'='grant' AND $4))
+         ORDER BY op.created_at,op.id LIMIT 101",
+    )
+    .bind(actions.iter().any(|a| a.key == "adjust"))
+    .bind(actions.iter().any(|a| a.key == "refund"))
+    .bind(filter.after)
+    .bind(actions.iter().any(|a| a.key == "grant"))
+    .fetch_all(&s.pool)
+    .await;
     let mut pending = match rows.and_then(|rows| {
         rows.into_iter()
             .map(|r| {
@@ -479,6 +496,11 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 let review: Value = r.try_get("review")?;
                 let amount = review.get("amount").and_then(Value::as_i64);
                 let currency = review.get("currency").and_then(Value::as_str);
+                let exponent = r
+                    .try_get::<Option<i16>, _>("exponent")?
+                    .map(u8::try_from)
+                    .transpose()
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
                 Ok(Pending {
                     id: r.try_get("id")?,
                     target: r.try_get("target_id")?,
@@ -492,7 +514,15 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     refund_amount: amount
                         .filter(|_| matches!(kind, "refund" | "refund_coins"))
                         .zip(currency)
-                        .map(|(amount, currency)| format_refund_amount(amount, currency)),
+                        .map(|(amount, currency)| match exponent {
+                            Some(exponent) => oteryn_payments::coin::Price {
+                                minor_units: amount,
+                                currency: currency.to_owned(),
+                                exponent,
+                            }
+                            .display(),
+                            None => format_refund_amount(amount, currency),
+                        }),
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
