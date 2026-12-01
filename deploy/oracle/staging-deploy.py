@@ -31,6 +31,7 @@ REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
 DEPLOY_ONLY = '--deploy-only'
+RESULT_CODES = {'passed': 0, 'failed': 1, 'interrupted': 1}
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,99}')
 CARGO_FAILURE = re.compile(r'^test (\S{1,500}) \.\.\. FAILED$')
@@ -1004,6 +1005,26 @@ def deploy(directory, sha, spec, crates, lock):
     return outcome == 'passed'
 
 
+def reconcile_status(directory, sha):
+    path = directory / 'status.json'
+    status = path.read_text()
+    if json.loads(status)['phase'] in RESULT_CODES:
+        return status
+    try:
+        lock = deploy_lock()
+    except Refusal:
+        return status
+    with lock:
+        # The deploy lock excludes a new launch or handoff. An existing
+        # qualification may still finish, so read the receipt after probing it.
+        qualifying = active_qualification()
+        status = path.read_text()
+        if qualifying != sha and json.loads(status)['phase'] not in RESULT_CODES:
+            progress(directory, sha, 'interrupted')
+            status = path.read_text()
+        return status
+
+
 def observe(command, sha=None):
     sha = sha or pointer('latest')
     if sha is None:
@@ -1011,7 +1032,7 @@ def observe(command, sha=None):
         return 2
     directory = ROOT / 'run' / sha
     try:
-        status = (directory / 'status.json').read_text()
+        status = reconcile_status(directory, sha)
     except FileNotFoundError:
         print(f'No retained staging deployment for {sha}')
         return 2
@@ -1026,7 +1047,7 @@ def observe(command, sha=None):
         print((directory / 'summary.txt').read_text(), end='')
     except FileNotFoundError:
         pass
-    return {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
+    return RESULT_CODES.get(json.loads(status)['phase'], 2)
 
 
 def launch(sha, spec, crates):

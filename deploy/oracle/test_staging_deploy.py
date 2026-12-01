@@ -18,8 +18,8 @@ HERE = Path(__file__).resolve().parent
 SHA = 'a' * 40
 
 
-def load_helper():
-    spec = importlib.util.spec_from_file_location('staging_deploy', HERE / 'staging-deploy.py')
+def load_helper(filename='staging-deploy'):
+    spec = importlib.util.spec_from_file_location(filename.replace('-', '_'), HERE / f'{filename}.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -55,9 +55,7 @@ class StagingDeploy(unittest.TestCase):
             self.assertEqual(list(self.root.iterdir()), [])
 
     def test_default_and_explicit_qualification_modes_through_ssh_adapter(self):
-        spec = importlib.util.spec_from_file_location('staging_ssh', HERE / 'staging-ssh.py')
-        adapter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(adapter)
+        adapter = load_helper('staging-ssh')
         for options, expected in (
             ('', ('', [])),
             ('--full-suite --pg-tests oteryn-db', ('', ['oteryn-db'])),
@@ -89,7 +87,8 @@ class StagingDeploy(unittest.TestCase):
             (directory / 'summary.txt').write_text(sha + '\n')
         staging.write(self.root / 'run' / 'latest', other + '\n')
         for command in ('status', 'logs'):
-            with self.subTest(command=command), patch.object(staging.os, 'geteuid', return_value=0), \
+            with self.subTest(command=command), staging.deploy_lock(), \
+                    patch.object(staging.os, 'geteuid', return_value=0), \
                     patch('sys.stdout', new=io.StringIO()) as output:
                 self.assertEqual(staging.main([command]), 2)
                 self.assertIn(other, output.getvalue())
@@ -99,6 +98,57 @@ class StagingDeploy(unittest.TestCase):
                 self.assertIn(SHA, output.getvalue())
                 self.assertIn('failed', output.getvalue())
                 self.assertNotIn(other, output.getvalue())
+
+    def test_interrupted_qualification_unblocks_ssh_deploy(self):
+        staging = self.staging
+        adapter = load_helper('staging-ssh')
+        other = 'b' * 40
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'running Playwright')
+        for name in ('latest', 'qualifying'):
+            staging.write(directory.parent / name, SHA + '\n')
+
+        def cli(argv, capture=False):
+            with patch('sys.stdout', new=io.StringIO()) as output:
+                return subprocess.CompletedProcess(argv, staging.main(argv), stdout=output.getvalue())
+
+        command = {'SSH_ORIGINAL_COMMAND': f'deploy {other} --deploy-only'}
+        with patch.object(adapter, 'cli', side_effect=cli), \
+                patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging.os, 'fork', return_value=123) as fork, \
+                patch.object(staging, 'production_idle') as idle:
+            with staging.qualification_lock(), patch('sys.stderr', new=io.StringIO()):
+                self.assertEqual(cli(['status']).returncode, 2)
+                self.assertEqual(adapter.main(command), 75)
+                fork.assert_not_called()
+                idle.assert_not_called()
+
+            status = cli(['status'])
+            self.assertEqual(status.returncode, 1)
+            self.assertEqual(json.loads(status.stdout.splitlines()[1]),
+                             {'sha': SHA, 'phase': 'interrupted'})
+            logs = cli(['logs', SHA])
+            self.assertEqual(logs.returncode, 1)
+            self.assertEqual(logs.stdout, 'running Playwright\ninterrupted\n')
+            self.assertEqual(adapter.main(command), 0)
+            self.assertEqual(staging.pointer('latest'), other)
+            fork.assert_called_once_with()
+
+    def test_logs_reconcile_abandoned_run_during_other_qualification(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        other = 'b' * 40
+        other_directory = directory.with_name(other)
+        other_directory.mkdir()
+        staging.progress(directory, SHA, 'queued')
+        staging.progress(other_directory, other, 'running Playwright')
+        staging.write(directory.parent / 'qualifying', other + '\n')
+        with staging.qualification_lock(), patch('sys.stdout', new=io.StringIO()) as output:
+            self.assertEqual(staging.observe('logs', SHA), 1)
+            self.assertEqual(output.getvalue(), 'queued\ninterrupted\n')
+            self.assertEqual(staging.observe('status', other), 2)
 
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
@@ -216,7 +266,9 @@ class StagingDeploy(unittest.TestCase):
                 patch('sys.stdout', new=io.StringIO()) as stdout:
             self.assertEqual(staging.launch(SHA, '', []), 0)
             self.assertIn(SHA, stdout.getvalue())
-            self.assertEqual(staging.observe('status'), 2)
+            # The mocked fork has no child to retain the lock.
+            with staging.deploy_lock():
+                self.assertEqual(staging.observe('status'), 2)
             self.assertIn('"phase": "queued"', stdout.getvalue())
             self.assertEqual(staging.pointer('latest'), SHA)
         with staging.deploy_lock():
