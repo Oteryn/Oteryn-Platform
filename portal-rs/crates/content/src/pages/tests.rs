@@ -1703,6 +1703,7 @@ async fn seeded_editorial_editions_can_be_restored_as_drafts()
         for (token, expected) in [
             ("invalid", StatusCode::FORBIDDEN),
             (csrf.as_str(), StatusCode::SEE_OTHER),
+            (csrf.as_str(), StatusCode::CONFLICT),
         ] {
             let response = staff.clone().oneshot(Request::post(&restore)
                 .header(header::HOST, "staff.test")
@@ -1715,6 +1716,12 @@ async fn seeded_editorial_editions_can_be_restored_as_drafts()
         let (title, body, _, published) = current().await?;
         assert_eq!((title, body), (seed_title, seed_body));
         assert!(!published);
+        let restored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM editorial_revisions WHERE restored_from=$1")
+                .bind(baseline)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(restored, 1);
     }
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
@@ -1776,6 +1783,74 @@ async fn pre_backfill_staff_edits_preserve_the_seed_snapshot()
     assert!(baselines().await?.is_empty());
     oteryn_db::migrate(&pool).await?;
     assert_eq!(baselines().await?, originals);
+    let app = revision_staff_router(&pool, actor, true);
+    let disabled = router(pool.clone()).merge(revision_staff_router(&pool, actor, false));
+    let non_editor = legal_operator(&pool, "support").await?;
+    let forbidden = revision_staff_router(&pool, non_editor, true);
+    for (locale, seed) in &originals {
+        let editor = format!("/admin/pages/{slug}/{locale}");
+        let history = format!("{editor}/revisions");
+        let html = revision_get(&app, &editor, StatusCode::OK).await?;
+        assert!(html.contains(&format!("href=\"{history}\"")));
+        let (baseline, edited) = assert_default_revision_comparison(
+            &pool,
+            &app,
+            slug,
+            locale,
+            seed["title"].as_str().ok_or("missing seed title")?,
+            &replacement.title,
+        )
+        .await?;
+        revision_get(
+            &app,
+            &format!("{history}?from={baseline}"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+        let other_locale = if locale == "en" { "pl" } else { "en" };
+        revision_get(
+            &app,
+            &format!("/admin/pages/{slug}/{other_locale}/revisions?from={baseline}&to={edited}"),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+        let foreign_cursor =
+            format!("/admin/pages/{slug}/{other_locale}/revisions?before={baseline}");
+        let html = revision_get(&app, &foreign_cursor, StatusCode::OK).await?;
+        assert_revision_list(&html, []);
+        revision_get(&forbidden, &history, StatusCode::FORBIDDEN).await?;
+        revision_get(&disabled, &editor, StatusCode::NOT_FOUND).await?;
+        revision_get(&disabled, &history, StatusCode::NOT_FOUND).await?;
+        let public = revision_get(&disabled, &format!("/{locale}/start"), StatusCode::OK).await?;
+        assert!(!public.contains(&format!("href=\"{history}\"")));
+
+        // Force a timestamp tie across the page boundary. These rows have
+        // higher IDs than the edit, but their saved_at matches the seed.
+        let mut tied: Vec<i64> = sqlx::query_scalar(
+            "INSERT INTO editorial_revisions(kind,object_key,locale,saved_at,snapshot)
+             SELECT kind,object_key,locale,saved_at,snapshot
+             FROM editorial_revisions CROSS JOIN generate_series(1, 10)
+             WHERE id=$1 RETURNING id",
+        )
+        .bind(baseline)
+        .fetch_all(&pool)
+        .await?;
+        tied.sort_unstable_by(|a, b| b.cmp(a));
+        let cursor = format!("{history}?before={}", tied[8]);
+        let latest = revision_get(&app, &history, StatusCode::OK).await?;
+        assert!(latest.contains(&format!("href=\"{cursor}\"")));
+        assert_revision_list(
+            &latest,
+            std::iter::once(edited).chain(tied[..9].iter().copied()),
+        );
+        let older = revision_get(&app, &cursor, StatusCode::OK).await?;
+        assert_revision_list(&older, [tied[9], baseline]);
+        assert!(older.contains(&format!("action=\"{history}/{baseline}/restore\"")));
+        assert_eq!(page_hidden(&older, "from")?.parse::<i64>()?, baseline);
+        assert_eq!(page_hidden(&older, "to")?.parse::<i64>()?, tied[9]);
+        assert!(older.contains(&format!("href=\"{history}\"")));
+        assert!(!older.contains("rel=\"next\""));
+    }
     let still_live: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM editorial_pages e JOIN pages p ON e.page_id=p.id
          WHERE p.slug=$1 AND e.body='Replacement body'",
@@ -1927,6 +2002,22 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     assert_eq!(originals(slug).await?, scheduled_seed);
     assert_eq!(originals("support").await?, legacy_seed);
     assert_eq!(snapshots(slug).await?, rescheduled);
+    let app = revision_staff_router(&pool, actor, true);
+    for ((locale, seed), (_, scheduled)) in scheduled_seed.iter().zip(&rescheduled) {
+        assert_default_revision_comparison(
+            &pool,
+            &app,
+            slug,
+            locale,
+            seed["published_at"]
+                .as_str()
+                .ok_or("missing seed publication")?,
+            scheduled["published_at"]
+                .as_str()
+                .ok_or("missing scheduled publication")?,
+        )
+        .await?;
+    }
     assert!(
         originals("report-a-bug")
             .await?
@@ -1935,6 +2026,104 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     );
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
+}
+
+fn revision_staff_router(pool: &PgPool, actor: Uuid, admin_panel: bool) -> Router {
+    staff_router(
+        pool.clone(),
+        oteryn_admin::web::PanelConfig {
+            admin_panel,
+            host: "staff.test".into(),
+        },
+        Identity(actor),
+        Identity(actor),
+    )
+}
+
+async fn revision_get(
+    app: &Router,
+    path: &str,
+    status: StatusCode,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::HOST, "staff.test")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), status, "{path}");
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 200_000).await?.to_vec(),
+    )?)
+}
+
+fn assert_revision_list(html: &str, expected: impl IntoIterator<Item = i64>) {
+    let listed: Vec<_> = html
+        .split("<h3>#")
+        .skip(1)
+        .map(|item| item.split_once(" · ").map_or(item, |(id, _)| id))
+        .collect();
+    let expected: Vec<_> = expected.into_iter().map(|id| id.to_string()).collect();
+    assert_eq!(listed, expected);
+}
+
+async fn assert_default_revision_comparison(
+    pool: &PgPool,
+    app: &Router,
+    slug: &str,
+    locale: &str,
+    original: &str,
+    later: &str,
+) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+    let (baseline, edition): (i64, i64) = sqlx::query_as(
+        "SELECT original.id, edition.id FROM editorial_revisions original
+         JOIN editorial_revisions edition USING (kind, object_key, locale)
+         WHERE original.kind='page' AND original.object_key=$1 AND original.locale=$2
+           AND original.saved_at < edition.saved_at AND original.id > edition.id
+           AND original.baseline",
+    )
+    .bind(slug)
+    .bind(locale)
+    .fetch_one(pool)
+    .await?;
+    let history = format!("/admin/pages/{slug}/{locale}/revisions");
+    let localized = app.clone().layer(axum::Extension(oteryn_ui::Chrome {
+        lang: locale.into(),
+        ..Default::default()
+    }));
+    let html = revision_get(&localized, &history, StatusCode::OK).await?;
+    assert!(html.contains(&format!("<html lang=\"{locale}\">")));
+    let from = page_hidden(&html, "from")?;
+    let to = page_hidden(&html, "to")?;
+    let compared = revision_get(
+        &localized,
+        &format!("{history}?from={from}&to={to}"),
+        StatusCode::OK,
+    )
+    .await?;
+    let removed = compared
+        .split_once("<del>")
+        .and_then(|(_, tail)| tail.split_once("</del>"))
+        .ok_or("missing Before value")?
+        .0;
+    let added = compared
+        .split_once("<ins>")
+        .and_then(|(_, tail)| tail.split_once("</ins>"))
+        .ok_or("missing After value")?
+        .0;
+    assert!(
+        removed.contains(&format!("\n{original}</textarea>")),
+        "{locale}: expected original in Before"
+    );
+    assert!(
+        added.contains(&format!("\n{later}</textarea>")),
+        "{locale}: expected later edition in After"
+    );
+    assert_eq!((from.parse()?, to.parse()?), (baseline, edition));
+    assert_revision_list(&html, [edition, baseline]);
+    Ok((baseline, edition))
 }
 
 #[tokio::test]

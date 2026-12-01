@@ -600,6 +600,31 @@ async fn postgres_staff_announcement_dispatch() {
     )
     .unwrap();
     assert!(html.contains("value=\"5\""));
+    let history_path = format!("{}/revisions", path.trim_end_matches("/edit"));
+    assert!(html.contains(&format!("href=\"{history_path}\"")));
+    let history = app(true, "staff.test", true)
+        .oneshot(get(&history_path))
+        .await
+        .unwrap();
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = to_bytes(history.into_body(), 100_000).await.unwrap();
+    let titles: Vec<_> = std::str::from_utf8(&history)
+        .unwrap()
+        .split("<h3>#")
+        .skip(1)
+        .map(|row| {
+            row.split_once(" · ")
+                .unwrap()
+                .1
+                .split("</h3>")
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        ["Edited", "Edited", "Edited", "Original", "Original"]
+    );
     assert_eq!(
         app(true, "staff.test", true)
             .oneshot(get("/admin/announcements"))

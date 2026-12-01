@@ -678,6 +678,32 @@ async fn postgres_news_lifecycle() {
         "First editor"
     );
     let current = browser_news_revision(guarded(), &cookie, &edit_path).await;
+    let history = guarded()
+        .oneshot(
+            Request::get(format!("{update_path}/revisions"))
+                .header(header::HOST, "staff.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = to_bytes(history.into_body(), 100_000).await.unwrap();
+    let titles: Vec<_> = std::str::from_utf8(&history)
+        .unwrap()
+        .split("<h3>#")
+        .skip(1)
+        .map(|row| {
+            row.split_once(" · ")
+                .unwrap()
+                .1
+                .split("</h3>")
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(titles, ["First editor", "Browser"]);
     assert_eq!(
         browser_news_submit(
             guarded(),
