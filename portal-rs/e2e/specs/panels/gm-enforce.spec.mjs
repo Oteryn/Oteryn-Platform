@@ -278,8 +278,8 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
       expect((await readOnly.goto(url)).status()).toBe(200);
       await expect(readOnly.locator('[data-action], form[action*="/step-up?"]')).toHaveCount(0);
       // Use the observer's own CSRF token and valid TOTP.
-      await readOnly.goto(`/${lang}/account`);
-      const observerCsrf = await readOnly.locator('input[name=_csrf]').first().inputValue();
+      expect((await readOnly.goto(`/${lang}/account/sudo`)).status()).toBe(200);
+      const observerCsrf = await readOnly.locator('main form input[name=_csrf]').inputValue();
       await refused(await post(readOnly, step.target, {
         ...step.fields, _csrf: observerCsrf, code: observerActor.totp.generate(),
       }), 403, text.denied);
@@ -555,6 +555,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once and the
   expect(confirmed.headers()['location']).toBe(`/${lang}/account/security`);
   expect((await page.goto(create)).status()).toBe(200);
   input._csrf = (await formPayload(form)).fields._csrf;
+  await refreshProjection();
   setTerm(45);
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);
   expect((await post(page, target, input)).status()).toBe(303);
