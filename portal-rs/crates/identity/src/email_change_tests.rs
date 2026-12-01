@@ -716,6 +716,204 @@ impl oteryn_notify::EmailSender for RejectOld {
     }
 }
 #[tokio::test]
+async fn postgres_email_change_origin_recovery_respects_confirmation_deadline() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(Authority),
+    };
+    let mut cases = Vec::new();
+    let password_hash = password::hash("test-password")?;
+    for locale in ["pl", "en"] {
+        for mode in ["primary", "recovery", "backup", "staff", "fresh"] {
+            let id = Uuid::now_v7();
+            let old = format!("{locale}-{mode}-old@example.invalid");
+            let new = format!("{locale}-{mode}-new@example.invalid");
+            sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,$3,'active',$4,now())")
+                .bind(id).bind(&old).bind(&password_hash).bind(locale).execute(&db.pool).await?;
+            if mode == "staff" {
+                // Start with the unapproved proposal that the staff panel would persist.
+                sqlx::query(
+                    "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                        confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,initiated_by_staff)
+                     VALUES($1,'primary',$2,$3,sha256($2::text::bytea),sha256($3::text::bytea),false,
+                            now()+interval '7 days',now()+interval '8 days',now()+interval '30 days',true)",
+                )
+                .bind(id).bind(&old).bind(&new).execute(&db.pool).await?;
+            }
+            let outcome = if mode == "recovery" {
+                service
+                    .recover(RecoveryRequest {
+                        current_email: old.clone(),
+                        email: new.clone(),
+                        email_confirmation: new.clone(),
+                        proof: "verified-test-proof".into(),
+                    })
+                    .await?
+            } else {
+                service
+                    .request(
+                        id,
+                        Request {
+                            email: new.clone(),
+                            email_confirmation: new.clone(),
+                            ..input(mode == "fresh", mode == "backup")
+                        },
+                    )
+                    .await?
+            };
+            assert_eq!(outcome, Outcome::Requested, "{locale}/{mode}");
+            let approved_staff: bool = sqlx::query_scalar(
+                "SELECT initiated_by_staff AND owner_approved_at IS NOT NULL
+                 FROM account_email_changes WHERE account_id=$1 AND cancelled_at IS NULL",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(approved_staff, mode == "staff");
+            cases.push((id, locale, mode, old, new));
+        }
+    }
+
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    Worker {
+        service: Service {
+            origin: "https://other.example.invalid".into(),
+            ..service.clone()
+        },
+        sender: sender.clone(),
+    }
+    .clean()
+    .await?;
+    assert!(sender.emails.lock().unwrap().is_empty());
+    let backed_off: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_change_mail WHERE delivery_attempts=1
+         AND next_attempt_at>clock_timestamp() AND delivered_at IS NULL AND body<>''",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(backed_off, 20);
+
+    let expired_accounts: Vec<_> = cases
+        .iter()
+        .filter(|case| case.2 != "fresh")
+        .map(|case| case.0)
+        .collect();
+    sqlx::query("UPDATE account_email_changes SET created_at=created_at-interval '9 days',
+        apply_after=apply_after-interval '9 days', expires_at=expires_at-interval '9 days',
+        revert_until=revert_until-interval '9 days', owner_approved_at=owner_approved_at-interval '9 days'
+        WHERE account_id=ANY($1)")
+        .bind(&expired_accounts).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_email_change_mail SET next_attempt_at=clock_timestamp()")
+        .execute(&db.pool)
+        .await?;
+    let queued: Vec<(String, String)> =
+        sqlx::query_as("SELECT recipient,body FROM account_email_change_mail")
+            .fetch_all(&db.pool)
+            .await?;
+
+    let restarted = Worker {
+        service: service.clone(),
+        sender: sender.clone(),
+    };
+    restarted.clean().await?;
+    let emails = sender.emails.lock().unwrap().clone();
+    let state = || {
+        sqlx::query_as::<_, (String, bool, bool, bool, i32, OffsetDateTime)>(
+            "SELECT recipient, delivered_at IS NOT NULL, body='', next_attempt_at='infinity',
+                delivery_attempts, updated_at FROM account_email_change_mail ORDER BY recipient",
+        )
+        .fetch_all(&db.pool)
+    };
+    let delivered = state().await?;
+    restarted.clean().await?;
+    assert_eq!(state().await?, delivered);
+    assert_eq!(sender.emails.lock().unwrap().len(), emails.len());
+    assert_eq!(service.confirm("bad").await?, Outcome::Refused);
+    for (id, locale, mode, old, new) in &cases {
+        let fresh = *mode == "fresh";
+        let queued_body = |address| &queued.iter().find(|row| &row.0 == address).unwrap().1;
+        for (address, send, kind) in [(old, true, "revert"), (new, fresh, "confirm")] {
+            let row = delivered.iter().find(|row| &row.0 == address).unwrap();
+            assert_eq!(
+                (row.1, row.2, row.3, row.4),
+                (send, true, !send, 1),
+                "{locale}/{mode}/{kind}"
+            );
+            let email = emails.iter().find(|email| &email.recipient == address);
+            assert_eq!(email.is_some(), send, "{locale}/{mode}/{kind}");
+            if let Some(email) = email {
+                assert_eq!(&email.text, queued_body(address));
+                assert!(email.text.starts_with(&text(locale, kind)?));
+            }
+        }
+        let token = |address| queued_body(address).rsplit('/').next().unwrap();
+        assert_eq!(
+            service.confirm(token(new)).await?,
+            if fresh {
+                Outcome::Changed
+            } else {
+                Outcome::Refused
+            }
+        );
+        assert_eq!(service.confirm(token(new)).await?, Outcome::Refused);
+        let current_email = || {
+            sqlx::query_scalar::<_, String>("SELECT email FROM accounts WHERE id=$1")
+                .bind(id)
+                .fetch_one(&db.pool)
+        };
+        assert_eq!(&current_email().await?, if fresh { new } else { old });
+        assert_eq!(
+            service.revert(token(old)).await?,
+            if fresh {
+                Outcome::Reverted
+            } else {
+                Outcome::Cancelled
+            }
+        );
+        assert_eq!(service.revert(token(old)).await?, Outcome::Refused);
+        assert_eq!(&current_email().await?, old);
+    }
+    assert_eq!(emails.len(), 12);
+
+    let (id, _, _, old, new) = &cases[0];
+    let session = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours',now()+interval '1 minute')",
+    ).bind(token_hash(&session)).bind(id).bind("b".repeat(64)).execute(&db.pool).await?;
+    let body = crate::export::stream_download(
+        &db.pool,
+        &crate::export::ExportConfig { enabled: true },
+        &session,
+    )
+    .await
+    .map_err(|status| format!("owner export failed: {status}"))?;
+    let export: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(body, 100_000).await?)?;
+    let mail = export["account_email_change_mail"]
+        .as_array()
+        .ok_or("missing exported mail")?;
+    assert_eq!(mail.len(), 2);
+    for (address, sent) in [(old, true), (new, false)] {
+        let row = mail
+            .iter()
+            .find(|row| row["recipient"].as_str() == Some(address))
+            .unwrap();
+        assert_eq!(row["delivered_at"].is_string(), sent);
+        assert!(row.get("body").is_none());
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins() -> TestResult {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

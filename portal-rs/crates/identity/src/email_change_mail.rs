@@ -44,16 +44,29 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-fn link_origin(link: &str) -> Option<String> {
+enum TokenLink {
+    Confirmation,
+    Revert,
+}
+
+fn token_link(link: &str) -> Option<(String, TokenLink)> {
     const HTTPS: &str = "https://";
     let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
-    let token = route
-        .strip_prefix("email-change/confirm/")
-        .or_else(|| route.strip_prefix("email-change/revert/"))?;
+    let (token, kind) = if let Some(token) = route.strip_prefix("email-change/confirm/") {
+        (token, TokenLink::Confirmation)
+    } else {
+        (
+            route.strip_prefix("email-change/revert/")?,
+            TokenLink::Revert,
+        )
+    };
     if !valid_token(token) {
         return None;
     }
-    serialized_origin(&link[..HTTPS.len() + authority.len()])
+    Some((
+        serialized_origin(&link[..HTTPS.len() + authority.len()])?,
+        kind,
+    ))
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -126,9 +139,10 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
+        let row: Option<(Uuid, String, String, String, bool, bool)> = sqlx::query_as(
             "SELECT m.id,m.recipient,m.subject,m.body,
-                    c.initiated_by_staff AND c.owner_approved_at IS NULL
+                    c.initiated_by_staff AND c.owner_approved_at IS NULL,
+                    c.expires_at>clock_timestamp()
              FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
              WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
                AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
@@ -139,23 +153,27 @@ impl Worker {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| "email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text, owner_proposal)) = row else {
+        let Some((id, recipient, subject, text, owner_proposal, confirmation_live)) = row else {
             return Ok(false);
-        };
-        let link_origin: fn(&str) -> Option<String> = if owner_proposal {
-            owner_notice_origin
-        } else {
-            link_origin
         };
         if Instant::now() >= last_send {
             return Ok(false);
         }
-        let Some((message, url, origin)) = text
-            .rsplit_once("\n\n")
-            .and_then(|(message, url)| Some((message, url, link_origin(url)?)))
-        else {
-            // An invalid stored payload cannot heal on retry. Keep the row
-            // distinguishable from a successful send and remove its token.
+        let link = text.rsplit_once("\n\n").and_then(|(message, url)| {
+            let origin = if owner_proposal {
+                owner_notice_origin(url)
+            } else {
+                token_link(url)
+                    .filter(|(_, kind)| {
+                        !matches!(kind, TokenLink::Confirmation) || confirmation_live
+                    })
+                    .map(|(origin, _)| origin)
+            }?;
+            Some((message, url, origin))
+        });
+        let Some((message, url, origin)) = link else {
+            // Invalid payloads and expired confirmations cannot heal on retry.
+            // Remove their tokens and preserve the undelivered status.
             sqlx::query(
                 "UPDATE account_email_change_mail
                  SET body='', next_attempt_at='infinity', updated_at=clock_timestamp()
@@ -228,7 +246,7 @@ impl oteryn_db::outbox::Cleanup for Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{link_origin, owner_notice_origin, text, valid_origin};
+    use super::{owner_notice_origin, text, token_link, valid_origin};
 
     #[test]
     fn staff_owner_notice_is_localized() -> Result<(), sqlx::Error> {
@@ -267,7 +285,7 @@ mod tests {
         for lang in ["pl", "en"] {
             let url = format!("{origin}/{lang}/account/security/email");
             assert_eq!(owner_notice_origin(&url).as_deref(), Some(origin));
-            assert_eq!(link_origin(&url), None);
+            assert!(token_link(&url).is_none());
         }
         for invalid in [
             "http://portal.example.invalid/en/account/security/email",
