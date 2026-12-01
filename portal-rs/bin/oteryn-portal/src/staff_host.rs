@@ -24,6 +24,11 @@ pub(crate) struct StaffHost {
     destination: Option<String>,
 }
 
+/// The panel shares an authority with the player portal. Only an explicit
+/// admin return should change the public MFA login's destination.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedStaffHost;
+
 #[derive(Deserialize)]
 struct LoginQuery {
     next: String,
@@ -55,10 +60,27 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
 }
 
 fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
-    if !config.admin_panel || shares_public_host(&config.host, public_origin) {
+    if !config.admin_panel {
         return app;
     }
+    if shares_public_host(&config.host, public_origin) {
+        return app.layer(middleware::from_fn_with_state(config, shared_boundary));
+    }
     app.layer(middleware::from_fn_with_state(config, boundary))
+}
+
+async fn shared_boundary(
+    State(config): State<PanelConfig>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if (login_path(path) || unlocalized(path) == "/mfa/challenge")
+        && config.matches_host(request.headers())
+    {
+        request.extensions_mut().insert(SharedStaffHost);
+    }
+    next.run(request).await
 }
 
 async fn boundary(State(config): State<PanelConfig>, mut request: Request, next: Next) -> Response {
@@ -73,14 +95,10 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
     }
     if auth_path(path) {
         let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
-            })
+            request
+                .uri()
+                .query()
+                .map(|query| requested_return(query).unwrap_or_else(|| "/admin".to_owned()))
         } else {
             None
         };
@@ -166,6 +184,21 @@ impl StaffHost {
     }
 }
 
+fn requested_return(query: &str) -> Option<String> {
+    let input: LoginQuery = serde_urlencoded::from_str(query).ok()?;
+    oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
+}
+
+impl SharedStaffHost {
+    pub(crate) async fn remember_return(
+        &self,
+        session: &BrowserSession,
+        query: &str,
+    ) -> Result<(), sqlx::Error> {
+        session.set(RETURN, &requested_return(query)).await
+    }
+}
+
 /// Carry the staff-only target across the rotation that starts an MFA challenge.
 pub(crate) async fn pending_return(
     session: &BrowserSession,
@@ -183,23 +216,19 @@ pub(crate) async fn keep_return(
     Ok(())
 }
 
+pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
+    let target = pending_return(session).await?;
+    if target.is_some() {
+        session.set(RETURN, &None).await?;
+    }
+    Ok(target.filter(|target| oteryn_admin::web::admin_return_path(target).is_some()))
+}
+
 pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
-    let target = pending_return(session)
+    let target = take_return(session)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if target.is_some() {
-        session
-            .set(RETURN, &None)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
-    Ok(Redirect::to(
-        target
-            .as_deref()
-            .and_then(oteryn_admin::web::admin_return_path)
-            .unwrap_or("/admin"),
-    )
-    .into_response())
+    Ok(Redirect::to(target.as_deref().unwrap_or("/admin")).into_response())
 }
 
 pub(crate) fn title(language: Language) -> String {

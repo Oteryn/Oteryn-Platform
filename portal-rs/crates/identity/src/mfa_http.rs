@@ -2,7 +2,7 @@
 use crate::login_http::{
     TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
 };
-use crate::staff_host::{self, StaffHost};
+use crate::staff_host::{self, SharedStaffHost, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -39,6 +39,11 @@ const DISABLE_FAILED: SessionKey<bool> = SessionKey::new("mfa_disable_failed");
 pub(crate) const GRANT: SessionKey<String> =
     SessionKey::new(oteryn_identity::mfa::SESSION_GRANT_KEY);
 const TRUSTED: &str = "__Host-oteryn_mfa_device";
+type StaffContext = (
+    Option<Extension<StaffHost>>,
+    Option<Extension<SharedStaffHost>>,
+);
+
 #[derive(Clone)]
 struct Context {
     mfa: Mfa,
@@ -214,7 +219,8 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     {
         // The MFA password entry is an alias of the protected browser login.
         let mut login = path.replace("/mfa/login", "/login");
-        if request.extensions().get::<StaffHost>().is_some()
+        if (request.extensions().get::<StaffHost>().is_some()
+            || request.extensions().get::<SharedStaffHost>().is_some())
             && let Some(query) = request.uri().query()
         {
             login.push('?');
@@ -381,7 +387,7 @@ async fn show_login(
     flags: Option<Extension<FeatureFlags>>,
     headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
-    staff: Option<Extension<StaffHost>>,
+    (staff, shared): StaffContext,
 ) -> Result<Response, StatusCode> {
     let rejected = rejection.is_some();
     if !rejected && let Some(staff) = &staff {
@@ -389,6 +395,16 @@ async fn show_login(
         if session.account_id().await.is_some() {
             return staff_host::return_after_login(&session).await;
         }
+    }
+    if !rejected
+        && let Some(shared) = shared
+        && let Some(query) = uri.query()
+        && session.account_id().await.is_none()
+    {
+        shared
+            .remember_return(&session, query)
+            .await
+            .map_err(unavailable)?;
     }
     render_page(
         Page {
@@ -606,6 +622,7 @@ async fn establish(
     session: &BrowserSession,
     auth: Authenticated,
     staff: bool,
+    shared: bool,
 ) -> Result<Response, StatusCode> {
     let authorization = context
         .mfa
@@ -633,6 +650,12 @@ async fn establish(
     crate::sessions_http::complete_login(&context.mfa.pool(), session, auth.account).await?;
     let mut response = if staff {
         staff_host::return_after_login(session).await?
+    } else if shared
+        && let Some(target) = staff_host::take_return(session)
+            .await
+            .map_err(unavailable)?
+    {
+        Redirect::to(&target).into_response()
     } else {
         home_or_return(language, session).await?
     };
@@ -654,10 +677,10 @@ async fn login(
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
     (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
-    (turnstile, admitted, staff): (
+    (turnstile, admitted, (staff, shared)): (
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
-        Option<Extension<StaffHost>>,
+        StaffContext,
     ),
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -669,7 +692,7 @@ async fn login(
             flags,
             headers,
             turnstile,
-            staff,
+            (staff, shared),
         )
         .await;
     }
@@ -714,12 +737,20 @@ async fn login(
     if let Some(challenge) = challenge.map_err(unavailable)? {
         // The logout rotation drops the session; the challenge session keeps
         // a valid post-login target so `establish` can return to it.
-        let target = if staff.is_some() {
-            staff_host::pending_return(&session).await
+        let staff_target = if staff.is_some() || shared.is_some() {
+            staff_host::pending_return(&session)
+                .await
+                .map_err(unavailable)?
         } else {
-            crate::login_http::pending_return(&session).await
-        }
-        .map_err(unavailable)?;
+            None
+        };
+        let public_target = if staff.is_none() {
+            crate::login_http::pending_return(&session)
+                .await
+                .map_err(unavailable)?
+        } else {
+            None
+        };
         let referral = if session.account_id().await.is_none() {
             session.get(REFERRAL).await.map_err(unavailable)?
         } else {
@@ -731,12 +762,12 @@ async fn login(
         if let Some(code) = referral {
             session.set(REFERRAL, &code).await.map_err(unavailable)?;
         }
-        if staff.is_some() {
-            staff_host::keep_return(&session, target).await
-        } else {
-            crate::login_http::keep_return(&session, target).await
-        }
-        .map_err(unavailable)?;
+        staff_host::keep_return(&session, staff_target)
+            .await
+            .map_err(unavailable)?;
+        crate::login_http::keep_return(&session, public_target)
+            .await
+            .map_err(unavailable)?;
         session
             .set(GRANT, &String::new())
             .await
@@ -752,7 +783,15 @@ async fn login(
                 .await
                 .map_err(unavailable)?
         {
-            return establish(&context, language, &session, auth, staff.is_some()).await;
+            return establish(
+                &context,
+                language,
+                &session,
+                auth,
+                staff.is_some(),
+                shared.is_some(),
+            )
+            .await;
         }
         return Ok(redirect(language, CHALLENGE_PATH));
     }
@@ -800,10 +839,7 @@ async fn challenge(
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    (staff, peer): (
-        Option<Extension<StaffHost>>,
-        Option<Extension<ConnectInfo<SocketAddr>>>,
-    ),
+    ((staff, shared), peer): (StaffContext, Option<Extension<ConnectInfo<SocketAddr>>>),
     headers: HeaderMap,
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -860,7 +896,15 @@ async fn challenge(
         .await
         .map_err(unavailable)?
     {
-        return establish(&context, language, &session, auth, staff.is_some()).await;
+        return establish(
+            &context,
+            language,
+            &session,
+            auth,
+            staff.is_some(),
+            shared.is_some(),
+        )
+        .await;
     }
     crate::login_http::record_failure(&context.mfa.pool()).await;
     refusal(language, &session, CHALLENGE_PATH).await
