@@ -11,11 +11,26 @@ impl Retention {
         if !(1..=1000).contains(&limit) {
             return Err(Error::InvalidInput);
         }
+        // A disposed closure only needs another pass if an invite still names its account.
         let due: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT t.id FROM account_terminations t JOIN accounts a ON a.id = t.account_id
-             WHERE t.finalized_at <= statement_timestamp() - interval '720 hours'
-               AND t.cancelled_at IS NULL AND t.disposed_at IS NULL AND a.status = 'closed'
-             ORDER BY t.disposal_attempted_at NULLS FIRST, t.finalized_at, t.id LIMIT $1",
+            "SELECT id FROM (
+                 SELECT t.id, t.disposal_attempted_at, t.finalized_at
+                 FROM account_terminations t JOIN accounts a ON a.id = t.account_id
+                 WHERE t.finalized_at <= statement_timestamp() - interval '720 hours'
+                   AND t.cancelled_at IS NULL AND t.disposed_at IS NULL AND a.status = 'closed'
+                 UNION ALL
+                 SELECT t.id, t.disposal_attempted_at, t.finalized_at
+                 FROM (
+                     SELECT invited_by AS account_id FROM staff_invites
+                     UNION
+                     SELECT accepted_by FROM staff_invites WHERE accepted_by IS NOT NULL
+                 ) invite_subjects
+                 JOIN account_terminations t USING (account_id)
+                 JOIN accounts a ON a.id = t.account_id
+                 WHERE t.finalized_at <= statement_timestamp() - interval '720 hours'
+                   AND t.cancelled_at IS NULL AND t.disposed_at IS NOT NULL AND a.status = 'closed'
+             ) AS due
+             ORDER BY disposal_attempted_at NULLS FIRST, finalized_at, id LIMIT $1",
         )
         .bind(limit)
         .fetch_all(&self.0)
@@ -28,7 +43,7 @@ impl Retention {
                 // attempt separately because the disposal was rolled back.
                 sqlx::query(
                     "UPDATE account_terminations SET disposal_attempted_at = clock_timestamp()
-                     WHERE id = $1 AND disposed_at IS NULL",
+                     WHERE id = $1 AND cancelled_at IS NULL",
                 )
                 .bind(closure)
                 .execute(&self.0)

@@ -1311,6 +1311,129 @@ async fn postgres_disposal_defers_for_staff_invite_delivery_lease() -> TestResul
 }
 
 #[tokio::test]
+async fn postgres_hourly_retention_repairs_legacy_staff_invites() -> TestResult {
+    use crate::export::{ExportConfig, download};
+    use axum::http::StatusCode;
+    use oteryn_db::outbox::{Cleanup, claim, finish};
+    use sha2::{Digest, Sha256};
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let subject = db.account().await?;
+    let other = db.account().await?;
+    let address: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(subject)
+        .fetch_one(&db.pool)
+        .await?;
+    let issued =
+        staff_invite_for_disposal(&db, "recipient@example.test", subject, None, 32).await?;
+    let accepted = staff_invite_for_disposal(&db, &address, other, Some(subject), 32).await?;
+    let address_only = staff_invite_for_disposal(&db, &address, other, None, 32).await?;
+    let unrelated =
+        staff_invite_for_disposal(&db, "unrelated@example.test", other, None, 32).await?;
+    let attributable = [issued, accepted];
+    let retained = [address_only, unrelated];
+    sqlx::query("UPDATE staff_invites SET locale='pl' WHERE id=$1")
+        .bind(accepted)
+        .execute(&db.pool)
+        .await?;
+
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, subject).await?;
+    db.due(closure.id).await?;
+    assert!(service.finalize(subject).await?);
+    make_disposal_due(&db, closure.id).await?;
+    // Use the pre-staff-invite disposal steps to create authentic legacy state.
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account_records($1)")
+            .bind(closure.id)
+            .fetch_one(&db.pool)
+            .await?
+    );
+    let marker = || {
+        sqlx::query_as::<_, (sqlx::types::time::OffsetDateTime, Uuid)>(
+            "SELECT disposed_at,disposal_audit_id FROM account_terminations
+             WHERE id=$1 AND disposal_addresses IS NULL",
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+    };
+    let original_marker = marker().await?;
+    assert_staff_invites(&db, &attributable, true).await?;
+    assert_staff_invites(&db, &retained, true).await?;
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions
+         (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,data)
+         VALUES ($1,$2,$3,'test browser',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes','{}')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(other)
+    .bind("c".repeat(64))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        download(&db.pool, &ExportConfig::default(), &token).await,
+        Err(StatusCode::NOT_FOUND)
+    );
+    let export = || async {
+        let document = download(&db.pool, &ExportConfig { enabled: true }, &token)
+            .await
+            .map_err(|status| status.to_string())?;
+        let mut ids =
+            serde_json::from_value::<Vec<serde_json::Value>>(document["staff_invites"].clone())?
+                .into_iter()
+                .map(|row| serde_json::from_value::<Uuid>(row["id"].clone()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        ids.sort_unstable();
+        Ok::<_, Box<dyn std::error::Error>>(ids)
+    };
+    let mut expected_export = [accepted, address_only, unrelated];
+    expected_export.sort_unstable();
+    assert_eq!(export().await?, expected_export);
+
+    let job: Uuid = sqlx::query_scalar(
+        "UPDATE outbox SET run_after='-infinity'
+         WHERE kind='email.staff-invite' AND idempotency_key=$1 RETURNING id",
+    )
+    .bind(issued.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    let retention = retention::Retention(db.pool.clone());
+    let mut lock = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM outbox WHERE id=$1 FOR UPDATE")
+        .bind(job)
+        .execute(&mut *lock)
+        .await?;
+    retention.clean().await?;
+    assert_staff_invites(&db, &attributable, true).await?;
+    lock.rollback().await?;
+
+    let claims = claim(&db.pool, 1, 600).await?;
+    assert_eq!(claims.first().map(|claim| claim.id), Some(job));
+    retention.clean().await?;
+    assert_staff_invites(&db, &attributable, true).await?;
+    assert!(finish(&db.pool, &claims[0], None, false).await?);
+
+    // A new worker instance repairs both invites after delivery releases its lease.
+    let restarted = retention::Retention(db.pool.clone());
+    restarted.clean().await?;
+    assert_staff_invites(&db, &attributable, false).await?;
+    restarted.clean().await?;
+    assert_staff_invites(&db, &attributable, false).await?;
+    assert_staff_invites(&db, &retained, true).await?;
+    let mut retained_export = retained;
+    retained_export.sort_unstable();
+    assert_eq!(export().await?, retained_export);
+    assert_eq!(marker().await?, original_marker);
+    let audits: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM audit_log WHERE action='identity.account_disposed'")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(audits, [original_marker.1]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_legacy_staff_invite_erasure_requires_verified_ids() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let subject = db.account().await?;
