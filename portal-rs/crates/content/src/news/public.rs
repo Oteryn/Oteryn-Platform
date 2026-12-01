@@ -1,6 +1,6 @@
 use super::{
-    MAX_PAGE, Options, display_date, escape, excerpt, label, language, tag_valid, translation,
-    unavailable,
+    MAX_PAGE, Options, PublicOrigin, display_date, escape, excerpt, label, language, tag_valid,
+    translation, unavailable,
 };
 use askama::Template;
 use axum::{
@@ -14,9 +14,6 @@ use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 10;
 const FEED_SIZE: i64 = 30;
-
-#[derive(Clone)]
-pub(super) struct FeedOrigin(pub(super) String);
 
 #[derive(Clone, Copy)]
 enum Section {
@@ -357,7 +354,7 @@ fn xml(value: &str) -> String {
 pub(super) async fn rss(
     State(pool): State<PgPool>,
     Path(lang): Path<String>,
-    Extension(origin): Extension<FeedOrigin>,
+    Extension(origin): Extension<PublicOrigin>,
 ) -> Result<Response, StatusCode> {
     use std::fmt::Write;
 

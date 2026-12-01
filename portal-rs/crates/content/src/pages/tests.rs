@@ -1789,6 +1789,155 @@ async fn pre_backfill_staff_edits_preserve_the_seed_snapshot()
 }
 
 #[tokio::test]
+async fn seed_baselines_recover_first_schedules_and_legacy_audits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_schema().await?.ok_or("PostgreSQL required")?;
+    let before_backfill = sqlx::migrate::Migrator::with_migrations(
+        oteryn_db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 20261203130000)
+            .cloned()
+            .collect(),
+    );
+    before_backfill.run(&pool).await?;
+    let actor = legal_operator(&pool, "content_editor").await?;
+    let context = oteryn_admin::rbac::CheckContext {
+        mfa_verified: true,
+        session_proof: Some(crate::test_staff::proof(&pool, actor).await?),
+        ..oteryn_admin::rbac::CheckContext::new(actor)
+    };
+    let auth = oteryn_admin::rbac::MutationAuthorization::new(std::sync::Arc::new(
+        oteryn_admin::rbac::Authorizer::new(
+            pool.clone(),
+            oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        ),
+    ));
+    let snapshots = async |slug| {
+        sqlx::query_as::<_, (String, serde_json::Value)>(
+            "SELECT e.locale,to_jsonb(e) FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+             WHERE p.slug=$1 ORDER BY e.locale",
+        )
+        .bind(slug)
+        .fetch_all(&pool)
+        .await
+    };
+
+    let slug = "getting-started";
+    let scheduled_seed = snapshots(slug).await?;
+    let revisions: (String, String) = sqlx::query_as(
+        "SELECT en.updated_at::text,pl.updated_at::text FROM pages p
+         JOIN editorial_pages en ON en.page_id=p.id AND en.locale='en'
+         JOIN editorial_pages pl ON pl.page_id=p.id AND pl.locale='pl'
+         WHERE p.slug=$1",
+    )
+    .bind(slug)
+    .fetch_one(&pool)
+    .await?;
+    let schedule = PageForm {
+        action: "schedule".into(),
+        schedule_revision: revisions.0,
+        translation_revision: revisions.1,
+        schedule_at: "2099-05-10T12:00:00Z".into(),
+        schedule_until: "2099-05-10T13:00:00Z".into(),
+        ..PageForm::default()
+    };
+    persist(&pool, &auth, context, slug, "en", &schedule).await?;
+    let rescheduled = snapshots(slug).await?;
+    assert_ne!(rescheduled, scheduled_seed);
+
+    // Integration 19's before-images use mixed timestamp representations and omit the
+    // entire after-image on delete. Install those audit shapes before applying the backfills.
+    let mut legacy_seed = Vec::new();
+    for (locale, action, after) in [
+        ("en", "saved", serde_json::json!({"locale":"en"})),
+        ("pl", "deleted", serde_json::Value::Null),
+    ] {
+        let snapshot: serde_json::Value = sqlx::query_scalar(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             SELECT $1,$2,p.slug,
+                    jsonb_set(to_jsonb(e),'{published_at}',
+                              to_jsonb(to_char(e.published_at AT TIME ZONE 'UTC',
+                                               'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))),
+                    $3,uuidv7()
+             FROM pages p JOIN editorial_pages e ON e.page_id=p.id
+             WHERE p.slug='support' AND e.locale=$4
+             RETURNING before",
+        )
+        .bind(actor)
+        .bind(format!("cms.page.{action}"))
+        .bind(after)
+        .bind(locale)
+        .fetch_one(&pool)
+        .await?;
+        assert_ne!(snapshot["created_at"], snapshot["published_at"]);
+        legacy_seed.push((locale.to_owned(), snapshot));
+        if action == "saved" {
+            let form = PageForm {
+                action: "save".into(),
+                title: "Replacement".into(),
+                body: "Replacement body".into(),
+                ..PageForm::default()
+            };
+            persist_current(&pool, &auth, context, "support", locale, &form).await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM editorial_pages e USING pages p
+                 WHERE e.page_id=p.id AND p.slug='support' AND e.locale=$1",
+            )
+            .bind(locale)
+            .execute(&pool)
+            .await?;
+        }
+    }
+
+    // A malformed first before-image must never promote a later audit to the seed.
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         SELECT $1,'cms.page.saved',p.slug, jsonb_set(to_jsonb(e),'{published_at}','\"invalid\"'),
+                '{\"locale\":\"en\"}',uuidv7()
+         FROM pages p JOIN editorial_pages e ON e.page_id=p.id
+         WHERE p.slug='report-a-bug' AND e.locale='en'",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let replacement = PageForm {
+        action: "save".into(),
+        title: "Updated bug guide".into(),
+        body: "Updated bug guide body".into(),
+        ..PageForm::default()
+    };
+    persist_current(&pool, &auth, context, "report-a-bug", "en", &replacement).await?;
+
+    let originals = async |slug| {
+        sqlx::query_as::<_, (String, serde_json::Value)>(
+            "SELECT r.locale,r.snapshot FROM editorial_revisions r JOIN pages p ON r.object_key=p.slug
+             WHERE p.slug=$1 AND r.kind='page' AND r.baseline AND r.saved_at=p.created_at
+             ORDER BY r.locale",
+        )
+        .bind(slug)
+        .fetch_all(&pool)
+        .await
+    };
+    oteryn_db::MIGRATOR.run_to(20261204110000, &pool).await?;
+    assert!(originals(slug).await?.is_empty());
+    assert!(originals("support").await?.is_empty());
+    oteryn_db::migrate(&pool).await?;
+    assert_eq!(originals(slug).await?, scheduled_seed);
+    assert_eq!(originals("support").await?, legacy_seed);
+    assert_eq!(snapshots(slug).await?, rescheduled);
+    assert!(
+        originals("report-a-bug")
+            .await?
+            .iter()
+            .all(|(locale, _)| locale != "en")
+    );
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn std::error::Error>>
 {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;

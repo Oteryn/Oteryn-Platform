@@ -1,5 +1,5 @@
 use super::{Edit, Error, Review, Write, eligible, moderate, thread, write};
-use crate::news::{Options, label};
+use crate::news::{Options, PublicOrigin, label, slug_valid};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -310,6 +310,7 @@ struct ReviewPage<'a> {
     lang: &'a str,
     id: Uuid,
     reply: ReviewReply,
+    discussion_url: Option<String>,
     decisions: Vec<&'static str>,
     csrf: String,
     history: Vec<History>,
@@ -332,6 +333,7 @@ async fn detail(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
     Extension(context): Extension<CheckContext>,
+    Extension(origin): Extension<PublicOrigin>,
     Path(id): Path<Uuid>,
     Query(query): Query<Options>,
 ) -> Result<Html<String>, Error> {
@@ -365,10 +367,17 @@ async fn detail(
         (false, "published", _) => vec!["hide"],
         _ => vec![],
     };
+    let discussion_url = match reply.slug.as_deref() {
+        Some(slug) if reply.open && slug_valid(slug) => {
+            Some(format!("{}/en/news/{slug}/discussion", origin.0))
+        }
+        _ => None,
+    };
     render(ReviewPage {
         lang: query.lang(),
         id,
         reply,
+        discussion_url,
         decisions,
         csrf: session.csrf_token().await?,
         pages: Pages::new(&query, history.len()),
