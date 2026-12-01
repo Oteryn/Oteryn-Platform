@@ -142,7 +142,10 @@ pub enum Command {
     Moderate {
         status: String,
         public_outcome: String,
+        #[serde(default)]
         moderator_notes: String,
+        #[serde(default, deserialize_with = "form_bool")]
+        clear_moderator_notes: bool,
     },
     Sanction {
         #[serde(default, deserialize_with = "form_bool")]
@@ -270,7 +273,9 @@ impl Command {
                 status,
                 public_outcome,
                 moderator_notes,
+                clear_moderator_notes,
             } => {
+                let closing = status == "closed";
                 matches!(
                     status.as_str(),
                     "submitted" | "reviewing" | "actioned" | "rejected" | "closed"
@@ -278,7 +283,8 @@ impl Command {
                     public_outcome,
                     4000,
                     matches!(status.as_str(), "actioned" | "rejected" | "closed"),
-                ) && text(moderator_notes, 8000, true)
+                ) && text(moderator_notes, 8000, !closing)
+                    && (!clear_moderator_notes || (closing && moderator_notes.trim().is_empty()))
             }
             Self::Sanction {
                 status,

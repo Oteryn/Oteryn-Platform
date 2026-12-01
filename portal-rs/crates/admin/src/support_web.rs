@@ -968,6 +968,12 @@ async fn render_record(
         }
         if *action == "reply" {
             body.push_str(&format!("<p><label><input type=\"checkbox\" name=\"internal\" value=\"true\">{}</label></p>",text(lang,"internal")));
+        } else if *action == "moderate" && report_status_choices(&record.status) == ["closed"] {
+            body.push_str(&format!(
+                "<p>{}</p><p><label><input type=\"checkbox\" name=\"clear_moderator_notes\" value=\"true\">{}</label></p>",
+                text(lang, "close-report-notes-hint"),
+                text(lang, "clear-report-notes"),
+            ));
         }
         body.push_str(&format!(
             "<button class=\"op-button\" type=\"submit\">{}</button></form>",
@@ -1176,6 +1182,33 @@ mod tests {
                 "lock_version=1&action=reply&body=hello&unexpected=yes"
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn closing_report_form_validates_private_note_edits() {
+        let close = "lock_version=2&action=moderate&status=closed&public_outcome=Reviewed";
+        for (fields, expected) in [
+            ("", Ok(())),
+            ("&moderator_notes=+%09%C2%A0", Ok(())),
+            ("&clear_moderator_notes=true", Ok(())),
+            ("&moderator_notes=Replacement", Ok(())),
+            (
+                "&clear_moderator_notes=true&moderator_notes=Replacement",
+                Err(Error::Invalid),
+            ),
+            ("&moderator_notes=%00", Err(Error::Invalid)),
+        ] {
+            let input: Input = serde_urlencoded::from_str(&format!("{close}{fields}")).unwrap();
+            assert_eq!(input.command.transition("rejected"), expected, "{fields}");
+        }
+        let input: Input = serde_urlencoded::from_str(
+            "lock_version=2&action=moderate&status=closed&public_outcome=&moderator_notes=",
+        )
+        .unwrap();
+        assert_eq!(input.command.validate(), Err(Error::Invalid));
+        assert!(
+            serde_urlencoded::from_str::<Input>(&format!("{close}&clear_moderator_notes=invalid"))
+                .is_err()
         );
     }
     #[test]
