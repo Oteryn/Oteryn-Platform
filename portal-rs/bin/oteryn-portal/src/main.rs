@@ -527,6 +527,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
             ));
+            let app =
+                operator_routes::mount_configured(app, db.clone(), &|key| std::env::var(key).ok())?;
             let app = operator_publication::mount(app, db.clone())?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
@@ -973,14 +975,16 @@ mod browser_configuration_tests {
         let (serve, _) = serve
             .split_once("\ntype ListenerCompletion")
             .ok_or("missing listener boundary")?;
+        assert!(serve.contains("operator_routes::mount_configured(app, db.clone()"));
         assert!(serve.contains("operator_publication::mount(app, db.clone())?"));
-        let routes = include_str!("operator_publication.rs");
-        for (factory, permission) in [
+        for (routes, factory, permission) in [
             (
-                "puzzles::configured_publication_router",
+                include_str!("operator_routes.rs"),
+                "puzzles::publication_router",
                 "Permission::PublishWiki",
             ),
             (
+                include_str!("operator_publication.rs"),
                 "fixed_sets::configured_operator_routes",
                 "Permission::ActivateStoreCatalog",
             ),
