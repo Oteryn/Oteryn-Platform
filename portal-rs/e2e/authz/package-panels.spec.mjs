@@ -38,6 +38,12 @@ const ownerWrites = [
   ['POST', '/pl/account/privacy/export', 403, {}],
   ['POST', '/{lang}/support/appeals/{id}', 404, { version: '1', message: 'Review this decision' }],
 ];
+const disabledGameConfirmation = [
+  ['GET', '/en/admin/moderation/enforcement/confirm'],
+  ['GET', '/pl/admin/moderation/enforcement/confirm'],
+  ['POST', '/en/admin/moderation/enforcement/confirm'],
+  ['POST', '/pl/admin/moderation/enforcement/confirm'],
+];
 
 const targetFor = (path, locale) => path.replace('{lang}', locale).replace('{id}', missingId);
 
@@ -74,6 +80,16 @@ test('package panel and appeal routes enforce their browser authorization', asyn
   };
   try {
     const csrf = await csrfPage(player.request, `/${locale}/`);
+    for (const [method, path] of disabledGameConfirmation) {
+      if (method === 'GET') {
+        await read(guest.request, method, path, 404);
+        await read(guest.request, 'HEAD', path, 404);
+        await read(player.request, method, path, 404);
+        await read(player.request, 'HEAD', path, 404);
+      } else {
+        await write(path, { current_password: player.account.password }, csrf, 404);
+      }
+    }
     for (const [method, path] of staffReads) {
       await read(guest.request, method, path, 303, true);
       await read(guest.request, 'HEAD', path, 303, true);

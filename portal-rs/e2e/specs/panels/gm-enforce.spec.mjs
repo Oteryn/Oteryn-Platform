@@ -536,14 +536,14 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   expect((await post(page, target, input)).status()).toBe(403);
   expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
 
-  const sudo = `/${lang}/account/sudo`;
+  const sudo = `/${lang}/admin/moderation/enforcement/confirm`;
   await page.locator(`main a[href="${sudo}"]`).click();
   const sudoForm = await formPayload(page.locator('form').filter({ has: page.locator('[name=current_password]') }));
   const confirmed = await post(page, sudoForm.target ?? sudo, {
     ...sudoForm.fields, current_password: staff.account.password,
   });
   expect(confirmed.status()).toBe(302);
-  expect(confirmed.headers()['location']).toBe(`/${lang}/account/security`);
+  expect(confirmed.headers()['location']).toBe(create);
   expect((await page.goto(create)).status()).toBe(200);
   input._csrf = (await formPayload(form)).fields._csrf;
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);

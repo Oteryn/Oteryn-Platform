@@ -531,6 +531,11 @@ def guard_for(files, file, url, method, permission, permissions):
             if group == "admin/src/commerce/http.rs" and path == "/admin/commerce/reconcile":
                 permission = "ReconcilePayments"
             if group == "identity/src/staff_confirmation_http.rs":
+                if path == "/admin/moderation/enforcement/confirm":
+                    panel = files["crates/admin/src/web.rs"]
+                    policy = section(panel, r'const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS:.*?= &\[([^\]]*)\]')
+                    grants = ["Access", *re.findall(r'Permission::(\w+)', policy)]
+                    return "public", {"kind": "staff", "all": [permissions[grant] for grant in grants]}
                 composition = files["bin/oteryn-portal/src/main.rs"]
                 permission = section(composition, r'configured_guard\(\s*staff_confirmation,.*?Permission::(\w+)')
             if group == "forum/src/staff.rs":
