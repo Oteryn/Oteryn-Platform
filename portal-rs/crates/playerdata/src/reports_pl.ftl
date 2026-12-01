@@ -9,6 +9,7 @@ hint = Do 4000 bajtów. Pusty tekst usuwa notatkę.
 email = Twój prywatny raport tygodniowy jest dostępny po zalogowaniu:
 optin = Wyślij mi link do raportu tygodniowego (wymaga też zgody na e-maile z aktualnościami)
 preferences = Zapisz preferencję e-mail
+optout = Zrezygnuj z e-maili z raportem tygodniowym
 drops = Dropy
 character-note = Notatka do postaci
 weekly-notes = Prywatne notatki tygodniowe
