@@ -186,6 +186,30 @@ class StagingDeploy(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'provenance'):
                     staging.verify_image('oteryn-staging:aaaaaaaa-arm64', SHA)
 
+    def test_browser_image_exposes_the_atlas_at_the_local_launcher_path(self):
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        _, browser = dockerfile.split(' AS browser\n')
+        self.assertIn('COPY --from=runtime /app /app', browser)
+        self.assertIn('COPY --from=runtime /app/staging-atlas /workspace/test-support/staging-atlas', browser)
+        launcher = (HERE.parents[1] / 'portal-rs/e2e/local.mjs').read_text()
+        self.assertIn("path.join(root,'test-support','staging-atlas')", launcher)
+        self.assertTrue((HERE.parents[1] / 'portal-rs/test-support/staging-atlas').is_dir())
+
+    def test_builder_image_supplies_identity_compile_time_inputs(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
+            staging.build(checkout, SHA, 'builder')
+        self.assertIn(f'oracle={checkout / "deploy/oracle"}', run.call_args.args[0])
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
+        identity_tests = (HERE.parents[1] / 'portal-rs/crates/identity/src/login_http_tests.rs').read_text()
+        for name in ('Caddyfile', 'public-platform.compose.yml'):
+            with self.subTest(name=name):
+                self.assertIn(f'deploy/oracle/{name}', identity_tests)
+                self.assertTrue((HERE / name).is_file())
+                self.assertIn(f'COPY --from=oracle {name} /deploy/oracle/{name}', builder)
+
     def test_daemon_queues_before_parent_returns_and_preserves_pending_status(self):
         staging = self.staging
         with patch.object(staging, 'production_idle'), patch.object(staging.os, 'fork', return_value=123), \

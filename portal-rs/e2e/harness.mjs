@@ -20,6 +20,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { localPostgresUrl } from './postgres-url.mjs';
+import { probeStatus } from './support/probe-status.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -425,21 +426,17 @@ async function start() {
     }
   }
 
-  const deadline = Date.now() + 120_000;
+  const deadline = AbortSignal.timeout(120_000);
   async function until(probe, what) {
     for (;;) {
-      const ready = await probe().catch(() => false);
+      const ready = !deadline.aborted && await probe().catch(() => false);
       if (closing) throw new Error('Harness is shutting down');
+      if (deadline.aborted) { log(`${what} not ready`); await close(1); }
       if (ready) return;
-      if (Date.now() > deadline) { log(`${what} not ready`); await close(1); }
       await new Promise(resolve => setTimeout(resolve, 250));
     }
   }
-  const status = (request, options, body) => new Promise((resolve, reject) => {
-    const req = request(options, res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
-    req.on('error', reject);
-    req.end(body);
-  });
+  const status = (request, options, body) => probeStatus(request, options, deadline, body);
   // Internal listener: a probe with a generated client certificate must get an HTTP answer.
   const probe = clients['bootstrap-intents'];
   const internalRequest = (client, pathName, body) => status(https.request, {
@@ -478,8 +475,9 @@ async function start() {
         log(label + ' failed (' + result.status + '): ' + seedDiagnostic(output));
         throw new Error('Harness seed step failed');
       }
-      if (result.status === 3) { pending.push({ step: step.name, entity: step.entity, ...output }); seed[step.name] = output; continue; }
-      seed[step.name ?? step.entity] = output;
+      const reportName = step.name ?? step.entity;
+      if (result.status === 3) pending.push({ step: reportName, entity: step.entity, ...output });
+      seed[reportName] = output;
     }
   }
 

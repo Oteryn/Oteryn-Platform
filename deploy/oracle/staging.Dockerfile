@@ -26,6 +26,8 @@ COPY test-support ./test-support
 COPY docs ./docs
 COPY --from=contracts . /docs/contracts
 COPY --from=oracle prepare-platform.sh /deploy/oracle/prepare-platform.sh
+COPY --from=oracle Caddyfile /deploy/oracle/Caddyfile
+COPY --from=oracle public-platform.compose.yml /deploy/oracle/public-platform.compose.yml
 RUN --mount=type=cache,id=oteryn-staging-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     cargo fetch --locked \
     && cp -a /usr/local/cargo/registry /tmp/registry
@@ -67,6 +69,7 @@ COPY crates /workspace/crates
 COPY bin /workspace/bin
 COPY templates /workspace/templates
 COPY --from=contracts fixtures /docs/contracts/fixtures
+COPY --from=runtime /app/staging-atlas /workspace/test-support/staging-atlas
 RUN ln -s /app/static /workspace/static
 USER 10001:10001
 ENTRYPOINT ["node"]

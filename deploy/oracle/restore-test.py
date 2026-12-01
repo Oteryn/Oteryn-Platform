@@ -35,6 +35,7 @@ CONFIG = '''
 listen_addresses = ''
 unix_socket_directories = '/tmp'
 hba_file = '/var/lib/postgresql/drill-hba.conf'
+ident_file = '/var/lib/postgresql/drill-ident.conf'
 ssl = off
 archive_mode = off
 hot_standby = off
@@ -48,13 +49,13 @@ SETUP = backup.UNPACK_BASE + '''
 rm -f standby.signal postmaster.pid
 : > postgresql.auto.conf
 touch recovery.signal
-cp /input/drill.conf /input/drill-hba.conf /input/restore-wal.sh /var/lib/postgresql/
+cp /input/drill*.conf /input/restore-wal.sh /var/lib/postgresql/
 cp -r /input/wal /var/lib/postgresql/
 chown -R postgres:postgres /var/lib/postgresql/wal .
 chown postgres:postgres /var/lib/postgresql/drill*.conf /var/lib/postgresql/restore-wal.sh
 '''
 WAIT_PROMOTION = '''
-while ! pg_isready -q -h /tmp -d postgres; do
+while ! pg_isready -q -h /tmp -d "$1" -U "$2"; do
     pg_ctl -D /var/lib/postgresql/drill status >/dev/null
     test "$SECONDS" -lt 1750
     sleep 1
@@ -122,10 +123,24 @@ def docker(*args, label, stdout=subprocess.DEVNULL):
     return backup.command(['docker', *args], label, stdout=stdout)
 
 
-def sql_check(container, cluster):
+def probe_connection(cluster):
+    if cluster != 'platform':
+        return 'oteryn_game', 'postgres'
+    options = {'platform-database': 'portal', 'platform-role': 'oteryn_portal'}
+    for name in options:
+        config = backup.CONFIG / name
+        if config.exists() or config.is_symlink():
+            options[name] = backup.config_value(name)
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', options[name]):
+                raise backup.BackupError(f'invalid Platform drill {name}')
+    return options['platform-database'], options['platform-role']
+
+
+def sql_check(container, cluster, connection=None):
+    database, role = connection or probe_connection(cluster)
     tables, sql = probes(cluster)
     raw = docker('exec', '--user', 'postgres', container, 'psql', '-XAt',
-                 '-v', 'ON_ERROR_STOP=1', '-h', '/tmp', '-d', 'oteryn_' + cluster, '-c', sql,
+                 '-v', 'ON_ERROR_STOP=1', '-h', '/tmp', '-U', role, '-d', database, '-c', sql,
                  label=f'{cluster} SQL sanity queries', stdout=subprocess.PIPE)
     fields = raw.decode('ascii').strip().split('|')
     if (len(fields) != len(tables) + 2 or fields[0] != 'f'
@@ -137,9 +152,11 @@ def sql_check(container, cluster):
 
 
 def recover(cluster, source, target):
+    database, role = probe_connection(cluster)
     name = f'oteryn-restore-test-{uuid.uuid4().hex}'
     (source / 'drill.conf').write_text(CONFIG.format(target=target.isoformat()))
-    (source / 'drill-hba.conf').write_text('local all postgres peer\n')
+    (source / 'drill-hba.conf').write_text(f'local "{database}" "{role}" peer map=drill\n')
+    (source / 'drill-ident.conf').write_text(f'drill postgres "{role}"\n')
     (source / 'restore-wal.sh').write_text(RESTORE_WAL)
     try:
         docker('run', '-d', '--rm', '--network', 'none', '--log-driver', 'none', '--name', name,
@@ -153,9 +170,9 @@ def recover(cluster, source, target):
                '-o', '-c config_file=/var/lib/postgresql/drill.conf', 'start',
                label=f'{cluster} PITR to target')
         # pg_ctl can report startup before the server finishes recovery.
-        docker('exec', '--user', 'postgres', name, 'bash', '-ec', WAIT_PROMOTION,
+        docker('exec', '--user', 'postgres', name, 'bash', '-ec', WAIT_PROMOTION, '--', database, role,
                label=f'{cluster} PITR to target')
-        result = sql_check(name, cluster)
+        result = sql_check(name, cluster, (database, role))
         raw = docker('exec', name, 'cat', '/var/lib/postgresql/replayed',
                      label=f'{cluster} WAL replay record', stdout=subprocess.PIPE)
         return result, sorted(set(raw.decode('ascii').splitlines()))

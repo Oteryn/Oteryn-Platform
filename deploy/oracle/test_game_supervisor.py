@@ -188,11 +188,36 @@ class CustodyTests(unittest.TestCase):
         (self.root / 'reconciliation-required').touch()
         with patch.object(SUP.os, 'geteuid', return_value=0), \
              patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
-             patch.object(SUP.subprocess, 'run') as docker, \
+             patch.object(SUP.subprocess, 'run', return_value=self.result()) as docker, \
              self.assertRaisesRegex(RuntimeError, 'retained operation'):
             SUP.main()
-        docker.assert_called_once()
-        self.assertEqual(docker.call_args.args[0], ['docker', 'stop', '-t', '60', SUP.CONTAINER])
+        self.assertEqual(docker.call_count, 2)
+        self.assertEqual(docker.call_args_list[0].args[0], ['docker', 'stop', '-t', '60', SUP.CONTAINER])
+        self.assertEqual(docker.call_args_list[1].args[0][-1], f'name=^/{SUP.CONTAINER}$')
+
+    def test_shutdown_unconfirmed_is_retryable_under_the_controller_lock(self):
+        lock = self.root / 'lock'
+        (self.root / 'reconciliation-required').touch()
+        for running in (self.result('game-id'), self.result(code=1)):
+            with self.subTest(running=running):
+                def docker(args, **_):
+                    with lock.open('r') as contender, self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if args[1] == 'stop':
+                        return self.result(code=1)
+                    if running.returncode:
+                        raise subprocess.CalledProcessError(running.returncode, args)
+                    return running
+
+                with patch.object(SUP.os, 'geteuid', return_value=0), \
+                     patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+                     patch.object(SUP.subprocess, 'run', side_effect=docker):
+                    self.assertEqual(SUP.exit_status(), 1)
+
+        with patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+             patch.object(SUP.subprocess, 'run', side_effect=[self.result(code=1), self.result()]):
+            self.assertEqual(SUP.exit_status(), 78)
 
     def test_atomic_never_follows_destination_symlink(self):
         protected = self.root / 'protected'

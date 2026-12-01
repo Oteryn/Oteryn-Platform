@@ -125,11 +125,31 @@ def step_wait_receipts():
     return '1' if data in (b'1', b'1\n') else '0'
 
 
-def stop_game(*_):
+def request_stop(*_):
     global STOP
     STOP = True
-    subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
+
+
+class RetryableStopError(RuntimeError):
+    pass
+
+
+def stop_game():
+    try:
+        subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
+    except (OSError, subprocess.SubprocessError):
+        # The stop can time out after Docker has already stopped the container.
+        pass
+    try:
+        running = subprocess.run(
+            ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise RetryableStopError('could not verify the Game container stopped') from None
+    if running.stdout.strip():
+        raise RetryableStopError('Game container is still running after stop')
 
 
 def wait_registration(state):
@@ -230,8 +250,8 @@ def supervise():
     else:
         raise RuntimeError('Game database startup deadline exceeded')
     copy_certificate()
-    signal.signal(signal.SIGTERM, stop_game)
-    signal.signal(signal.SIGINT, stop_game)
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
     state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
     while not STOP:
         current = inspect()
@@ -262,15 +282,22 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             supervise()
-        except Exception:
-            # Stop an unqualified process before releasing controller ownership.
+        finally:
+            # Confirm shutdown before releasing controller ownership.
             stop_game()
-            raise
+
+
+def exit_status():
+    try:
+        main()
+    except RetryableStopError as error:
+        print('oracle_game_supervisor_stop_retry: ' + str(error), file=sys.stderr, flush=True)
+        return 1
+    except Exception as error:
+        print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)
+        return 78
+    return 0
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except Exception as error:
-        print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)
-        sys.exit(78)
+    sys.exit(exit_status())

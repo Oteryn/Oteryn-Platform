@@ -411,7 +411,11 @@ requires promotion at the configured target, and records the table counts and
 latest migration versions before removing the scratch resources. Recovery
 needs an archived transaction past the target. If the databases are idle or
 archiving or upload is delayed, the job can fail until sufficient WAL arrives
-and is copied.
+and is copied. The Platform probe connects to `portal` as `oteryn_portal`.
+For a retained layout, set `platform-database` and/or `platform-role` in
+`/etc/oteryn/offsite/` using the same ownership and mode as the other
+off-site configuration files. The probe role must be able to read the sanity
+tables and migration ledger in the restored database.
 
 Monitor both systemd units for failure and check the timestamps and `ok` in
 `/opt/oteryn-oracle/state/offsite/offsite-backup.json` and `restore-test.json`.

@@ -42,6 +42,35 @@ def wait_until(check):
     raise AssertionError('PostgreSQL fixture did not become ready')
 
 
+class RestoreProbeTest(unittest.TestCase):
+    def test_probe_connects_to_the_backup_producers_database_and_role(self):
+        for cluster, database, role, row in (
+            ('platform', 'portal', 'oteryn_portal', b'f|1|0|2'),
+            ('game', 'oteryn_game', 'postgres', b'f|1|2'),
+        ):
+            with self.subTest(cluster=cluster), patch.object(restore, 'docker', return_value=row) as run:
+                self.assertEqual(restore.sql_check('fixture', cluster)['latest_migration'], 2)
+                self.assertEqual(run.call_args.args[run.call_args.args.index('-d') + 1], database)
+                self.assertEqual(run.call_args.args[run.call_args.args.index('-U') + 1], role)
+
+    def test_legacy_probe_overrides_refuse_hba_metacharacters(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(backup, 'CONFIG', Path(scratch)), \
+             patch.object(restore, 'docker') as docker:
+            for key, valid, invalid in (
+                ('platform-database', 'oteryn_platform', 'portal,all'),
+                ('platform-role', 'postgres', 'postgres all trust'),
+            ):
+                config = Path(scratch) / key
+                config.touch(mode=0o600)
+                config.write_text(valid)
+                self.assertIn(valid, restore.probe_connection('platform'))
+                config.write_text(invalid)
+                with self.assertRaisesRegex(backup.BackupError, 'invalid Platform drill'):
+                    restore.recover('platform', Path(scratch), dt.datetime.now(backup.UTC))
+                config.unlink()
+            docker.assert_not_called()
+
+
 class RestoreTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -66,14 +95,17 @@ class RestoreTest(unittest.TestCase):
         cls.roots = {cluster: cls.root / cluster for cluster in backup.CLUSTERS}
         cls.enterClassContext(patch.object(backup, 'spools', return_value=cls.roots))
         stamp = dt.datetime.now(backup.UTC).strftime(backup.FORMAT)
-        for cluster in backup.CLUSTERS:
-            db = 'oteryn_' + cluster
+        sql(source, 'postgres', 'CREATE ROLE oteryn_portal LOGIN')
+        databases = {'platform': 'portal', 'game': 'oteryn_game'}
+        for cluster, db in databases.items():
             sql(source, 'postgres', f'CREATE DATABASE {db}')
             schema = ('CREATE TABLE accounts (id int); CREATE TABLE account_characters (id int);'
                       if cluster == 'platform' else
                       'CREATE SCHEMA admin_read; CREATE TABLE admin_read.characters (id int);')
             sql(source, db, schema + ' CREATE TABLE _sqlx_migrations (version bigint, success bool);'
                 ' INSERT INTO _sqlx_migrations VALUES (1, true)')
+            if cluster == 'platform':
+                sql(source, db, 'GRANT SELECT ON ALL TABLES IN SCHEMA public TO oteryn_portal')
         docker('exec', '--user', 'postgres', source, 'pg_basebackup',
                '-D', '/physical', '-Ft', '-z', '-X', 'stream', '-c', 'fast',
                '--manifest-checksums=SHA256')
@@ -89,11 +121,11 @@ class RestoreTest(unittest.TestCase):
         for file in backup.PHYSICAL:
             shutil.copyfile(base / file, physical / file)
         for cluster, table in [('platform', 'accounts'), ('game', 'admin_read.characters')]:
-            sql(source, f'oteryn_{cluster}', f'INSERT INTO {table} VALUES (1);'
+            sql(source, databases[cluster], f'INSERT INTO {table} VALUES (1);'
                 ' INSERT INTO _sqlx_migrations VALUES (2, true)')
         target = dt.datetime.now(backup.UTC)
         for cluster, table in [('platform', 'accounts'), ('game', 'admin_read.characters')]:
-            sql(source, f'oteryn_{cluster}', f'INSERT INTO {table} VALUES (2);'
+            sql(source, databases[cluster], f'INSERT INTO {table} VALUES (2);'
                 ' INSERT INTO _sqlx_migrations VALUES (3, true)')
         wal = sql(source, 'postgres', 'SELECT pg_walfile_name(pg_switch_wal())')
         try:
@@ -110,7 +142,7 @@ class RestoreTest(unittest.TestCase):
             (root / 'wal').mkdir()
             docker('cp', source + ':/var/lib/oteryn-postgres-backup/wal/.', str(root / 'wal'))
             docker('exec', '--user', 'postgres', source, 'pg_dump',
-                   '-Fc', '-f', f'/tmp/{cluster}.dump', f'oteryn_{cluster}')
+                   '-Fc', '-f', f'/tmp/{cluster}.dump', databases[cluster])
         dump = platform / 'dump' / stamp
         dump.mkdir(parents=True)
         docker('cp', source + ':/tmp/platform.dump', str(dump / 'oteryn_platform.dump'))
