@@ -262,19 +262,23 @@ async fn policy(mut request: Request, next: Next) -> Response {
         response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let status = response.status();
-    let registration_paused = !json
+    let keep_unavailable_page = !json
         && status == StatusCode::SERVICE_UNAVAILABLE
-        && response
+        && (response
             .extensions()
             .get::<crate::register::PausedRegistration>()
-            .is_some();
+            .is_some()
+            || response
+                .extensions()
+                .get::<crate::search::UnavailableSearchPage>()
+                .is_some());
     if !matches!(
         path.as_str(),
         oteryn_gameauth::locator::PATH
             | "/internal/v1/game-auth/native-runtime-status"
             | "/internal/v1/game-auth/native-scope-assignments"
             | "/internal/v1/game-auth/native-scope-revocations"
-    ) && !registration_paused
+    ) && !keep_unavailable_page
         && matches!(
             status.as_u16(),
             400 | 403 | 404 | 405 | 413 | 422 | 429 | 500 | 503

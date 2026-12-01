@@ -57,6 +57,10 @@ impl Filters {
         if self.q.len() > 1024 || self.q.chars().any(char::is_control) {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
+        // Recovery forms need a nonempty value for an explicit Editorial choice.
+        if self.kind == "editorial" {
+            self.kind.clear();
+        }
         let minimum = if self.kind == "characters" {
             self.q = self.q.trim().to_owned();
             1
@@ -113,7 +117,13 @@ struct Page {
     next: i64,
     more: bool,
     unavailable: bool,
+    source_disabled: bool,
 }
+
+/// Allows the shared response policy to keep the rendered search recovery form.
+#[derive(Clone)]
+pub(super) struct UnavailableSearchPage;
+
 impl Page {
     fn t(&self, id: &str) -> String {
         text(self.lang, id)
@@ -231,26 +241,21 @@ async fn show(
     if malformed || filters.validate().is_err() {
         return (StatusCode::UNPROCESSABLE_ENTITY, text(lang, invalid)).into_response();
     }
+    let provider = match filters.kind.as_str() {
+        "world" => Some(&state.world),
+        "characters" => Some(&state.characters),
+        _ => None,
+    };
+    let source_disabled = provider.is_some_and(Option::is_none);
     let mut hits = vec![];
-    let mut unavailable = false;
-    if !filters.q.is_empty() {
-        let result = match filters.kind.as_str() {
-            "world" | "characters" => {
-                let provider = if filters.kind == "world" {
-                    &state.world
-                } else {
-                    &state.characters
-                };
-                match provider {
-                    Some(provider) => {
-                        provider(lang.into(), filters.q.clone(), filters.page.unwrap_or(1)).await
-                    }
-                    None => Err(StatusCode::SERVICE_UNAVAILABLE),
-                }
-            }
-            _ => editorial(&state.pool, lang, &filters)
+    let mut unavailable = source_disabled;
+    if !source_disabled && !filters.q.is_empty() {
+        let result = if let Some(Some(provider)) = provider {
+            provider(lang.into(), filters.q.clone(), filters.page.unwrap_or(1)).await
+        } else {
+            editorial(&state.pool, lang, &filters)
                 .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         };
         match result {
             Ok(rows) => hits = rows,
@@ -274,9 +279,11 @@ async fn show(
         next,
         more: more && next <= 1000,
         unavailable,
+        source_disabled,
     });
-    if unavailable {
+    if unavailable && response.status().is_success() {
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.extensions_mut().insert(UnavailableSearchPage);
     }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -409,21 +416,33 @@ pub async fn world_search_selected(
 /// Select only the public presentation name from an approved world entity.
 /// Unknown or malformed presentation falls back to the stable public key.
 pub fn world_title(data: &serde_json::Value, key: &str, lang: &str) -> String {
+    fn label(value: Option<&serde_json::Value>) -> Option<&str> {
+        value
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
+    }
+
     let body = data
         .get("definition")
         .or_else(|| data.get("declaration"))
         .or_else(|| data.pointer("/bundle/spell"))
         .unwrap_or(data);
-    [
-        data.pointer("/authoring/profile/details/display_name"),
-        body.get("names").and_then(|v| v.get(lang)),
-        body.get("display_name"),
-        body.get("name"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|v| v.as_str())
-    .find(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
-    .unwrap_or(key)
-    .to_owned()
+    let localized = body.get("names").and_then(|v| v.get(lang));
+    let presentation = body.pointer("/semantics/presentation");
+    let known_name = presentation
+        .filter(|p| p.get("state").and_then(|v| v.as_str()) == Some("KNOWN"))
+        .and_then(|p| p.pointer("/value/name"))
+        .filter(|n| n.get("state").and_then(|v| v.as_str()) == Some("KNOWN"))
+        .and_then(|n| n.get("value"));
+
+    // Match Wiki presentation precedence. An explicitly supplied localized
+    // string can fall back to known presentation or the key if it is invalid.
+    label(data.pointer("/authoring/profile/details/display_name"))
+        .or_else(|| match localized.and_then(serde_json::Value::as_str) {
+            Some(_) => label(localized),
+            None => label(body.get("display_name")).or_else(|| label(body.get("name"))),
+        })
+        .or_else(|| label(known_name))
+        .unwrap_or(key)
+        .to_owned()
 }

@@ -40,7 +40,25 @@ async fn postgres_search_uses_native_catalogue_and_readiness()
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
-    let fixture = catalog_fixture::supported();
+    let mut source = catalog_fixture::supported().value;
+    let fields = source.as_object_mut().ok_or("missing fixture fields")?;
+    fields.remove("snapshot_id");
+    fields.remove("payload_digest");
+    source["entities"]
+        .as_array_mut()
+        .ok_or("missing fixture entities")?
+        .insert(
+            0,
+            serde_json::json!({
+                "type": "item",
+                "content_key": "oteryn:item.relic",
+                "capability_id": "item",
+                "data": {"definition": {"semantics": {"presentation": {"state": "KNOWN", "value": {
+                    "name": {"state": "KNOWN", "value": "Sapphire Talisman"}
+                }}}}}
+            }),
+        );
+    let fixture = catalog_fixture::emit(source);
     let fence = Fence {
         snapshot_id: fixture.text("snapshot_id"),
         source_revision: fixture.text("source_revision"),
@@ -52,6 +70,10 @@ async fn postgres_search_uses_native_catalogue_and_readiness()
     candidate.persist_inactive(&pool).await?;
     candidate.publish(&pool).await?;
     sqlx::raw_sql("INSERT INTO world_versions(id,source_commit,status) VALUES ('00000000-0000-0000-0000-000000000051',repeat('b',40),'ready'); UPDATE world_active_version SET version_id='00000000-0000-0000-0000-000000000051'; INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ('00000000-0000-0000-0000-000000000051','Item','legacy-sword','{\"name\":\"Legacy Sword\"}',true); INSERT INTO world_visibility(kind,key,allowed) VALUES ('Item','legacy-sword',true),('Item','oteryn:item.training_sword',true)").execute(&pool).await?;
+    let relic = "oteryn:item.relic";
+    let world =
+        oteryn_world::WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true });
+    world.allow("Item", relic).await?;
     let ready = Arc::new(AtomicBool::new(true));
     let store = CatalogStore::new(
         pool.clone(),
@@ -107,6 +129,38 @@ async fn postgres_search_uses_native_catalogue_and_readiness()
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].title, "Training Sword");
     assert!(!hits[0].href.contains("legacy"));
+    for lang in ["en", "pl"] {
+        let hits = oteryn_web::search::world_search_selected(
+            &pool,
+            lang,
+            "talisman",
+            1,
+            reader.clone(),
+            selection.clone(),
+        )
+        .await
+        .map_err(|_| "native title search refused")?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Sapphire Talisman");
+        assert_eq!(
+            hits[0].href,
+            format!("/{lang}/wiki/items/oteryn%3Aitem.relic")
+        );
+    }
+    world.deny("Item", relic).await?;
+    assert!(
+        oteryn_web::search::world_search_selected(
+            &pool,
+            "en",
+            "talisman",
+            1,
+            reader.clone(),
+            selection.clone(),
+        )
+        .await
+        .map_err(|_| "visibility check refused")?
+        .is_empty()
+    );
     ready.store(false, Ordering::Release);
     for query in ["sword", "absent"] {
         assert!(matches!(
