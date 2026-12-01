@@ -32,13 +32,14 @@ grep -F 'CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_AUDIT_TOKEN }}' "$WOR
 grep -F 'CLOUDFLARE_ACCESS_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}' "$WORKFLOW" >/dev/null \
     || fail_test 'separate Access token is not wired'
 
-chmod +x "$MOCK_CURL"
+cp "$MOCK_CURL" "$TMP_DIR/mock-curl"
+chmod +x "$TMP_DIR/mock-curl"
 export CLOUDFLARE_API_BASE_URL='https://mock.cloudflare.invalid/client/v4'
 export CLOUDFLARE_API_TOKEN='user_mock-secret-value'
 export CLOUDFLARE_ACCESS_API_TOKEN='cfat_mock-access-secret-value'
 export CLOUDFLARE_ACCOUNT_ID='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 export CLOUDFLARE_ZONE_ID='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-export CLOUDFLARE_CURL_BIN="$MOCK_CURL"
+export CLOUDFLARE_CURL_BIN="$TMP_DIR/mock-curl"
 export CLOUDFLARE_ZONE_EDGE_OUTPUT="$TMP_DIR/audit.json"
 export MOCK_CURL_LOG="$TMP_DIR/calls.log"
 
