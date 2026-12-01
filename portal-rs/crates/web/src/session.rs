@@ -10,6 +10,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{
     PgExecutor, PgPool,
+    postgres::PgQueryResult,
     types::{Uuid, time::OffsetDateTime},
 };
 use std::{
@@ -415,6 +416,85 @@ pub(crate) async fn logout_for_verification(
     Ok(true)
 }
 
+fn expired_cookie() -> String {
+    format!("{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+}
+
+/// Retire the guest token used by this request. Only the request that removed
+/// the token may tell the browser to clear it.
+pub async fn logout_guest(session: &BrowserSession) -> Result<(), sqlx::Error> {
+    let mut inner = session.inner.lock().await;
+    let Some(record) = &inner.record else {
+        return Ok(());
+    };
+    let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL")
+        .bind(hash(&record.id))
+        .execute(&session.pool)
+        .await?;
+    if deleted.rows_affected() == 1 {
+        inner.record = None;
+        inner.cookie = Some(expired_cookie());
+    }
+    Ok(())
+}
+
+async fn reset_anonymous_token<'e>(
+    executor: impl PgExecutor<'e>,
+    previous_id: &str,
+    id: &str,
+    csrf: &str,
+    data: serde_json::Value,
+) -> Result<PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data=$4,
+             sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp()
+         WHERE id_hash=$1 AND account_id IS NULL
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+    )
+    .bind(hash(previous_id))
+    .bind(hash(id))
+    .bind(csrf)
+    .bind(data)
+    .execute(executor)
+    .await
+}
+
+/// Swap the guest token and install the notice together. If sign-in already
+/// rotated the token, the credential change still succeeded and owns no cookie.
+pub(crate) async fn rotate_guest_with_flash(
+    session: &BrowserSession,
+    key: SessionKey<String>,
+    message: &str,
+) -> Result<(), sqlx::Error> {
+    let mut inner = session.inner.lock().await;
+    let Some(record) = &inner.record else {
+        return Ok(());
+    };
+    let id = random_token()?;
+    let csrf = random_token()?;
+    if reset_anonymous_token(
+        &session.pool,
+        &record.id,
+        &id,
+        &csrf,
+        serde_json::json!({key.name: message}),
+    )
+    .await?
+    .rows_affected()
+        == 1
+    {
+        let session_id = record.session_id;
+        inner.cookie = Some(cookie(&id));
+        inner.record = Some(Record {
+            session_id,
+            id,
+            csrf,
+            account_id: None,
+        });
+    }
+    Ok(())
+}
+
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
     if matches!(
@@ -423,9 +503,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     ) {
         // Sign-in preserves the stable row ID. Revoke the token this request resolved.
         let previous = inner.record.take();
-        inner.cookie = Some(format!(
-            "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
-        ));
+        inner.cookie = Some(expired_cookie());
         let Some(previous) = previous else {
             return Ok(());
         };
@@ -492,17 +570,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
             .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).execute(&mut *tx).await?
     } else if matches!(change, PrivilegeChange::ResetAnonymous) {
-        sqlx::query(
-            "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data='{}'::jsonb,
-                 sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp()
-             WHERE id_hash=$1 AND account_id IS NULL
-               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
-        )
-        .bind(hash(&previous_id))
-        .bind(hash(&id))
-        .bind(&csrf)
-        .execute(&mut *tx)
-        .await?
+        reset_anonymous_token(&mut *tx, &previous_id, &id, &csrf, serde_json::json!({})).await?
     } else {
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?

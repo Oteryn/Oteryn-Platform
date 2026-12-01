@@ -412,9 +412,7 @@ async fn submit_reset(
     };
     match reset::complete(&pool, input).await.map_err(unavailable)? {
         reset::Completion::Completed => {
-            session::rotate(&session, session::PrivilegeChange::Logout)
-                .await
-                .map_err(unavailable)?;
+            session::logout_guest(&session).await.map_err(unavailable)?;
             return Ok(redirect(language, "login"));
         }
         reset::Completion::Refused => {}

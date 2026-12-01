@@ -406,7 +406,16 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                                     let session = session.clone();
                                     let flash_key = flash_key.clone();
                                     Box::pin(async move {
-                                        if recovered.is_some() && (account.is_none() || account == recovered) {
+                                        if recovered.is_some() && account.is_none() {
+                                            return session::rotate_guest_with_flash(
+                                                &session, flash_key, key,
+                                            )
+                                            .await
+                                            .map_err(
+                                                |_| StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                                            );
+                                        }
+                                        if recovered.is_some() && account == recovered {
                                             session::rotate(
                                                 &session,
                                                 session::PrivilegeChange::Logout,
