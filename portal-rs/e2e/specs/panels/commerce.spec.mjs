@@ -125,12 +125,15 @@ test('staff stage proposals and activate verified Game revisions with replay fen
   const opts = {baseURL: origin, locale: lang, viewport: info.project.use.viewport};
   const staffContext = await browser.newContext(opts);
   const importContext = await browser.newContext(opts);
+  const approverContext = await browser.newContext(opts);
   const offers = `/admin/store-catalog?lang=${lang}`;
   const activation = `/admin/store-activation?lang=${lang}`;
   const [{catalog_revision: previous}] = await query('SELECT catalog_revision FROM store_active_catalog WHERE id=1');
   try {
     const {id} = await actor(staffContext, lang, 'platform_admin');
     const admin = await staffContext.newPage();
+    const {id: approverId} = await actor(approverContext, lang, 'platform_admin');
+    const approver = await approverContext.newPage();
     const importRole = unique();
     const [{id: importRoleId}] = await query('INSERT INTO roles(key) VALUES($1) RETURNING id', [importRole]);
     await query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.access'),($1,'store.catalog.import')", [importRoleId]);
@@ -185,29 +188,37 @@ test('staff stage proposals and activate verified Game revisions with replay fen
     await expect(admin.locator('main')).toContainText(`${offer} · 31 COINS`);
 
     async function activationForm(revision) {
-      await open(admin, activation);
-      const card = admin.locator('article').filter({hasText: revision});
+      await open(approver, activation);
+      const card = approver.locator('article').filter({hasText: revision});
       await expect(card).toContainText(revision === verified ? '21 → 41' : '41 → 21');
-      await width(admin);
+      await width(approver);
       const fields = await card.locator('form').evaluate(form => Object.fromEntries(new FormData(form)));
       return {...fields, reason: 'game_catalog_verified'};
     }
     const activate = await activationForm(verified);
-    await csrfRejected(admin, activation, activate);
-    await post(admin, activation, {...activate, revision: 'bad'}, 422);
+    await open(admin, activation);
+    await expect(admin.locator('article').filter({hasText: verified})).toHaveCount(0);
+    await csrfRejected(approver, activation, activate);
+    await post(approver, activation, {...activate, revision: 'bad'}, 422);
     await post(page, activation, {...activate, _csrf: refusedCsrf}, 403);
     await post(importer, activation, {...activate, _csrf: importCsrf}, 403);
-    await post(admin, activation, activate, 303);
+    await post(admin, activation, {...activate, _csrf: csrf}, 403);
+    await post(approver, activation, activate, 303);
     const returnToA = await activationForm(current);
-    await post(admin, activation, returnToA, 303);
-    await post(admin, activation, activate, 409);
+    await post(approver, activation, returnToA, 303);
+    await post(approver, activation, activate, 409);
     expect((await query('SELECT catalog_revision FROM store_active_catalog WHERE id=1'))[0].catalog_revision).toBe(current);
-    const audit = await query("SELECT action,before,after FROM audit_log WHERE actor=$1 AND staff_reason IS NOT NULL AND action IN ('store.catalog.price.staged','store.catalog.activated') ORDER BY created_at", [id]);
-    expect(audit.map(row => row.action)).toEqual(['store.catalog.price.staged', 'store.catalog.activated', 'store.catalog.activated']);
+    const audit = await query("SELECT actor,action,before,after FROM audit_log WHERE actor IN ($1,$2) AND staff_reason IS NOT NULL AND action IN ('store.catalog.price.staged','store.catalog.activated') ORDER BY created_at", [id, approverId]);
+    expect(audit.map(row => [row.actor, row.action])).toEqual([
+      [id, 'store.catalog.price.staged'],
+      [approverId, 'store.catalog.activated'],
+      [approverId, 'store.catalog.activated'],
+    ]);
     expect(audit[0].before.unit_price).toBe(21);
     expect(audit[0].after.unit_price).toBe(31);
   } finally {
     await query('UPDATE store_active_catalog SET catalog_revision=$1 WHERE id=1', [previous]);
+    await approverContext.close();
     await importContext.close();
     await staffContext.close();
   }
