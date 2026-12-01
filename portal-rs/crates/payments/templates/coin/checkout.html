@@ -18,7 +18,7 @@
     <dt>{{ locale.text("status") }}</dt><dd data-payment-state>{{ state }}</dd>
   </dl>
   {% if review %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
-  {% if awaiting %}
+  {% if sandbox_actions %}
   <div class="op-row">
     <form method="post">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
