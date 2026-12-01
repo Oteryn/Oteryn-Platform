@@ -1365,19 +1365,16 @@ fn bind_discovery_key(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, key: Discove
     };
 }
 
-impl WatchProjection for DiscoveryProjection<'_> {
-    async fn current_watch_candidate(
+impl DiscoveryProjection<'_> {
+    async fn current_candidate(
         &self,
         db: &mut PgConnection,
-        _actor: Uuid,
         listing: Uuid,
+        as_of: OffsetDateTime,
     ) -> Result<Option<SearchCandidate>, crate::Error> {
         let Some(watermark) = self.watermark(db).await.map_err(discovery_error)? else {
             return Ok(None);
         };
-        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *db)
-            .await?;
         let rows = self
             .rows(
                 db,
@@ -1396,6 +1393,46 @@ impl WatchProjection for DiscoveryProjection<'_> {
                 .map_err(discovery_error),
             None => Ok(None),
         }
+    }
+}
+
+impl WatchProjection for DiscoveryProjection<'_> {
+    async fn current_watch_candidate(
+        &self,
+        db: &mut PgConnection,
+        _actor: Uuid,
+        listing: Uuid,
+    ) -> Result<Option<SearchCandidate>, crate::Error> {
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *db)
+            .await?;
+        self.current_candidate(db, listing, as_of).await
+    }
+}
+
+impl crate::moderation::PublicViews for Runtime {
+    async fn seller(
+        &self,
+        db: &mut PgConnection,
+        seller: Uuid,
+    ) -> Result<Option<crate::moderation::SellerProfile>, crate::Error> {
+        crate::moderation::PublicViews::seller(&crate::moderation::PendingIntegration, db, seller)
+            .await
+    }
+
+    async fn listing_visible(
+        &self,
+        db: &mut PgConnection,
+        listing: Uuid,
+    ) -> Result<bool, crate::Error> {
+        self.config.current().map_err(discovery_error)?;
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *db)
+            .await?;
+        Ok(DiscoveryProjection(self.authority())
+            .current_candidate(db, listing, as_of)
+            .await?
+            .is_some_and(|candidate| candidate.visible(as_of)))
     }
 }
 
@@ -2230,6 +2267,110 @@ mod catalogue_tests {
                 }
             }
         }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_configured_bazaar_report_requires_visible_foreign_listing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let seller = uid("11");
+        let reporter = uid("13");
+        let csrf = "b".repeat(64);
+        let account = discovery_cookie(&db, reporter, &"a".repeat(64), &csrf).await?;
+        let owner = discovery_cookie(&db, seller, &"c".repeat(64), &csrf).await?;
+        let lookup = |key: &str| (key == "OTERYN_BAZAAR_MODERATION").then(|| "true".to_owned());
+        let configure = crate::moderation::web::configured_router_from;
+        let app = configure(db.pool.clone(), Some(db.runtime.clone()), &lookup).layer(Extension(
+            oteryn_web::csrf::CsrfConfig {
+                trusted_origins: vec!["https://portal.test".into()],
+                ..Default::default()
+            },
+        ));
+        let path = format!("/en/account/bazaar/{listing}/report");
+        let get_report = |cookie: &str| {
+            Request::get(&path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+        };
+        assert_eq!(
+            app.clone().oneshot(get_report(&account)?).await?.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone().oneshot(get_report(&owner)?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            configure(db.pool.clone(), None, &lookup)
+                .oneshot(get_report(&account)?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            configure(db.pool.clone(), Some(db.runtime.clone()), &|_| None)
+                .oneshot(get_report(&account)?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
+
+        let id = Uuid::now_v7();
+        let post_report = |cookie: &str, token: &str, id: Uuid| {
+            Request::post(&path)
+                .header(header::COOKIE, cookie)
+                .header(header::HOST, "portal.test")
+                .header(header::ORIGIN, "https://portal.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={token}&id={id}&category=fraud&detail=Evidence+for+moderation"
+                )))
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(post_report(&owner, &csrf, id)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_report(&account, "invalid", id)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason) VALUES($1,1,$2,'staff suspended sale')").bind(listing).bind(seller).execute(&db.pool).await?;
+        assert_eq!(
+            app.clone()
+                .oneshot(post_report(&account, &csrf, id)?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("DELETE FROM bazaar_moderation_holds WHERE listing_id=$1")
+            .bind(listing)
+            .execute(&db.pool)
+            .await?;
+        for _ in 0..2 {
+            assert_eq!(
+                app.clone()
+                    .oneshot(post_report(&account, &csrf, id)?)
+                    .await?
+                    .status(),
+                StatusCode::SEE_OTHER
+            );
+        }
+        let reports: Vec<(Uuid, Uuid, String)> =
+            sqlx::query_as("SELECT id,reporter,state FROM bazaar_reports WHERE listing_id=$1")
+                .bind(listing)
+                .fetch_all(&db.pool)
+                .await?;
+        assert_eq!(reports, vec![(id, reporter, "pending".into())]);
         db.end().await;
         Ok(())
     }
