@@ -758,6 +758,8 @@ fn result_with(from: &str, to: &str) -> String {
 
 const REJECTED_REPLACEMENT_TIMER_MIGRATION: &str =
     include_str!("../../../../migrations/20261207100350_enforcement_restore_rejection_timers.sql");
+const REFUSED_EXPIRY_TIMER_MIGRATION: &str =
+    include_str!("../../../../migrations/20261208100550_enforcement_refused_expiry_timers.sql");
 
 #[tokio::test]
 async fn routes_serve_fixture_bytes_on_postgres() -> TestResult {
@@ -1157,11 +1159,23 @@ async fn rejected_replacement_backfill_preserves_existing_expiry_attempt() -> Te
     check_surviving_expiry_after_rejection(RejectionTiming::AfterExpiryAttempt).await
 }
 
+#[tokio::test]
+async fn refused_expiry_is_blocked_after_restore_rejection() -> TestResult {
+    check_surviving_expiry_after_rejection(RejectionTiming::AfterRefusedExpiry).await
+}
+
+#[tokio::test]
+async fn refused_expiry_is_blocked_after_restore_rejection_backfill() -> TestResult {
+    check_surviving_expiry_after_rejection(RejectionTiming::BackfillRefusedExpiry).await
+}
+
 #[derive(PartialEq, Eq)]
 enum RejectionTiming {
     AfterMigration,
     BeforeMigration,
     AfterExpiryAttempt,
+    AfterRefusedExpiry,
+    BackfillRefusedExpiry,
 }
 
 async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> TestResult {
@@ -1170,10 +1184,32 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     db.install_expiry_timers().await?;
-    let backfill = timing != RejectionTiming::AfterMigration;
+    let refused_expiry = matches!(
+        timing,
+        RejectionTiming::AfterRefusedExpiry | RejectionTiming::BackfillRefusedExpiry
+    );
+    let backfill = matches!(
+        timing,
+        RejectionTiming::BeforeMigration | RejectionTiming::AfterExpiryAttempt
+    );
     let install_fix = || sqlx::raw_sql(REJECTED_REPLACEMENT_TIMER_MIGRATION).execute(&db.pool);
     if !backfill {
         install_fix().await?;
+    }
+    let install_refused_expiry_fix =
+        || sqlx::raw_sql(REFUSED_EXPIRY_TIMER_MIGRATION).execute(&db.pool);
+    if timing == RejectionTiming::AfterRefusedExpiry {
+        install_refused_expiry_fix().await?;
+    }
+    if refused_expiry {
+        for migration in [
+            include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
+            include_str!(
+                "../../../../migrations/20261124110000_admin-bootstrap_staff_invitations.sql"
+            ),
+        ] {
+            sqlx::raw_sql(migration).execute(&db.pool).await?;
+        }
     }
 
     let apply = apply();
@@ -1259,17 +1295,68 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         .bind(operation)
         .fetch_one(&db.pool)
     };
+    let journal = BrowserJournal {
+        profiles: mute(),
+        exchange_available: true,
+        authority: None,
+    };
+    let target = Target {
+        account: surviving.account_id,
+        character: surviving.character_id,
+        name: "Test character".into(),
+    };
     let mut reopened_digest = String::new();
-    for command in &confirmed {
-        let mut tx = db.pool.begin().await?;
-        persist_typed_decision(&mut tx, command).await?;
-        let stored = record(&mut tx, &mute(), command)
-            .await?
-            .ok_or("command missing")?;
-        tx.commit().await?;
+    let mut old_expiry = None;
+    for &fixture in &confirmed {
+        let replacement;
+        let (command, command_digest) = if let Some((_, _, expiry_position)) = &old_expiry {
+            let mut tx = db.pool.begin().await?;
+            journal
+                .submit(
+                    &mut tx,
+                    &target,
+                    Decision {
+                        actor: target.account,
+                        profile: BrowserProfile::Mute,
+                        action: Action::Replace,
+                        operation: fixture.operation_id,
+                        version: *expiry_position,
+                        minutes: Some(30),
+                        reason: oteryn_admin::console::enforcement::Reason::RuleViolation,
+                    },
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            tx.commit().await?;
+            let (digest, revision, decided, expires) =
+                sqlx::query_as::<_, (String, i64, i64, i64)>(
+                    "SELECT c.command_digest,c.decision_revision,d.decided_at_ms,d.expires_at_ms
+                     FROM support_enforcement_commands c
+                     JOIN support_character_enforcement_decisions d USING(operation_id)
+                     WHERE c.operation_id=$1",
+                )
+                .bind(fixture.operation_id)
+                .fetch_one(&db.pool)
+                .await?;
+            assert_eq!(revision, fixture.decision_revision);
+            replacement = Command {
+                decided_at_ms: decided,
+                expires_at_ms: Some(expires),
+                ..fixture.clone()
+            };
+            (&replacement, digest)
+        } else {
+            let mut tx = db.pool.begin().await?;
+            persist_typed_decision(&mut tx, fixture).await?;
+            let stored = record(&mut tx, &mute(), fixture)
+                .await?
+                .ok_or("command missing")?;
+            tx.commit().await?;
+            (fixture, stored.command_digest)
+        };
         let confirmation = receipt(
             command,
-            &stored.command_digest,
+            &command_digest,
             if command.intent == Intent::Apply {
                 "APPLIED"
             } else {
@@ -1285,7 +1372,41 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
             (command.expires_at_ms, None)
         );
         if command.operation_id == reopened.operation_id {
-            reopened_digest = stored.command_digest;
+            reopened_digest = command_digest;
+        }
+        if refused_expiry && command.operation_id == surviving.operation_id {
+            sqlx::query(
+                "SELECT support_sanction_export_append($1,$2,$3,1::smallint,7,
+                    'Test restriction',$4,$5,false)",
+            )
+            .bind(surviving.sanction_stream_id)
+            .bind(surviving.account_id)
+            .bind(surviving.character_id)
+            .bind(surviving.effective_at_ms)
+            .bind(surviving.expires_at_ms)
+            .execute(&db.pool)
+            .await?;
+            Expiry::new(db.pool.clone(), mute()).clean().await?;
+            let expiry = sqlx::query_as::<_, (Uuid, String, i64)>(
+                "SELECT operation_id, command_digest, position FROM support_enforcement_commands
+                 WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+            )
+            .bind(surviving.sanction_stream_id)
+            .fetch_one(&db.pool)
+            .await?;
+            let refusal = receipt(
+                &Command {
+                    operation_id: expiry.0,
+                    ..surviving.clone()
+                },
+                &expiry.1,
+                "REJECTED",
+                "STALE_REVISION",
+                1,
+                surviving,
+            )?;
+            assert_eq!(status(&app, post(refusal)).await?, StatusCode::OK);
+            old_expiry = Some(expiry);
         }
         if timing == RejectionTiming::AfterExpiryAttempt
             && command.operation_id == surviving.operation_id
@@ -1327,6 +1448,14 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         StatusCode::CONFLICT
     );
     assert_eq!(timer(surviving.operation_id).await?, (None, None));
+    if refused_expiry {
+        let disabled = router(db.pool.clone(), Settings::default(), identities()?);
+        assert_eq!(
+            status(&disabled, post(rejected(generation)?)).await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(timer(surviving.operation_id).await?, (None, None));
+    }
     assert_eq!(
         status(&app, post(rejected(generation)?)).await?,
         StatusCode::OK
@@ -1337,6 +1466,15 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         install_fix().await?;
         assert_eq!(timer(apply.operation_id).await?, (None, None));
     }
+    if timing == RejectionTiming::BackfillRefusedExpiry {
+        assert_eq!(timer(surviving.operation_id).await?, (None, None));
+    }
+    if matches!(
+        timing,
+        RejectionTiming::BackfillRefusedExpiry | RejectionTiming::AfterExpiryAttempt
+    ) {
+        install_refused_expiry_fix().await?;
+    }
     let should_rearm = timing != RejectionTiming::AfterExpiryAttempt;
     let expected_expiry = surviving.expires_at_ms.filter(|_| should_rearm);
     let expected_block = should_rearm.then_some(reopened.operation_id);
@@ -1345,9 +1483,19 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         (expected_expiry, None)
     );
 
+    if refused_expiry {
+        Expiry::new(db.pool.clone(), Profiles::default())
+            .clean()
+            .await?;
+        assert_eq!(
+            timer(surviving.operation_id).await?,
+            (expected_expiry, None)
+        );
+    }
     Expiry::new(db.pool.clone(), mute()).clean().await?;
     assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
-    let expected_commands = i64::try_from(confirmed.len())? + i64::from(!should_rearm);
+    let expected_commands =
+        i64::try_from(confirmed.len())? + i64::from(!should_rearm || refused_expiry);
     assert_eq!(
         db.count("support_enforcement_commands").await?,
         expected_commands
@@ -1363,6 +1511,35 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         .await?;
     tx.commit().await?;
     assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
+    if let Some(old_expiry) = old_expiry {
+        let restarted_app = router(db.pool.clone(), on(120), identities()?);
+        assert_eq!(
+            status(&restarted_app, post(rejected(generation)?)).await?,
+            StatusCode::OK
+        );
+        Expiry::new(db.pool.clone(), mute()).clean().await?;
+        assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
+        let expiry_commands = sqlx::query_as::<_, (Uuid, String, i64)>(
+            "SELECT operation_id, command_digest, position FROM support_enforcement_commands
+             WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+        )
+        .bind(surviving.sanction_stream_id)
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(expiry_commands, [old_expiry]);
+
+        let mut tx = db.pool.begin().await?;
+        let rows = journal
+            .restrictions(&mut tx, &target)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mute = rows
+            .iter()
+            .find(|row| row.profile.name() == "MUTE")
+            .ok_or("mute panel missing")?;
+        assert!(mute.expiry_blocked);
+        assert_eq!(mute.actions, &[Action::Revoke]);
+    }
     db.cleanup().await
 }
 
