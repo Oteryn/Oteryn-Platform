@@ -3,6 +3,7 @@ mod editorial_editions;
 use super::staff::{LegalEdition, PageForm, SaveError, persist, publish_legal_edition};
 use super::*;
 use axum::{
+    Form,
     body::{Body, to_bytes},
     http::Request,
 };
@@ -22,6 +23,46 @@ fn input_boundaries() {
     assert!(!text("pl", "unavailable").is_empty());
     assert!(!text("en", "unavailable").is_empty());
 }
+
+#[test]
+fn ticket_filter_keeps_only_an_available_recovery_action_from_omitted_copy() {
+    let actions = PublicActions {
+        password_reset: true,
+        ..PublicActions::default()
+    };
+    let fallback = "Tickets are unavailable.";
+    let ticket = "- [File a ticket](/en/support/tickets/create)";
+    let reset = "href=\"/en/forgot-password\"";
+    for (link, expected) in [
+        (
+            r#"<a href='/en/forgot-password?from=help'>Recover</a>"#,
+            true,
+        ),
+        (r#"<a href='javascript:forgot-password'>Recover</a>"#, false),
+        (
+            r#"<script><a href='/en/forgot-password'>Recover</a></script>"#,
+            false,
+        ),
+        (r#"`<a href='/en/forgot-password'>Recover</a>`"#, false),
+    ] {
+        let html = render_public_markdown(&format!("{ticket} or {link}"), actions, "en", fallback);
+        assert_eq!(html.contains(reset), expected, "{link}");
+        assert!(!html.contains("File a ticket"));
+        assert!(html.contains(fallback));
+    }
+
+    let html = render_public_markdown(
+        &format!(
+            "{ticket} or [Recover](/en/forgot-password)\n\n[Reset password](/en/forgot-password)"
+        ),
+        actions,
+        "en",
+        fallback,
+    );
+    assert_eq!(html.matches(reset).count(), 1);
+    assert!(html.contains("Reset password"));
+}
+
 async fn pages_database() -> Result<Option<(PgPool, PgPool, String)>, Box<dyn std::error::Error>> {
     let database = pages_schema().await?;
     if let Some((_, pool, _)) = &database {
@@ -1831,6 +1872,138 @@ async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn 
                     );
                 }
             }
+        }
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn published_support_keeps_recovery_when_ticket_instructions_are_hidden()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database().await?.ok_or("PostgreSQL required")?;
+    let actor = legal_operator(&pool, "content_editor").await?;
+    let staff = staff_router(
+        pool.clone(),
+        oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(actor),
+        oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+    );
+
+    for (lang, body, contact) in [
+        (
+            "en",
+            "To contact staff, [open a ticket](/en/support/tickets/create) or [reset your password](/en/forgot-password).\n\nSee the [rules](/en/rules).",
+            "To contact staff",
+        ),
+        (
+            "pl",
+            "Aby skontaktować się z obsługą, [wyślij zgłoszenie](/pl/support/tickets/create) lub [zresetuj hasło](/pl/forgot-password).\n\nZobacz [regulamin](/pl/rules).",
+            "Aby skontaktować się z obsługą",
+        ),
+    ] {
+        let edit = format!("/admin/pages/support/{lang}");
+        let response = staff
+            .clone()
+            .oneshot(
+                Request::get(&edit)
+                    .header(header::HOST, "staff.test")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing cookie")?
+            .to_owned();
+        let editor = String::from_utf8(to_bytes(response.into_body(), 200_000).await?.to_vec())?;
+        crate::test_staff::browser(&pool, actor, &cookie).await?;
+        let csrf = page_hidden(&editor, "_csrf")?;
+        let revision = page_hidden(&editor, "expected_revision")?;
+        let source = page_hidden(&editor, "reviewed_source_revision")?;
+        let stored = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT e.body FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+                 WHERE p.slug='support' AND e.locale=$1 AND e.published_at<=now()",
+            )
+            .bind(lang)
+            .fetch_one(&pool)
+            .await
+        };
+        let original = stored().await?;
+        for (token, status, expected_body) in [
+            ("invalid", StatusCode::FORBIDDEN, original.as_str()),
+            (csrf.as_str(), StatusCode::SEE_OTHER, body),
+        ] {
+            let form = Form([
+                ("_csrf", token),
+                ("expected_revision", &revision),
+                ("reviewed_source_revision", &source),
+                ("action", "save"),
+                ("title", "Support"),
+                ("body", body),
+                ("published_at", "2020-01-01T00:00:00Z"),
+            ])
+            .into_response();
+            assert_eq!(form.status(), StatusCode::OK);
+            let response = staff
+                .clone()
+                .oneshot(
+                    Request::post(&edit)
+                        .header(header::HOST, "staff.test")
+                        .header(header::ORIGIN, "https://staff.test")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, &form.headers()[header::CONTENT_TYPE])
+                        .body(form.into_body())?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(stored().await?, expected_body);
+        }
+
+        for (login, tickets, password_reset) in [
+            (false, true, true),
+            (true, true, true),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            let app = router_with_actions(
+                pool.clone(),
+                PublicActions {
+                    login,
+                    tickets,
+                    password_reset,
+                    ..PublicActions::default()
+                },
+            );
+            for route in ["help", "support"] {
+                let path = format!("/{lang}/{route}");
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(&path).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                let ticket_href = format!("href=\"/{lang}/support/tickets/create\"");
+                let reset_href = format!("href=\"/{lang}/forgot-password\"");
+                assert_eq!(html.contains(&reset_href), password_reset, "{path} reset");
+                assert_eq!(html.contains(&ticket_href), login && tickets);
+                assert_eq!(html.contains(contact), login && tickets);
+                assert!(html.contains(&format!("href=\"/{lang}/rules\"")));
+                assert_eq!(
+                    html.contains(&text(lang, "help-tickets-sign-in-unavailable")),
+                    tickets && !login
+                );
+            }
+            assert_eq!(stored().await?, body);
         }
     }
     drop_pages_schema(root, pool, &schema).await?;

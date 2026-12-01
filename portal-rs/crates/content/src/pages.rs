@@ -123,13 +123,8 @@ impl PublicActions {
     }
 
     fn allows(self, href: &str) -> bool {
-        let path = href.split(['?', '#']).next().unwrap_or_default();
-        let local = path
-            .strip_prefix("/en/")
-            .or_else(|| path.strip_prefix("/pl/"))
-            .or_else(|| path.strip_prefix('/'))
-            .unwrap_or(path);
-        if local == "support/tickets" || local.starts_with("support/tickets/") {
+        let local = local_action_path(href);
+        if is_ticket_path(local) {
             self.tickets
         } else if local == "worlds" || local.starts_with("worlds/") {
             self.worlds
@@ -141,6 +136,18 @@ impl PublicActions {
             true
         }
     }
+}
+
+fn local_action_path(href: &str) -> &str {
+    let path = href.split(['?', '#']).next().unwrap_or_default();
+    path.strip_prefix("/en/")
+        .or_else(|| path.strip_prefix("/pl/"))
+        .or_else(|| path.strip_prefix('/'))
+        .unwrap_or(path)
+}
+
+fn is_ticket_path(path: &str) -> bool {
+    path == "support/tickets" || path.starts_with("support/tickets/")
 }
 
 #[derive(Clone)]
@@ -343,7 +350,7 @@ async fn show_page(
                         "faq-ticket-replies" if !actions.tickets => "faq-tickets-unavailable",
                         _ => "",
                     };
-                    render_public_markdown(&body, actions, &text(lang, fallback))
+                    render_public_markdown(&body, actions, lang, &text(lang, fallback))
                 }
                 _ => render_markdown(&body),
             };
@@ -459,12 +466,19 @@ fn render_markdown(markdown: &str) -> String {
 
 /// Omit instructions containing a disabled action at the paragraph or list
 /// item boundary. Keep the stored edition intact so enabling the route restores
-/// the same copy. Also strip disabled hrefs from sanitized inline HTML.
-fn render_public_markdown(markdown: &str, actions: PublicActions, fallback: &str) -> String {
+/// the same copy. Restore an available recovery link separately when a ticket
+/// instruction takes it out of the page. Strip disabled hrefs from inline HTML.
+fn render_public_markdown(
+    markdown: &str,
+    actions: PublicActions,
+    lang: &str,
+    fallback: &str,
+) -> String {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
     let mut events = Vec::new();
     let mut blocks = Vec::new();
+    let mut ticket_blocks = Vec::new();
     let mut omitted = false;
     for event in Parser::new(markdown) {
         match &event {
@@ -478,7 +492,18 @@ fn render_public_markdown(markdown: &str, actions: PublicActions, fallback: &str
             }
             Event::End(TagEnd::Paragraph | TagEnd::Item) => {
                 if let Some((start, true)) = blocks.pop() {
-                    events.truncate(start);
+                    if actions.password_reset
+                        && !actions.tickets
+                        && events[start..].iter().any(|event| {
+                            matches!(event, Event::Start(Tag::Link { dest_url, .. })
+                                if is_ticket_path(local_action_path(dest_url)))
+                        })
+                    {
+                        ticket_blocks.extend(events.drain(start..));
+                        ticket_blocks.push(event);
+                    } else {
+                        events.truncate(start);
+                    }
                     omitted = true;
                     continue;
                 }
@@ -493,12 +518,43 @@ fn render_public_markdown(markdown: &str, actions: PublicActions, fallback: &str
     }
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, events.into_iter());
-    ammonia::Builder::default()
+    let mut rendered = ammonia::Builder::default()
         .attribute_filter(move |_, attr, value| {
             (attr != "href" || actions.allows(value)).then_some(value.into())
         })
         .clean(&html)
-        .to_string()
+        .to_string();
+    if !ticket_blocks.is_empty() {
+        let mut discarded = String::new();
+        pulldown_cmark::html::push_html(&mut discarded, ticket_blocks.into_iter());
+        if has_password_reset_link(&discarded) && !has_password_reset_link(&rendered) {
+            rendered.push_str(&render_markdown(&format!(
+                "[{}](/{lang}/forgot-password)",
+                text(lang, "help-password")
+            )));
+        }
+    }
+    rendered
+}
+
+fn has_password_reset_link(html: &str) -> bool {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    // Inspect the same sanitized hrefs for Markdown and inline HTML links.
+    let found = Arc::new(AtomicBool::new(false));
+    let capture = Arc::clone(&found);
+    ammonia::Builder::default()
+        .attribute_filter(move |tag, attr, value| {
+            if tag == "a" && attr == "href" && local_action_path(value) == "forgot-password" {
+                capture.store(true, Ordering::Relaxed);
+            }
+            Some(value.into())
+        })
+        .clean(html);
+    found.load(Ordering::Relaxed)
 }
 
 pub(crate) async fn public_headers(
