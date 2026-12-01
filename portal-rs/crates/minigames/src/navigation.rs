@@ -3,7 +3,11 @@ use oteryn_ui::{Group, Registry};
 
 /// Register sections using the existing process enable/mount decisions.
 pub fn register(registry: &mut Registry) {
-    let on = |key| std::env::var(key).as_deref() == Ok("true");
+    register_from(registry, &|key| std::env::var(key).ok());
+}
+
+fn register_from(registry: &mut Registry, lookup: &dyn Fn(&str) -> Option<String>) {
+    let on = |key| lookup(key).as_deref() == Some("true");
     registry.section(
         on("OTERYN_LEAGUE_ENABLED"),
         "league",
@@ -13,7 +17,7 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        on("OTERYN_DAILY_PUZZLES_ENABLED"),
+        crate::puzzles::configured_flags_from(lookup).daily_puzzles,
         "puzzles",
         "shell-puzzles",
         "puzzles",
@@ -45,4 +49,54 @@ pub fn register(registry: &mut Registry) {
         Group::Play,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn configured_puzzles_routes_and_navigation_require_effective_world()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (puzzles, world, legacy, enabled) in [
+            ("true", None, None, false),
+            ("true", Some("true"), Some("0"), false),
+            ("true", Some("false"), Some("1"), false),
+            ("true", None, Some("1"), true),
+            ("true", Some("true"), None, true),
+            ("false", Some("true"), Some("1"), false),
+        ] {
+            let lookup = |key: &str| match key {
+                "OTERYN_DAILY_PUZZLES_ENABLED" => Some(puzzles.to_owned()),
+                "OTERYN_WORLD_ENABLED" => world.map(str::to_owned),
+                "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
+                _ => None,
+            };
+            let mut registry = Registry::default();
+            register_from(&mut registry, &lookup);
+            for lang in ["en", "pl"] {
+                let path = format!("/{lang}/puzzles");
+                let chrome = registry.chrome(lang, &path, oteryn_ui::Account::Anonymous);
+                assert_eq!(chrome.entries.iter().any(|link| link.url == path), enabled);
+                let response = crate::puzzles::configured_router_from(pool.clone(), &lookup)
+                    .oneshot(Request::get(&path).body(Body::empty())?)
+                    .await?;
+                assert_eq!(
+                    response.status(),
+                    if enabled {
+                        StatusCode::SEE_OTHER
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
 }

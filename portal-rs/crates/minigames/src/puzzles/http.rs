@@ -46,27 +46,34 @@ pub fn router(pool: PgPool, world: WorldStore, flags: Flags, csrf: CsrfConfig) -
         .with_state(state)
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    let flags = configured_flags();
-    let world = configured_world(pool.clone());
+    configured_router_from(pool, &|key| std::env::var(key).ok())
+}
+
+pub(crate) fn configured_router_from(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Router {
+    let flags = configured_flags_from(lookup);
+    let world = configured_world(pool.clone(), flags);
     let csrf = CsrfConfig {
-        trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
-            .ok()
-            .into_iter()
-            .collect(),
+        trusted_origins: lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect(),
         ..CsrfConfig::default()
     };
     router(pool, world, flags, csrf)
 }
-pub(super) fn configured_flags() -> Flags {
+/// The puzzle surface requires both the puzzle flag and effective World reads.
+pub fn configured_flags_from(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
     Flags {
-        daily_puzzles: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Ok("true"),
+        daily_puzzles: lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true")
+            && oteryn_world::configured_world_enabled_from(lookup),
     }
 }
-pub(super) fn configured_world(pool: PgPool) -> WorldStore {
+
+pub(super) fn configured_world(pool: PgPool, flags: Flags) -> WorldStore {
     WorldStore::new(
         pool,
         WorldOptions {
-            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
+            enabled: flags.daily_puzzles,
         },
     )
 }

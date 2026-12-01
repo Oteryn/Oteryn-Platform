@@ -493,6 +493,26 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     exact_snapshot_rollback(&pool, &identity, &cookie, csrf)
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO puzzles_daily (id,day,kind,world_version,definition)
+         VALUES (uuidv7(),(clock_timestamp() AT TIME ZONE 'UTC')::date,'quiz',$1,'{}')",
+    )
+    .bind(two)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        post(
+            app(pool.clone(), identity.clone()),
+            &cookie,
+            csrf,
+            format!("action=publish&version={one}"),
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.active_version_id().await.unwrap(), Some(two));
     sqlx::query("DELETE FROM role_permissions WHERE permission='game_catalog.snapshots.activate'")
         .execute(&pool)
         .await

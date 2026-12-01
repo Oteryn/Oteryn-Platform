@@ -68,6 +68,15 @@ pub(super) fn text(lang: &str, id: &str) -> String {
 }
 impl Page {
     fn new(lang: String, csrf: String, overview: Option<Overview>) -> Self {
+        Self::new_from(lang, csrf, overview, &|key| std::env::var(key).ok())
+    }
+
+    fn new_from(
+        lang: String,
+        csrf: String,
+        overview: Option<Overview>,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         Self {
             title: text(&lang, "title"),
             unavailable: text(&lang, "unavailable"),
@@ -89,8 +98,7 @@ impl Page {
             operation: Uuid::now_v7(),
             overview,
             show_operator: false,
-            show_puzzles_link: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref()
-                == Ok("true"),
+            show_puzzles_link: crate::puzzles::configured_flags_from(lookup).daily_puzzles,
         }
     }
     fn t(&self, key: &str) -> String {
@@ -406,6 +414,38 @@ mod tests {
         let html = Page::new("en".into(), String::new(), Some(view)).render()?;
         assert!(html.contains("Game journal challenge"));
         assert!(!html.contains("0 / 2"));
+        Ok(())
+    }
+
+    #[test]
+    fn pass_puzzle_link_requires_effective_world() -> std::result::Result<(), askama::Error> {
+        for (legacy, shown) in [("0", false), ("1", true)] {
+            let view = Overview {
+                can_buy: false,
+                season: Uuid::now_v7(),
+                ends_at: time::OffsetDateTime::now_utc(),
+                price: 10,
+                progress: Progress { xp: 0, paid: false },
+                challenges: vec![ChallengeView {
+                    definition: Challenge {
+                        id: Uuid::now_v7(),
+                        source: Source::Portal,
+                        metric: PUZZLES_SOLVED.into(),
+                        target: 2,
+                        xp: 5,
+                    },
+                    amount: 0,
+                }],
+                rewards: Vec::new(),
+            };
+            let html = Page::new_from("en".into(), String::new(), Some(view), &|key| match key {
+                "OTERYN_DAILY_PUZZLES_ENABLED" | "OTERYN_WORLD_ENABLED" => Some("true".into()),
+                "PORTAL_WORLD_ENABLED" => Some(legacy.into()),
+                _ => None,
+            })
+            .render()?;
+            assert_eq!(html.contains("href=\"/en/puzzles\""), shown);
+        }
         Ok(())
     }
 

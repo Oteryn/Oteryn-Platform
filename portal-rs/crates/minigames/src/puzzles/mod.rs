@@ -7,7 +7,9 @@ mod publication;
 mod store;
 
 pub use assets::Media;
-pub use http::{configured_router, router};
+#[cfg(test)]
+pub(crate) use http::configured_router_from;
+pub use http::{configured_flags_from, configured_router, router};
 pub use publication::{
     Publication, PublicationAuthority, PublicationDirectories, configured_publication_router,
     publication_router,
