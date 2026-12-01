@@ -354,6 +354,42 @@ impl BrowserSession {
             .map(|record| hash(&record.id))
     }
 }
+/// Reset only the browser token that authorized verification. A concurrent
+/// sign-in rotates that token, so its session and response cookie take precedence.
+pub(crate) async fn logout_for_verification(
+    session: &BrowserSession,
+    verified_account: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let mut inner = session.inner.lock().await;
+    let Some(record) = &inner.record else {
+        return Ok(false);
+    };
+    if record.account_id.is_some_and(|id| id != verified_account) {
+        return Ok(false);
+    }
+    let deleted = sqlx::query(
+        "DELETE FROM web_sessions WHERE id_hash=$1 AND (account_id IS NULL OR account_id=$2)",
+    )
+    .bind(hash(&record.id))
+    .bind(verified_account)
+    .execute(&session.pool)
+    .await?;
+    // Verification can already have revoked the session when it activated the
+    // account. An existing row with the stable ID means the session survived.
+    if deleted.rows_affected() == 0
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1)",
+        )
+        .bind(record.session_id)
+        .fetch_one(&session.pool)
+        .await?
+    {
+        return Ok(false);
+    }
+    inner.record = None;
+    Ok(true)
+}
+
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
     if matches!(

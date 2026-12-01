@@ -225,7 +225,7 @@ impl GameBoundary {
         let projection = Projection::parse(&raw)?;
         require_matching_projection(&projection, &wm, &receipt, result, &retained.receipt_sha256)?;
         if work.resolution.is_none() {
-            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now)
+            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, false)
                 .await?;
         }
         Ok(json!({

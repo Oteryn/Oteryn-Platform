@@ -11,6 +11,7 @@ const CHARACTER: &str =
     "&character_name=aldric&world=01934f10-7c02-7001-805b-3b1122334401&sex=Female&vocation=Monk";
 
 async fn setup(settings: Settings) -> Result<(Database, Router), Box<dyn std::error::Error>> {
+    Settings::configure_exchange(signup_settings(1).commands);
     let db = Database::open().await?.ok_or("PostgreSQL required")?;
     oteryn_db::test_support::seed_final_signup_editions(&db.pool, VERSION).await?;
     sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
@@ -205,6 +206,38 @@ async fn disabled_create_gate_preserves_ordinary_signup() -> Result<(), Box<dyn 
             .fetch_one(&db.pool)
             .await?,
         2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn signup_requires_matching_private_character_exchange()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut settings = signup_settings(1);
+    settings.commands.source_authority = "oteryn:character-authority:other".into();
+    let (db, app) = setup(settings).await?;
+    let page = app
+        .clone()
+        .oneshot(Request::get("/en/register").body(Body::empty())?)
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(page.into_body(), 1024 * 1024).await?;
+    assert!(!std::str::from_utf8(&html)?.contains("name=\"character_name\""));
+    assert_eq!(
+        submit_form(&app, &db.pool, "unqualified", CHARACTER).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM accounts")
+            .fetch_one(&db.pool)
+            .await?,
+        1
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")

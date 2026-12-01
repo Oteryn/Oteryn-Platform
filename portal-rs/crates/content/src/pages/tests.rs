@@ -390,7 +390,13 @@ Updated English source",
     let translated: i64 = sqlx::query_scalar("SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug=$1 AND e.locale='pl'").bind(&slug).fetch_one(&pool).await?;
     assert_eq!(translated, 0);
     persist_current(&pool, &auth, ctx, &slug, "en", &form).await?;
-    let app = router(pool.clone());
+    let app = router_with_support(
+        pool.clone(),
+        SupportActions {
+            tickets: true,
+            password_reset: true,
+        },
+    );
     sqlx::query(
         "UPDATE editorial_pages SET published_at = NULL
          WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('rules','support','report-a-bug','server-information'))",
@@ -1479,6 +1485,47 @@ async fn paired_page_window_requires_current_editions_and_editor_permission()
     .fetch_one(&pool)
     .await?;
     assert_eq!(audits, 1);
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn std::error::Error>>
+{
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database().await?.ok_or("PostgreSQL required")?;
+    sqlx::query("UPDATE editorial_pages SET published_at=NULL WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('support','report-a-bug'))")
+        .execute(&pool).await?;
+    for lang in ["en", "pl"] {
+        for (tickets, password_reset) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let app = router_with_support(
+                pool.clone(),
+                SupportActions {
+                    tickets,
+                    password_reset,
+                },
+            );
+            for path in ["help", "support", "support/report-a-bug"] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(format!("/{lang}/{path}")).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                assert_eq!(
+                    html.contains(&format!("href=\"/{lang}/support/tickets/create\"")),
+                    tickets
+                );
+                assert_eq!(
+                    html.contains(&format!("href=\"/{lang}/forgot-password\"")),
+                    password_reset
+                );
+            }
+        }
+    }
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }

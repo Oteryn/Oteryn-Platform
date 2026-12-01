@@ -62,7 +62,7 @@ impl Settings {
             .get_or_init(|| exchange.available().then_some(exchange.source_authority));
     }
 
-    pub(crate) fn exchange_ready(&self) -> bool {
+    pub fn exchange_ready(&self) -> bool {
         self.available()
             && EXCHANGE_AUTHORITY.get().and_then(Option::as_deref)
                 == Some(self.commands.source_authority.as_str())
