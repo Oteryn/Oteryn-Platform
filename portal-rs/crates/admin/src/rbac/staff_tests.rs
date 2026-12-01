@@ -434,3 +434,159 @@ fn i18n_parity_includes_each_invitation_message() {
         }
     }
 }
+
+#[tokio::test]
+async fn staff_invitation_respects_login_for_anonymous_mfa_and_accepted_views()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use oteryn_web::{
+        ratelimit::RateLimiter, register::OnboardingAvailability, session::COOKIE_NAME,
+    };
+    use tower::ServiceExt;
+
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let inviter = account(pool, "staff-inviter@example.invalid", "active", true).await;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(inviter).execute(pool).await?;
+    let app = |login, signup| {
+        Ok::<_, Box<dyn std::error::Error>>(
+            crate::web::configured_router(pool.clone())?
+                .layer(Extension(RateLimiter::new(pool.clone())))
+                .layer(Extension(ConnectInfo(std::net::SocketAddr::from((
+                    [192, 0, 2, 57],
+                    1234,
+                )))))
+                .layer(Extension(OnboardingAvailability {
+                    login,
+                    verification_delivery: signup,
+                })),
+        )
+    };
+    for (lang, login) in [("en", true), ("pl", false)] {
+        let email = format!("staff-{lang}@example.invalid");
+        let recipient = account(pool, &email, "active", true).await;
+        let bearer = format!("{:064x}", recipient.as_u128());
+        let cookie = format!("{COOKIE_NAME}={bearer}");
+        let csrf = "a".repeat(64);
+        let token = InvitationKey::from_secret(&"12".repeat(32))
+            .unwrap()
+            .token(Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+             SELECT $1,$2,id,$3,sha256(convert_to($4,'UTF8')),now()+interval '1 day'
+             FROM roles WHERE key='support'",
+        )
+        .bind(inviter)
+        .bind(&email)
+        .bind(lang)
+        .bind(&token)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                      user_agent_summary,csrf_token,authorization_generation)
+             SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','fixture',$2,
+                    native_security_generation FROM accounts WHERE id=$3",
+        )
+        .bind(oteryn_identity::verify::token_hash(&bearer))
+        .bind(&csrf)
+        .bind(recipient)
+        .execute(pool)
+        .await?;
+        let path = format!("/{lang}/staff-invitation");
+        let link = format!("{path}?token={token}");
+        for (login, signup) in [(false, false), (true, false), (true, true)] {
+            let response = app(login, signup)?
+                .oneshot(Request::get(&link).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+            assert_eq!(html.contains(&format!("href=\"/{lang}/login\"")), login);
+            assert_eq!(html.contains(&format!("href=\"/{lang}/register\"")), signup);
+            assert_eq!(
+                html.contains(&crate::web::text(lang, "invite-login-paused")),
+                !login
+            );
+        }
+        let app = app(login, login)?;
+        let invalid = app
+            .clone()
+            .oneshot(Request::get(format!("{path}?token=bad")).body(Body::empty())?)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&link)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+        assert_eq!(html.contains(&format!("href=\"/{lang}/mfa\"")), login);
+        assert_eq!(
+            html.contains(&crate::web::text(lang, "invite-mfa-paused")),
+            !login
+        );
+        crate::test_staff::proof(pool, recipient).await?;
+        // Enrollment advances the generation. The browser signs in again
+        // before submitting the acceptance form.
+        let bearer = format!("{:064x}", Uuid::now_v7().as_u128());
+        let cookie = format!("{COOKIE_NAME}={bearer}");
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                      user_agent_summary,csrf_token,authorization_generation)
+             SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','fixture',$2,
+                    native_security_generation FROM accounts WHERE id=$3",
+        )
+        .bind(oteryn_identity::verify::token_hash(&bearer))
+        .bind(&csrf)
+        .bind(recipient)
+        .execute(pool)
+        .await?;
+
+        let post = |csrf| {
+            Request::post(&path)
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&token={token}")))
+        };
+        let rejected = app.clone().oneshot(post("bad")?).await?;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        let assigned = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM account_roles WHERE account_id=$1)",
+            )
+            .bind(recipient)
+            .fetch_one(pool)
+        };
+        assert!(!assigned().await?);
+
+        let accepted = app.clone().oneshot(post(&csrf)?).await?;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(accepted.into_body(), 32768).await?.to_vec())?;
+        assert_eq!(html.contains(&format!("/{lang}/login\"")), login);
+        assert_eq!(
+            html.contains(&crate::web::text(lang, "invite-accepted-paused")),
+            !login
+        );
+        assert!(assigned().await?);
+        assert_ne!(app.oneshot(post(&csrf)?).await?.status(), StatusCode::OK);
+        let accepts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='rbac.invitation.accepted'",
+        )
+        .bind(recipient)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(accepts, 1);
+    }
+    db.close().await;
+    Ok(())
+}

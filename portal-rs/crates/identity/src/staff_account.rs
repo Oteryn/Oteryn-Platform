@@ -52,6 +52,11 @@ impl std::fmt::Debug for Details {
 }
 
 impl Details {
+    pub fn requires_verification(&self, field: Field) -> bool {
+        matches!(field, Field::Email)
+            || (matches!(field, Field::Locale) && self.pending_verification)
+    }
+
     pub fn value(&self, field: Field) -> &str {
         match field {
             Field::Email => &self.email,
@@ -91,6 +96,8 @@ pub enum Error {
     BadInput,
     #[error("account field edit conflicts with current state")]
     Conflict,
+    #[error("verification delivery unavailable")]
+    VerificationDeliveryUnavailable,
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
 }
@@ -154,12 +161,16 @@ impl Edit {
         tx: &mut Transaction<'_, Postgres>,
         id: AccountId,
         current: &Details,
+        verification_delivery: bool,
     ) -> Result<bool, Error> {
         let previous = current.value(self.field);
         if previous == self.value
             || (matches!(self.field, Field::Email) && previous.eq_ignore_ascii_case(&self.value))
         {
             return Ok(false);
+        }
+        if current.requires_verification(self.field) && !verification_delivery {
+            return Err(Error::VerificationDeliveryUnavailable);
         }
         let statement = match self.field {
             Field::Email => {

@@ -2,6 +2,7 @@
 use crate::{
     AppState, Language,
     ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter},
+    register::OnboardingAvailability,
     session::{BrowserSession, SessionKey},
 };
 use askama::Template;
@@ -63,6 +64,7 @@ struct VerifyPage {
     key: &'static str,
     csrf: String,
     authenticated: bool,
+    onboarding: OnboardingAvailability,
     correction_enabled: bool,
 }
 impl VerifyPage {
@@ -78,12 +80,14 @@ pub(crate) async fn message(
     session: &BrowserSession,
     key: &'static str,
     status: StatusCode,
+    onboarding: OnboardingAvailability,
 ) -> Result<Response, StatusCode> {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
         authenticated: session.account_id().await.is_some(),
+        onboarding,
         correction_enabled: correction_enabled(),
         csrf: session
             .csrf_token()
@@ -122,7 +126,10 @@ async fn verification(
     State(state): State<AppState>,
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     Extension(language): Extension<Language>,
-    Extension(session): Extension<BrowserSession>,
+    (Extension(session), onboarding): (
+        Extension<BrowserSession>,
+        Option<Extension<OnboardingAvailability>>,
+    ),
     Extension(query): Extension<Token>,
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
@@ -143,6 +150,7 @@ async fn verification(
     {
         return Ok(error.response(language, false));
     }
+    let onboarding = onboarding.unwrap_or_default().0;
     let token = query.token.as_deref().unwrap_or_default();
     if method != axum::http::Method::POST {
         if verify::available(&state.db, token)
@@ -169,6 +177,7 @@ async fn verification(
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
+            onboarding,
         )
         .await;
     }
@@ -197,7 +206,14 @@ async fn verification(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
-            return message(language, &session, "verify-success", StatusCode::OK).await;
+            return message(
+                language,
+                &session,
+                "verify-success",
+                StatusCode::OK,
+                onboarding,
+            )
+            .await;
         }
         if let Some(code) = referral {
             session
@@ -215,13 +231,21 @@ async fn verification(
             .set(FLASH, &language.text("verify-success"))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        message(language, &session, "verify-success", StatusCode::OK).await
+        message(
+            language,
+            &session,
+            "verify-success",
+            StatusCode::OK,
+            onboarding,
+        )
+        .await
     } else {
         message(
             language,
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
+            onboarding,
         )
         .await
     }
@@ -257,6 +281,7 @@ struct ResendForm {
 async fn resend_form(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    onboarding: Option<Extension<OnboardingAvailability>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
         return Ok(crate::render(&ResendPage {
@@ -268,7 +293,14 @@ async fn resend_form(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         }));
     }
-    message(language, &session, "verify-resend", StatusCode::OK).await
+    message(
+        language,
+        &session,
+        "verify-resend",
+        StatusCode::OK,
+        onboarding.unwrap_or_default().0,
+    )
+    .await
 }
 async fn resend(
     State(state): State<AppState>,

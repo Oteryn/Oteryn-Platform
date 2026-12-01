@@ -70,3 +70,5 @@ revocation-sanction = Account restriction took effect
 revocation-staff-kick = Staff requested Game sign-out
 revocation-unavailable = This information is currently unavailable.
 revocation-kick-help = The portal records this request in the revocation stream.
+
+edit-delivery-paused = Verification email is temporarily unavailable. Try this edit again when delivery resumes.

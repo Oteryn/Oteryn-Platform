@@ -153,6 +153,19 @@ type RegisterSettings = (
 #[derive(Clone, Copy, Debug)]
 pub struct SignupAvailable(pub bool);
 
+/// Startup availability shared by browser onboarding routes and staff account edits.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OnboardingAvailability {
+    pub login: bool,
+    pub verification_delivery: bool,
+}
+
+impl OnboardingAvailability {
+    pub const fn signup(self) -> bool {
+        self.login && self.verification_delivery
+    }
+}
+
 async fn show(
     State(state): State<AppState>,
     Extension(language): Extension<Language>,
@@ -383,8 +396,16 @@ async fn submit(
 async fn inbox(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    onboarding: Option<Extension<OnboardingAvailability>>,
 ) -> Result<Response, StatusCode> {
-    super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await
+    super::verify::message(
+        language,
+        &session,
+        "verify-inbox",
+        StatusCode::OK,
+        onboarding.unwrap_or_default().0,
+    )
+    .await
 }
 
 fn allows_placeholder_editions() -> bool {

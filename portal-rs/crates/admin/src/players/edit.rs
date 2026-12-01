@@ -17,6 +17,9 @@ impl From<staff_account::Error> for Error {
         match error {
             staff_account::Error::BadInput => Self::BadInput,
             staff_account::Error::Conflict => Self::Conflict,
+            staff_account::Error::VerificationDeliveryUnavailable => {
+                Self::VerificationDeliveryUnavailable
+            }
             staff_account::Error::Storage(error) => Self::Storage(error),
         }
     }
@@ -35,11 +38,12 @@ async fn player_only(conn: &mut PgConnection, actor: Uuid, id: Uuid) -> Result<b
 }
 
 impl<A: AccountStateReader, I: Accounts> Players<A, I> {
-    pub(super) async fn editable_fields(
+    pub(super) async fn account_fields(
         &self,
         context: CheckContext,
         id: Uuid,
-    ) -> Result<Vec<(Field, String)>, Error> {
+        verification_delivery: bool,
+    ) -> Result<Vec<(Field, String, bool)>, Error> {
         let mut fields = Vec::new();
         for field in Field::ALL {
             match self.auth.check(context, permission(field)).await {
@@ -60,7 +64,13 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         };
         Ok(fields
             .into_iter()
-            .map(|field| (field, details.value(field).to_owned()))
+            .map(|field| {
+                (
+                    field,
+                    details.value(field).to_owned(),
+                    verification_delivery || !details.requires_verification(field),
+                )
+            })
             .collect())
     }
 
@@ -71,6 +81,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         field: Field,
         value: &str,
         reason: &str,
+        verification_delivery: bool,
     ) -> Result<bool, Error> {
         let field_permission = permission(field);
         self.check(context, Permission::ManageSupportTickets)
@@ -105,7 +116,9 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         let current = staff_account::details(&mut tx, id)
             .await?
             .ok_or(Error::Conflict)?;
-        let changed = edit.apply(&mut tx, id, &current).await?;
+        let changed = edit
+            .apply(&mut tx, id, &current, verification_delivery)
+            .await?;
         if changed {
             append(
                 &mut tx,

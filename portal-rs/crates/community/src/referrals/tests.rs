@@ -856,7 +856,11 @@ async fn referrals_http_real_router_session_csrf_locales_and_bad_input() {
         .layer(axum::middleware::from_fn_with_state(
             layer,
             oteryn_web::session::middleware,
-        ));
+        ))
+        .layer(Extension(oteryn_web::register::OnboardingAvailability {
+            login: true,
+            verification_delivery: true,
+        }));
     let response = app
         .clone()
         .oneshot(
@@ -1079,7 +1083,11 @@ async fn referrals_link_survives_real_session_rotation_and_reconciles_signup() {
         .layer(axum::middleware::from_fn_with_state(
             layer,
             oteryn_web::session::middleware,
-        ));
+        ))
+        .layer(Extension(oteryn_web::register::OnboardingAvailability {
+            login: true,
+            verification_delivery: true,
+        }));
     let path = format!("/en/referrals/{code}");
     let response = app
         .clone()
@@ -3345,5 +3353,195 @@ async fn referrals_http_submission_revalidates_session_after_delivery_write_wait
         assert_eq!(writes, (count, count));
         assert_eq!(response.status(), status);
     }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn referrals_browser_continuations_pause_without_saving_attribution() {
+    use oteryn_web::register::OnboardingAvailability;
+
+    let db = Database::open().await.expect("PostgreSQL required");
+    let owner = db.account().await;
+    let returning = db.account().await;
+    db.inactive(returning, 13).await;
+    db.campaign
+        .email(owner, &db.email(returning).await, Kind::Returning)
+        .await
+        .unwrap();
+    let returning_code: Uuid = sqlx::query_scalar(
+        "SELECT id FROM referral_email_invitations WHERE inviter_id=$1 AND kind='returning'",
+    )
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let new_code = db.campaign.link(owner).await.unwrap();
+    let app = |login, signup| {
+        web::router(db.campaign.clone()).layer(Extension(OnboardingAvailability {
+            login,
+            verification_delivery: signup,
+        }))
+    };
+    for (lang, code, destination, pause) in [
+        ("en", returning_code, "login", "login-paused"),
+        ("pl", returning_code, "login", "login-paused"),
+        ("en", new_code, "register", "signup-paused"),
+        ("pl", new_code, "register", "signup-paused"),
+    ] {
+        let path = format!("/{lang}/referrals/{code}");
+        let on = app(true, true);
+        let off = app(destination == "register", false);
+        let get = || Request::get(&path).body(Body::empty()).unwrap();
+        let response = on.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 32768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let hint = if destination == "login" {
+            "accept-hint-returning"
+        } else {
+            "accept-hint-new"
+        };
+        assert!(html.contains(&web::translate(lang, hint).unwrap()));
+        let csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let submit = |csrf| {
+            Request::post(&path)
+                .header("cookie", &cookie)
+                .header("origin", "https://portal.example.test")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))
+                .unwrap()
+        };
+        assert_eq!(
+            off.clone().oneshot(submit("bad")).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        for response in [
+            off.clone().oneshot(get()).await.unwrap(),
+            off.oneshot(submit(csrf)).await.unwrap(),
+        ] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key("location"));
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 32768)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains(&web::translate(lang, pause).unwrap()));
+            assert!(!html.contains("<form"));
+        }
+        if destination == "login" {
+            let account_path = format!("/{lang}/account/referrals");
+            for method in ["GET", "POST"] {
+                let request = || {
+                    Request::builder()
+                        .method(method)
+                        .uri(&account_path)
+                        .header("cookie", &cookie)
+                        .header("origin", "https://portal.example.test")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("kind=link&_csrf={csrf}")))
+                        .unwrap()
+                };
+                let paused = app(false, false).oneshot(request()).await.unwrap();
+                assert_eq!(paused.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!paused.headers().contains_key("location"));
+                let response = on.clone().oneshot(request()).await.unwrap();
+                assert_eq!(response.headers()["location"], format!("/{lang}/login"));
+            }
+        }
+        let bearer = cookie.split_once('=').unwrap().1;
+        let attribution = || {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT data->>'referral.code' FROM web_sessions WHERE id_hash=sha256(convert_to($1,'UTF8'))",
+            )
+            .bind(bearer)
+            .fetch_one(&db.pool)
+        };
+        assert_eq!(attribution().await.unwrap(), None);
+        for _ in 0..2 {
+            let response = on.clone().oneshot(submit(csrf)).await.unwrap();
+            assert_eq!(
+                response.headers()["location"],
+                format!("/{lang}/{destination}")
+            );
+        }
+        assert_eq!(attribution().await.unwrap(), Some(code.to_string()));
+    }
+    let bearer = format!("{:064x}", returning.as_u128());
+    let csrf = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                  user_agent_summary,csrf_token,authorization_generation)
+         SELECT sha256(convert_to($1,'UTF8')),id,now()+interval '1 hour',now()+interval '1 day',
+                'fixture',$2,native_security_generation FROM accounts WHERE id=$3",
+    )
+    .bind(&bearer)
+    .bind(&csrf)
+    .bind(returning)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
+    let path = format!("/pl/referrals/{returning_code}");
+    let off = app(false, false);
+    let response = off
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 32768)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(&web::translate("pl", "accept-hint").unwrap()));
+    let accepted = off
+        .oneshot(
+            Request::post(&path)
+                .header("cookie", &cookie)
+                .header("origin", "https://portal.example.test")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.headers()["location"], "/pl/account/referrals");
+    let inviter: Uuid = sqlx::query_scalar(
+        "SELECT inviter_id FROM referral_campaign_invitations WHERE invitee_id=$1",
+    )
+    .bind(returning)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(inviter, owner);
     db.close().await;
 }

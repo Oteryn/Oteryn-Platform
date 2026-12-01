@@ -70,3 +70,5 @@ revocation-sanction = Ograniczenie konta weszło w życie
 revocation-staff-kick = Obsługa zleciła wylogowanie z gry
 revocation-unavailable = Te informacje są obecnie niedostępne.
 revocation-kick-help = Portal zapisuje to zlecenie w strumieniu unieważnień.
+
+edit-delivery-paused = Wysyłka wiadomości weryfikacyjnych jest chwilowo niedostępna. Ponów zmianę po wznowieniu wysyłki.

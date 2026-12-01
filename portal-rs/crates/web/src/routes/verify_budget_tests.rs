@@ -587,3 +587,116 @@ async fn verification_carries_only_valid_anonymous_native_return()
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn verification_continuations_respect_login_and_delivery_switches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('paused@example.test','fixture','en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    verify::issue(&mut tx, id, "en").await?;
+    tx.commit().await?;
+    let token: String =
+        sqlx::query_scalar("SELECT payload->>'token' FROM outbox WHERE kind='email.verify'")
+            .fetch_one(&db.pool)
+            .await?;
+    let app = |login, verification_delivery| {
+        crate::router(
+            AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .layer(Extension(OnboardingAvailability {
+            login,
+            verification_delivery,
+        }))
+        .layer(Extension(ConnectInfo(std::net::SocketAddr::from((
+            [192, 0, 2, 77],
+            1234,
+        )))))
+    };
+    for (lang, language) in [("en", Language::En), ("pl", Language::Pl)] {
+        for (login, delivery) in [(false, true), (true, true), (false, false)] {
+            let response = app(login, delivery)
+                .oneshot(
+                    Request::get(format!("/{lang}/verify-email?token=invalid"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 32768)
+                    .await?
+                    .to_vec(),
+            )?;
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/login\"")),
+                login && delivery
+            );
+            assert_eq!(html.contains(&language.text("verify-login-paused")), !login);
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/verify-email/resend\"")),
+                delivery
+            );
+            assert_eq!(
+                html.contains(&language.text("verify-delivery-paused")),
+                !delivery
+            );
+        }
+    }
+
+    let path = format!("/pl/verify-email?token={token}");
+    let off = app(false, false);
+    let response = off
+        .clone()
+        .oneshot(Request::get(&path).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 32768)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or("csrf")?;
+    for (csrf, expected) in [("bad", StatusCode::FORBIDDEN), (csrf, StatusCode::OK)] {
+        assert_eq!(
+            off.clone()
+                .oneshot(
+                    Request::post(&path)
+                        .header("cookie", &cookie)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("_csrf={csrf}")))?
+                )
+                .await?
+                .status(),
+            expected,
+        );
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(status, "active");
+    let replay = app(true, true)
+        .oneshot(Request::get(&path).body(Body::empty())?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    db.close().await
+}

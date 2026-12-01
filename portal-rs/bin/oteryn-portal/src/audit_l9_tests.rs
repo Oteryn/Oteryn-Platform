@@ -468,7 +468,7 @@ async fn signup_delivery_controls_localized_links_and_forms() -> Result {
             },
             oteryn_web::chrome::middleware,
         ));
-        let app = crate::registration_delivery::admission(app, delivery, signup);
+        let app = crate::registration_delivery::admission(app, delivery, login);
         for locale in ["en", "pl"] {
             let guide = app
                 .clone()
@@ -1161,8 +1161,8 @@ async fn missing_mail_refuses_admission() -> Result {
         .execute(&db.pool)
         .await?;
     let delivery = crate::registration_delivery::ready(db.pool.clone());
-    let signup = oteryn_identity::login::enabled() && delivery;
-    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
+    let login = oteryn_identity::login::enabled();
+    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, login);
     let body = registration_body(
         &app,
         &db.pool,

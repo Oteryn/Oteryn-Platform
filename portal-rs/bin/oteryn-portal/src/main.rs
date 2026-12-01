@@ -537,10 +537,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_atlas::delivery::configured_router(db.clone()));
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
-            navigation.login = oteryn_identity::login::enabled();
+            let login = oteryn_identity::login::enabled();
+            navigation.login = login;
             let delivery = registration_delivery::ready(db.clone());
-            let signup = navigation.login && delivery;
-            navigation.registration = signup;
+            navigation.registration = login && delivery;
             navigation.account = true; // The account menu also serves the independent account routes.
             oteryn_identity::navigation::register(&mut navigation);
             oteryn_characters::navigation::register(&mut navigation);
@@ -568,7 +568,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
-            let app = registration_delivery::admission(app, delivery, signup);
+            let app = registration_delivery::admission(app, delivery, login);
             let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
             let app = match turnstile {

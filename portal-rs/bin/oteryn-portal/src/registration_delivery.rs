@@ -267,8 +267,8 @@ mod tests {
         ] {
             let app = admission(
                 Router::new().fallback(
-                    |method: Method, Extension(signup): Extension<oteryn_web::register::SignupAvailable>| async move {
-                        if method == Method::GET && !signup.0 {
+                    |method: Method, uri: axum::http::Uri, Extension(signup): Extension<oteryn_web::register::SignupAvailable>| async move {
+                        if method == Method::GET && uri.path().ends_with("/register") && !signup.0 {
                             StatusCode::SERVICE_UNAVAILABLE
                         } else {
                             StatusCode::OK
@@ -276,13 +276,17 @@ mod tests {
                     },
                 ),
                 delivery,
-                delivery && login,
+                login,
             );
             for prefix in ["", "/en", "/pl"] {
                 for (method, path, expected) in [
                     ("POST", "/register", signup),
                     ("GET", "/register", signup),
                     ("POST", "/verify-email/correct", correction),
+                    ("GET", "/verify-email/correct", correction),
+                    ("POST", "/verify-email/resend", correction),
+                    ("GET", "/verify-email/resend", correction),
+                    ("GET", "/verify-email", StatusCode::OK),
                     ("POST", "/verify-email", StatusCode::OK),
                 ] {
                     let result = app
@@ -489,7 +493,12 @@ pub fn ready(pool: PgPool) -> bool {
 
 /// Apply the same startup decision used by navigation. Keep delivery-dependent
 /// writes outside browser body/session processing when their consumer is off.
-pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Router {
+pub fn admission(app: axum::Router, delivery: bool, login: bool) -> axum::Router {
+    let onboarding = oteryn_web::register::OnboardingAvailability {
+        login,
+        verification_delivery: delivery,
+    };
+    let signup = onboarding.signup();
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| async move {
             use axum::{
@@ -498,18 +507,18 @@ pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Route
             };
             let path = request.uri().path();
             let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
-            if request.method() == Method::POST
-                && ((!signup && registration)
-                    || (!delivery
-                        && matches!(
-                            path,
-                            "/verify-email/resend"
-                                | "/pl/verify-email/resend"
-                                | "/en/verify-email/resend"
-                                | "/verify-email/correct"
-                                | "/pl/verify-email/correct"
-                                | "/en/verify-email/correct"
-                        )))
+            if (!signup && registration && request.method() == Method::POST)
+                || (!delivery
+                    && matches!(*request.method(), Method::GET | Method::HEAD | Method::POST)
+                    && matches!(
+                        path,
+                        "/verify-email/resend"
+                            | "/pl/verify-email/resend"
+                            | "/en/verify-email/resend"
+                            | "/verify-email/correct"
+                            | "/pl/verify-email/correct"
+                            | "/en/verify-email/correct"
+                    ))
             {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -523,4 +532,5 @@ pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Route
     .layer(axum::Extension(oteryn_web::register::SignupAvailable(
         signup,
     )))
+    .layer(axum::Extension(onboarding))
 }

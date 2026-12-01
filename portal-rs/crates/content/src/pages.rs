@@ -117,7 +117,7 @@ impl PublicActions {
         }
     }
 
-    fn allows(self, href: &str, signup_available: bool) -> bool {
+    fn allows(self, href: &str, signup_available: bool, login_available: bool) -> bool {
         let path = href.split(['?', '#']).next().unwrap_or_default();
         let local = path
             .strip_prefix("/en/")
@@ -132,6 +132,8 @@ impl PublicActions {
             self.password_reset
         } else if local == "register" {
             signup_available
+        } else if local == "login" {
+            login_available
         } else {
             true
         }
@@ -329,13 +331,14 @@ async fn show_page(
             let draft_notice = legal_notice(lang, slug, &version, &title, &body);
             let rendered = match slug {
                 "support" | "report-a-bug" | "server-information" | "faq-account-access"
-                | "faq-ticket-replies" => render_public_markdown(&body, state.actions, true),
+                | "faq-ticket-replies" => render_public_markdown(&body, state.actions, true, true),
                 "getting-started" => render_public_markdown(
                     &body,
                     state.actions,
                     chrome
                         .as_ref()
                         .is_some_and(|chrome| chrome.registration_mounted),
+                    chrome.as_ref().is_some_and(|chrome| chrome.login_mounted),
                 ),
                 _ => render_markdown(&body),
             };
@@ -453,6 +456,7 @@ fn render_public_markdown(
     markdown: &str,
     actions: PublicActions,
     signup_available: bool,
+    login_available: bool,
 ) -> String {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -464,7 +468,7 @@ fn render_public_markdown(
                 blocks.push((events.len(), false));
             }
             Event::Start(Tag::Link { dest_url, .. })
-                if !actions.allows(dest_url, signup_available) =>
+                if !actions.allows(dest_url, signup_available, login_available) =>
             {
                 if let Some((_, blocked)) = blocks.last_mut() {
                     *blocked = true;
@@ -485,7 +489,8 @@ fn render_public_markdown(
     pulldown_cmark::html::push_html(&mut html, events.into_iter());
     ammonia::Builder::default()
         .attribute_filter(move |_, attr, value| {
-            (attr != "href" || actions.allows(value, signup_available)).then_some(value.into())
+            (attr != "href" || actions.allows(value, signup_available, login_available))
+                .then_some(value.into())
         })
         .clean(&html)
         .to_string()

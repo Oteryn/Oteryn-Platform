@@ -51,6 +51,7 @@
 <section class="op-stack">
   <h2>{{ self.t("edit-title") }}</h2>
   {% for field in edit_fields %}
+  {% if field.editable %}
   <form method="post" action="/admin/players/{{ row.id }}" class="op-stack">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <div class="op-field">
@@ -79,6 +80,10 @@
     </div>
     <button class="op-button" name="action" value="edit-{{ field.key }}" aria-labelledby="save-{{ field.key }} edit-{{ field.key }}-label" id="save-{{ field.key }}">{{ self.t("edit-save") }}</button>
   </form>
+  {% else %}
+  <dl><dt>{{ field.label }}</dt><dd>{{ field.value }}</dd></dl>
+  <p>{{ self.t("edit-delivery-paused") }}</p>
+  {% endif %}
   {% endfor %}
 </section>
 {% endif %}

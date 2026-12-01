@@ -2406,7 +2406,8 @@ async fn postgres_targeted_search_and_account_field_edits() {
                 db.target,
                 Field::DisplayName,
                 "Alina",
-                "ticket review"
+                "ticket review",
+                true,
             )
             .await,
         Err(Error::Authorization(crate::rbac::Error::Denied))
@@ -2420,7 +2421,8 @@ async fn postgres_targeted_search_and_account_field_edits() {
                 db.target,
                 Field::DisplayName,
                 " Alina Żółć ",
-                "ticket review"
+                "ticket review",
+                true,
             )
             .await
             .unwrap()
@@ -2432,14 +2434,22 @@ async fn postgres_targeted_search_and_account_field_edits() {
                 db.target,
                 Field::DisplayName,
                 "Alina Żółć",
-                "ticket review"
+                "ticket review",
+                true,
             )
             .await
             .unwrap()
     );
     assert!(matches!(
         players
-            .edit(support, db.target, Field::Locale, "pl", "ticket review")
+            .edit(
+                support,
+                db.target,
+                Field::Locale,
+                "pl",
+                "ticket review",
+                true
+            )
             .await,
         Err(Error::Authorization(crate::rbac::Error::Denied))
     ));
@@ -2450,7 +2460,8 @@ async fn postgres_targeted_search_and_account_field_edits() {
                 db.approver,
                 Field::DisplayName,
                 "Alina",
-                "ticket review"
+                "ticket review",
+                true,
             )
             .await,
         Err(Error::Denied)
@@ -2468,7 +2479,9 @@ async fn postgres_targeted_search_and_account_field_edits() {
         (Field::DisplayName, "Alina", " "),
     ] {
         assert!(matches!(
-            players.edit(admin, db.target, field, value, reason).await,
+            players
+                .edit(admin, db.target, field, value, reason, true)
+                .await,
             Err(Error::BadInput)
         ));
     }
@@ -2479,7 +2492,8 @@ async fn postgres_targeted_search_and_account_field_edits() {
                 db.target,
                 Field::Email,
                 "playerxname@example.invalid",
-                "ticket review"
+                "ticket review",
+                true,
             )
             .await,
         Err(Error::Conflict)
@@ -2491,7 +2505,8 @@ async fn postgres_targeted_search_and_account_field_edits() {
                 db.target,
                 Field::PublicStatusVisible,
                 "true",
-                "ticket review"
+                "ticket review",
+                true,
             )
             .await
             .unwrap()
@@ -2503,7 +2518,8 @@ async fn postgres_targeted_search_and_account_field_edits() {
                 db.target,
                 Field::Email,
                 " corrected@EXAMPLE.invalid ",
-                "ticket review"
+                "ticket review",
+                true,
             )
             .await
             .unwrap()
@@ -2540,7 +2556,7 @@ async fn postgres_targeted_search_and_account_field_edits() {
     );
     assert!(
         players
-            .edit(admin, db.target, Field::Locale, "pl", "ticket review")
+            .edit(admin, db.target, Field::Locale, "pl", "ticket review", true)
             .await
             .unwrap()
     );
@@ -2566,14 +2582,14 @@ async fn postgres_targeted_search_and_account_field_edits() {
     for _ in 0..3 {
         assert!(
             !players
-                .edit(admin, db.target, Field::Locale, "pl", "ticket review")
+                .edit(admin, db.target, Field::Locale, "pl", "ticket review", true)
                 .await
                 .unwrap()
         );
     }
     assert!(matches!(
         players
-            .edit(admin, db.target, Field::Locale, "en", "ticket review")
+            .edit(admin, db.target, Field::Locale, "en", "ticket review", true)
             .await,
         Err(Error::RateLimited)
     ));
@@ -2713,5 +2729,244 @@ async fn backlog_pg_mfa_approval_rolls_back_when_evidence_expires_during_audit()
         .approve_reset(context(db.approver), db.target, request)
         .await
         .unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staff_email_edit_waits_for_verification_delivery() {
+    staff_contact_edit_waits_for_delivery(false).await;
+}
+
+#[tokio::test]
+async fn postgres_pending_locale_edit_waits_for_verification_delivery() {
+    staff_contact_edit_waits_for_delivery(true).await;
+}
+
+async fn staff_contact_edit_waits_for_delivery(pending: bool) {
+    use axum::Extension;
+    use oteryn_web::register::OnboardingAvailability;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    for (id, email, verified) in [
+        (db.target, "existing@example.invalid", !pending),
+        (db.approver, "staff@example.invalid", true),
+    ] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'fixture',CASE WHEN $3 THEN 'active' ELSE 'pending_verification' END,
+                    'en',CASE WHEN $3 THEN now() END)",
+        )
+        .bind(id)
+        .bind(email)
+        .bind(verified)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let before = if pending {
+        let mut tx = db.pool.begin().await.unwrap();
+        oteryn_identity::verify::issue(&mut tx, db.target, "en")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        1
+    } else {
+        crate::test_staff::proof(&db.pool, db.target).await.unwrap();
+        0
+    };
+    let app = |verification_delivery, account| {
+        http::router(
+            db.pool.clone(),
+            Flags {
+                players: true,
+                ..Default::default()
+            },
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            KickBrowser { account, mfa: true },
+            Staff,
+            IdentityAccounts {
+                accounts: oteryn_identity::accounts::Accounts {
+                    pool: db.pool.clone(),
+                },
+                projection: None,
+            },
+        )
+        .layer(Extension(OnboardingAvailability {
+            login: true,
+            verification_delivery,
+        }))
+    };
+    let path = format!("/admin/players/{}", db.target);
+    let field = if pending { "locale" } else { "email" };
+    let (lang, value) = if pending {
+        ("pl", "pl")
+    } else {
+        ("en", "new%40example.invalid")
+    };
+    let enabled = app(true, db.approver);
+    let disabled = app(false, db.approver);
+    let (cookie, csrf) = kick_session(enabled.clone(), &path).await;
+    for (app, delivery) in [(disabled.clone(), false), (enabled.clone(), true)] {
+        let response = app
+            .oneshot(
+                Request::get(&path)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), 100000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("existing@example.invalid"));
+        assert_eq!(body.contains("id=\"edit-email\""), delivery);
+        assert_eq!(body.contains("id=\"edit-locale\""), delivery || !pending);
+    }
+    let post = |csrf, value| {
+        Request::post(&path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("accept-language", lang)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "action=edit-{field}&value={value}&reason=Ticket+review&_csrf={csrf}"
+            )))
+            .unwrap()
+    };
+    let state = || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT jsonb_build_object(
+           'account',to_jsonb(a),
+           'tokens',(SELECT jsonb_agg(to_jsonb(t) ORDER BY t.created_at) FROM account_email_tokens t WHERE t.account_id=$1),
+           'sessions',(SELECT count(*) FROM web_sessions WHERE account_id=$1),
+           'mail',(SELECT count(*) FROM outbox WHERE kind='email.verify'),
+           'audit',(SELECT count(*) FROM audit_log WHERE action='players.account.edited' AND target=$1::uuid::text))
+         FROM accounts a WHERE id=$1",
+    ).bind(db.target).fetch_one(&db.pool)
+    };
+    let original = state().await.unwrap();
+    for (app, csrf, value, expected) in [
+        (disabled.clone(), "bad", value, StatusCode::FORBIDDEN),
+        (disabled.clone(), &csrf, "invalid", StatusCode::BAD_REQUEST),
+        (app(false, db.support), &csrf, value, StatusCode::FORBIDDEN),
+        (disabled, &csrf, value, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app.oneshot(post(csrf, value)).await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::SERVICE_UNAVAILABLE {
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            let message = if pending {
+                "Wysyłka wiadomości weryfikacyjnych jest chwilowo niedostępna."
+            } else {
+                "Verification email is temporarily unavailable."
+            };
+            assert!(html.contains(message));
+        }
+        assert_eq!(state().await.unwrap(), original);
+    }
+    sqlx::query("ALTER TABLE outbox ADD CONSTRAINT verification_fixture CHECK (kind <> 'email.verify') NOT VALID")
+        .execute(&db.pool).await.unwrap();
+    let response = enabled.clone().oneshot(post(&csrf, value)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        state().await.unwrap(),
+        original,
+        "outbox failure must roll back the edit"
+    );
+    sqlx::query("ALTER TABLE outbox DROP CONSTRAINT verification_fixture")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    for expected in ["?edited=true", "?edited=false"] {
+        let response = enabled.clone().oneshot(post(&csrf, value)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], format!("{path}{expected}"));
+    }
+    let result = state().await.unwrap();
+    assert_eq!(result["mail"], before + 1);
+    assert_eq!(result["audit"], 1);
+    assert_eq!(result["account"]["status"], "pending_verification");
+    assert_eq!(result["sessions"], 0);
+    let mail: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT o.payload->>'locale',t.used_at IS NULL FROM outbox o
+         JOIN account_email_tokens t ON t.token_hash=sha256(convert_to(o.payload->>'token','UTF8'))
+         WHERE o.kind='email.verify' AND t.account_id=$1 ORDER BY t.created_at",
+    )
+    .bind(db.target)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    if pending {
+        assert_eq!(result["account"]["locale"], "pl");
+        assert_eq!(mail, [("en".into(), false), ("pl".into(), true)]);
+
+        // An account verification can commit while a locale edit waits for the
+        // account lock. Decide with the state read after acquiring that lock.
+        let mut verification = db.pool.begin().await.unwrap();
+        let writer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *verification)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE accounts SET status='active',email_verified_at=now() WHERE id=$1")
+            .bind(db.target)
+            .execute(&mut *verification)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE account_email_tokens SET used_at=now() WHERE account_id=$1 AND used_at IS NULL",
+        )
+        .bind(db.target)
+        .execute(&mut *verification)
+        .await
+        .unwrap();
+        let edit = tokio::spawn(app(false, db.approver).oneshot(post(&csrf, "en")));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                ).bind(writer).fetch_one(&db.pool).await.unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("locale edit waits for account lock");
+        verification.commit().await.unwrap();
+        assert_eq!(edit.await.unwrap().unwrap().status(), StatusCode::SEE_OTHER);
+        let after_verification = state().await.unwrap();
+        assert_eq!(after_verification["account"]["status"], "active");
+        assert_eq!(after_verification["account"]["locale"], "en");
+        assert_eq!(after_verification["mail"], before + 1);
+        assert_eq!(after_verification["audit"], 2);
+    } else {
+        assert_eq!(result["account"]["email"], "new@example.invalid");
+        let generation = original["account"]["native_security_generation"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            result["account"]["native_security_generation"],
+            generation + 1
+        );
+        assert_eq!(mail, [("en".into(), true)]);
+    }
     db.close().await;
 }

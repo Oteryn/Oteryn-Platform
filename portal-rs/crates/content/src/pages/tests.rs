@@ -1742,3 +1742,60 @@ async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn 
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn start_filters_published_login_instructions_when_login_is_off()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (root, pool, schema) = pages_database().await?.ok_or("test database required")?;
+    let original: Vec<String> = sqlx::query_scalar(
+        "SELECT e.body FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+         WHERE p.slug='getting-started' ORDER BY e.locale",
+    )
+    .fetch_all(&pool)
+    .await?;
+    for (lang, body) in ["en", "pl"].into_iter().zip(&original) {
+        assert!(body.contains(&format!("/{lang}/login")));
+    }
+    for login in [false, true] {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = login;
+        registry.registration = login;
+        let app = router(pool.clone()).layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry,
+                sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/{lang}/start")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+            for path in ["login", "register"] {
+                assert_eq!(html.contains(&format!("href=\"/{lang}/{path}\"")), login);
+            }
+            for path in ["rules", "server-information", "faq"] {
+                assert!(html.contains(&format!("href=\"/{lang}/{path}\"")));
+            }
+            for (key, visible) in [
+                ("onboarding-login-paused", !login),
+                ("onboarding-first-login", login),
+            ] {
+                assert_eq!(html.contains(&oteryn_ui::text(lang, key)), visible);
+            }
+        }
+    }
+    let after: Vec<String> = sqlx::query_scalar(
+        "SELECT e.body FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+         WHERE p.slug='getting-started' ORDER BY e.locale",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(after, original);
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
