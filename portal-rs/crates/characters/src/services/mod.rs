@@ -140,6 +140,21 @@ impl Services {
         )
         .with_coin_maturity(self.coin_maturity)
     }
+    pub(crate) async fn reconcile_reserved_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        settlement: Uuid,
+        payer: Uuid,
+        reservation: Uuid,
+        committed: bool,
+    ) -> Result<&'static str, Error> {
+        self.wallet()
+            .reconcile_own_use_in(tx, settlement, payer, reservation, committed)
+            .await
+            .map_err(wallet_error)?;
+        Ok(if committed { "SETTLED" } else { "RELEASED" })
+    }
+
     /// The actor comes exclusively from the authenticated server session. All writes
     /// including coin reservation and command issuance share this transaction.
     pub async fn request(
@@ -290,13 +305,34 @@ impl Services {
         restore_lock(&mut tx).await?;
         // Locate immutable ownership without a row lock, then prepare identity
         // and the shared publication protocol before retaining the command.
-        let account: Uuid = sqlx::query_scalar(
-            "SELECT account_id FROM character_service_orders WHERE operation_id=$1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let order_account = || {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT account_id FROM character_service_orders WHERE operation_id=$1",
+            )
+            .bind(id)
+        };
+        let Some(account) = order_account().fetch_optional(&mut *tx).await? else {
+            sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+                .execute(&mut *tx)
+                .await?;
+            if order_account().fetch_optional(&mut *tx).await?.is_some() {
+                // Issuance committed while we waited. Retry with the account lock first.
+                return Err(Error::Unavailable);
+            }
+            // A wrong-version receipt for a known command is still refused,
+            // but only an absent intent warrants the restore alarm.
+            let known: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT FROM character_commands WHERE id=$1)")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if known {
+                return Err(Error::NotFound);
+            }
+            crate::restore::Restore::alarm_missing_intent(&mut tx, id).await?;
+            tx.commit().await?;
+            return Err(Error::NotFound);
+        };
         sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
             .bind(account)
             .execute(&mut *tx)
@@ -312,12 +348,12 @@ impl Services {
         }
         let intent: String = row.try_get("intent_json")?;
         wire::validate_binding(&v, &intent)?;
-        if let Some(existing) = row.try_get::<Option<String>, _>("receipt_json")? {
-            return if existing.as_bytes() == raw {
-                Ok(())
-            } else {
-                Err(Error::Conflict)
-            };
+        let existing: Option<String> = row.try_get("receipt_json")?;
+        if existing
+            .as_ref()
+            .is_some_and(|stored| stored.as_bytes() == raw)
+        {
+            return Ok(());
         }
         let generation = wire::number(wire::string(&v, "recovery_generation")?, false)?;
         let latest: Option<String> = sqlx::query_scalar(
@@ -326,6 +362,19 @@ impl Services {
         .fetch_one(&mut *tx)
         .await?;
         if latest.is_some_and(|g| format!("{generation:020}") < g) {
+            sqlx::query(
+                "INSERT INTO character_restore_queue(operation_id,account_id,reason)
+                 VALUES ($1,$2,'character_authority.command_receipt_lost_to_restore')
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Err(Error::Conflict);
+        }
+        if existing.is_some() {
             return Err(Error::Conflict);
         }
         let committed = wire::string(&v, "outcome")? == "COMMITTED";
@@ -339,18 +388,16 @@ impl Services {
         }
         if !contradictory && !row.try_get::<bool, _>("held")? {
             if financial == "RESERVED" {
-                let reservation: Uuid = row.try_get("reservation_id")?;
-                self.wallet()
-                    .reconcile_own_use_in(
+                next = self
+                    .reconcile_reserved_in(
                         &mut tx,
                         row.try_get("settlement_id")?,
                         account,
-                        reservation,
+                        row.try_get("reservation_id")?,
                         committed,
                     )
-                    .await
-                    .map_err(wallet_error)?;
-                next = if committed { "SETTLED" } else { "RELEASED" }.into();
+                    .await?
+                    .into();
             } else if financial == "SETTLED" && !committed {
                 // Only the existing restore trigger can reopen a terminal receipt.
                 let reopened:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_restore_reopens WHERE operation_id=$1 AND new_receipt_id IS NULL)").bind(id).fetch_one(&mut *tx).await?;

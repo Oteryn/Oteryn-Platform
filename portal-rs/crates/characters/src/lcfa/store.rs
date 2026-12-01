@@ -231,8 +231,36 @@ impl Projection {
                 return Ok(AccountView::empty(ReadState::Invalid));
             }
         }
-        let rows = sqlx::query("SELECT character_id, world_id, name, availability FROM account_characters WHERE account_id = $1 ORDER BY character_id")
-            .bind(account.0).fetch_all(&mut *tx).await?;
+        // A committed transfer can arrive before either account republishes.
+        // Keep the row only once the current buyer's snapshot covers the receipt.
+        let rows = sqlx::query(
+            "SELECT c.character_id,c.world_id,c.name,c.availability
+             FROM account_characters c JOIN account_character_snapshots s USING(account_id)
+             LEFT JOIN LATERAL (
+                 SELECT t.id,t.target_account_id,
+                        (t.receipt_json::jsonb->>'projection_epoch')::numeric AS epoch,
+                        (t.receipt_json::jsonb->>'to_projection_revision')::numeric AS revision
+                 FROM character_commands t
+                 WHERE $2 AND t.command='TransferCharacterOwnership' AND t.state='TERMINAL'
+                   AND t.binding_json::jsonb->>'character_id'=c.character_id::text
+                   AND t.receipt_json::jsonb->>'character_id'=c.character_id::text
+                   AND t.receipt_json::jsonb->>'outcome'='COMMITTED'
+                 ORDER BY epoch DESC,(t.receipt_json::jsonb->>'character_revision')::numeric DESC,
+                          t.source_revision DESC
+                 LIMIT 1
+             ) transfer ON true
+             WHERE c.account_id=$1 AND (
+                 transfer.id IS NULL OR (
+                     transfer.target_account_id=c.account_id
+                     AND (s.projection_epoch::numeric,s.projection_revision::numeric)
+                         >= (transfer.epoch,transfer.revision)
+                 )
+             ) ORDER BY c.character_id",
+        )
+        .bind(account.0)
+        .bind(require_unique)
+        .fetch_all(&mut *tx)
+        .await?;
         let mut characters = Vec::with_capacity(rows.len());
         for row in rows {
             characters.push(CharacterSummary {

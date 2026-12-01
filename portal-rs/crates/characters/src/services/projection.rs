@@ -193,8 +193,25 @@ impl Services {
         let Ok(mut tx) = self.pool.begin().await else {
             return false;
         };
-        let available = self.owner_state(&mut tx, account, character).await.is_ok();
+        let available = self.owner_view(&mut tx, account, character).await.is_ok();
         tx.rollback().await.is_ok() && available
+    }
+
+    pub(super) async fn owner_view(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: Uuid,
+    ) -> Result<State, Error> {
+        let active: Option<bool> =
+            sqlx::query_scalar("SELECT status='active' FROM accounts WHERE id=$1 FOR SHARE")
+                .bind(account)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if active != Some(true) {
+            return Err(Error::Denied);
+        }
+        self.owner_state(tx, account, character).await
     }
 
     pub(super) async fn owner_state(

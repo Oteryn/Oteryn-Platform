@@ -22,7 +22,7 @@ use uuid::Uuid;
 type FactReader<T> =
     Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = Option<T>> + Send>> + Send + Sync>;
 
-type OutfitReader =
+type CharacterLinkReader =
     Arc<dyn Fn(Uuid, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 /// Host-owned, read-only evidence for the authenticated overview account.
@@ -30,7 +30,8 @@ type OutfitReader =
 pub struct Readers {
     pub game_login: Option<FactReader<String>>,
     pub premium_days: Option<FactReader<i32>>,
-    pub outfit: Option<OutfitReader>,
+    pub outfit: Option<CharacterLinkReader>,
+    pub public_profile: Option<CharacterLinkReader>,
 }
 
 impl std::fmt::Debug for Readers {
@@ -398,6 +399,15 @@ async fn load(
                 .as_ref()
                 .and_then(|p| p.vocation.as_deref())
                 .and_then(game::vocation_key);
+            let profile_link = if public_profiles
+                && available
+                && let Some(lookup) = readers.and_then(|readers| readers.public_profile.as_ref())
+                && lookup(character, c.name.clone()).await
+            {
+                Some(format!("/{lang}/characters/{name}"))
+            } else {
+                None
+            };
             characters.push(Character {
                 name: c.name,
                 world: world_names
@@ -410,8 +420,7 @@ async fn load(
                     "unavailable"
                 }),
                 main: main == Some(character),
-                profile: (public_profiles && available)
-                    .then(|| format!("/{lang}/characters/{name}")),
+                profile: profile_link,
                 level: level.map_or_else(|| t("unavailable"), |n| n.to_string()),
                 vocation: t(vocation.unwrap_or("unavailable")),
                 observed: profile

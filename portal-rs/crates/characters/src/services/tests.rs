@@ -1805,6 +1805,62 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert!(html.contains("Reserved coins charged · 70 coins"));
     assert!(!html.contains("name=\"requested_name\""));
 
+    s.ingest(
+        snapshot(a, c, 2, 9, "ACTIVE", None, current(&db.pool).await).as_bytes(),
+        false,
+    )
+    .await
+    .unwrap();
+    let eligible = public_app
+        .clone()
+        .oneshot(public_get(&service_path))
+        .await
+        .unwrap();
+    let eligible = to_bytes(eligible.into_body(), 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&eligible).contains("name=\"requested_name\""));
+
+    // An email-change hold stops new submissions while the verified owner can
+    // still open the link from the roster and read the existing order.
+    sqlx::query(
+        "UPDATE accounts SET email_change_blocked_until=now()+interval '1 hour' WHERE id=$1",
+    )
+    .bind(a)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let overview = public_app
+        .clone()
+        .oneshot(public_get("/account"))
+        .await
+        .unwrap();
+    let overview = to_bytes(overview.into_body(), 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&overview).contains(&service_path));
+    let held = public_app
+        .clone()
+        .oneshot(public_get(&service_path))
+        .await
+        .unwrap();
+    assert_eq!(held.status(), StatusCode::OK);
+    let held = to_bytes(held.into_body(), 65536).await.unwrap();
+    let held = String::from_utf8_lossy(&held);
+    assert!(held.contains("Reserved coins charged · 70 coins"));
+    assert!(!held.contains("<form"));
+    assert_eq!(
+        public_app
+            .clone()
+            .oneshot(public_post())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE accounts SET email_change_blocked_until=DEFAULT WHERE id=$1")
+        .bind(a)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(balance(&s, a).await, (30, 0));
+
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
         .bind(a)
         .execute(&db.pool)
@@ -2484,6 +2540,337 @@ async fn fx_identity_conflict_holds_reservation() {
         Err(Error::Conflict)
     ));
     assert_eq!(balance(&s, a).await, (30, 70));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_v2_receipt_refusals_record_restore_alarms_once() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let services = Services::new(db.pool.clone(), settings());
+    let payer = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&services, payer, character, 100).await;
+    let command = services.request(payer, rename(character)).await.unwrap();
+    let stale = receipt(&command, false, 3);
+    let missing_id = Uuid::now_v7();
+    let missing = stale.replace(&command.operation_id.to_string(), &missing_id.to_string());
+    let app = router(services.clone(), identities());
+    let path = "/internal/v2/game-auth/character-commands/receipt";
+    assert_eq!(
+        http(app.clone(), path, &missing, 2).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http(app.clone(), path, "{}", 1).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let restore = restore_services(&services);
+    assert!(restore.queue().await.unwrap().is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            http(app.clone(), path, &missing, 1).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let other = Uuid::now_v7();
+    let other_character = Uuid::now_v7();
+    seed(&services, other, other_character, 100).await;
+    let exact = services
+        .request(
+            other,
+            Request {
+                accepted_price: None,
+                request_id: Uuid::now_v7(),
+                character_id: other_character,
+                action: Action::Schedule,
+            },
+        )
+        .await
+        .unwrap();
+    let remembered = receipt(&exact, false, 2);
+    services.receive(remembered.as_bytes()).await.unwrap();
+    restore
+        .notice(service_restore_notice().as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        http(app.clone(), path, &remembered, 1).await.0,
+        StatusCode::OK
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            http(app.clone(), path, &stale, 1).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(balance(&services, payer).await, (30, 70));
+    let current = receipt(&command, false, 4);
+    assert_eq!(http(app.clone(), path, &current, 1).await.0, StatusCode::OK);
+    assert_eq!(http(app, path, &current, 1).await.0, StatusCode::OK);
+    assert_eq!(balance(&services, payer).await, (100, 0));
+    let alarms = restore.queue().await.unwrap();
+    assert_eq!(alarms.len(), 2);
+    assert!(alarms.iter().any(|q| q.operation_id == Some(missing_id)
+        && q.reason == "character_authority.command_receipt_without_intent"));
+    assert!(
+        alarms
+            .iter()
+            .any(|q| q.operation_id == Some(command.operation_id)
+                && q.reason == "character_authority.command_receipt_lost_to_restore")
+    );
+    db.close().await;
+}
+
+fn restore_services(services: &Services) -> crate::restore::Restore {
+    crate::restore::Restore::new(
+        services.pool.clone(),
+        crate::restore::Settings {
+            enabled: true,
+            source_authority: COMMAND_AUTHORITY.into(),
+            exchange_available: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn service_restore_notice() -> String {
+    include_str!("../restore/fixtures/notice.json")
+        .replace(
+            "018f2a10-0000-7000-8000-000000000001",
+            &Uuid::now_v7().to_string(),
+        )
+        .replace("oteryn-game-eu1", COMMAND_AUTHORITY)
+}
+
+#[tokio::test]
+async fn postgres_staff_resolves_paid_conflicts_from_current_replacement_receipts() {
+    use crate::restore::operator::{Decision, Error as ReviewError, Operator, Recorded};
+    const TEST: &str =
+        "services::tests::postgres_staff_resolves_paid_conflicts_from_current_replacement_receipts";
+    if std::env::var_os("OTERYN_TEST_RESTORE_PAID_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("OTERYN_TEST_RESTORE_PAID_CHILD", "1")
+            .env("OTERYN_WALLET_ENABLED", "true")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let services = Services::new(db.pool.clone(), settings());
+    let staff = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+                 VALUES($1,'restore-operator@example.test','test','active','en')",
+    )
+    .bind(staff)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(staff)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let operator = Operator::new(db.pool.clone(), true);
+    let mut operations = Vec::new();
+    for committed in [false, true] {
+        let payer = Uuid::now_v7();
+        let character = Uuid::now_v7();
+        seed(&services, payer, character, 100).await;
+        let command = services.request(payer, rename(character)).await.unwrap();
+        let conflict = receipt(&command, false, 3)
+            .replace("CHAR_CMD_INTENT_EXPIRED", "CHAR_CMD_OPERATION_CONFLICT");
+        services.receive(conflict.as_bytes()).await.unwrap();
+        let review = operator
+            .inspect(staff, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|review| review.operation_id == Some(command.operation_id))
+            .unwrap();
+        assert!(matches!(
+            operator
+                .record(staff, review.id, &review.version, Decision::Resolve)
+                .await,
+            Err(ReviewError::MissingEvidence)
+        ));
+        operations.push((payer, character, command, review, committed));
+    }
+    let restore = restore_services(&services);
+    let notice = service_restore_notice();
+    restore.notice(notice.as_bytes()).await.unwrap();
+    for (payer, character, command, prior, committed) in operations {
+        let replacement = receipt(&command, committed, 4);
+        services.receive(replacement.as_bytes()).await.unwrap();
+        services.receive(replacement.as_bytes()).await.unwrap();
+        assert_eq!(balance(&services, payer).await, (30, 70));
+        assert!(matches!(
+            operator
+                .record(staff, prior.id, &prior.version, Decision::Resolve)
+                .await,
+            Err(ReviewError::StaleReview)
+        ));
+        let review = operator
+            .inspect(staff, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|review| review.id == prior.id)
+            .unwrap();
+        assert!(review.releasable);
+        assert!(matches!(
+            operator
+                .record(payer, review.id, &review.version, Decision::Resolve)
+                .await,
+            Err(ReviewError::Denied)
+        ));
+        assert_eq!(balance(&services, payer).await, (30, 70));
+        let (first, second) = tokio::join!(
+            operator.record(staff, review.id, &review.version, Decision::Resolve),
+            operator.record(staff, review.id, &review.version, Decision::Resolve),
+        );
+        assert!(matches!(
+            (first.unwrap(), second.unwrap()),
+            (Recorded::Applied, Recorded::Replay) | (Recorded::Replay, Recorded::Applied)
+        ));
+        assert_eq!(
+            balance(&services, payer).await,
+            (if committed { 30 } else { 100 }, 0)
+        );
+        let (financial, audit_count): (String, i64) = sqlx::query_as(
+            "SELECT financial_state, (SELECT count(*) FROM audit_log
+             WHERE actor=$2 AND target=$3 AND after->>'financial_state'=financial_state)
+             FROM character_service_orders WHERE operation_id=$1",
+        )
+        .bind(command.operation_id)
+        .bind(staff)
+        .bind(format!("character_restore_queue:{}", review.id))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(financial, if committed { "SETTLED" } else { "RELEASED" });
+        assert_eq!(audit_count, 1);
+        let mut tx = db.pool.begin().await.unwrap();
+        assert!(!has_conflicting_operation(&mut tx, character).await.unwrap());
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_large_deletion_deadline_keeps_current_and_history_views_available() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let services = Services::new(db.pool.clone(), settings());
+    for effective in [253_402_300_800, u64::MAX] {
+        let payer = Uuid::now_v7();
+        let character = Uuid::now_v7();
+        seed(&services, payer, character, 100).await;
+        let schedule = services
+            .request(
+                payer,
+                Request {
+                    accepted_price: None,
+                    request_id: Uuid::now_v7(),
+                    character_id: character,
+                    action: Action::Schedule,
+                },
+            )
+            .await
+            .unwrap();
+        let schedule_receipt =
+            receipt(&schedule, true, 3).replace("1790000100", &effective.to_string());
+        services.receive(schedule_receipt.as_bytes()).await.unwrap();
+        let now = current(&db.pool).await;
+        services
+            .ingest(
+                snapshot(
+                    payer,
+                    character,
+                    2,
+                    9,
+                    "DELETION_PENDING",
+                    Some((schedule.operation_id, now - 1, effective)),
+                    now,
+                )
+                .as_bytes(),
+                false,
+            )
+            .await
+            .unwrap();
+        let character_text = character.to_string();
+        let render = |lang| {
+            browser::show_with(
+                &services,
+                Some(payer),
+                &character_text,
+                lang,
+                "b".repeat(64),
+                true,
+            )
+        };
+        let pending = render("en").await;
+        assert_eq!(pending.status(), StatusCode::OK);
+        let html = to_bytes(pending.into_body(), 65536).await.unwrap();
+        let html = String::from_utf8_lossy(&html);
+        let fallback = format!("{effective} s since the Unix epoch");
+        assert_eq!(html.matches(&fallback).count(), 2);
+        assert!(html.contains("value=\"cancel\""));
+        let cancel = services
+            .request(
+                payer,
+                Request {
+                    accepted_price: None,
+                    request_id: Uuid::now_v7(),
+                    character_id: character,
+                    action: Action::Cancel {
+                        deletion_operation_id: schedule.operation_id,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        services
+            .receive(receipt(&cancel, true, 3).as_bytes())
+            .await
+            .unwrap();
+        services
+            .ingest(
+                snapshot(
+                    payer,
+                    character,
+                    3,
+                    10,
+                    "ACTIVE",
+                    None,
+                    current(&db.pool).await,
+                )
+                .as_bytes(),
+                false,
+            )
+            .await
+            .unwrap();
+        let active = render("en").await;
+        assert_eq!(active.status(), StatusCode::OK);
+        let html = to_bytes(active.into_body(), 65536).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&html).matches(&fallback).count(), 1);
+    }
     db.close().await;
 }
 
