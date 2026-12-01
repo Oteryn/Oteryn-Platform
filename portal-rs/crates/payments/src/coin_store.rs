@@ -598,9 +598,12 @@ impl CoinPurchases {
         Ok(())
     }
 
-    /// Checkout and sandbox payment refuse a restricted payer before any
-    /// provider call (409, changed account eligibility).
-    async fn payable(&self, payer: Uuid, order: Uuid, stage: &str) -> Result<bool, CoinError> {
+    /// Check the payer and quote policy without recording a payment attempt.
+    async fn payment_eligibility(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+    ) -> Result<(bool, Option<String>), CoinError> {
         let mut connection = self.pool.acquire().await?;
         let restriction = self.restriction(&mut connection, payer).await?;
         let policy: Option<String> = sqlx::query_scalar(
@@ -624,7 +627,17 @@ impl CoinPurchases {
         };
         let restriction =
             restriction.or_else(|| requote.then(|| "purchase_requote_required".to_owned()));
-        drop(connection);
+        Ok((has_policy, restriction))
+    }
+
+    /// Audit refusals when the payer attempts to start or complete payment.
+    async fn require_payable_for_attempt(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+        stage: &str,
+    ) -> Result<bool, CoinError> {
+        let (has_policy, restriction) = self.payment_eligibility(payer, order).await?;
         match restriction {
             None => Ok(has_policy),
             Some(reason) => {
@@ -1225,7 +1238,10 @@ impl CoinPurchases {
         let row = self.find_order(payer, order).await?;
         let bound = self.checkout_binding(&row).await?;
         if bound && self.sandbox_enabled() && row.order.state == OrderState::AwaitingPayment {
-            self.payable(payer, order, "checkout").await?;
+            let (_, restriction) = self.payment_eligibility(payer, order).await?;
+            if restriction.is_some() {
+                return Err(CoinError::Conflict);
+            }
         }
         Ok((row.order, bound))
     }
@@ -1269,7 +1285,8 @@ impl CoinPurchases {
             if !self.checkout_binding(&row).await? {
                 return Err(CoinError::Unavailable);
             }
-            self.payable(payer, order, "checkout").await?;
+            self.require_payable_for_attempt(payer, order, "checkout")
+                .await?;
             if self.ensure_intent(&row).await.is_err() {
                 return Err(CoinError::Unavailable);
             }
@@ -1304,7 +1321,9 @@ impl CoinPurchases {
         if row.order.state != OrderState::AwaitingPayment {
             return Ok(row.order);
         }
-        let has_policy = self.payable(payer, order, "sandbox_payment").await?;
+        let has_policy = self
+            .require_payable_for_attempt(payer, order, "sandbox_payment")
+            .await?;
         let intent = self
             .ensure_intent(&row)
             .await
@@ -2463,6 +2482,15 @@ pub(super) mod cutover_tests {
                 .bind(row.intent)
                 .fetch_one(&fixture.pool)
         };
+        let refusals = || {
+            sqlx::query_as::<_, (Uuid, Value, bool)>(
+                "SELECT a.actor, a.after, e.id IS NOT NULL
+                 FROM audit_log a LEFT JOIN audit_evidence_records e ON e.id=a.id
+                 WHERE a.request_id=$1 AND a.action='coin_purchase.payment_refused'",
+            )
+            .bind(row.order.order_id)
+            .fetch_all(&fixture.pool)
+        };
         let origin = fixture.service.settings.origin.clone();
         let service = crate::coin_store::CoinPurchases::new(
             fixture.pool.clone(),
@@ -2471,10 +2499,10 @@ pub(super) mod cutover_tests {
             Arc::new(Host(fixture.pool.clone())),
         );
         let app = crate::coin_http::router(fixture.pool.clone(), Some(Arc::new(service)));
-        let read = |method: &str| {
+        let read = |method: &str, lang: &str| {
             Request::builder()
                 .method(method)
-                .uri(&path)
+                .uri(format!("{path}?lang={lang}"))
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
         };
@@ -2489,11 +2517,31 @@ pub(super) mod cutover_tests {
                 })
                 .body(Body::from(format!("_csrf={token}&action={action}")))
         };
-        for method in ["GET", "HEAD"] {
-            let response = app.clone().oneshot(read(method)?).await?;
-            assert_eq!(response.status(), StatusCode::OK, "{method}");
+        for lang in ["pl", "en"] {
+            let panel = Request::get(format!("/{lang}/panel/payments/coin-checkout"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(panel).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 65_536).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains(&format!("href=\"{path}?lang={lang}\"")));
+            for method in ["GET", "HEAD"] {
+                let response = app.clone().oneshot(read(method, lang)?).await?;
+                assert_eq!(response.status(), StatusCode::OK, "{method} {lang}");
+                let body = axum::body::to_bytes(response.into_body(), 65_536).await?;
+                if method == "GET" {
+                    let html = std::str::from_utf8(&body)?;
+                    assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+                    assert!(html.contains(r#"name="action" value="pay""#));
+                    assert!(html.contains(&format!("/{lang}/panel/payments/coin-checkout")));
+                } else {
+                    assert!(body.is_empty());
+                }
+            }
         }
         assert!(!has_intent().await?);
+        assert!(refusals().await?.is_empty());
 
         sqlx::query(
             "INSERT INTO coin_purchase_holds(account_id,order_id,reason)
@@ -2503,18 +2551,28 @@ pub(super) mod cutover_tests {
         .bind(row.order.order_id)
         .execute(&fixture.pool)
         .await?;
-        let mut statuses = Vec::new();
-        for method in ["GET", "HEAD", "POST"] {
-            let request = if method == "POST" {
-                post(&csrf, "pay")?
-            } else {
-                read(method)?
-            };
-            let response = app.clone().oneshot(request).await?;
-            statuses.push(response.status());
-            assert!(!has_intent().await?);
+        for lang in ["pl", "en"] {
+            for method in ["GET", "HEAD"] {
+                let response = app.clone().oneshot(read(method, lang)?).await?;
+                assert_eq!(response.status(), StatusCode::CONFLICT, "{method} {lang}");
+                assert!(!has_intent().await?);
+                assert!(
+                    refusals().await?.is_empty(),
+                    "{method} {lang} wrote an audit row"
+                );
+            }
         }
-        assert_eq!(statuses, [StatusCode::CONFLICT; 3], "GET, HEAD, POST");
+        assert_eq!(
+            app.clone().oneshot(post(&csrf, "pay")?).await?.status(),
+            StatusCode::CONFLICT
+        );
+        assert!(!has_intent().await?);
+        let expected_refusals = vec![(
+            payer,
+            json!({"stage": "sandbox_payment", "reason": "coin_purchase_hold"}),
+            true,
+        )];
+        assert_eq!(refusals().await?, expected_refusals);
         sqlx::query("DELETE FROM coin_purchase_holds WHERE account_id=$1")
             .bind(payer)
             .execute(&fixture.pool)
@@ -2524,11 +2582,13 @@ pub(super) mod cutover_tests {
             ("bad", "pay", StatusCode::FORBIDDEN),
             (csrf.as_str(), "unknown", StatusCode::BAD_REQUEST),
             (csrf.as_str(), "pay", StatusCode::SEE_OTHER),
+            (csrf.as_str(), "pay", StatusCode::SEE_OTHER),
         ] {
             let response = app.clone().oneshot(post(token, action)?).await?;
             assert_eq!(response.status(), status);
             assert_eq!(has_intent().await?, status == StatusCode::SEE_OTHER);
         }
+        assert_eq!(refusals().await?, expected_refusals);
         assert_eq!(fixture.service.balance(payer).await?.available_coins, 100);
         drop(app);
         fixture.close().await

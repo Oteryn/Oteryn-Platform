@@ -524,17 +524,28 @@ mod qualification_tests {
     async fn qualification_checkout_refuses_when_disabled() -> Result<(), Box<dyn std::error::Error>>
     {
         let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
-        for method in ["GET", "POST"] {
-            let response = router(pool.clone(), None)
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri("/en/panel/payments/coin-checkout")
-                        .body(Body::empty())?,
-                )
-                .await?;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let app = router(pool, None);
+        let order = checkout_path(Uuid::now_v7());
+        for lang in ["pl", "en"] {
+            for path in [
+                format!("/{lang}/panel/payments/coin-checkout"),
+                format!("{order}?lang={lang}"),
+            ] {
+                for method in ["GET", "HEAD", "POST"] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(method)
+                                .uri(&path)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    assert!(to_bytes(response.into_body(), 4096).await?.is_empty());
+                }
+            }
         }
         Ok(())
     }

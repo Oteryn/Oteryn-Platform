@@ -112,11 +112,14 @@ for the released hold ID. An unknown hold ID conflicts.
 The outstanding debt remains recorded against the held reversal. Later wallet
 credits repay it before adding to the spendable balance.
 
-A payer is refused (409, audited as `coin_purchase.payment_refused`) at order
-creation, checkout and sandbox payment, before any provider call or credit,
-when the account is not active, unverified, under the email-change lock, has a
-pending termination, an effective restriction or suspension sanction, or a coin
-purchase hold. A verified payment for such a payer is held without coins
+A payer is refused (409) at order creation, checkout and sandbox payment,
+before any provider call or credit, when the account is inactive, unverified,
+under the email-change lock, has a pending termination, an effective
+restriction or suspension sanction, or a coin purchase hold.
+Order creation and payment attempts audit the refusal as
+`coin_purchase.payment_refused`. For a restricted payer with an awaiting
+sandbox checkout, GET and HEAD return 409 without recording a payment attempt.
+A verified payment for such a payer is held without coins
 (`coin_purchase.payment_held`). A changed body for an existing `request_id` is
 409 and audited (`coin_purchase.request_replay_refused`); a refused provider
 event (changed payload for a known event ID, or a binding mismatch) is audited
