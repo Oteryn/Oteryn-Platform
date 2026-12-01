@@ -129,12 +129,31 @@ fn paused(language: Language) -> Response {
     response
 }
 
+#[derive(Clone, Copy)]
+struct AccountOverview(bool);
+
+fn signed_in_destination(
+    language: Language,
+    overview: Option<Extension<AccountOverview>>,
+) -> Response {
+    if overview.is_some_and(|Extension(overview)| overview.0) {
+        Redirect::to("/account").into_response()
+    } else {
+        Redirect::to(&format!("/{}", language.code())).into_response()
+    }
+}
+
+type RegisterSettings = (
+    Option<Extension<ConsentConfig>>,
+    Option<Extension<Settings>>,
+    Option<Extension<AccountOverview>>,
+);
+
 async fn show(
     State(state): State<AppState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    value: Option<Extension<ConsentConfig>>,
-    settings: Option<Extension<Settings>>,
+    config: RegisterSettings,
     nonce: Option<Extension<CspNonce>>,
     verifier: Option<Extension<Verifier>>,
 ) -> Result<Response, StatusCode> {
@@ -144,19 +163,18 @@ async fn show(
         false,
         language.code(),
     );
-    show_form(state, language, session, value, settings, turnstile).await
+    show_form(state, language, session, config, turnstile).await
 }
 
 async fn show_form(
     state: AppState,
     language: Language,
     session: BrowserSession,
-    value: Option<Extension<ConsentConfig>>,
-    settings: Option<Extension<Settings>>,
+    (value, settings, overview): RegisterSettings,
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     if turnstile.error.is_empty() && session.account_id().await.is_some() {
-        return Ok(Redirect::to("/account").into_response());
+        return Ok(signed_in_destination(language, overview));
     }
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
@@ -169,7 +187,7 @@ async fn show_form(
     let settings = settings
         .map(|Extension(settings)| settings)
         .unwrap_or_default();
-    let character = if settings.available() {
+    let character = if settings.exchange_ready() {
         let creation = Creation::new(state.db.clone(), settings);
         let Ok(mut page) = character_page(&creation, character::Fields::default()).await else {
             return Ok(paused(language));
@@ -223,10 +241,7 @@ async fn submit(
         axum::http::HeaderMap,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    (value, settings): (
-        Option<Extension<ConsentConfig>>,
-        Option<Extension<Settings>>,
-    ),
+    config: RegisterSettings,
     (nonce, verifier, rejection): TurnstileForm,
     form: Result<RawForm, RawFormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -238,12 +253,13 @@ async fn submit(
         language.code(),
     );
     if rejected {
-        return show_form(state, language, session, value, settings, turnstile).await;
+        return show_form(state, language, session, config, turnstile).await;
     }
+    let (value, settings, overview) = config;
     // Registration starts an identity; it must never replace an authenticated
     // identity or reuse that account's authorization generation for a new one.
     if session.account_id().await.is_some() {
-        return Ok(Redirect::to("/account").into_response());
+        return Ok(signed_in_destination(language, overview));
     }
     let Extension(limiter) = limiter;
     let Some(Extension(ConnectInfo(peer_addr))) = peer else {
@@ -275,7 +291,7 @@ async fn submit(
     let settings = settings
         .map(|Extension(settings)| settings)
         .unwrap_or_default();
-    let character = if settings.available() {
+    let character = if settings.exchange_ready() {
         let fields = serde_urlencoded::from_bytes(&bytes).unwrap_or_default();
         let creation = Creation::new(state.db.clone(), settings.clone());
         match character_page(&creation, fields).await {
@@ -412,6 +428,9 @@ pub fn configured(app: Router) -> Router {
     app.layer(Extension(consents))
         .layer(Extension(csrf))
         .layer(Extension(Settings::configured()))
+        .layer(Extension(AccountOverview(
+            oteryn_identity::navigation::overview_enabled(),
+        )))
 }
 
 #[cfg(test)]

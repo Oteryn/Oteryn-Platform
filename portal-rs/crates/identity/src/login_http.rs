@@ -24,7 +24,7 @@ use sqlx::PgPool;
 use std::net::{IpAddr, SocketAddr};
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let enabled = std::env::var("OTERYN_ACCOUNT_LOGIN").is_ok_and(|v| v == "true");
+    let enabled = login::enabled();
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()

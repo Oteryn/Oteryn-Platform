@@ -460,7 +460,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                         &state.db,
                         session.account_id().await,
                         lang.code(),
-                        std::env::var("OTERYN_ACCOUNT_OVERVIEW_ENABLED").as_deref() == Ok("true"),
+                        oteryn_identity::navigation::overview_enabled(),
                         oteryn_characters::overview::configured_projection(),
                         readers.as_deref(),
                     )
