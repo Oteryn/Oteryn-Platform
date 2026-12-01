@@ -1271,6 +1271,22 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
 impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H> {
     /// Immutable committed result for reconciliation. None also covers in-flight work.
     pub async fn operation(&self, key: Uuid) -> Result<Option<Receipt>, Error> {
+        self.read_operation(key, false).await
+    }
+
+    /// Called only after authenticated v1 wire lookup verifies SELL provenance.
+    pub(crate) async fn legacy_settlement_operation(
+        &self,
+        key: Uuid,
+    ) -> Result<Option<Receipt>, Error> {
+        self.read_operation(key, true).await
+    }
+
+    async fn read_operation(
+        &self,
+        key: Uuid,
+        retained_settlement: bool,
+    ) -> Result<Option<Receipt>, Error> {
         self.enabled()?;
         valid_key(key)?;
         let mut tx = self.pool.begin().await?;
@@ -1284,7 +1300,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         };
         if kind == "release" {
             Self::active_state(self.accounts.safe_return(&mut tx, account).await)?;
-        } else {
+        } else if !retained_settlement || kind != "settlement" {
             self.active(&mut tx, account).await?;
         }
         let result = if self.coin_maturity {
@@ -1561,8 +1577,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if seller == buyer {
             return Err(Refusal::SameAccount.into());
         }
-        for account in lock_order(seller, buyer) {
-            self.active(&mut tx, account).await?;
+        let retained_legacy_settlement = !fresh && wire.is_none() && legacy.is_some();
+        if !retained_legacy_settlement {
+            for account in lock_order(seller, buyer) {
+                self.active(&mut tx, account).await?;
+            }
         }
         for account in lock_order(seller, buyer) {
             lock(&mut tx, account).await?;
@@ -1598,8 +1617,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         .await?;
         self.check_wire_claim(&mut tx, trade, replayed, false, wire, legacy)
             .await?;
-        self.allowed(&mut tx, seller).await?;
-        self.allowed(&mut tx, buyer).await?;
+        if !retained_legacy_settlement {
+            self.allowed(&mut tx, seller).await?;
+            self.allowed(&mut tx, buyer).await?;
+        }
         if !replayed {
             market_inventory::check_account(&mut tx, seller).await?;
             market_inventory::check_account(&mut tx, buyer).await?;
@@ -2370,6 +2391,83 @@ mod coin_wire_tests {
             response.status(),
             to_bytes(response.into_body(), 65536).await?.to_vec(),
         ))
+    }
+
+    #[tokio::test]
+    async fn committed_v1_settlement_receipt_survives_seller_suspension() -> TestResult {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = Fixture::open().await?;
+        let router = db.router(false, false)?;
+        let offer = Uuid::now_v7();
+        let reserve = format!(
+            r#"{{"operation_id":"{offer}","seller_account_id":"{}","amount":"10","gold_price":"15"}}"#,
+            db.sender
+        );
+        assert_eq!(
+            call(
+                &router,
+                "/internal/v1/coins/market/offers",
+                Some(&reserve),
+                true
+            )
+            .await?
+            .0,
+            StatusCode::OK
+        );
+        let trade = Uuid::now_v7();
+        let settlement = |key, amount| {
+            format!(
+                r#"{{"operation_id":"{key}","reservation_id":"{offer}","buyer_account_id":"{}","amount":"{amount}"}}"#,
+                db.buyer
+            )
+        };
+        let body = settlement(trade, 5);
+        let path = "/internal/v1/coins/market/settlements";
+        let committed = call(&router, path, Some(&body), true).await?;
+        assert_eq!(committed.0, StatusCode::OK);
+
+        let lookup = format!("/internal/v1/coins/operations/{trade}");
+        assert_eq!(call(&router, &lookup, None, true).await?, committed);
+        assert_eq!(
+            call(&router, &lookup, None, false).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let replay = call(&router, path, Some(&body), true).await?;
+        assert_eq!(replay.0, StatusCode::OK);
+        let replay = canonical::decode(&replay.1, 2048, 4)?;
+        let receipt = canonical::decode(&committed.1, 2048, 4)?;
+        assert_eq!(replay.get("receipt"), receipt.get("receipt"));
+        assert_eq!(replay.get("result"), Some(&text("replay")));
+
+        sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+            .bind(db.sender)
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(call(&router, &lookup, None, true).await?, committed);
+        let (status, bytes) = call(&router, path, Some(&body), true).await?;
+        assert_eq!(status, StatusCode::OK);
+        let after = canonical::decode(&bytes, 2048, 4)?;
+        assert_eq!(after.get("receipt"), receipt.get("receipt"));
+        assert_eq!(after.get("result"), Some(&text("replay")));
+        assert_eq!(
+            call(&router, path, Some(&settlement(trade, 6)), true)
+                .await?
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&router, path, Some(&settlement(Uuid::now_v7(), 1)), true)
+                .await?
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&router, path, Some(&settlement(Uuid::now_v7(), 0)), true)
+                .await?
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        db.close().await
     }
 
     #[tokio::test]

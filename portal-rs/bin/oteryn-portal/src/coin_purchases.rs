@@ -45,7 +45,7 @@ pub fn configured_router(pool: PgPool) -> Router {
             (coins, provider)
         })
     } else if let Some((settings, provider)) =
-        StripeProvider::configured(pool.clone(), |key| std::env::var(key).ok())
+        StripeProvider::configured_checkout(pool.clone(), |key| std::env::var(key).ok())
     {
         let coins = Arc::new(CoinPurchases::with_stripe(
             pool.clone(),
