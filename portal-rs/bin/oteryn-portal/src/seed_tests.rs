@@ -14,6 +14,12 @@ struct Database {
 }
 impl Database {
     async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        Self::with_isolation(None).await
+    }
+
+    async fn with_isolation(
+        isolation: Option<&'static str>,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -35,8 +41,16 @@ impl Database {
                 Box::pin(async move {
                     sqlx::query("SELECT set_config('search_path', $1, false)")
                         .bind(sql)
+                        .execute(&mut *connection)
+                        .await?;
+                    if let Some(isolation) = isolation {
+                        sqlx::query(
+                            "SELECT set_config('default_transaction_isolation', $1, false)",
+                        )
+                        .bind(isolation)
                         .execute(connection)
                         .await?;
+                    }
                     Ok(())
                 })
             })
@@ -1189,6 +1203,9 @@ async fn custody_activation_stages_share_one_deadline() {
         Err(SeedError::Unavailable("expired stage timeout"))
     );
 }
+
+#[path = "seed_reconciliation_tests.rs"]
+mod reconciliation;
 
 #[path = "seed_commerce_tests.rs"]
 mod commerce;

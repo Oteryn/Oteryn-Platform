@@ -300,6 +300,15 @@ pub(crate) fn bounded(key: &str, value: &str, max: usize) -> Result<(), SeedErro
     Ok(())
 }
 
+// Reconciliation must see the winner after an insert or row lock waits, even
+// when the deployment defaults to snapshot isolation.
+async fn begin_seed_write(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+}
+
 async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&[
         "email",
@@ -326,8 +335,8 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     if !oteryn_identity::password::valid(password) {
         return Err(bad("password must be 10..=256 bytes"));
     }
-    let locale = args.text("locale")?.unwrap_or("en");
-    if !matches!(locale, "en" | "pl") {
+    let locale = args.text("locale")?;
+    if !matches!(locale, None | Some("en" | "pl")) {
         return Err(bad("locale must be en or pl"));
     }
     let verified = match args.0.get("verified") {
@@ -343,9 +352,9 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     if requested == Some(commerce::SEED_ACTOR) {
         return Err(bad("accountId is reserved for the commerce seed actor"));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_seed_write(pool).await?;
     let find_account = || {
-        sqlx::query("SELECT id, password_hash, email_verified_at IS NOT NULL AS verified FROM accounts WHERE lower(email)=$1 FOR UPDATE")
+        sqlx::query("SELECT id, password_hash, locale, email_verified_at IS NOT NULL AS verified FROM accounts WHERE lower(email)=$1 FOR UPDATE")
             .bind(&email)
     };
     let (id, existing): (Uuid, _) = if let Some(row) =
@@ -360,7 +369,7 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
             .bind(id)
             .bind(&email)
             .bind(hash)
-            .bind(locale)
+            .bind(locale.unwrap_or("en"))
             .bind(verified)
             .execute(&mut *tx)
             .await?;
@@ -395,6 +404,11 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
             return Err(SeedError::Conflict(
                 "account exists with a different password".into(),
             ));
+        }
+        if let Some(locale) = locale
+            && row.try_get::<&str, _>("locale")? != locale
+        {
+            return Err(SeedError::Conflict("account locale differs".into()));
         }
     }
     if let Some(role) = role {
@@ -445,7 +459,7 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     let name = args.required("name")?;
     let region = args.text("region")?.unwrap_or("local");
     bounded("region", region, 96)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_seed_write(pool).await?;
     ensure_world(&mut tx, id, name, region).await?;
     tx.commit().await?;
     let not_stored: Vec<&str> = UNSTORED
@@ -555,7 +569,7 @@ fn tagged(entity: &str, mut record: Value) -> Value {
 
 async fn channel(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&["worldId", "channelId"])?;
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_seed_write(pool).await?;
     let world = route_world_id(args)?;
     let channel = scope(&mut tx, args, world).await?;
     let record = channel_record(&mut tx, world, channel).await?;
@@ -597,7 +611,7 @@ async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, Seed
     args.only(&["worldId", "channelId", "name", "pvpType", "region"])?;
     let world = route_world_id(args)?;
     let (name, pvp_type, region) = directory_metadata(args)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_seed_write(pool).await?;
     let channel = scope(&mut tx, args, world).await?;
     sqlx::query("SELECT 1 FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
         .bind(world)
@@ -772,10 +786,12 @@ async fn oauth_native_client(pool: &PgPool, args: &Args<'_>) -> Result<Value, Se
         None => Uuid::parse_str(DEFAULT_NATIVE_CLIENT)
             .map_err(|_| SeedError::Unavailable("default client id"))?,
     };
+    let mut tx = begin_seed_write(pool).await?;
     sqlx::query("INSERT INTO oauth_native_clients (client_id, enabled, first_party, public_client, native_ticket) VALUES ($1, true, true, true, true) ON CONFLICT (client_id) DO UPDATE SET enabled=true, first_party=true, public_client=true, native_ticket=true, updated_at=now() WHERE NOT (oauth_native_clients.enabled AND oauth_native_clients.first_party AND oauth_native_clients.public_client AND oauth_native_clients.native_ticket)")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(json!({
         "entity": "oauth-native-client",
         "clientId": id.to_string(),
@@ -1282,11 +1298,7 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
         .mfa
         .as_ref()
         .ok_or(SeedError::Unavailable("OTERYN_MFA_KEY is not configured"))?;
-    if mfa.enrolled(id).await? {
-        return Err(SeedError::Conflict(
-            "MFA is already enrolled; its secret is shown only at enrolment".into(),
-        ));
-    }
+    require_unenrolled(mfa, id).await?;
     let supplied = args.text("totpSecret")?;
     let enrollment = if let Some(encoded) = supplied {
         let raw = Secret::Encoded(encoded.to_owned())
@@ -1299,11 +1311,13 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
         let secret = raw
             .try_into()
             .map_err(|_| bad("invalid totpSecret length"))?;
-        mfa.enroll_with_secret(id, password, secret).await?
+        mfa.enroll_with_secret(id, password, secret).await
     } else {
-        mfa.enroll(id, password).await?
-    }
-    .ok_or_else(|| bad("accountId is not an active verified account with this password"))?;
+        mfa.enroll(id, password).await
+    };
+    let enrollment = reconcile_mfa_seed(mfa, id, enrollment)
+        .await?
+        .ok_or_else(|| bad("accountId is not an active verified account with this password"))?;
     let secret = Secret::Encoded(enrollment.secret.clone())
         .to_bytes()
         .map_err(|_| SeedError::Unavailable("TOTP secret"))?;
@@ -1318,14 +1332,16 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
     // Confirm the previous step so the current code can still log in. A step
     // boundary while acquiring the database lock can make that code too old.
     let now = clock()?;
-    let mut recovery_codes = mfa
+    let confirmation = mfa
         .confirm(id, password, &totp.generate(now.saturating_sub(30)))
-        .await?;
+        .await;
+    let mut recovery_codes = reconcile_mfa_seed(mfa, id, confirmation).await?;
     let after = clock()?;
     if recovery_codes.is_none() && after / 30 > now / 30 {
-        recovery_codes = mfa
+        let confirmation = mfa
             .confirm(id, password, &totp.generate(after.saturating_sub(30)))
-            .await?;
+            .await;
+        recovery_codes = reconcile_mfa_seed(mfa, id, confirmation).await?;
     }
     let recovery_codes = recovery_codes.ok_or(SeedError::Unavailable(
         "MFA confirmation was refused; retry",
@@ -1342,6 +1358,32 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
         "period": 30,
         "recoveryCodes": recovery_codes,
     }))
+}
+
+async fn require_unenrolled(mfa: &Mfa, id: Uuid) -> Result<(), SeedError> {
+    if mfa.enrolled(id).await? {
+        return Err(SeedError::Conflict(
+            "MFA is already enrolled; its secret is shown only at enrolment".into(),
+        ));
+    }
+    Ok(())
+}
+
+// Another seed can confirm while this command waits to start or confirm. The
+// identity transaction has ended, so check the committed state in a fresh read.
+async fn reconcile_mfa_seed<T>(
+    mfa: &Mfa,
+    id: Uuid,
+    result: Result<Option<T>, sqlx::Error>,
+) -> Result<Option<T>, SeedError> {
+    match &result {
+        Ok(None) => require_unenrolled(mfa, id).await?,
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("40001") => {
+            require_unenrolled(mfa, id).await?;
+        }
+        _ => {}
+    }
+    Ok(result?)
 }
 
 /// Seed argument names of the four interpretation revisions, in wire order.
