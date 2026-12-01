@@ -52,9 +52,18 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
 pub(crate) struct SharedStaffReturn(Option<String>);
 
 impl SharedStaffReturn {
-    pub(crate) async fn remember(self, session: &BrowserSession) -> Result<(), sqlx::Error> {
-        keep_return(session, self.0).await
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.0.as_deref()
     }
+}
+
+pub(crate) fn login_with_return(path: &str, target: Option<&str>) -> String {
+    if let Some(target) = target
+        && let Ok(query) = serde_urlencoded::to_string([("next", target)])
+    {
+        return format!("{path}?{query}");
+    }
+    path.to_owned()
 }
 
 fn shared_return_path(target: &str) -> Option<&str> {
@@ -70,8 +79,10 @@ async fn shared_boundary(
 ) -> Response {
     let path = request.uri().path();
     let login = login_path(path);
-    if (login || unlocalized(path) == "/mfa/challenge") && config.matches_host(request.headers()) {
-        let target = if login && request.method() == Method::GET {
+    if (login || matches!(unlocalized(path), "/mfa/challenge" | "/mfa/email"))
+        && config.matches_host(request.headers())
+    {
+        let target = if login {
             request
                 .uri()
                 .query()
@@ -231,6 +242,14 @@ pub(crate) async fn take_shared_return(
     session: &BrowserSession,
 ) -> Result<Option<String>, StatusCode> {
     Ok(take_return(session)
+        .await?
+        .filter(|target| shared_return_path(target).is_some()))
+}
+
+pub(crate) async fn pending_shared_return(
+    session: &BrowserSession,
+) -> Result<Option<String>, sqlx::Error> {
+    Ok(pending_return(session)
         .await?
         .filter(|target| shared_return_path(target).is_some()))
 }

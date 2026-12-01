@@ -197,6 +197,27 @@ pub enum SudoReturn {
     NativeDevices,
     #[serde(rename = "roles")]
     StaffRoles,
+    #[serde(skip_deserializing)]
+    StaffInvites(StaffInviteReturn),
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+pub struct StaffInviteReturn {
+    pub approval: Option<uuid::Uuid>,
+    pub before: Option<uuid::Uuid>,
+}
+
+impl StaffInviteReturn {
+    fn filters(self) -> String {
+        let mut query = String::new();
+        if let Some(approval) = self.approval {
+            query.push_str(&format!("&approval={approval}"));
+        }
+        if let Some(before) = self.before {
+            query.push_str(&format!("&before={before}"));
+        }
+        query
+    }
 }
 
 impl SudoReturn {
@@ -207,6 +228,9 @@ impl SudoReturn {
             Self::Closure => "account/privacy/delete",
             Self::NativeDevices => "account/security/native-devices",
             Self::StaffRoles => return "/admin/roles".into(),
+            Self::StaffInvites(invites) => {
+                return format!("/admin/staff-invites?lang={lang}{}", invites.filters());
+            }
         };
         format!("/{lang}/{path}")
     }
@@ -218,14 +242,22 @@ impl SudoReturn {
             Self::Closure => "?return_to=closure",
             Self::NativeDevices => "?return_to=native-devices",
             Self::StaffRoles => "?return_to=roles",
+            Self::StaffInvites(_) => "?return_to=staff-invites",
         }
     }
 
     pub fn sudo_path(self, lang: &str) -> String {
-        if matches!(self, Self::StaffRoles) {
-            return format!("/{lang}/admin/roles/confirm");
+        match self {
+            Self::StaffRoles => format!("/{lang}/admin/roles/confirm"),
+            Self::StaffInvites(invites) => {
+                format!(
+                    "/{lang}/admin/roles/confirm{}{}",
+                    self.query(),
+                    invites.filters()
+                )
+            }
+            _ => format!("/{lang}/account/sudo{}", self.query()),
         }
-        format!("/{lang}/account/sudo{}", self.query())
     }
 }
 
@@ -280,11 +312,32 @@ mod tests {
         for value in [
             "",
             "unknown",
+            "staff-invites",
             "/account",
             "//example.invalid",
             "https://example.invalid",
         ] {
             assert!(parse(value).is_err());
         }
+    }
+
+    #[test]
+    fn staff_invite_confirmation_preserves_validated_filters() {
+        let approval = uuid::Uuid::now_v7();
+        let before = uuid::Uuid::now_v7();
+        let target = SudoReturn::StaffInvites(StaffInviteReturn {
+            approval: Some(approval),
+            before: Some(before),
+        });
+        assert_eq!(
+            target.sudo_path("pl"),
+            format!(
+                "/pl/admin/roles/confirm?return_to=staff-invites&approval={approval}&before={before}"
+            )
+        );
+        assert_eq!(
+            target.path("pl"),
+            format!("/admin/staff-invites?lang=pl&approval={approval}&before={before}")
+        );
     }
 }

@@ -14,7 +14,11 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
+use oteryn_identity::{
+    navigation::{StaffInviteReturn, SudoReturn},
+    reset::DeliveryKey,
+    verify::token_hash,
+};
 use oteryn_web::{
     Language,
     ratelimit::{ClientSource, Denial, Keys, NamedPolicy, RateLimiter},
@@ -106,6 +110,7 @@ struct Management {
     request_key: Uuid,
     approval: Option<Listing>,
     next: Option<Uuid>,
+    confirmation: String,
 }
 
 impl Management {
@@ -184,6 +189,11 @@ async fn manage(
             pending,
             next,
             approval,
+            confirmation: SudoReturn::StaffInvites(StaffInviteReturn {
+                approval: query.approval,
+                before: query.before,
+            })
+            .sudo_path(lang),
             request_key: Uuid::now_v7(),
         })
     }

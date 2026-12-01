@@ -18,7 +18,7 @@
     <ul>{% for key in invite.roles %}<li>{{ key }}</li>{% endfor %}</ul>
     <form method="post" action="/admin/staff-invites?lang={{ lang }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <a href="/{{ lang }}/admin/roles/confirm">{{ self.tr("staff-invite-password") }}</a>
+      <a href="{{ confirmation }}">{{ self.tr("staff-invite-password") }}</a>
       <input type="hidden" name="approve" value="{{ invite.id }}">
       <label for="approve-reason">{{ self.tr("staff-invite-reason") }}</label>
       <input class="op-input" id="approve-reason" name="reason" maxlength="500" required>
@@ -28,7 +28,7 @@
   {% elif mail_configured && can_issue %}
   <form class="op-stack" method="post" action="/admin/staff-invites?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
-    <a href="/{{ lang }}/admin/roles/confirm">{{ self.tr("staff-invite-password") }}</a>
+    <a href="{{ confirmation }}">{{ self.tr("staff-invite-password") }}</a>
     <input type="hidden" name="request_key" value="{{ request_key }}">
     <label for="staff-invite-email">{{ self.tr("staff-invite-email") }}</label>
     <input class="op-input" id="staff-invite-email" name="email" type="email" maxlength="254" required>

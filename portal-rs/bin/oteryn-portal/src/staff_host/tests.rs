@@ -16,6 +16,8 @@ use std::{
 };
 use tower::ServiceExt;
 
+mod continuations;
+
 const STAFF: &str = "staff.example.test";
 const PUBLIC: &str = "public.example.test";
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -156,13 +158,13 @@ async fn finish_mfa(
 ) -> TestResult<String> {
     let (login_app, challenge_app) = apps;
     let request = |path: &str| browser_request_with_language(path, host, locale);
-    let login = format!("/{locale}/login");
     let challenge = format!("/{locale}/mfa/challenge");
     let response = login_app
         .clone()
         .oneshot(request(sign_in).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
+    let login = login_action(&html)?;
     if host == STAFF {
         assert_staff_layout(&html, "Admin panel sign-in");
     } else {
@@ -188,7 +190,7 @@ async fn finish_mfa(
     let response = login_app
         .clone()
         .oneshot(post(
-            &login,
+            login,
             &cookie,
             format!("_csrf={csrf}&email=operator%40example.test&password=test+password"),
         )?)
@@ -236,6 +238,14 @@ async fn finish_mfa(
     let authenticated_cookie = session_cookie(&response)?;
     assert_ne!(authenticated_cookie, pending_cookie);
     Ok(authenticated_cookie)
+}
+
+fn login_action(html: &str) -> TestResult<&str> {
+    Ok(html
+        .split_once("<form class=\"op-stack\" method=\"post\" action=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("missing login form")?
+        .0)
 }
 
 async fn seed_staff(pool: &PgPool) -> TestResult<(uuid::Uuid, Vec<String>)> {
@@ -415,6 +425,7 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
 }
 
 fn shared_host_router(pool: &PgPool) -> TestResult<Router> {
+    let invite_key = oteryn_identity::reset::DeliveryKey::parse(&"31".repeat(32));
     let app = public_routes(pool.clone())
         .merge(oteryn_content::news::configured_router(pool.clone())?)
         .merge(oteryn_admin::web::configured_router(pool.clone())?)
@@ -423,6 +434,12 @@ fn shared_host_router(pool: &PgPool) -> TestResult<Router> {
             pool.clone(),
             oteryn_admin::rbac::Permission::GrantRoles,
         )?)
+        .merge(oteryn_admin::staff_invites::router(
+            pool.clone(),
+            invite_key,
+        )?)
+        .merge(crate::coin_purchases::configured_router(pool.clone()))
+        .merge(crate::passkeys_http::configured_router(pool.clone())?)
         .merge(crate::login_http::configured_router(pool.clone()));
     let app = crate::mfa_http::configured(app, pool.clone(), None)?;
     let app = app.layer(middleware::from_fn_with_state(
@@ -437,9 +454,14 @@ fn shared_host_router(pool: &PgPool) -> TestResult<Router> {
     } else {
         app
     };
-    configured(oteryn_web::secure_public(oteryn_web::register::configured(
+    let app = configured(oteryn_web::secure_public(oteryn_web::register::configured(
         app,
-    )))
+    )))?;
+    Ok(crate::with_proxy_policy(
+        app,
+        pool.clone(),
+        oteryn_web::ratelimit::TrustedProxies::configured()?,
+    ))
 }
 
 fn cookie_hash(cookie: &str) -> TestResult<[u8; 32]> {
