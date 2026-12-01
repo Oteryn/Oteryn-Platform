@@ -750,9 +750,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let internal_listener = internal_tls::start(app, game_ingress).await?;
             let app = public_app
                 .layer(axum::Extension(
-                    oteryn_admin::operations::AccountExportReachable(
-                        export_enabled && password_confirmation,
-                    ),
+                    oteryn_admin::operations::AccountExportReachable(export_enabled),
                 ))
                 .layer(axum::Extension(
                     oteryn_admin::operations::InternalListenerRunning(internal_listener.is_some()),

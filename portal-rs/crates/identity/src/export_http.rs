@@ -326,9 +326,6 @@ pub(super) fn configured_router(
     config: ExportConfig,
     password_confirmation: bool,
 ) -> Router {
-    if !config.enabled || !password_confirmation {
-        return Router::new();
-    }
     router_with_options(
         pool,
         config,
