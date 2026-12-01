@@ -13,6 +13,7 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  const list = '/admin/wiki';
  const root = `${list}/articles`;
  const slug = key('guide');
+ const itemBinding = 'items:100';
  const values = {
   en_title: `Guide ${slug}`, en_slug: slug, en_summary: 'English summary.',
   en_markdown: '## Original guide',
@@ -58,8 +59,9 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await send(mainForm(page), { entity_key: 'x'.repeat(257) }, 422);
  await labels(mainForm(page), lang, [['entity_key', 'Powiązanie z encją', 'Entity binding']]);
  await submitForm(mainForm(page), {
-  en_markdown: '## Edited guide', pl_markdown: '## Zmieniony poradnik', note: 'Draft edit', entity_key: 'item:100',
+  en_markdown: '## Edited guide', pl_markdown: '## Zmieniony poradnik', note: 'Draft edit', entity_key: itemBinding,
  });
+ await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue(itemBinding);
  for (const locale of locales) {
   await waitForWikiBudget(`/${locale}/wiki`);
   await visit(anonymous.page, `/${locale}/wiki/articles/${slug}`, 404);
@@ -155,7 +157,13 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await submitForm(restore);
  await expect(mainForm(page).locator('[name="en_markdown"]')).toHaveValue(values.en_markdown);
  await expect(mainForm(page).locator('[name="pl_markdown"]')).toHaveValue(values.pl_markdown);
- await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue('item:100');
+ await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue('');
+ await link(page, `${row}/revisions`, t(lang, 'Historia wersji', 'Revision history'));
+ const historical = formFor(page, `${row}/revisions/11/restore`).first();
+ await send(historical, { historical_entity_key: itemBinding }, 422);
+ await submitForm(historical, { historical_entity_key: itemBinding, confirm_binding: true });
+ await expect(mainForm(page).locator('[name="en_markdown"]')).toHaveValue('Older draft 11');
+ await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue(itemBinding);
  await submitForm(mainForm(page), { entity_key: '' });
  await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue('');
  await send(transition('archive'), { lock_version: 'bad' }, 422);

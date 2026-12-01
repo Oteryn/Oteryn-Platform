@@ -216,6 +216,9 @@ fn page<T: Template>(template: T) -> Response {
 fn failure(error: Error, lang: &str) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+        Error::BindingChoiceRequired => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "binding-choice-required")
+        }
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
         Error::NotFound => (StatusCode::NOT_FOUND, "missing"),
         Error::Denied | Error::Authorization(oteryn_admin::rbac::Error::Denied) => {
@@ -663,12 +666,20 @@ async fn history<A: AccountStateReader>(
         Err(e) => failure(e, lang),
     }
 }
+#[derive(Deserialize)]
+struct Restore {
+    lock_version: i64,
+    #[serde(default)]
+    confirm_binding: bool,
+    historical_entity_key: Option<String>,
+}
+
 async fn restore<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
     Path((id, source)): Path<(Uuid, i64)>,
     headers: HeaderMap,
-    input: Result<Form<Version>, axum::extract::rejection::FormRejection>,
+    input: Result<Form<Restore>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let Form(input) = match input {
         Ok(value) => value,
@@ -676,7 +687,16 @@ async fn restore<A: AccountStateReader>(
     };
     changed(
         s.repository
-            .restore(context, id, input.lock_version, source)
+            .restore_with_binding(
+                context,
+                id,
+                input.lock_version,
+                source,
+                input
+                    .historical_entity_key
+                    .as_deref()
+                    .filter(|_| input.confirm_binding),
+            )
             .await,
         id,
         language(&headers),
