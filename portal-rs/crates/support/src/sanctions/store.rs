@@ -629,7 +629,7 @@ impl Service {
             "SELECT status,lock_version,category,
                     floor(extract(epoch FROM effective_at)*1000)::bigint AS effective_at_ms,
                     floor(extract(epoch FROM expires_at)*1000)::bigint AS expires_at_ms,
-                    created_by,public_reason
+                    created_by,public_reason,enforcement_profile
              FROM sanctions WHERE id=$1 AND account_id=$2 FOR UPDATE",
         )
         .bind(id)
@@ -776,14 +776,24 @@ impl Service {
                 }
                 "active".to_owned()
             }
-            Command::Appeal { .. } => {
+            Command::Appeal { appeal_status, .. } => {
                 let row = current.as_ref().ok_or(StaffError::NotFound)?;
                 if row.status == "pending" {
                     return Err(StaffError::Conflict);
                 }
                 let workflow = workflow.as_ref().ok_or(StaffError::NotFound)?;
+                let gm_accept = row.enforcement_profile.is_some() && appeal_status == "accepted";
+                if gm_accept {
+                    // Observe the restore fence before the appeal's trigger publishes N009.
+                    enforcement::lock_ownership(tx)
+                        .await
+                        .map_err(|_| StaffError::Unavailable)?;
+                }
                 let history = decide_staff_appeal(tx, id, target, workflow, command).await?;
                 let next = if history.status == Status::Accepted {
+                    if row.enforcement_profile.is_some() {
+                        self.revoke_gm_appeal(tx, context, id, target).await?;
+                    }
                     "revoked"
                 } else {
                     &row.status
@@ -960,6 +970,49 @@ impl Service {
         ))
     }
 
+    async fn revoke_gm_appeal(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        id: Uuid,
+        owner: Uuid,
+    ) -> Result<(), StaffError> {
+        // N009 is already locked by the appeal trigger. Preserve the shared
+        // issuance order and serialize the Game state read with its receipts.
+        enforcement::lock_publication(tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+        let before = StaffCharacterSanction::latest(tx, id, owner).await?;
+        let head: (i64, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint,
+                    convert_from(r.result,'UTF8')::jsonb->>'stream_state',
+                    (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint
+             FROM support_enforcement_commands c
+             LEFT JOIN support_enforcement_current_results r ON r.operation_id=c.operation_id AND r.terminal
+             WHERE c.sanction_stream_id=$1 ORDER BY c.position DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?
+        .ok_or(StaffError::Conflict)?;
+        let prior = match (head.1.as_deref(), head.2) {
+            (Some("ACTIVE"), Some(prior)) => Some(prior),
+            (Some("REVOKED" | "EXPIRED" | "NONE"), _) => None,
+            _ => return Err(StaffError::Conflict),
+        };
+        // The accepted appeal's trigger has already published the revoked
+        // N009 revision. Use that exact revision for the Game command.
+        if !before.revoked {
+            return Err(StaffError::Unavailable);
+        }
+        if let Some(prior) = prior {
+            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, head.0), true)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn issue_staff_revocation(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -967,12 +1020,7 @@ impl Service {
         (id, account): (Uuid, Uuid),
         decision: &StaffCharacterSanction,
     ) -> Result<(), StaffError> {
-        use enforcement::{Intent, Profile};
-        let profile = match decision.kind {
-            1 => Profile::Mute,
-            2 => Profile::Jail,
-            _ => return Err(StaffError::Conflict),
-        };
+        let profile = decision.profile()?;
         let settings = self.staff_enforcement;
         if !settings.reader_enabled || !settings.profiles.enabled(profile) {
             return Ok(());
@@ -991,6 +1039,32 @@ impl Service {
         let Some((prior_revision, policy_revision)) = prior else {
             return Ok(());
         };
+        self.publish_staff_revocation(
+            tx,
+            context,
+            (id, account),
+            decision,
+            (prior_revision, policy_revision),
+            false,
+        )
+        .await
+    }
+
+    async fn publish_staff_revocation(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        (id, account): (Uuid, Uuid),
+        decision: &StaffCharacterSanction,
+        (prior_revision, policy_revision): (i64, i64),
+        typed: bool,
+    ) -> Result<(), StaffError> {
+        use enforcement::Intent;
+        let profile = decision.profile()?;
+        let settings = self.staff_enforcement;
+        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+            return Err(StaffError::Unavailable);
+        }
         let operation_id = Uuid::now_v7();
         let correlation_id = Uuid::now_v7();
         let audit_ref = audit::append(
@@ -1010,35 +1084,37 @@ impl Service {
                 .fetch_one(&mut **tx)
                 .await
                 .map_err(|_| StaffError::Unavailable)?;
-        enforcement::record(
-            tx,
-            &settings.profiles,
-            &enforcement::Command {
-                operation_id,
-                sanction_stream_id: id,
-                intent: Intent::Revoke,
-                profile,
-                decision_revision: decision.decision_revision,
-                prior_decision_revision: Some(prior_revision),
-                policy_revision,
-                account_id: account,
-                character_id: decision.character_id,
-                effective_at_ms: None,
-                expires_at_ms: None,
-                reason_code: Some(
-                    u16::try_from(decision.reason_code).map_err(|_| StaffError::Unavailable)?,
-                ),
-                decided_at_ms,
-                audit_ref,
-                correlation_id,
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            enforcement::Error::Conflict | enforcement::Error::Stale => StaffError::Conflict,
-            _ => StaffError::Unavailable,
-        })?
-        .ok_or(StaffError::Unavailable)?;
+        let command = enforcement::Command {
+            operation_id,
+            sanction_stream_id: id,
+            intent: Intent::Revoke,
+            profile,
+            decision_revision: decision.decision_revision,
+            prior_decision_revision: Some(prior_revision),
+            policy_revision,
+            account_id: account,
+            character_id: decision.character_id,
+            effective_at_ms: None,
+            expires_at_ms: None,
+            reason_code: Some(
+                u16::try_from(decision.reason_code).map_err(|_| StaffError::Unavailable)?,
+            ),
+            decided_at_ms,
+            audit_ref,
+            correlation_id,
+        };
+        if typed {
+            enforcement::persist_typed_decision(tx, &command)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+        }
+        enforcement::record(tx, &settings.profiles, &command)
+            .await
+            .map_err(|error| match error {
+                enforcement::Error::Conflict | enforcement::Error::Stale => StaffError::Conflict,
+                _ => StaffError::Unavailable,
+            })?
+            .ok_or(StaffError::Unavailable)?;
         Ok(())
     }
 }
@@ -1052,6 +1128,7 @@ struct StaffSanction {
     expires_at_ms: Option<i64>,
     created_by: Uuid,
     public_reason: String,
+    enforcement_profile: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1067,6 +1144,14 @@ struct StaffCharacterSanction {
 }
 
 impl StaffCharacterSanction {
+    fn profile(&self) -> Result<enforcement::Profile, StaffError> {
+        match self.kind {
+            1 => Ok(enforcement::Profile::Mute),
+            2 => Ok(enforcement::Profile::Jail),
+            _ => Err(StaffError::Conflict),
+        }
+    }
+
     async fn latest(
         tx: &mut Transaction<'_, Postgres>,
         id: Uuid,

@@ -11,7 +11,8 @@ PORTAL = Path(__file__).resolve().parents[2]
 OUTPUT = Path(__file__).with_name("routes.json")
 METHODS = ("get", "head", "post", "put", "patch", "delete", "options", "trace", "connect")
 STRING = r'"(?:[^"\\]|\\.)*"'
-TOKEN_START = re.compile(r'r(?P<hashes>#{0,255})"|"|//|/\*|[()\[\]{},]')
+CHARACTER = r"'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n]))'"
+TOKEN_START = re.compile(CHARACTER + r'|r(?P<hashes>#{0,255})"|"|//|/\*|[()\[\]{},]')
 QUOTED_STRING = re.compile(STRING, re.S)
 
 
@@ -81,7 +82,7 @@ def sources():
         if "tests" in file.parts or re.search(r'(?:^|_)(?:test|tests|test_db)\.rs$', file.name):
             continue
         source = code_only(file.read_text())
-        for test_module in reversed(list(re.finditer(r"#\[cfg\(test\)\]\s*mod \w+\s*\{", source))):
+        for test_module in reversed(list(re.finditer(r"#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*mod \w+\s*\{", source))):
             opening = test_module.end() - 1
             depth = 1
             for token, _, end in tokens(source, opening + 1):
@@ -106,7 +107,15 @@ def strings(expression):
 def role_catalog():
     source = (PORTAL / "crates/admin/src/rbac/catalog.rs").read_text()
     permission_source, role_source = source.split("impl BuiltInRole {")
-    permissions = dict(re.findall(r'Self::(\w+)\s*=>\s*"([^"]+)"', permission_source))
+    permissions = {
+        name: direct or block
+        for name, direct, block in re.findall(
+            r'Self::(\w+)\s*=>\s*(?:"([^"]+)"|\{\s*"([^"]+)"\s*\})', permission_source
+        )
+    }
+    required = section(permission_source, r"pub const ALL:.*?= &\[([^\]]*)\];")
+    if set(re.findall(r"Self::(\w+)", required)) != permissions.keys():
+        raise ValueError("Permission::ALL and as_str disagree")
     roles = dict(re.findall(r'Self::(\w+)\s*=>\s*"([^"]+)"', role_source))
     defaults = {
         name: [permissions[p] for p in re.findall(r'Permission::(\w+)', body)]
@@ -145,9 +154,12 @@ def named_values(files, file, name):
     root, crate, *_ = file.split("/")
     simple = name.split("::")[-1]
     if "::" in name:
-        module = name.split("::")[0]
+        module = name.split("::")[-2]
         candidates = [text for path, text in files.items()
-                      if path.startswith(f"{root}/{crate}/") and path.endswith(f"/{module}.rs")]
+                      if path.startswith(f"{root}/{crate}/")
+                      and path.endswith((f"/{module}.rs", f"/{module}/mod.rs"))]
+        aliases = re.findall(rf'#\[path\s*=\s*"([^"]+)"\]\s*mod {module}\s*;', files[file])
+        candidates.extend(files[str(Path(file).parent / alias)] for alias in aliases)
     else:
         candidates = [files[file]]
     pattern = rf'\bconst {simple}\s*:\s*&str\s*=\s*({STRING})\s*;'
@@ -164,8 +176,46 @@ def named_values(files, file, name):
 
 
 def handlers(expression):
-    methods = re.findall(r'(?:^|\.|\.merge\()\s*(?:axum::routing::)?(' + "|".join((*METHODS, "any"))
-                         + r')(?:_service)?(?:\(|::)', expression)
+    expression = expression.strip()
+    methods = []
+    if expression.startswith("("):
+        methods.extend(handlers(next(arguments(expression, 0))).values())
+    if expression.startswith("if "):
+        depth = 0
+        blocks = []
+        for token, first, end in tokens(expression):
+            if token == "{":
+                if depth == 0:
+                    start = first
+                depth += 1
+            elif token == "}":
+                depth -= 1
+                if depth == 0:
+                    blocks.append((start, end))
+        if len(blocks) != 2:
+            raise ValueError(f"unresolved conditional method router {expression}")
+        (first, middle), (alternate, end) = blocks
+        if expression[middle:alternate].strip() != "else" or end != len(expression):
+            raise ValueError(f"unresolved conditional method router {expression}")
+        return handlers(expression[first + 1:middle - 1]) | handlers(expression[alternate + 1:end - 1])
+    pattern = re.compile(r'(?:^|\.)\s*(?:(?:axum::routing|oteryn_web::html|crate::html)::)?('
+                         + "|".join((*METHODS, "any")) + r')(?:_service)?(?:\(|::)')
+    openings = list(re.finditer(pattern, expression))
+    depth = 0
+    next_match = 0
+    for token, first, end in tokens(expression):
+        while next_match < len(openings) and openings[next_match].start() < end:
+            match = openings[next_match]
+            if depth == 0 and match.start() <= first:
+                methods.append(match[1])
+            next_match += 1
+        if token in ("(", "[", "{"):
+            if depth == 0 and token == "(" and expression[:first].rstrip().endswith(".merge"):
+                merged = next(arguments(expression, first))
+                methods.extend(handlers(merged).values())
+            depth += 1
+        elif token in (")", "]", "}"):
+            depth -= 1
     if methods == ["any"]:
         return {method: method for method in METHODS}
     if not methods:
@@ -184,13 +234,22 @@ def path_variants(files, file, source, position, path, handler):
     if handler.removesuffix(".clone()") in {"badge_routes", "profile_routes"}:
         name = handler.removesuffix(".clone()")
         handler = section(source, rf"let {name}\s*=\s*(get\(.*?);")
+    if handler == "loyalty_ranking::route(&state.db)":
+        module = str(Path(file).with_name("loyalty_ranking.rs"))
+        handler = section(files[module], r'pub\(super\) fn route\([^\n]*\{\s*(get\(\w+\))')
     direct = literal(path)
     if direct is not None:
         if group == "admin/src/control/http.rs" and not direct.startswith("/internal/"):
             direct = section(source, r'\.nest\(\s*"([^"]+)"') + direct
-        return [(direct, handler, None)]
-    if re.fullmatch(r'[A-Z][A-Z0-9_]*(?:::[A-Z_]+)?', path) or re.fullmatch(r'\w+::[A-Z_]+', path):
-        return [(resolve(path), handler, None)]
+        permission = None
+        if group == "admin/src/support_web.rs":
+            permission = "@Enforcement"
+        if group == "admin/src/console/access.rs":
+            permission = section(source, r'\("' + re.escape(direct.rsplit("/", 1)[0])
+                                 + r'",\s*Permission::(\w+),')
+        return [(direct, handler, permission)]
+    if re.fullmatch(r'(?:\w+::)*[A-Z][A-Z0-9_]*', path):
+        return [(resolve(path), handler, "@Enforcement" if group == "admin/src/support_web.rs" else None)]
     if file == "bin/oteryn-portal/src/game_routes.rs":
         if path == "path" and handler.startswith("post_service(sessions"):
             session_file = "crates/playerdata/src/sessions.rs"
@@ -206,14 +265,73 @@ def path_variants(files, file, source, position, path, handler):
         pairs = section(source, r'const MAPPINGS[^=]+=\s*&\[(.*?)\];')
         return [(old, handler, None) for old in strings(pairs)[::2]]
     if group == "admin/src/console/access.rs":
-        branch = re.search(r'(?:"(\w+)"|_)\s*=>\s*Router::new\(\)$', before)
+        branch = section(before, r'("(?:\w+)"|_)\s*=>\s*Router::new\(\)\s*$')
         rows = re.findall(r'\(\s*"(/[^"]+)",\s*Permission::(\w+),\s*"(\w+)"', before)
-        area = branch[1] or "access"
-        return [(url, handler, permission) for url, permission, name in rows if name == area]
+        explicit = set(re.findall(r'"(\w+)"\s*=> Router::new\(\)', source))
+        areas = set(name for _, _, name in rows) - explicit if branch == "_" else {literal(branch)}
+        if not areas:
+            raise ValueError("console route has no areas")
+        return [(url, handler, permission) for url, permission, name in rows if name in areas]
     if group == "admin/src/support_web.rs":
-        suffix = "" if path == "base(area)" else "/{id}"
-        return [(url + suffix, handler, "@" + variant) for variant, url in
-                re.findall(r'Area::(\w+)\s*=>\s*"(/[^"]+)"', before)]
+        if path == "base(area)":
+            suffix = ""
+            tickets = handler.startswith("get(ticket_queue")
+        elif path == '&format!("{}/{{id}}", base(area))':
+            suffix = "/{id}"
+            tickets = None
+        else:
+            raise ValueError(f"unresolved support path {path}")
+        bases = section(source, r'fn base\(area: Area\).*?match area \{([^}]+)\}')
+        return [
+            ((literal(url) or resolve(url)) + suffix, handler, "@" + variant)
+            for variant, url in re.findall(r'Area::(\w+)\s*=>\s*(' + STRING + r'|[A-Z_]+)\s*,', bases)
+            if tickets is None or tickets == (variant == "Tickets")
+        ]
+    if group == "content/src/discovery/staff.rs" and "kind.name()" in path:
+        template = strings(path)[0].replace("{{id}}", "{id}")
+        kinds = re.findall(r'Kind::(\w+)', section(before, r'for kind in \[([^\]]*)\]'))
+        names = dict(re.findall(r'Self::(\w+) => "([^"]+)"',
+                                section(source, r'fn name\(.*?match self \{([^}]+)\}')))
+        requirements = dict(re.findall(r'Self::(\w+) => &\[([^\]]*)\]',
+                                       section(source, r'fn permissions\(.*?match self \{([^}]+)\}')))
+        index = int(section(source, r'kind\.permissions\(\)\[(\d+)\]'))
+        return [
+            (template.replace("{}", names[kind]), handler,
+             re.findall(r'Permission::(\w+)', requirements[kind])[index])
+            for kind in kinds
+        ]
+    if group == "forum/src/player.rs" and (path == "base" or "{base}" in path):
+        template = "{base}" if path == "base" else strings(path)[0]
+        staff = files["crates/forum/src/staff.rs"]
+        permission = section(staff, r'configured_guard\(.*?Permission::(\w+)')
+        return [
+            (template.replace("{base}", literal(url)).replace("{{", "{").replace("}}", "}"),
+             handler, guard)
+            for code, guard in ((source, None), (staff, permission))
+            for url in re.findall(r'\bread_routes\((' + STRING + r')\)', code)
+        ]
+    if group == "wallet/src/native_intent.rs" and path == "path":
+        calls = ((file, r'unavailable_adapter\(issuer\(\s*(\w+),'),
+                 ("crates/store/src/purchase_http.rs", r'native_intent::issuer\(\s*(\w+),'))
+        return [(named_values(files, caller, section(files[caller], pattern)), handler, None)
+                for caller, pattern in calls]
+    if group == "internal-api/src/coins_v2.rs" and handler == "method":
+        template = strings(path)[0]
+        loop_rows = section(before, r'for route in \[([^\]]*)\]')
+        suffixes = dict(re.findall(r'Self::(\w+) => "([^"]+)"',
+                                   section(source, r'fn suffix\(.*?match self \{([^}]+)\}')))
+        method_arms = section(before, r'let \(suffix, method\) = match route \{(.*?)\n        \};')
+        write = section(method_arms, r'Route::Mutation\(mutation\) => \(mutation\.suffix\(\), (\w+\(handler\))\)')
+        others = {variant: (literal(suffix), method) for variant, suffix, method in
+                  re.findall(r'Route::(\w+) => \((' + STRING + r'), (\w+\(handler\))\)', method_arms)}
+        routes = []
+        for route in re.findall(r'Route::(\w+(?:\(Mutation::\w+\))?)', loop_rows):
+            if mutation := re.fullmatch(r'Mutation\(Mutation::(\w+)\)', route):
+                suffix, method = suffixes[mutation[1]], write
+            else:
+                suffix, method = others[route]
+            routes.append((template.replace("{suffix}", suffix), method, None))
+        return routes
     if group == "characters/src/lcfa/http.rs":
         return [(resolve(name), handler, None) for name in re.findall(r'mount\(([A-Z_]+),', source)]
     if group == "payments/src/coin_http.rs" and path == "&path":
@@ -305,6 +423,28 @@ def expand_format(template, handler, loop, resolve, source, before):
     return [(url.replace("{{", "{").replace("}}", "}"), handler, None) for url in variants]
 
 
+def panel_permissions(files, file, path, method):
+    block = section(files[file], r'let panel_permissions:.*?= match .*? \{(.*?)\n    \};')
+    patterns = list(re.finditer(
+        r'\(([^\n]+?), ([^\n]+?)\)(?: if path\.starts_with\((' + STRING + r')\))?'
+        r'\s*=>\s*(?:\{\s*)?&\[([^\]]*)\]', block
+    ))
+    if len(patterns) + 1 != block.count("=>"):
+        raise ValueError("unresolved staff panel permission arm")
+    for arm in patterns:
+        paths, verbs, prefix, required = arm.groups()
+        if verbs != "_" and method.upper() not in re.findall(r'Method::([A-Z]+)', verbs):
+            continue
+        if prefix:
+            matches = path.startswith(literal(prefix))
+        else:
+            matches = any(path == (literal(value) or named_values(files, file, value))
+                          for value in paths.split(" | "))
+        if matches:
+            return re.findall(r'Permission::(\w+)', required)
+    return []
+
+
 def guard_for(files, file, url, method, permission, permissions):
     """Resolve listener credentials and explicit staff router boundaries."""
     group = file.removeprefix("crates/")
@@ -346,11 +486,10 @@ def guard_for(files, file, url, method, permission, permissions):
             alternatives = []
             if permission and permission.startswith("@"):
                 area = permission[1:]
-                permission = next((
-                    value for source_path, rs in files.items()
-                    if source_path.startswith("crates/admin/src/")
-                    for value in re.findall(rf'(?:Self|Area)::{area}\s*=>\s*Permission::(\w+)', rs)
-                ), None)
+                support = files["crates/admin/src/support.rs"]
+                choices = section(support, rf'Self::{area}\s*=>\s*&\[([^\]]*)\]')
+                alternatives = re.findall(r'Permission::(\w+)', choices)
+                permission = alternatives.pop() if len(alternatives) == 1 else "Access"
             if group == "admin/src/support_web.rs" and path.endswith("/enforcement/create"):
                 permission = "ManageSupportEnforcement"
             if group == "admin/src/operations/mod.rs":
@@ -371,13 +510,8 @@ def guard_for(files, file, url, method, permission, permissions):
             if group == "identity/src/staff_confirmation_http.rs":
                 composition = files["bin/oteryn-portal/src/main.rs"]
                 permission = section(composition, r'configured_guard\(\s*staff_confirmation,.*?Permission::(\w+)')
-            if group == "admin/src/web.rs":
-                predicate = r'path\(\) == "/admin/roles" \{\s*Permission::(\w+)'
-                if path != "/admin/roles":
-                    predicate += r'\s*\} else \{\s*Permission::(\w+)'
-                    permission = re.search(predicate, files[file])[2]
-                else:
-                    permission = section(files[file], predicate)
+            if group == "forum/src/staff.rs":
+                permission = section(files[file], r'configured_guard\(.*?Permission::(\w+)')
             if not permission:
                 boundary = []
                 pending_guard = False
@@ -391,7 +525,51 @@ def guard_for(files, file, url, method, permission, permissions):
                         pending_guard = False
                 if len(set(boundary)) == 1:
                     permission = boundary[0]
-            required = list(dict.fromkeys(["Access", permission])) if permission else []
+            web_panel = "crates/admin/src/web.rs"
+            if group in {
+                "admin/src/web.rs", "admin/src/charts/mod.rs", "admin/src/system/mod.rs",
+                "admin/src/character_cases/web.rs", "admin/src/world_operations/http.rs",
+                "admin/src/operational_mail/http.rs",
+            }:
+                required = ["Access", *panel_permissions(files, web_panel, path, method)]
+            else:
+                required = list(dict.fromkeys(["Access", permission])) if permission else []
+            if group == "admin/src/character_cases/web.rs" and path.endswith("/review"):
+                required.append(section(files["crates/admin/src/character_cases.rs"],
+                                        r'const REVIEW: Permission = Permission::(\w+)'))
+            if group == "admin/src/operational_mail/http.rs":
+                if method == "get":
+                    policy = section(files[file], r'async fn visible<.*?Ok\((.*?)\)\n\}')
+                    alternatives = re.findall(r'Permission::(\w+)', policy)
+                else:
+                    handler = "compose" if path == "/admin/operational-mail" else "decide"
+                    required.append(section(files[file], rf'async fn {handler}<.*?charge\(.*?Permission::(\w+)'))
+            if group == "admin/src/console/sanctions.rs":
+                policy = section(files[file], r'async fn authorize\(.*?for permission in \[([^\]]*)\]')
+                required = re.findall(r'Permission::(\w+)', policy)
+                if method == "post":
+                    write = section(files[file], r'Self::Mute \| Self::Jail => Permission::(\w+)')
+                    ban = section(files["crates/admin/src/rbac/catalog.rs"],
+                                  r'StaffOperation::Ban \| StaffOperation::Unban => \{\s*Self::(\w+)')
+                    alternatives = [write, ban]
+            if group == "admin/src/console/enforcement/mod.rs":
+                policy = section(files[file], r'&\[(\s*Permission::Access,\s*Permission::GameSanctionRead,[^\]]*)\]')
+                required = ["Access", "GameSanctionRead"] if method == "get" else re.findall(
+                    r'Permission::(\w+)', policy
+                )
+            if group == "community/src/worlds/uptime.rs":
+                required = ["Access", section(files[file], r'const NOTICE_PERMISSION: Permission = Permission::(\w+)')]
+            if group == "content/src/news/discussion/web.rs":
+                news = files["crates/content/src/news.rs"]
+                required = ["Access", section(news, r'configured_guard\(\s*admin_router\(.*?Permission::(\w+)')]
+            if group == "playerdata/src/hunts_web.rs":
+                assembly = files["bin/oteryn-portal/src/main.rs"]
+                required = ["Access", section(assembly, r'hunts::web::status_router\(\),.*?Permission::(\w+)')]
+                required = list(dict.fromkeys(required))
+            if group == "web/src/lib.rs" and path == "/admin/character-services":
+                service = files["crates/characters/src/services/operator.rs"]
+                keys = section(service, r'rp\.permission IN \((.*?)\)')
+                return "public", {"kind": "staff", "all": re.findall(r"'([^']+)'", keys)}
         if not required:
             return "public", {"kind": "unresolved"}
         result = {"kind": "staff", "all": [permissions[p] for p in required]}
@@ -403,12 +581,24 @@ def guard_for(files, file, url, method, permission, permissions):
             if method == "post":
                 commands = files["crates/admin/src/commerce/mod.rs"]
                 clauses = section(commands, r'pub fn permission\(&self\).*?match self \{(.*?)\n        \}')
-                arms = re.split(r"=> rbac::Permission::(\w+),", clauses)
-                result["actions"] = {
-                    variant.lower(): permissions[required]
-                    for matches, required in zip(arms[::2], arms[1::2])
+                arms = re.findall(
+                    r'([^=]+?)=>\s*(?:rbac::Permission::(\w+)\s*,|\{\s*rbac::Permission::(\w+)\s*\})',
+                    clauses
+                )
+                if len(arms) != clauses.count("=>"):
+                    raise ValueError("unresolved commerce command permission arm")
+                command_permissions = {
+                    variant: permissions[direct or block]
+                    for matches, direct, block in arms
                     for variant in re.findall(r"Self::(\w+)", matches)
                 }
+                form_arms = section(files[file], r'let command = match \(action.as_str\(\).*?\{(.*?)\n        _ =>')
+                actions = re.findall(
+                    r'\("([^"]+)",[^\n]+\)\s*=>\s*(?:\{\s*)?Command::(\w+)', form_arms
+                )
+                if len(actions) != form_arms.count("=>"):
+                    raise ValueError("unresolved commerce form action")
+                result["actions"] = {action: command_permissions[variant] for action, variant in actions}
         if group == "admin/src/console/access.rs" and method == "get":
             area = path.rsplit("/", 1)[1]
             if area in ("audit", "players"):
@@ -512,6 +702,8 @@ def guard_for(files, file, url, method, permission, permissions):
         return "public", {"kind": "logged-in"}
     if path in ("/mfa", "/mfa/enroll", "/mfa/confirm", "/mfa/devices", "/logout"):
         return "public", {"kind": "logged-in"}
+    if group == "forum/src/player.rs" and path in ("/forum/preferences", "/forum/actions/{action}"):
+        return "public", {"kind": "logged-in"}
     if path.startswith("/party") and method != "get":
         return "public", {"kind": "logged-in"}
     if group == "payments/src/coin_http.rs":
@@ -603,7 +795,7 @@ def inventory(files, permissions):
                     if refusal:
                         item["refusal"] = refusal
                     row["registrations"].append(item)
-        except (AttributeError, StopIteration, ValueError) as error:
+        except (AttributeError, KeyError, StopIteration, ValueError) as error:
             raise ValueError(f"{file}:{line}: {path}: {error}") from error
     return [rows[key] for key in sorted(rows)]
 

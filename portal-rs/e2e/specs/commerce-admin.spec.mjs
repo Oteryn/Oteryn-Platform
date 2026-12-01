@@ -106,7 +106,7 @@ test('wallet correction requires a second staff member and can be approved or ca
       const proposal = requester.locator(formFor(`approvals/${id}`));
       await expect(proposal.getByRole('button')).toHaveCount(0);
       const self = await readForm(proposal);
-      expect((await postAs(requester, self.url, self.fields)).status()).toBe(403);
+      expect((await postAs(requester, self.url, { ...self.fields, reason: 'value_verified' })).status()).toBe(403);
       expect((await db.query('SELECT available_delta FROM wallet_entries WHERE operation_id=$1', [id])).rows).toEqual([]);
 
       await reviewer.goto(commerce);
@@ -116,6 +116,7 @@ test('wallet correction requires a second staff member and can be approved or ca
       await expect(review.getByRole('button', { name: approve })).toBeVisible();
       await expect(review.getByRole('button', { name: cancel })).toBeVisible();
       const button = review.getByRole('button', { name: decision === 'cancel' ? cancel : approve });
+      await review.locator('select[name=reason]').selectOption(decision === 'cancel' ? 'value_withdrawn' : 'value_verified');
       const details = await readForm(review);
       const endpoint = new URL(await button.getAttribute('formaction') ?? details.url, reviewer.url()).href;
       await csrfRejected(reviewer, endpoint);
@@ -285,14 +286,16 @@ test('payment staff reconciles without changing state and approves one full refu
     expect(resolution).toMatchObject({ resolution_code: 'reviewed_no_payment_state_change', state: 'succeeded' });
 
     const refund = await readForm(requester.locator(formFor('refund')));
-    const reason = 'Request full refund of disposable payment';
+    const reason = 'refund_requested';
     expect((await postAs(requester, refund.url, { ...refund.fields, target: uuid7(), reason })).status()).toBe(422);
-    await submit(requester, formFor('refund'), { target: intent, reason });
+    await requester.locator(formFor('refund')).locator('select[name=reason]').selectOption(reason);
+    await submit(requester, formFor('refund'), { target: intent });
     const id = refund.fields.request_id;
     const approval = formFor(`approvals/${id}`);
     await expect(requester.locator(approval).getByRole('button')).toHaveCount(0);
     expect((await db.query('SELECT state FROM commerce_refunds WHERE operation_id=$1', [id])).rows).toEqual([]);
     await reviewer.goto(commerce);
+    await reviewer.locator(approval).locator('select[name=reason]').selectOption('refund_verified');
     const review = await readForm(reviewer.locator(approval));
     await submit(reviewer, approval);
     await expect(reviewer.locator(approval)).toHaveCount(0);
@@ -330,6 +333,7 @@ test('premium staff grants after independent approval, then revokes the entitlem
     await expect(requester.locator(approval).getByRole('button')).toHaveCount(0);
     expect((await db.query('SELECT event_type FROM premium_ledger WHERE request_id=$1', [id])).rows).toEqual([]);
     await reviewer.goto(commerce);
+    await reviewer.locator(approval).locator('select[name=reason]').selectOption('value_verified');
     await submit(reviewer, approval);
     await expect(reviewer.locator(approval)).toHaveCount(0);
     expect((await db.query('SELECT event_type,duration_days FROM premium_ledger WHERE request_id=$1', [id])).rows)

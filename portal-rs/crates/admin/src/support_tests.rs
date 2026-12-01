@@ -122,6 +122,24 @@ fn sanction_forms_bind_valid_times_and_pending_approval() {
         Err(Error::Conflict)
     );
 }
+#[test]
+fn report_verification_and_sanction_linking_allow_reviewing() {
+    for command in [
+        Command::VerifyReportTarget {
+            target: Uuid::now_v7(),
+        },
+        Command::LinkSanction {
+            sanction: Uuid::now_v7(),
+            public_outcome: "The restriction was confirmed".into(),
+        },
+    ] {
+        assert_eq!(command.transition("submitted"), Ok(()));
+        assert_eq!(command.transition("reviewing"), Ok(()));
+        assert_eq!(command.transition("resolved"), Err(Error::Conflict));
+        assert_eq!(command.transition("under_review"), Err(Error::Conflict));
+    }
+}
+
 #[tokio::test]
 async fn missing_backend_denies_reads() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

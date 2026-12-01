@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { withFallback } from '../bazaar/fallback.mjs';
 import { expect, test } from '../fixtures.mjs';
-import { password, seedPasswordRange } from '../helpers.mjs';
+import { seedPasswordRange } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 
 const mainHeading = page => page.getByRole('main').getByRole('heading', { level: 1 });
@@ -41,7 +41,7 @@ test('sign-in, registration and verification use the same terms', async ({ page 
   await revealNav(page, info);
   await expect(primaryNav(page).locator('.om-login')).toHaveAttribute('aria-current', 'page');
 
-  await seedPasswordRange(password());
+  await seedPasswordRange('signup');
   await page.getByRole('main').getByRole('link', { name: createAccount, exact: true }).click();
   await expect(mainHeading(page)).toHaveText(createAccount);
   await expect(page.getByLabel(email, { exact: true })).toBeVisible();

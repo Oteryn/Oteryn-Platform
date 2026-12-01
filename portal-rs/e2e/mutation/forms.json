@@ -2906,12 +2906,13 @@
       ]
     },
     {
-      "source": "crates/admin/src/commerce/page.html:53",
+      "source": "crates/admin/src/commerce/page.html:59",
       "ordinal": 1,
       "action": "/admin/commerce/approvals/{{item.id}}",
       "actionVariants": [],
       "fields": [
-        "_csrf"
+        "_csrf",
+        "reason"
       ],
       "submits": [
         {},

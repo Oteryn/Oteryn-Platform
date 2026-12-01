@@ -187,3 +187,8 @@ reconciliation-missing_local_reversal = Brak lokalnego odwrócenia płatności p
 reconciliation-reversal = Zarejestrowane odwrócenie płatności
 reconciliation-net = Suma netto wypłaty (najmniejsze jednostki waluty)
 reconciliation-transactions = Transakcje w zestawieniu
+
+reason-choice = Powód
+reason-refund-requested = Wniosek o zwrot
+reason-verified = Zweryfikowano do zatwierdzenia
+reason-withdrawn = Wycofano po weryfikacji

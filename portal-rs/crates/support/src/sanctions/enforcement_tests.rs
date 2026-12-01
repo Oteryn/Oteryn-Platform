@@ -650,6 +650,37 @@ impl Database {
             schema,
         }))
     }
+    async fn seed_legacy_commands(&self) -> TestResult {
+        // These two fixtures predate the active-results view. Preserve the
+        // old journal layout with the same encoded command bytes and cursor.
+        let mut tx = self.pool.begin().await?;
+        for (position, command) in [(1_i64, apply()), (2, revoke())] {
+            let bytes = command.encode()?;
+            sqlx::query(
+                "INSERT INTO support_enforcement_commands
+                 (position,operation_id,sanction_stream_id,decision_revision,intent,profile,
+                  account_id,character_id,command,command_digest)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            )
+            .bind(position)
+            .bind(command.operation_id)
+            .bind(command.sanction_stream_id)
+            .bind(command.decision_revision)
+            .bind(command.intent.as_str())
+            .bind(command.profile.as_str())
+            .bind(command.account_id)
+            .bind(command.character_id)
+            .bind(&bytes)
+            .bind(digest(&bytes))
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("UPDATE support_enforcement_counter SET position=2 WHERE singleton")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
     async fn install_generation_fence(&self) -> TestResult {
         for migration in [
             include_str!(
@@ -1125,8 +1156,7 @@ async fn reconcile_items(app: &Router) -> TestResult<serde_json::Value> {
 async fn restore_reopens_inclusive_generation_and_keeps_receipt_history() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::legacy().await?.ok_or("PostgreSQL required")?;
-    db.record(&apply()).await?;
-    db.record(&revoke()).await?;
+    db.seed_legacy_commands().await?;
     let lost = receipt_at(2);
     // Backfill legacy A3 bytes, including a late receipt that never changed
     // the authoritative state of the revoke.
@@ -1367,8 +1397,7 @@ async fn restore_reopens_affected_evidence_and_carries_unanswered_operations() -
     let Some(db) = Database::legacy().await? else {
         return Ok(());
     };
-    db.record(&apply()).await?;
-    db.record(&revoke()).await?;
+    db.seed_legacy_commands().await?;
     let pending = result_with(
         r#""state":"APPLIED","result_code":"OK""#,
         r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,

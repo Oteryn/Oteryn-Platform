@@ -342,7 +342,7 @@ impl Command {
         self.validate()?;
         let valid = match self {
             Self::VerifyReportTarget { .. } | Self::LinkSanction { .. } => {
-                matches!(current, "submitted" | "under_review")
+                matches!(current, "submitted" | "reviewing")
             }
             Self::ApplySanction { .. } => current == "active",
             Self::RevokeSanction { .. } => current == "active",

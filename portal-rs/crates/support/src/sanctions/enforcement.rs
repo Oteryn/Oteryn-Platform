@@ -362,7 +362,7 @@ pub async fn record(
     let latest = sqlx::query("SELECT c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
             (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint AS refused_high_water
         FROM support_enforcement_commands c
-        LEFT JOIN support_enforcement_results r
+        LEFT JOIN support_enforcement_current_results r
           ON r.operation_id=c.operation_id AND r.terminal AND r.state='REJECTED'
         WHERE c.sanction_stream_id=$1 ORDER BY c.decision_revision DESC,c.position DESC LIMIT 1")
         .bind(command.sanction_stream_id)
@@ -751,8 +751,10 @@ impl Receipt {
 pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     restore::lock_restore(&mut tx, false).await?;
+    // Keep receipt-driven timer updates ordered with publication and expiry.
+    lock_publication(&mut tx).await?;
     let command = sqlx::query(
-        "SELECT sanction_stream_id,intent,command_digest,
+        "SELECT sanction_stream_id,intent,command_digest,decision_revision,
             (SELECT max(new_generation) FROM support_enforcement_reopens
              WHERE operation_id=$1) AS result_epoch,
             EXISTS(SELECT 1 FROM character_restore_notices
@@ -856,6 +858,14 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     insert.execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn ingest_test_receipt(pool: &PgPool, body: &[u8]) -> Result<(), Error> {
+    let value = canonical::decode_canonical(body, MAX_RESULT, 4, &RESULT_SHAPE)
+        .map_err(|_| Error::Invalid)?;
+    let receipt = Receipt::decode(&value)?;
+    ingest(pool, &receipt, body).await
 }
 
 struct Budget(Mutex<(Instant, u32)>);
@@ -1168,14 +1178,14 @@ macro_rules! latest_projection {
          LEFT JOIN sanctions s ON s.id=c.sanction_stream_id
          LEFT JOIN LATERAL (
             SELECT state,received_at,convert_from(result,'UTF8')::jsonb AS body
-            FROM support_enforcement_results WHERE operation_id=c.operation_id
+            FROM support_enforcement_current_results WHERE operation_id=c.operation_id
             ORDER BY receipt_revision DESC LIMIT 1
          ) r ON true
          LEFT JOIN LATERAL (
             SELECT p.decision_revision,h.state,h.received_at,
                 (convert_from(h.result,'UTF8')::jsonb->>'effective_until_ms')::bigint AS effective_until_ms
             FROM support_enforcement_commands p
-            JOIN support_enforcement_results h ON h.operation_id=p.operation_id
+            JOIN support_enforcement_current_results h ON h.operation_id=p.operation_id
             WHERE p.sanction_stream_id=c.sanction_stream_id
               AND p.decision_revision IN (
                 CASE WHEN r.state IS DISTINCT FROM 'ACCEPTED_PENDING'
@@ -1457,6 +1467,12 @@ impl Backend for BrowserJournal {
         if !self.exchange_available || !self.profiles.enabled(profile) {
             return Err(BrowserError::Unavailable);
         }
+        // The shared issuance path takes N009 before the command counter.
+        sqlx::query(
+            "SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
         lock_publication(tx).await?;
         let intent: Intent = input.action.into();
         let details = json!({
@@ -1560,7 +1576,9 @@ impl Backend for BrowserJournal {
     }
 }
 
-async fn lock_publication(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+pub(super) async fn lock_publication(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1 FROM support_enforcement_counter WHERE singleton FOR UPDATE")
         .execute(&mut **tx)
         .await?;
@@ -1662,7 +1680,7 @@ async fn export_revision(
     .await
 }
 
-async fn persist_typed_decision(
+pub(super) async fn persist_typed_decision(
     tx: &mut Transaction<'_, Postgres>,
     command: &Command,
 ) -> Result<(), sqlx::Error> {
@@ -1716,6 +1734,7 @@ impl Expiry {
     async fn reconcile(&self) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        restore::lock_restore(&mut tx, false).await?;
         let now = database_now(&mut tx).await?;
         // Walk a bounded page of raw timers before contending for publication.
         // Pending successors cannot starve later timers: the next pass resumes
@@ -1765,12 +1784,15 @@ impl Expiry {
              FROM unnest($1::uuid[], $2::bigint[]) AS page(sanction_id,decision_revision)
              JOIN support_character_enforcement_decisions d USING(sanction_id,decision_revision)
              JOIN support_enforcement_commands c ON c.operation_id=d.operation_id
+             JOIN support_enforcement_current_results confirmed
+               ON confirmed.operation_id=c.operation_id
+               AND confirmed.terminal AND confirmed.state IN ('APPLIED','REPLACED')
              JOIN LATERAL (
                  SELECT operation_id,decision_revision
                  FROM support_enforcement_commands WHERE sanction_stream_id=d.sanction_id
                  ORDER BY decision_revision DESC,position DESC LIMIT 1
              ) head ON true
-             JOIN support_enforcement_results terminal ON terminal.operation_id=head.operation_id AND terminal.terminal
+             JOIN support_enforcement_current_results terminal ON terminal.operation_id=head.operation_id AND terminal.terminal
              WHERE d.reconcile_at_ms<=$3
                AND ((d.profile='MUTE' AND $4) OR (d.profile='JAIL' AND $5))
              ORDER BY d.reconcile_at_ms,d.sanction_id",
@@ -1873,7 +1895,7 @@ impl Overdue {
              )
              SELECT position,operation_id,CASE
                  WHEN created_at<=statement_timestamp()-interval '5 minutes'
-                 THEN NOT EXISTS (SELECT 1 FROM support_enforcement_results r WHERE r.operation_id=page.operation_id)
+                 THEN NOT EXISTS (SELECT 1 FROM support_enforcement_current_results r WHERE r.operation_id=page.operation_id)
              END FROM page ORDER BY position",
         )
         .bind(after)

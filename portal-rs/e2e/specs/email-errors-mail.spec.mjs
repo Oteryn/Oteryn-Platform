@@ -143,7 +143,7 @@ test('verification and reset mail have localized copy and single-use links', asy
   await expect(page).not.toHaveURL(/\/login$/);
   await logout(page, lang);
   await page.goto(reset);
-  const replay = await seedPasswordRange('alternate');
+  const replay = await seedPasswordRange('replay');
   await submit(page, 'main form', { email: account.email, password: replay, password_confirmation: replay });
   await expect(page.locator('[role=alert]')).toBeVisible();
 });

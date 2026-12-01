@@ -245,7 +245,10 @@ impl<A: AccountStateReader> Authorizer<A> {
                 }
                 let grant = matches!(change, Change::Grant { .. });
                 let affected = if grant {
-                    u64::from(self::grant(&mut tx, account, role).await?)
+                    u64::from(
+                        grant_membership(&mut tx, &self.accounts, context.account, account, role)
+                            .await?,
+                    )
                 } else {
                     require_role(&mut tx, role).await?;
                     if !oteryn_db::protected_role_survives(&mut tx, account, Some(role)).await? {

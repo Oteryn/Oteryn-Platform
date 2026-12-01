@@ -1194,7 +1194,7 @@ for (const { actor, group } of crawls) {
       if (group === 'account') await publishOwnership(account.email);
     }
     if (actor === 'anonymous') {
-      await seedPasswordRange('registration');
+      await seedPasswordRange('signup');
       await assertAnonymousCheckoutRedirects(page, locale);
     }
     const origin = new URL(`/${locale}/`, portalOrigin);

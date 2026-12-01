@@ -103,7 +103,8 @@ async fn appeal_revocation(pool: &PgPool) -> TestResult {
             .fetch_one(pool)
             .await?;
     assert_eq!(approved, ("active".into(), 2, reviewer.account));
-    typed_appeals(pool, &auth, context, owner).await
+    typed_appeals(pool, &auth, context, owner).await?;
+    gm_appeal(pool, &auth, context, owner).await
 }
 
 fn backend(pool: &PgPool, enabled: bool) -> Result<StaffSupport, String> {
@@ -316,5 +317,206 @@ async fn typed_appeals(
             assert_eq!(command["correlation_id"], audit.1.to_string());
         }
     }
+    Ok(())
+}
+
+async fn gm_appeal(
+    pool: &PgPool,
+    auth: &Authorizer<PortalIdentity>,
+    context: CheckContext,
+    owner: Uuid,
+) -> TestResult {
+    let stream = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let operation = Uuid::now_v7();
+    let (starts, ends): (i64, i64) = sqlx::query_as(
+        "SELECT floor(extract(epoch FROM now())*1000)::bigint,
+                floor(extract(epoch FROM now()+interval '1 hour')*1000)::bigint",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,expires_at,
+                               created_by,enforcement_profile,enforcement_character_id)
+         VALUES($1,$2,'restriction','active','Chat conduct',to_timestamp($3::float8/1000),
+                to_timestamp($4::float8/1000),$5,'MUTE',$6)",
+    )
+    .bind(stream)
+    .bind(owner)
+    .bind(starts)
+    .bind(ends)
+    .bind(context.account)
+    .bind(character)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "SELECT support_sanction_export_append($1,$2,$3,1::smallint,7,'Chat conduct',$4,$5,false)",
+    )
+    .bind(stream)
+    .bind(owner)
+    .bind(character)
+    .bind(starts)
+    .bind(ends)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message) VALUES($1,$2,'requested','Review my restriction')")
+        .bind(stream).bind(owner).execute(&mut *tx).await?;
+    let audit_ref = oteryn_admin::audit::append(
+        &mut tx,
+        oteryn_admin::audit::Entry {
+            context: oteryn_admin::audit::AuditContext {
+                actor: Some(context.account),
+                request_id: operation,
+            },
+            target: &stream.to_string(),
+            action: "game.enforcement.requested",
+            before: Value::Null,
+            after: Value::Null,
+        },
+    )
+    .await?;
+    let apply = enforcement::Command {
+        operation_id: operation,
+        sanction_stream_id: stream,
+        intent: Intent::Apply,
+        profile: Profile::Mute,
+        decision_revision: 1,
+        prior_decision_revision: None,
+        policy_revision: 1,
+        account_id: owner,
+        character_id: character,
+        effective_at_ms: Some(starts),
+        expires_at_ms: Some(ends),
+        reason_code: Some(7),
+        decided_at_ms: starts,
+        audit_ref,
+        correlation_id: operation,
+    };
+    let profiles = Profiles::parse(Some(r#"["MUTE"]"#))?;
+    enforcement::persist_typed_decision(&mut tx, &apply).await?;
+    let recorded = enforcement::record(&mut tx, &profiles, &apply)
+        .await?
+        .ok_or("apply not issued")?;
+    tx.commit().await?;
+
+    let timer = || async {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT reconcile_at_ms FROM support_character_enforcement_decisions WHERE operation_id=$1",
+        ).bind(operation).fetch_one(pool).await
+    };
+    for (revision, state, code, stream_state, armed) in [
+        (1, "ACCEPTED_PENDING", "PENDING_RUNTIME", "PENDING", None),
+        (2, "APPLIED", "OK", "ACTIVE", Some(ends)),
+    ] {
+        let receipt = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":{},"state":"{}","result_code":"{}","#,
+                r#""accepted_decision_revision":1,"stream_state":"{}","effective_until_ms":{},"#,
+                r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"enforcement.1","#,
+                r#""recovery_generation":1,"decided_at_ms":{}}}"#,
+            ),
+            operation,
+            stream,
+            recorded.command_digest,
+            revision,
+            state,
+            code,
+            stream_state,
+            ends,
+            starts + 500,
+        );
+        enforcement::ingest_test_receipt(pool, receipt.as_bytes()).await?;
+        assert_eq!(timer().await?, armed);
+    }
+
+    let accept = Command::Appeal {
+        appeal_status: "accepted".into(),
+        appeal_outcome: "Review confirmed the restriction should be lifted".into(),
+    };
+    let inactive = backend(pool, false)?;
+    let before = inactive.load(Area::Enforcement, stream, None).await?;
+    assert_eq!(
+        execute(
+            pool,
+            auth,
+            &inactive,
+            context,
+            stream,
+            before.version,
+            &accept
+        )
+        .await,
+        Err(Error::Unavailable)
+    );
+    let active = backend(pool, true)?;
+    let pending = active.load(Area::Enforcement, stream, None).await?;
+    assert_eq!(pending.appeal_status.as_deref(), Some("requested"));
+    assert_eq!(pending.status, "active");
+    assert_eq!(timer().await?, Some(ends));
+    execute(
+        pool,
+        auth,
+        &active,
+        context,
+        stream,
+        pending.version,
+        &accept,
+    )
+    .await?;
+    let approved = active.load(Area::Enforcement, stream, None).await?;
+    assert_eq!(approved.appeal_status.as_deref(), Some("accepted"));
+    assert_eq!(approved.status, "revoked");
+    let (intent, prior, revoked): (String, i64, bool) = sqlx::query_as(
+        "SELECT d.intent,(convert_from(c.command,'UTF8')::jsonb->>'prior_decision_revision')::bigint,
+                n.revoked
+         FROM support_character_enforcement_decisions d
+         JOIN support_enforcement_commands c ON c.operation_id = d.operation_id
+         JOIN support_sanction_export_revisions n
+           ON n.sanction_stream_id = d.sanction_id AND n.decision_revision = d.decision_revision
+         WHERE d.sanction_id = $1 AND d.decision_revision = 2",
+    )
+    .bind(stream).fetch_one(pool).await?;
+    assert_eq!((intent.as_str(), prior, revoked), ("REVOKE", 1, true));
+    // Publishing a command is not a Game confirmation.
+    assert_eq!(timer().await?, Some(ends));
+
+    let event = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO character_restore_notices
+        (restore_event_id,notice_json,new_recovery_generation) VALUES($1,$2,'00000000000000000002')")
+        .bind(event)
+        .bind(format!(
+            r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn-game/restore","restore_event_id":"{event}","restored_generation":"1","new_recovery_generation":"2","restore_point":"1792757050","backup_label":"gm-test"}}"#
+        ))
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(enforcement::reopen_in_tx(&mut tx, event, 1, 2).await?, 1);
+    tx.commit().await?;
+    let replacement = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+            r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"#,
+            r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":2,"decided_at_ms":{}}}"#,
+        ),
+        operation,
+        stream,
+        recorded.command_digest,
+        starts + 500,
+    );
+    enforcement::ingest_test_receipt(pool, replacement.as_bytes()).await?;
+    let active_state: String = sqlx::query_scalar(
+        "SELECT state FROM support_enforcement_current_results WHERE operation_id=$1 AND terminal",
+    )
+    .bind(operation)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(active_state, "REJECTED");
+    assert_eq!(timer().await?, None);
     Ok(())
 }

@@ -3599,7 +3599,7 @@ for (const prefix of ['locale', 'unprefixed']) {
         }, { timeout: 65_000, intervals: [1000] }).toBeLessThanOrEqual(remaining);
       };
       const email = `matrix-registration-${randomUUID()}@local.test`;
-      const secret = await seedPasswordRange('registration');
+      const secret = await seedPasswordRange('signup');
       const state = () => query(
         'SELECT id,status,email_verified_at IS NOT NULL AS verified FROM accounts WHERE lower(email)=$1',
         [email],

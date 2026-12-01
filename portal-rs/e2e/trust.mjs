@@ -10,7 +10,7 @@ import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 export function trustHarnessCa(file) {
   const pem = readFileSync(file, 'utf8');
   if (!new X509Certificate(pem).ca) throw new Error('Expected a harness CA certificate');
-  const directory = join(homedir(), '.pki', 'nssdb');
+  const directory = join(process.env.PORTAL_E2E_CHROMIUM_HOME ?? homedir(), '.pki', 'nssdb');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const database = `sql:${directory}`;
   const label = `Oteryn E2E ${randomUUID()}`;

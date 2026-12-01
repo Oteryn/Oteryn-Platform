@@ -30,11 +30,14 @@ pub enum CommerceAudit {
         proposer: Uuid,
         amount: Amount,
         queued: bool,
+        partial: bool,
+        coins: Option<i64>,
     },
     RefundCancellation {
         id: Uuid,
         intent: Uuid,
         proposer: Uuid,
+        coins: Option<i64>,
     },
     RefundRequest {
         id: Uuid,
@@ -118,23 +121,39 @@ impl CommerceAudit {
                 proposer,
                 amount,
                 queued,
-            } => (
-                "commerce.approved",
-                intent,
-                json!({"pending": true}),
-                json!({"pending": false, "operation": id, "requested_by": proposer, "command": "refund",
-                       "result": {"intent": intent, "amount": amount.minor_units, "currency": amount.currency, "queued": queued}}),
-            ),
+                partial,
+                coins,
+            } => {
+                let mut result = json!({"intent": intent, "amount": amount.minor_units, "currency": amount.currency, "queued": queued});
+                if let Some(coins) = coins {
+                    result["coins"] = json!(coins);
+                }
+                (
+                    "commerce.approved",
+                    intent,
+                    json!({"pending": true}),
+                    json!({"pending": false, "operation": id, "requested_by": proposer,
+                           "command": if partial { "refund_coins" } else { "refund" }, "result": result}),
+                )
+            }
             Self::RefundCancellation {
                 id,
                 intent,
                 proposer,
-            } => (
-                "commerce.cancelled",
-                intent,
-                json!({"pending": true}),
-                json!({"pending": false, "operation": id, "requested_by": proposer, "command": "refund", "status": "cancelled"}),
-            ),
+                coins,
+            } => {
+                let mut after = json!({"pending": false, "operation": id, "requested_by": proposer,
+                    "command": if coins.is_some() { "refund_coins" } else { "refund" }, "status": "cancelled"});
+                if let Some(coins) = coins {
+                    after["coins"] = json!(coins);
+                }
+                (
+                    "commerce.cancelled",
+                    intent,
+                    json!({"pending": true}),
+                    after,
+                )
+            }
             Self::RefundRequest { id, intent, amount } => (
                 "commerce.requested",
                 intent,

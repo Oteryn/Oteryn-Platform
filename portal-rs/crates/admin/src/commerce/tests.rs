@@ -2755,6 +2755,9 @@ async fn commerce_review_displays_refund_amount() {
                 .to_vec(),
         )
         .unwrap();
+        for reason in ["refund_requested", "refund_verified", "refund_withdrawn"] {
+            assert!(html.contains(&format!(r#"<option value="{reason}">"#)));
+        }
         for amount in ["2.50 PLN", "250 JPY", "0.250 KWD"] {
             assert!(
                 html.contains(&format!("<p>{label}: {amount}</p>")),

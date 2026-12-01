@@ -428,7 +428,7 @@ normally prepared by earlier identity/account specs. Use its existing helper on
 the disposable database; this does not create a world catalogue or Today snapshot:
 
 ```sh
-node --input-type=module -e 'import fs from "node:fs"; import {seedPasswordRange,password} from "./helpers.mjs"; Object.assign(process.env,JSON.parse(fs.readFileSync(process.argv[1],"utf8"))); await seedPasswordRange(password());' /absolute/scratch/env.json
+node --input-type=module -e 'import fs from "node:fs"; import {seedPasswordRange} from "./helpers.mjs"; Object.assign(process.env,JSON.parse(fs.readFileSync(process.argv[1],"utf8"))); await seedPasswordRange('signup');' /absolute/scratch/env.json
 node run.mjs /absolute/scratch/env.json test specs/world-read.spec.mjs specs/public.spec.mjs
 ```
 

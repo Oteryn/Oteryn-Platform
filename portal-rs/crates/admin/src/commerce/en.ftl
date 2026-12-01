@@ -187,3 +187,8 @@ reconciliation-missing_local_reversal = Missing local dispute reversal
 reconciliation-reversal = Recorded reversal
 reconciliation-net = Payout statement net (minor currency units)
 reconciliation-transactions = Statement transactions
+
+reason-choice = Reason
+reason-refund-requested = Refund requested
+reason-verified = Verified for approval
+reason-withdrawn = Withdrawn after review

@@ -248,13 +248,14 @@
   },
   {
     "template": "crates/admin/src/commerce/page.html",
-    "line": 53,
+    "line": 59,
     "action": "/admin/commerce/approvals/{id}",
     "method": "POST",
     "route_pattern": "/admin/commerce/approvals/{id}",
     "crate": "admin",
     "fields": [
-      "_csrf"
+      "_csrf",
+      "reason"
     ],
     "buttons": [
       null
@@ -262,13 +263,14 @@
   },
   {
     "template": "crates/admin/src/commerce/page.html",
-    "line": 53,
+    "line": 59,
     "action": "/admin/commerce/cancellations/{id}",
     "method": "POST",
     "route_pattern": "/admin/commerce/cancellations/{id}",
     "crate": "admin",
     "fields": [
-      "_csrf"
+      "_csrf",
+      "reason"
     ],
     "buttons": [
       null
@@ -276,7 +278,7 @@
   },
   {
     "template": "crates/admin/src/commerce/page.html",
-    "line": 70,
+    "line": 81,
     "action": "/admin/commerce",
     "method": "GET",
     "route_pattern": "/admin/commerce",

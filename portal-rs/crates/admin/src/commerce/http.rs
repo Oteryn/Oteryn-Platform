@@ -239,6 +239,20 @@ struct Action {
 
     request: Uuid,
 }
+const REFUND_REQUESTED: &str = "refund_requested";
+const REFUND_REASONS: (&[&str; 1], &[&str; 1]) = (&["refund_verified"], &["refund_withdrawn"]);
+const VALUE_REASONS: (&[&str; 1], &[&str; 1]) = (&["value_verified"], &["value_withdrawn"]);
+
+type DecisionReasons = (&'static [&'static str; 1], &'static [&'static str; 1]);
+
+fn decision_reasons(command: &Command) -> Option<DecisionReasons> {
+    match command {
+        Command::Refund | Command::RefundCoins { .. } => Some(REFUND_REASONS),
+        Command::Grant { .. } | Command::Adjust { .. } => Some(VALUE_REASONS),
+        _ => None,
+    }
+}
+
 struct Pending {
     id: Uuid,
     target: Uuid,
@@ -247,6 +261,8 @@ struct Pending {
     adjustment_amount: Option<i64>,
     refund_amount: Option<String>,
     can_approve: bool,
+    verify_reason: &'static str,
+    withdraw_reason: &'static str,
 }
 #[derive(Template)]
 #[template(path = "commerce/page.html", config = "src/commerce/askama.toml")]
@@ -456,6 +472,10 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 } else {
                     locale.text(label_key)
                 };
+                let parsed: Command = serde_json::from_value(command.clone())
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+                let (&[verify_reason], &[withdraw_reason]) = decision_reasons(&parsed)
+                    .ok_or_else(|| sqlx::Error::Protocol("unexpected approval command".into()))?;
                 let review: Value = r.try_get("review")?;
                 let amount = review.get("amount").and_then(Value::as_i64);
                 let currency = review.get("currency").and_then(Value::as_str);
@@ -465,6 +485,8 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     actor: r.try_get("actor_id")?,
                     command: label,
                     can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
+                    verify_reason,
+                    withdraw_reason,
 
                     adjustment_amount: amount.filter(|_| kind == "adjust"),
                     refund_amount: amount
@@ -598,7 +620,6 @@ async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'sta
     guard: Guard<'_>,
     mut request: Request,
 ) -> Result<(), staff_actions::Error> {
-    const REASON: &str = "refund_requested";
     let reason = std::mem::take(&mut request.reason);
     let actor = guard.actor;
     let pool = &service.pool;
@@ -623,7 +644,7 @@ async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'sta
         StaffAction {
             permission: rbac::Permission::ReconcilePayments,
             reason: &reason,
-            reason_codes: &[REASON],
+            reason_codes: &[REFUND_REQUESTED],
             step_up: StepUp::SessionMfa,
         },
         || {
@@ -638,7 +659,7 @@ async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'sta
                 Box::pin(async move {
                     let mut tx = conn.begin().await?;
                     rbac::mutation_budget(&mut tx).await?;
-                    let hash = format!("{:x}", Sha256::digest(REASON.as_bytes()));
+                    let hash = format!("{:x}", Sha256::digest(REFUND_REQUESTED.as_bytes()));
                     let submission = service
                         .submit_locked(&mut tx, actor, &request, &hash)
                         .await
@@ -719,13 +740,10 @@ async fn decide<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         return failure(locale, Error::Invalid);
     };
     let chrome = decision_chrome(chrome, locale);
-    let reason_codes: &[_] = match (&target.command, cancel) {
-        (Command::Refund, false) => &["refund_verified"],
-        (Command::Refund, true) => &["refund_withdrawn"],
-        (Command::Grant { .. } | Command::Adjust { .. }, false) => &["value_verified"],
-        (Command::Grant { .. } | Command::Adjust { .. }, true) => &["value_withdrawn"],
-        _ => return failure(locale, Error::Denied),
+    let Some((verify, withdraw)) = decision_reasons(&target.command) else {
+        return failure(locale, Error::Denied);
     };
+    let reason_codes = if cancel { withdraw } else { verify };
     let pool = service.pool.clone();
     let result = staff_actions::run(
         &pool,
@@ -822,12 +840,19 @@ fn approval_audit(
             .ok_or(staff_actions::Error::Unavailable)
     };
     let change = match command {
-        Command::Refund => {
+        Command::Refund | Command::RefundCoins { .. } => {
+            let partial = matches!(command, Command::RefundCoins { .. });
+            let coins = result.get("coins").and_then(Value::as_i64);
+            if partial && coins.is_none() {
+                return Err(staff_actions::Error::Unavailable);
+            }
             return Ok(CommerceAudit::RefundApproval {
                 id,
                 intent: target,
                 proposer,
                 amount: refund_amount(result)?,
+                partial,
+                coins,
                 queued: result
                     .get("queued")
                     .and_then(Value::as_bool)
@@ -867,11 +892,15 @@ fn cancellation_audit(
         ..
     } = request;
     let change = match command {
-        Command::Refund => {
+        Command::Refund | Command::RefundCoins { .. } => {
             return Ok(CommerceAudit::RefundCancellation {
                 id,
                 intent: target,
                 proposer,
+                coins: match command {
+                    Command::RefundCoins { coins } => Some(coins),
+                    _ => None,
+                },
             });
         }
         Command::Adjust { amount } => ValueDecision::WalletCancelled { coins: amount },
@@ -989,6 +1018,41 @@ pub(super) fn failure(locale: Locale, error: Error) -> Response {
 mod locale_tests {
     use super::*;
     use axum::http::{HeaderValue, header};
+
+    #[test]
+    fn native_coin_refunds_support_both_audited_decisions() -> Result<(), String> {
+        let request = Request {
+            request_id: Uuid::now_v7(),
+            target: Uuid::now_v7(),
+            reason: String::new(),
+            command: Command::RefundCoins { coins: 15 },
+        };
+        let proposer = Uuid::now_v7();
+        assert_eq!(
+            decision_reasons(&request.command),
+            Some((&["refund_verified"], &["refund_withdrawn"]))
+        );
+        let approval = approval_audit(
+            request.clone(),
+            proposer,
+            &json!({"amount": 125, "currency": "PLN", "queued": true, "coins": 15}),
+        )
+        .map_err(|error| format!("native coin approval audit: {error:?}"))?;
+        let (event, payment, _, change) = approval.project();
+        assert_eq!((event, payment), ("commerce.approved", request.target));
+        assert_eq!(change["command"], "refund_coins");
+        assert_eq!(change["result"]["amount"], 125);
+        assert_eq!(change["result"]["coins"], 15);
+
+        let payment_id = request.target;
+        let cancellation = cancellation_audit(request, proposer)
+            .map_err(|error| format!("native coin cancellation audit: {error:?}"))?;
+        let (event, payment, _, change) = cancellation.project();
+        assert_eq!((event, payment), ("commerce.cancelled", payment_id));
+        assert_eq!(change["command"], "refund_coins");
+        assert_eq!(change["coins"], 15);
+        Ok(())
+    }
 
     #[test]
     fn commerce_uses_the_selected_portal_language() {

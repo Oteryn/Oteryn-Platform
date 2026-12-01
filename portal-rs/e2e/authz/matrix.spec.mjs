@@ -168,9 +168,10 @@ async function assertPrivateRoutes(request, harness) {
   }
 }
 
-function internalRequest(harness, route, client) {
+function internalRequest(harness, route, client, query) {
   const path = route.path.replace(/\{[^{}]+\}/g, '019a541b-a000-7000-8000-000000000001');
   const target = new URL(path, harness.baseUrls.internal);
+  if (query) target.search = query;
   if (target.protocol !== 'https:' || target.hostname !== '127.0.0.1') {
     throw new Error('The authorization matrix requires a loopback mTLS listener');
   }
@@ -247,7 +248,7 @@ test('private ingress reaches the route over a CA-valid connection', async () =>
         if (row.authorizedPeer) {
           const authorized = harness.clients[row.authorizedPeer];
           expect(Boolean(authorized), 'authorized peer exists in the harness report').toBe(true);
-          expect(await internalRequest(harness, row, authorized), row.source).toBe(row.authorizedInvalidBodyStatus);
+          expect(await internalRequest(harness, row, authorized, row.authorizedQuery), row.source).toBe(row.authorizedInvalidBodyStatus);
         }
       });
     }
