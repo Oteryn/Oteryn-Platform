@@ -474,7 +474,6 @@ async fn preview(
         unpublished_notice: String::new(),
         faq_label: String::new(),
         lang,
-        help_links: false,
         tickets_label: String::new(),
         password_label: String::new(),
     };

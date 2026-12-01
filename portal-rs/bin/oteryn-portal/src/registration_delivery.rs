@@ -227,8 +227,11 @@ mod tests {
         };
         use tower::ServiceExt;
 
-        let app =
-            admission_with_readiness(Router::new().fallback(|| async { StatusCode::OK }), false);
+        let app = admission_with_readiness(
+            Router::new().fallback(|| async { StatusCode::OK }),
+            false,
+            true,
+        );
         for path in [
             "/verify-email/resend",
             "/en/verify-email/resend",
@@ -239,6 +242,57 @@ mod tests {
                 .oneshot(Request::post(path).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signup_requires_login_and_correction_requires_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{
+            Router,
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        for (delivery, login, signup, correction) in [
+            (true, true, StatusCode::OK, StatusCode::OK),
+            (true, false, StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK),
+            (
+                false,
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let app = admission_with_readiness(
+                Router::new().fallback(|| async { StatusCode::OK }),
+                delivery,
+                login,
+            );
+            for prefix in ["", "/en", "/pl"] {
+                for (method, path, expected) in [
+                    ("POST", "/register", signup),
+                    (
+                        "GET",
+                        "/register",
+                        if login { StatusCode::OK } else { signup },
+                    ),
+                    ("POST", "/verify-email/correct", correction),
+                    ("POST", "/verify-email", StatusCode::OK),
+                ] {
+                    let result = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(method)
+                                .uri(format!("{prefix}{path}"))
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(result.status(), expected, "{method} {prefix}{path}");
+                }
+            }
         }
         Ok(())
     }
@@ -429,26 +483,30 @@ mod account_exists_tests {
 /// Serve and worker use the identical validated configuration.
 pub fn admission(app: axum::Router, pool: PgPool) -> axum::Router {
     let ready = mail_configured() && register(&mut Registry::default(), pool).is_ok();
-    admission_with_readiness(app, ready)
+    admission_with_readiness(app, ready, oteryn_identity::login::enabled())
 }
-fn admission_with_readiness(app: axum::Router, ready: bool) -> axum::Router {
+fn admission_with_readiness(app: axum::Router, ready: bool, login: bool) -> axum::Router {
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| async move {
             use axum::{
                 http::{Method, StatusCode},
                 response::IntoResponse,
             };
-            if !ready
-                && request.method() == Method::POST
-                && matches!(
-                    request.uri().path(),
-                    "/register"
-                        | "/pl/register"
-                        | "/en/register"
-                        | "/verify-email/resend"
-                        | "/pl/verify-email/resend"
-                        | "/en/verify-email/resend"
-                )
+            let path = request.uri().path();
+            let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
+            if (!login && registration)
+                || (!ready
+                    && request.method() == Method::POST
+                    && (registration
+                        || matches!(
+                            path,
+                            "/verify-email/resend"
+                                | "/pl/verify-email/resend"
+                                | "/en/verify-email/resend"
+                                | "/verify-email/correct"
+                                | "/pl/verify-email/correct"
+                                | "/en/verify-email/correct"
+                        )))
             {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,

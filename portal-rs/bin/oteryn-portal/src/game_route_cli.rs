@@ -7,9 +7,10 @@
 //!
 //! Input keys: `worldId`, `name`, `region` (default `local`), `channelId`,
 //! `host`, `port`, `tlsServerName`, `version`, `nativeLoginEnabled`
-//! (default true). The route rules are the `seed route` rules: the revision is
+//! (default true), and optional Registry `channelKey`. The route rules are the `seed route` rules: the revision is
 //! computed, never taken from input; a higher `version` rotates the record;
-//! the same version with other values, or a lower one, is a conflict.
+//! the same version with other route values, or a lower one, is a conflict.
+//! An identical legacy route can acquire its Registry key at the existing version.
 //!
 //! `--actor` is the operator's staff account: active and holding
 //! `game.world.admin`. A run that changes anything writes one `audit_log` row
@@ -109,6 +110,7 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         "tlsServerName",
         "version",
         "nativeLoginEnabled",
+        "channelKey",
     ])?;
     let world = route_world_id(&args)?;
     let name = args.required("name")?;

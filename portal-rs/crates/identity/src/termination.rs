@@ -208,8 +208,8 @@ async fn check_role_survivors(
 }
 
 /// Read the same open lifecycle record that the closure page uses.
-pub async fn pending_closure(
-    pool: &PgPool,
+pub async fn pending_closure<'a>(
+    db: impl sqlx::PgExecutor<'a>,
     account: Uuid,
 ) -> std::result::Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -217,7 +217,7 @@ pub async fn pending_closure(
          WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL)",
     )
     .bind(account)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await
 }
 

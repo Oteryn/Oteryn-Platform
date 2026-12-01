@@ -524,6 +524,55 @@ async fn postgres_close_proof_requery_finalize_and_atomic_audit() -> TestResult 
     db.close().await
 }
 #[tokio::test]
+async fn postgres_retained_close_finalizes_only_after_fresh_restore_projections() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let (_, intent) = issue(&db, &s, account).await;
+    let (receipt, mut projection) = publish(&db, &b, &intent, true).await;
+
+    recovery.0.store(5, Ordering::SeqCst);
+    b.ingest_receipt(&db.pool, &receipt, &seed().sign(&receipt).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (_, _, mut watermark) = publications(&intent, now, &b.authority);
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = now.to_string();
+    let snapshot = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
+        .await?;
+    watermark.projection_epoch = projection.projection_epoch;
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
+
+    let receipts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(receipts, vec![receipt]);
+    let resolve: Vec<u8> = sqlx::query_scalar(
+        "SELECT intent FROM plat3_closure_commands WHERE command='ResolveAccountClosure'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(Intent::parse(&resolve)?.expected_recovery_generation, "5");
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_missing_lcfa_stale_recovery_withdrawal_and_conflicting_receipt_stay_pending()
 -> TestResult {
     let Some(db) = Database::new().await? else {
