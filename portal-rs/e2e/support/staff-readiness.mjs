@@ -1,16 +1,28 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-function responseStatus(request, options, body, signal) {
-  return new Promise((resolve, reject) => {
+async function responseStatus(request, options, body, signal) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  // A closed request can stop emitting events before the signal aborts.
+  const onAbort = () => reject(signal.reason);
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    signal.throwIfAborted();
     const req = request({ ...options, signal }, res => {
       res.on('error', reject);
       res.on('end', () => resolve(res.statusCode));
       res.resume();
     });
     req.on('error', reject);
+    req.once('upgrade', (_res, socket) => {
+      socket.destroy();
+      reject(new Error('Unexpected HTTP upgrade in readiness probe'));
+    });
     req.setTimeout(5_000, () => req.destroy());
     req.end(body);
-  });
+    return await promise;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function waitForStaffListener(request, options, { deadline, shutdown, label, expectedStatus, body }) {

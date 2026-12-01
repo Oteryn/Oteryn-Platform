@@ -62,3 +62,36 @@ test('Staff Console retries a non-ready status and accepts a completed ready res
   });
   assert.equal(requests, 2);
 });
+
+test('Staff Console rejects a public listener upgrade and retries for an HTTP response', { timeout: 5_000 }, async t => {
+  let requests = 0;
+  const upgradeClosed = Promise.withResolvers();
+  const options = await listen(t, (_req, res) => {
+    if (++requests === 1) {
+      res.socket.once('close', upgradeClosed.resolve);
+      res.writeHead(101, { Connection: 'Upgrade', Upgrade: 'readiness-test' }).end();
+    } else {
+      res.writeHead(200).end();
+    }
+  });
+  await waitForStaffListener(http.request, { ...options, path: '/' }, {
+    deadline: performance.now() + 2_000, shutdown: t.signal, label: 'public listener',
+  });
+  assert.equal(requests, 2);
+  await upgradeClosed.promise;
+});
+
+test('Staff Console shutdown settles readiness without a request event', { timeout: 5_000 }, async t => {
+  const started = Promise.withResolvers();
+  const options = await listen(t, () => started.resolve());
+  const shutdown = new AbortController();
+  const reason = new Error('harness stopped');
+  // Keep the real request open without forwarding its signal to the transport.
+  const request = (options, callback) => http.request({ ...options, signal: undefined }, callback);
+  const readiness = assert.rejects(waitForStaffListener(request, options, {
+    deadline: performance.now() + 2_000, shutdown: shutdown.signal, label: 'public listener',
+  }), error => error === reason);
+  await started.promise;
+  shutdown.abort(reason);
+  await readiness;
+});
