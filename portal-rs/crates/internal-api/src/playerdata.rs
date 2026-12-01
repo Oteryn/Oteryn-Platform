@@ -213,6 +213,7 @@ fn decode(raw: &[u8], max: usize) -> Result<Value> {
     require(!raw.contains(&b'\\') && canonical::encode(&v).map_err(|_| Error::Invalid)? == raw)?;
     Ok(v)
 }
+pub const ITEMS_GROUP: &str = "playerdata-journal-items";
 pub const PROGRESS_GROUP: &str = "playerdata-journal-progress";
 pub const PROGRESS_FAMILIES: &str = "bestiary boss_cooldown quest achievement skill_history death_recap pvp skull stamina premium_end game_login";
 pub fn progress(raw: &[u8]) -> Result<Record> {
@@ -226,6 +227,9 @@ pub fn progress(raw: &[u8]) -> Result<Record> {
     let scope = progress_scope(&v)?;
     let entity = s(&v, "entity_key")?.to_owned();
     progress_key(&entity, 512)?;
+    if scope.family == "achievement" {
+        achievement_key(&entity)?;
+    }
     let kind = s(&v, "record_kind")?.to_owned();
     one(&kind, "UPSERT REMOVE")?;
     let payload = get(&v, "payload")?.clone();
@@ -254,11 +258,7 @@ pub fn progress(raw: &[u8]) -> Result<Record> {
     })
 }
 fn progress_scope(v: &Value) -> Result<Scope> {
-    let family = s(v, "family")?.to_owned();
-    if family == "house_rent" {
-        return Err(Error::Unavailable);
-    };
-    one(&family, PROGRESS_FAMILIES)?;
+    let family = progress_family(v)?.to_owned();
     let authority = s(v, "source_authority")?.to_owned();
     key(&authority, 128)?;
     let character = opt_id(v, "character_id")?;
@@ -287,6 +287,14 @@ fn progress_scope(v: &Value) -> Result<Scope> {
         family,
     })
 }
+fn progress_family(v: &Value) -> Result<&str> {
+    let family = s(v, "family")?;
+    if family == "house_rent" {
+        return Err(Error::Unavailable);
+    }
+    one(family, PROGRESS_FAMILIES)?;
+    Ok(family)
+}
 pub fn watermark(raw: &[u8]) -> Result<Watermark> {
     let v = decode(raw, 1024)?;
     fields(
@@ -296,7 +304,7 @@ pub fn watermark(raw: &[u8]) -> Result<Watermark> {
     num(&v, "contract_version", 1, 1)?;
     require(s(&v, "operation")? == "PublishGameJournalProgressWatermarkV1")?;
     key(s(&v, "source_authority")?, 128)?;
-    one(s(&v, "family")?, PROGRESS_FAMILIES)?;
+    let family = progress_family(&v)?;
     dec(&v, "projection_epoch", 1, u64::MAX)?;
     dec(&v, "recovery_generation", 1, u64::MAX)?;
     Ok(Watermark {
@@ -304,12 +312,27 @@ pub fn watermark(raw: &[u8]) -> Result<Watermark> {
         account: id(&v, "account_id")?,
         epoch: s(&v, "projection_epoch")?.to_owned(),
         recovery: s(&v, "recovery_generation")?.to_owned(),
-        family: s(&v, "family")?.to_owned(),
+        family: family.to_owned(),
         through: dec(&v, "complete_through", 0, u64::MAX)?,
         observed_ms: time(&v, "observed_at_unix_ms")?,
         baseline: boolean(get(&v, "baseline_complete")?)?,
         bytes: raw.to_vec(),
     })
+}
+fn achievement_key(entity: &str) -> Result<()> {
+    let tail = entity
+        .strip_prefix("oteryn:achievement/")
+        .ok_or(Error::Invalid)?;
+    require(
+        entity.len() <= 160
+            && !tail.is_empty()
+            && tail.split('_').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            }),
+    )
 }
 fn progress_payload(scope: &Scope, entity: &str, p: &Value) -> Result<()> {
     let subject = scope.character.is_some();
@@ -362,19 +385,6 @@ fn progress_payload(scope: &Scope, entity: &str, p: &Value) -> Result<()> {
                 "achievement_key definition_revision progress target granted_at_unix_ms",
             )?;
             require(s(p, "achievement_key")? == entity)?;
-            let tail = entity
-                .strip_prefix("oteryn:achievement/")
-                .ok_or(Error::Invalid)?;
-            require(
-                entity.len() <= 160
-                    && !tail.is_empty()
-                    && tail.split('_').all(|part| {
-                        !part.is_empty()
-                            && part
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    }),
-            )?;
             revision(p, "definition_revision")?;
             if subject {
                 let n = num(p, "progress", 0, 100000)?;

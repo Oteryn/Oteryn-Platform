@@ -12,6 +12,10 @@ use oteryn_internal_api::{
 use sqlx::{Row, postgres::PgPoolOptions};
 use tower::ServiceExt;
 const NOTICE: &str = include_str!("fixtures/notice.json");
+const CURRENT_INTENT: &str = include_str!(
+    "../../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+);
+const RETIRED_INTENT: &str = include_str!("../commands/fixtures/create-intent.json");
 const RECEIPT: &str = include_str!("../commands/fixtures/create-receipt.json");
 const OP: &str = "0192a000-0000-7000-8000-000000000001";
 fn settings() -> Settings {
@@ -286,7 +290,9 @@ async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
     admin.close().await;
 }
 async fn seed(pool: &PgPool) {
-    let intent = include_str!("../commands/fixtures/create-intent.json");
+    seed_intent(pool, CURRENT_INTENT).await;
+}
+async fn seed_intent(pool: &PgPool, intent: &str) {
     let v: serde_json::Value = serde_json::from_str(intent).unwrap();
     let binding = format!(
         "{{\"account_id\":{},\"target_world_id\":{},\"requested_name\":{}}}",
@@ -347,10 +353,22 @@ async fn db_reopens_receipts_preserves_history_and_queues_reversed_outcome() {
             .0,
         StatusCode::OK
     );
+    let read = include_str!("../commands/fixtures/read-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
     let expected = wire::status(wire::decode(NOTICE.as_bytes()).unwrap().id, 1, 1);
     assert_eq!(
         response(app.clone(), PATH, NOTICE, Some(1)).await,
         (StatusCode::OK, expected.clone())
+    );
+    assert_eq!(
+        response(
+            app.clone(),
+            "/internal/v1/game-auth/character-commands/read",
+            &read,
+            Some(2)
+        )
+        .await,
+        (StatusCode::OK, CURRENT_INTENT.to_owned())
     );
     assert_eq!(
         response(app.clone(), PATH, NOTICE, Some(1)).await,
@@ -927,7 +945,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     let Some((pool, admin, schema)) = database().await else {
         return;
     };
-    seed(&pool).await;
+    seed_intent(&pool, RETIRED_INTENT).await;
     let retired = Uuid::parse_str(OP).unwrap();
     let commands = Commands::new(
         pool.clone(),
@@ -976,9 +994,74 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         StatusCode::OK
     );
     let event = wire::decode(NOTICE.as_bytes()).unwrap().id;
+    for _ in 0..2 {
+        assert_eq!(
+            response(app.clone(), PATH, NOTICE, Some(1)).await,
+            (StatusCode::SERVICE_UNAVAILABLE, String::new())
+        );
+    }
+    let (notices, reopens, superseded): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_restore_notices),
+                (SELECT count(*) FROM character_restore_reopens),
+                (SELECT count(*) FROM character_restore_receipts WHERE superseded_at IS NOT NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((notices, reopens, superseded), (0, 0, 0));
+    assert_eq!(
+        commands.status(retired).await.unwrap().receipt_json,
+        Some(first.clone())
+    );
+    let alarms = Restore::new(pool.clone(), settings())
+        .queue()
+        .await
+        .unwrap();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].event_id, Some(event));
+    assert_eq!(
+        alarms[0].reason,
+        "character_authority.restore_notice_exchange_unavailable"
+    );
+
+    // Reproduce an already-committed reopen from before the exchange check.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
+         VALUES ($1,$2,'00000000000000000004',1)",
+    )
+    .bind(event).bind(NOTICE).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+         SELECT $1,operation_id,id FROM character_restore_receipts WHERE operation_id=$2",
+    )
+    .bind(event)
+    .bind(retired)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING' WHERE id=$1")
+        .bind(retired)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert_eq!(
         response(app.clone(), PATH, NOTICE, Some(1)).await,
-        (StatusCode::OK, wire::status(event, 1, 1))
+        (StatusCode::SERVICE_UNAVAILABLE, String::new())
+    );
+    let read = include_str!("../commands/fixtures/read-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    assert_eq!(
+        response(
+            app.clone(),
+            "/internal/v1/game-auth/character-commands/read",
+            &read,
+            Some(2)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
     );
     let replacement = receipt(4);
     assert_eq!(
@@ -1001,7 +1084,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     assert_eq!(history, [first, replacement]);
     assert_eq!(
         commands.status(retired).await.unwrap().intent_json,
-        include_str!("../commands/fixtures/create-intent.json")
+        RETIRED_INTENT
     );
     cleanup(pool, admin, schema).await;
 }
@@ -1015,7 +1098,7 @@ async fn db_owner_sees_retired_create_awaiting_reconciliation() {
     let Some((pool, admin, schema)) = database().await else {
         return;
     };
-    seed(&pool).await;
+    seed_intent(&pool, RETIRED_INTENT).await;
     sqlx::raw_sql(concat!(
         include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
         include_str!(

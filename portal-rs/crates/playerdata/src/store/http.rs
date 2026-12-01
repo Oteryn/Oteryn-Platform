@@ -19,7 +19,7 @@ use std::{collections::HashMap, sync::Mutex, time::Instant};
 use tokio::sync::Semaphore;
 
 /// G-10 purpose (`OTERYN_GAME_JOURNAL`): `journal/records` and `journal/cursor`.
-pub const ITEMS_GROUP: &str = "playerdata-journal-items";
+pub use oteryn_internal_api::playerdata::ITEMS_GROUP;
 /// G-11 purpose (`OTERYN_GAME_JOURNAL_PROGRESS`): `progress/record` and `progress/watermark`.
 pub use oteryn_internal_api::playerdata::PROGRESS_GROUP;
 pub const RECORDS_PATH: &str = "/internal/v1/playerdata/journal/records";

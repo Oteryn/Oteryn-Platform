@@ -197,7 +197,9 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
     };
     let (pool, admin, schema) = database(url.parse()?).await?;
     seed_result(&pool, 1).await?;
-    let intent = include_str!("../commands/fixtures/create-intent.json");
+    let intent = include_str!(
+        "../../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+    );
     sqlx::query(
         "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
          SELECT operation_id,issuer_decision_id,'enforcement-mixed',command,account_id,$1,$1
@@ -302,7 +304,9 @@ async fn legacy_enforcement_acknowledgement_requires_terminal_evidence() -> Test
     .execute(&pool)
     .await?;
     seed_result(&pool, 3).await?;
-    let intent = include_str!("../commands/fixtures/create-intent.json");
+    let intent = include_str!(
+        "../../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+    );
     sqlx::query(
         "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
          SELECT operation_id,issuer_decision_id,'legacy-enforcement',command,account_id,$1,$1

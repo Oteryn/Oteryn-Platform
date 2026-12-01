@@ -16,6 +16,7 @@ pub use http::router;
 use sqlx::PgPool;
 use std::{future::Future, sync::Arc};
 use uuid::Uuid;
+pub(crate) use wire::create_intent;
 
 pub const GROUP: &str = "OTERYN_GAME_CHARACTER_COMMANDS";
 pub const ISSUER: &str = "OTERYN_PLATFORM_CHARACTER_AUTHORITY";
