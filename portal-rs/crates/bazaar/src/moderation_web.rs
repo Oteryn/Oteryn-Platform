@@ -83,7 +83,7 @@ mod configured_tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
         let id = Uuid::now_v7();
-        for enabled in [false, true] {
+        for (enabled, promotions) in [(false, false), (false, true), (true, false), (true, true)] {
             let app = router(
                 pool.clone(),
                 PendingIntegration,
@@ -92,11 +92,11 @@ mod configured_tests {
                 Flags {
                     enabled,
                     public_profiles: false,
-                    promotions: false,
+                    promotions,
                 },
             );
             for lang in ["en", "pl"] {
-                for action in ["report", "promote"] {
+                for (action, action_enabled) in [("report", true), ("promote", promotions)] {
                     for (method, enabled_status) in [
                         ("GET", StatusCode::SEE_OTHER),
                         ("POST", StatusCode::FORBIDDEN),
@@ -106,12 +106,22 @@ mod configured_tests {
                             .uri(format!("/{lang}/account/bazaar/{id}/{action}"))
                             .body(axum::body::Body::empty())?;
                         let Ok(response) = app.clone().oneshot(request).await;
-                        let expected = if enabled {
+                        let expected = if enabled && action_enabled {
                             enabled_status
                         } else {
                             StatusCode::NOT_FOUND
                         };
-                        assert_eq!(response.status(), expected);
+                        assert_eq!(
+                            response.status(),
+                            expected,
+                            "{method} {lang}/{action} with enabled={enabled}, promotions={promotions}"
+                        );
+                        if expected == StatusCode::SEE_OTHER {
+                            assert_eq!(
+                                response.headers()[header::LOCATION],
+                                format!("/{lang}/login")
+                            );
+                        }
                     }
                 }
             }
@@ -130,25 +140,27 @@ pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedge
     if !flags.enabled {
         return Router::new();
     }
-    Router::new()
+    let mut app = Router::new()
         .route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>))
         .route(
             "/{lang}/account/bazaar/{listing}/report",
             get(report_form).post(report::<A, V, L>),
-        )
-        .route(
+        );
+    if flags.promotions {
+        app = app.route(
             "/{lang}/account/bazaar/{listing}/promote",
             get(promotion_form::<A, V, L>).post(promote::<A, V, L>),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(pool.clone()),
-            oteryn_web::session::middleware,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(8192))
-        .layer(middleware::from_fn(no_store))
-        .with_state(Arc::new(Moderation::new(
-            pool, accounts, views, ledger, flags,
-        )))
+        );
+    }
+    app.route_layer(middleware::from_fn_with_state(
+        SessionLayer::new(pool.clone()),
+        oteryn_web::session::middleware,
+    ))
+    .layer(axum::extract::DefaultBodyLimit::max(8192))
+    .layer(middleware::from_fn(no_store))
+    .with_state(Arc::new(Moderation::new(
+        pool, accounts, views, ledger, flags,
+    )))
 }
 async fn no_store(req: axum::extract::Request, next: middleware::Next) -> Response {
     let mut response = next.run(req).await;
