@@ -886,7 +886,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                                 JOIN audit_log l ON l.request_id=w.id AND l.target=o.id::text
                                 WHERE w.id=$1 AND w.account_id=$2 AND w.amount<0
                                     AND w.reason='coin-purchase-refund'
-                                    AND l.action='coin_purchase.refund_dispatched'
+                                    AND l.action IN ('coin_purchase.refund_dispatched',
+                                                     'coin_purchase.refund_superseded')
                             )",
                         )
                         .bind(entry.operation_id)

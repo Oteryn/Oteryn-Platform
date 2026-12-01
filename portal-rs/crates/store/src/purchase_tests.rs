@@ -2089,6 +2089,161 @@ async fn store_wire_history_distinguishes_bazaar_coin_operations() {
 }
 
 #[tokio::test]
+async fn db_game_history_classifies_refund_absorbed_by_full_stripe_reversal() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("real PostgreSQL required");
+    let payer = uuid(ACCOUNT).unwrap();
+    let intent = Uuid::now_v7();
+    let order = Uuid::now_v7();
+    let quote = Uuid::now_v7();
+    let receipt = Uuid::now_v7();
+    let refund = Uuid::now_v7();
+    let reversal = Uuid::now_v7();
+    let event = "evt_full_refund";
+
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES($1,$2,'stripe','cs_test_refund',499,'EUR','succeeded')")
+        .bind(intent).bind(payer).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,499,'EUR')",
+    )
+    .bind(receipt)
+    .bind(intent)
+    .bind(payer)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at)
+                 VALUES($1,$2,uuidv7(),100,499,'EUR',2,'testing',now(),now())")
+        .bind(quote).bind(payer).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
+                 SELECT $1,payer_account_id,uuidv7(),id,package_id,coins,minor_units,currency,exponent,environment,$2,'paid','COIN_ORDER_PAID',$3
+                 FROM coin_purchase_quotes WHERE id=$4")
+        .bind(order).bind(intent).bind(receipt).bind(quote).execute(&mut *tx).await.unwrap();
+    db.wallet()
+        .with_adjustment_kind(oteryn_wallet::AdjustmentKind::TopUp)
+        .adjust_in(
+            &mut tx,
+            intent,
+            payer,
+            100,
+            payer,
+            &format!("wallet-top-up:{intent}"),
+        )
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+                 VALUES($1,$2,$3,'stripe','ch_test_refund','card',true,now(),now(),0,'test',100,100)")
+        .bind(order).bind(payer).bind(intent).execute(&mut *tx).await.unwrap();
+    oteryn_wallet::debit_purchase_refund_in(&mut tx, refund, payer, order, intent, 40)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let raw = read_request(true, ACCOUNT, "0", 32);
+    let router = http::router(db.service(settings()), vec![]);
+    let pending = call(
+        router,
+        http_request(http::HISTORY_PATH, raw.clone(), true),
+        StatusCode::OK,
+    )
+    .await;
+    let pending = value(&pending);
+    let booked = &array(&pending, "entries")[0];
+    assert_eq!(string(booked, "kind"), "OPERATOR_ADJUSTMENT");
+    assert_eq!(string(booked, "available_delta"), "-40");
+
+    // Commit the evidence written by Stripe settlement alongside the Wallet debits.
+    let mut tx = db.pool.begin().await.unwrap();
+    oteryn_wallet::finish_purchase_refund_in(&mut tx, payer, refund, 40, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        oteryn_wallet::bazaar_funding::reverse_purchase_in(&mut tx, reversal, payer, order, 60)
+            .await
+            .unwrap(),
+        60
+    );
+    sqlx::query(
+        "INSERT INTO stripe_events(event_id,body_sha256,outcome)
+                 VALUES($1,decode(repeat('00',32),'hex'),'applied')",
+    )
+    .bind(event)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+                 VALUES($1,$2,$3,$4,'refund',499,60,0,60,false)")
+        .bind(reversal).bind(order).bind(event).bind(payer).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log(action,target,before,after,request_id)
+                 VALUES('coin_purchase.refund_superseded',$1,'null',
+                        jsonb_build_object('coins',40,'provider_reference',$2::text),$3)",
+    )
+    .bind(order.to_string())
+    .bind(event)
+    .bind(refund)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let off = Settings {
+        purchase_enabled: false,
+        ..settings()
+    };
+    call(
+        http::router(db.service(off), vec![]),
+        http_request(http::HISTORY_PATH, raw.clone(), true),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    let router = http::router(db.service(settings()), vec![]);
+    call(
+        router.clone(),
+        http_request(http::HISTORY_PATH, raw.clone(), false),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    call(
+        router.clone(),
+        http_request(
+            http::HISTORY_PATH,
+            read_request(true, ACCOUNT, "bad", 32),
+            true,
+        ),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let settled = call(
+        router,
+        http_request(http::HISTORY_PATH, raw.clone(), true),
+        StatusCode::OK,
+    )
+    .await;
+    let response = value(&settled);
+    let entries = array(&response, "entries");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(string(&entries[0], "kind"), "COIN_PACKAGE_REVERSAL");
+    assert_eq!(string(&entries[0], "available_delta"), "-60");
+    assert_eq!(string(&entries[1], "kind"), "COIN_PACKAGE_REVERSAL");
+    assert_eq!(string(&entries[1], "available_delta"), "-40");
+    assert_eq!(string(&entries[1], "entry_id"), string(booked, "entry_id"));
+    assert_eq!(string(&entries[2], "kind"), "COIN_PACKAGE_CREDIT");
+    assert_eq!(
+        call(
+            http::router(db.service(settings()), vec![]),
+            http_request(http::HISTORY_PATH, raw, true),
+            StatusCode::OK,
+        )
+        .await,
+        settled
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn package_credit_and_provider_reversal_history() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::new().await.expect("real PostgreSQL required");
