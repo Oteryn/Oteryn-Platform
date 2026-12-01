@@ -284,6 +284,27 @@ async fn postgres_guild_ingest_privacy_replay_and_fence() -> TestResult {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Aldric"));
     assert!(!body.contains("Hidden Member"));
+    assert_eq!(
+        page_body(pages(), "/en/guilds/red%20rose").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let collision = publication(
+        &GOLDEN
+            .replace(&p.subject, "01934f10-7c06-7001-805b-3b1122334402")
+            .replace("Red Rose", "red rose"),
+        false,
+    );
+    assert_eq!(apply(&db, &collision).await.unwrap(), "accepted");
+    for suffix in ["", "/Red%20Rose", "/red%20rose"] {
+        let path = format!("/en/guilds{suffix}?world={world}");
+        let (status, body) = page_body(pages(), &path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert!(!body.contains("Aldric"), "{path}");
+    }
+    sqlx::query("DELETE FROM public_snapshots WHERE family='guild' AND subject=$1")
+        .bind(&collision.subject)
+        .execute(&db)
+        .await?;
     equal.payload["guild"][0]["name"] = "Other".into();
     assert_eq!(apply(&db, &equal).await, Err(StatusCode::CONFLICT));
     assert_eq!(
