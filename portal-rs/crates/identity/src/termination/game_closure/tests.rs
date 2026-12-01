@@ -2645,3 +2645,73 @@ async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_pro
     assert_eq!(s.run_worker(100).await?.finalized, 1);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_closure_pull_reconciles_past_locked_resolution() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let b = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    let s = service(&db, b.clone());
+    let mut fixtures = Vec::new();
+    let mut receipts = Vec::new();
+    for _ in 0..2 {
+        let account = db.account().await?;
+        let (t, _) = issue(&db, &s, account).await;
+        s.cancel(
+            account,
+            &ActorProof(account.to_string()),
+            "termination test password",
+        )
+        .await?;
+        let raw: Vec<u8> = sqlx::query_scalar(
+            "SELECT intent FROM plat3_closure_commands WHERE termination_id=$1 AND command='ResolveAccountClosure'",
+        ).bind(t.id).fetch_one(&db.pool).await?;
+        let intent = Intent::parse(&raw)?;
+        let mut receipt = Receipt::parse(&vectors().remove(1).1)?;
+        receipt.command = intent.command.clone();
+        receipt.operation_id = intent.operation_id.clone();
+        receipt.outcome = "REJECTED".into();
+        receipt.result_code = "CHAR_CMD_INTENT_EXPIRED".into();
+        receipt.result_data = None;
+        receipt.recovery_generation = "3".into();
+        receipt.decided_at = intent.issued_at_source;
+        let raw = serde_json::to_vec(&receipt)?;
+        receipts.push(raw);
+        fixtures.push((account, t.id));
+    }
+    for raw in receipts {
+        b.ingest_receipt(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE plat3_closure_work SET next_resolution_attempt=CASE WHEN termination_id=$1
+             THEN clock_timestamp()-interval '1 day' ELSE clock_timestamp() END
+         WHERE termination_id IN ($1,$2)",
+    )
+    .bind(fixtures[0].1)
+    .bind(fixtures[1].1)
+    .execute(&db.pool)
+    .await?;
+    let mut held = db.pool.begin().await?;
+    lock(&mut held, fixtures[0].0)
+        .await?
+        .ok_or("missing account")?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        b.pending_intents(&db.pool, 0, 1),
+    )
+    .await??;
+    let commands = |id| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM plat3_closure_commands WHERE termination_id=$1 AND command='ResolveAccountClosure'",
+        ).bind(id).fetch_one(&db.pool)
+    };
+    assert_eq!(commands(fixtures[0].1).await?, 1);
+    assert_eq!(commands(fixtures[1].1).await?, 2);
+    held.rollback().await?;
+    let restarted = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    restarted.pending_intents(&db.pool, 0, 40).await?;
+    restarted.pending_intents(&db.pool, 0, 40).await?;
+    assert_eq!(commands(fixtures[0].1).await?, 2);
+    assert_eq!(commands(fixtures[1].1).await?, 2);
+    db.close().await
+}

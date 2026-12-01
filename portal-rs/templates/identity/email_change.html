@@ -1,0 +1,67 @@
+{% macro manage_form(action, target, label) %}
+<form class="op-stack" method="post" action="/{{ lang }}/account/security/email/manage">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="action" value="{{ action }}">
+  <input type="hidden" name="target" value="{{ target }}">
+  <p><label>{{ password }} <input class="op-input" type="password" name="current_password" autocomplete="current-password" maxlength="1024" required></label></p>
+  <p><label>{{ proof }} <input class="op-input" type="password" name="proof" maxlength="1024" required></label></p>
+  <p><label><input type="checkbox" name="recovery" value="true">{{ recovery }}</label></p>
+  <button class="op-button" type="submit">{{ label }}</button>
+</form>
+{% endmacro %}
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-card op-stack">
+  <h1>{{ title }}</h1>
+  <p role="status">{{ status }}</p>
+  <form class="op-stack" method="post">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    {% if request || signed_out %}
+      {% if signed_out %}
+      <p>{{ explanation }}</p>
+      <p><label>{{ current_email }} <input class="op-input" type="email" name="current_email" autocomplete="email" maxlength="254" required></label></p>
+      {% endif %}
+      <p><label>{{ email }} <input class="op-input" type="email" name="email" autocomplete="email" maxlength="254" required></label></p>
+      <p><label>{{ repeat }} <input class="op-input" type="email" name="email_confirmation" maxlength="254" required></label></p>
+      {% if request %}
+      <p><label>{{ password }} <input class="op-input" type="password" name="current_password" autocomplete="current-password" maxlength="1024" required></label></p>
+      {% endif %}
+      <p><label>{{ proof }} <input class="op-input" type="password" name="proof" maxlength="{% if signed_out %}160{% else %}1024{% endif %}" required></label></p>
+      {% if request %}
+      <p><label><input type="checkbox" name="recovery" value="true">{{ recovery }}</label></p>
+      <p><label><input type="checkbox" name="backup" value="true">{{ backup }}</label></p>
+      {% endif %}
+    {% else %}
+    <p>{{ explanation }}</p>
+    {% endif %}
+    <button class="op-button" type="submit">{{ submit }}</button>
+  </form>
+  {% for change in pending %}
+  <section class="op-stack">
+    <h2>{{ change.title }}</h2>
+    <p>{{ change.email }}</p>
+    <p>{{ change.status }}</p>
+    {% call manage_form("cancel", change.id, cancel) %}{% endcall %}
+  </section>
+  {% endfor %}
+  {% if let Some(address) = verified_backup %}
+  <section class="op-stack">
+    <h2>{{ verified_backup_label }}</h2>
+    <p>{{ address.email }}</p>
+    <p>{{ removal_explanation }}</p>
+    {% call manage_form("remove_backup", address.version, remove_backup) %}{% endcall %}
+  </section>
+  {% endif %}
+  {% if request && self.overview_enabled() %}
+  <p><a href="/account">{{ self.back_label() }}</a></p>
+  {% endif %}
+</main>
+</body>
+</html>

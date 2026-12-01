@@ -310,12 +310,24 @@ impl Terminations {
         tx.commit().await?;
         Ok(())
     }
-    /// Worker-only operation; retries and concurrent cancellation serialize on the account.
+    #[cfg(test)]
     async fn finalize(&self, account: AccountId) -> Result<bool> {
+        self.finalize_candidate(account, false).await
+    }
+
+    /// Retries and concurrent cancellation serialize on the account.
+    async fn finalize_candidate(&self, account: AccountId, sweep: bool) -> Result<bool> {
+        let begin = async || {
+            if sweep {
+                crate::worker_lock::begin(&self.pool).await
+            } else {
+                self.pool.begin().await
+            }
+        };
         // Persist the immutable close intent independently of proof availability. Network
         // delivery is an outbox concern outside both account-lock transactions.
         {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = begin().await?;
             if let Some(locked) = lock(&mut tx, account).await?
                 && let Some(termination) = pending(&mut tx, account).await?
             {
@@ -331,7 +343,7 @@ impl Terminations {
             }
             tx.commit().await?;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin().await?;
         let Some(locked) = lock(&mut tx, account).await? else {
             return Ok(false);
         };
@@ -392,25 +404,40 @@ impl Terminations {
         if !(1..=1000).contains(&limit) {
             return Err(Error::InvalidInput);
         }
-        self.boundary.reconcile(&self.pool, limit).await?;
-        let accounts: Vec<AccountId> = sqlx::query_scalar("SELECT account_id FROM account_terminations WHERE cancelled_at IS NULL AND finalized_at IS NULL AND scheduled_for<=now() ORDER BY updated_at,account_id LIMIT $1")
-            .bind(limit).fetch_all(&self.pool).await?;
+        let reconciliation = self.boundary.reconcile(&self.pool, limit).await;
+        let accounts: Vec<AccountId> = sqlx::query_scalar("SELECT account_id FROM account_terminations WHERE cancelled_at IS NULL AND finalized_at IS NULL AND scheduled_for<=now() ORDER BY updated_at,account_id LIMIT $1 FOR UPDATE SKIP LOCKED")
+            .bind(limit.max(100)).fetch_all(&self.pool).await?;
         let mut result = WorkerResult::default();
+        let mut handled = 0;
         for account in accounts {
-            match self.finalize(account).await {
+            if handled == limit {
+                break;
+            }
+            handled += 1;
+            match self.finalize_candidate(account, true).await {
                 Ok(true) => result.finalized += 1,
                 Ok(false) => {}
                 Err(Error::Database(error)) if !matches!(error, sqlx::Error::Database(_)) => {
                     return Err(Error::Database(error));
                 }
-                Err(_) => {
+                Err(error) => {
                     result.blocked += 1;
-                    // Rotate refused work so a full blocked batch cannot starve later rows.
-                    sqlx::query("UPDATE account_terminations SET updated_at=now() WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL")
-                        .bind(account).execute(&self.pool).await?;
+                    if matches!(&error, Error::Database(db) if crate::worker_lock::contended(db)) {
+                        handled -= 1;
+                    }
+                    // Rotation must also yield when another transaction locks the work row.
+                    let mut tx = crate::worker_lock::begin(&self.pool).await?;
+                    match sqlx::query("UPDATE account_terminations SET updated_at=clock_timestamp() WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL")
+                        .bind(account).execute(&mut *tx).await
+                    {
+                        Ok(_) => tx.commit().await?,
+                        Err(error) if crate::worker_lock::contended(&error) => tx.rollback().await?,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
         }
+        reconciliation?;
         Ok(result)
     }
 }

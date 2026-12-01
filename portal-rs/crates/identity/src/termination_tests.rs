@@ -1145,3 +1145,36 @@ async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_termination_worker_finalizes_past_locked_account_and_retries_after_restart()
+-> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let s = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let blocked = db.account().await?;
+    let first = request(&s, blocked).await?;
+    db.due(first.id).await?;
+    let healthy = db.account().await?;
+    let second = request(&s, healthy).await?;
+    db.due(second.id).await?;
+    let mut held = db.pool.begin().await?;
+    lock(&mut held, blocked).await?.ok_or("missing account")?;
+
+    let restarted = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let (first_result, second_result) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(s.run_worker(1), restarted.run_worker(1))
+        })
+        .await?;
+    let (first_result, second_result) = (first_result?, second_result?);
+    assert_eq!(first_result.finalized + second_result.finalized, 1);
+    assert!(first_result.blocked + second_result.blocked >= 1);
+    held.rollback().await?;
+    assert_eq!(restarted.run_worker(1).await?.finalized, 1);
+    assert_eq!(restarted.run_worker(1).await?.finalized, 0);
+    let closed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_terminations WHERE id IN ($1,$2) AND finalized_at IS NOT NULL",
+    ).bind(first.id).bind(second.id).fetch_one(&db.pool).await?;
+    assert_eq!(closed, 2);
+    db.close().await
+}

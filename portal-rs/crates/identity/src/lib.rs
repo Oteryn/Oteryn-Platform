@@ -18,6 +18,8 @@ pub mod credentials;
 #[cfg(test)]
 mod credentials_test_db;
 pub mod email_change;
+#[cfg(test)]
+mod email_change_test_db;
 pub mod export;
 pub mod login;
 pub mod mfa;
@@ -50,3 +52,5 @@ pub mod newsletter_mail;
 pub mod notification_preferences;
 
 pub mod native_devices;
+
+mod worker_lock;

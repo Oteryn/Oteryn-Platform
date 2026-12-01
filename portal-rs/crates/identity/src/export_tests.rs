@@ -802,3 +802,50 @@ async fn journal_preparation_failures_return_http_error_and_allow_retry() -> Tes
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_export_includes_only_owner_backup_history_and_recovery_retry_count() -> TestResult
+{
+    use crate::email_change_test_db as database;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    for address in ["owner@example.invalid", "other@example.invalid"] {
+        sqlx::query(
+            "WITH a AS (
+                INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                VALUES($1,'!fixture','active','en',now()) RETURNING id,email
+             )
+             INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+                  revert_hash,immediate,apply_after,expires_at,revert_until,prior_backup_email,
+                  prior_backup_verified_at,recovery_key_used_at,recovery_retries)
+             SELECT id,'primary',email,'new-'||email,sha256(email::bytea),sha256(id::text::bytea),
+                    true,now(),now()+interval '8 days',now()+interval '30 days',
+                    'prior-'||email,now()-interval '1 day',now(),1 FROM a",
+        ).bind(address).execute(pool).await?;
+    }
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         SELECT $1,id,$2,'fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes'
+         FROM accounts WHERE email='owner@example.invalid'",
+    ).bind(Sha256::digest(token.as_bytes()).to_vec()).bind("c".repeat(64)).execute(pool).await?;
+    let body = stream_download(pool, &ExportConfig { enabled: true }, &token)
+        .await
+        .map_err(|status| status.to_string())?;
+    let data: Value = serde_json::from_slice(&axum::body::to_bytes(body, usize::MAX).await?)?;
+    let changes = data["account_email_changes"]
+        .as_array()
+        .ok_or("missing email changes")?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0]["prior_backup_email"],
+        "prior-owner@example.invalid"
+    );
+    assert!(changes[0]["prior_backup_verified_at"].is_string());
+    assert_eq!(changes[0]["recovery_retries"], 1);
+    assert!(changes[0].get("recovery_key_used_at").is_none());
+    assert!(changes[0].get("confirmation_hash").is_none());
+    db.close().await
+}

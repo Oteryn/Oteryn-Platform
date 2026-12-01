@@ -57,6 +57,10 @@ fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router 
                 get(show).post(request),
             )
             .route(
+                &format!("{prefix}/account/security/email/manage"),
+                axum::routing::post(manage),
+            )
+            .route(
                 &format!("{prefix}/email-change/recover"),
                 get(show_recovery).post(recover),
             )
@@ -87,8 +91,8 @@ fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router 
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\"><h1>{{ title }}</h1><p role=\"status\">{{ status }}</p><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if request || signed_out %}{% if signed_out %}<p>{{ explanation }}</p><p><label>{{ current_email }} <input class=\"op-input\" type=\"email\" name=\"current_email\" autocomplete=\"email\" maxlength=\"254\" required></label></p>{% endif %}<p><label>{{ email }} <input class=\"op-input\" type=\"email\" name=\"email\" autocomplete=\"email\" maxlength=\"254\" required></label></p><p><label>{{ repeat }} <input class=\"op-input\" type=\"email\" name=\"email_confirmation\" maxlength=\"254\" required></label></p>{% if request %}<p><label>{{ password }} <input class=\"op-input\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></label></p>{% endif %}<p><label>{{ proof }} <input class=\"op-input\" type=\"password\" name=\"proof\" maxlength=\"{% if signed_out %}160{% else %}1024{% endif %}\" required></label></p>{% if request %}<p><label><input type=\"checkbox\" name=\"recovery\" value=\"true\">{{ recovery }}</label></p><p><label><input type=\"checkbox\" name=\"backup\" value=\"true\">{{ backup }}</label></p>{% endif %}{% else %}<p>{{ explanation }}</p>{% endif %}<button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% if request && self.overview_enabled() %}<p><a href=\"/account\">{{ self.back_label() }}</a></p>{% endif %}</main></body></html>",
-    ext = "html"
+    path = "identity/email_change.html",
+    config = "../../templates/account/login/askama.toml"
 )]
 struct Page {
     lang: String,
@@ -105,7 +109,19 @@ struct Page {
     recovery: String,
     backup: String,
     explanation: String,
+    pending: Vec<PendingPage>,
+    verified_backup: Option<Backup>,
+    verified_backup_label: String,
+    removal_explanation: String,
+    cancel: String,
+    remove_backup: String,
     submit: String,
+}
+struct PendingPage {
+    id: Uuid,
+    title: String,
+    email: String,
+    status: String,
 }
 impl Page {
     fn overview_enabled(&self) -> bool {
@@ -120,6 +136,7 @@ async fn page(
     language: Language,
     session: BrowserSession,
     kind: &str,
+    settings: Settings,
 ) -> Result<Response, StatusCode> {
     let text = |key: &str| text(language.code(), key).map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
     let status = session
@@ -135,6 +152,22 @@ async fn page(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let signed_out = kind == "recover";
+    let pending = settings
+        .pending
+        .into_iter()
+        .map(|change| {
+            Ok(PendingPage {
+                id: change.id,
+                title: text(if change.kind == "primary" {
+                    "pending-primary"
+                } else {
+                    "pending-backup"
+                })?,
+                email: change.new_email,
+                status: text(&change.status)?,
+            })
+        })
+        .collect::<Result<Vec<_>, StatusCode>>()?;
     let p = Page {
         lang: language.code().into(),
         title: text(if signed_out { "recover-title" } else { "title" })?,
@@ -157,6 +190,12 @@ async fn page(
         } else {
             text(kind)?
         },
+        pending,
+        verified_backup: settings.backup,
+        verified_backup_label: text("verified-backup")?,
+        removal_explanation: text("removal-explanation")?,
+        cancel: text("cancel-action")?,
+        remove_backup: text("remove-backup-action")?,
         submit: text(if kind == "revert" { "revert" } else { "submit" })?,
     };
     let mut response = oteryn_web::render(&p);
@@ -171,13 +210,18 @@ async fn page(
     Ok(response)
 }
 async fn show(
+    State(service): State<Service>,
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    if s.account_id().await.is_none() {
+    let Some(account) = s.account_id().await else {
         return Ok(redirect(&format!("/{}/login", l.code())));
-    }
-    page(l, s, "request").await
+    };
+    let settings = service
+        .settings(account)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    page(l, s, "request", settings).await
 }
 async fn show_recovery(
     Extension(l): Extension<Language>,
@@ -186,19 +230,19 @@ async fn show_recovery(
     if s.account_id().await.is_some() {
         return Ok(redirect(&format!("/{}/account/security/email", l.code())));
     }
-    page(l, s, "recover").await
+    page(l, s, "recover", Settings::default()).await
 }
 async fn show_confirm(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(l, s, "confirm").await
+    page(l, s, "confirm", Settings::default()).await
 }
 async fn show_revert(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(l, s, "revert").await
+    page(l, s, "revert", Settings::default()).await
 }
 fn source_keys(
     limiter: &RateLimiter,
@@ -252,6 +296,7 @@ async fn finish(
         Outcome::Changed => "changed",
         Outcome::BackupConfirmed => "backup-confirmed",
         Outcome::BackupRemoved => "backup-removed",
+        Outcome::BackupRestored => "backup-restored",
         Outcome::Cancelled => "cancelled",
         Outcome::Reverted => "reverted",
         Outcome::Refused => "failed",
@@ -263,8 +308,10 @@ async fn finish(
     s.set(FLASH, &key.to_owned())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if matches!(outcome, Outcome::BackupConfirmed | Outcome::BackupRemoved)
-        && s.account_id().await.is_some()
+    if matches!(
+        outcome,
+        Outcome::BackupConfirmed | Outcome::BackupRemoved | Outcome::BackupRestored
+    ) && s.account_id().await.is_some()
     {
         return Ok(redirect(&format!("/{}/account/security/email", l.code())));
     }
@@ -319,6 +366,44 @@ async fn request(
         "account/security/email"
     };
     finish(l, s, outcome, &format!("/{}/{path}", l.code())).await
+}
+async fn manage(
+    State(service): State<Service>,
+    Extension(l): Extension<Language>,
+    Extension(s): Extension<BrowserSession>,
+    Extension(limiter): Extension<RateLimiter>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    form: Result<Form<ManageRequest>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, StatusCode> {
+    let Some(account) = s.account_id().await else {
+        return Ok(redirect(&format!("/{}/login", l.code())));
+    };
+    if let Err(response) = limit(l, &limiter, peer, &headers, Some(account), None).await {
+        return Ok(*response);
+    }
+    let path = format!("/{}/account/security/email", l.code());
+    let Ok(Form(input)) = form else {
+        return finish(l, s, Outcome::Refused, &path).await;
+    };
+    let recovery = input.recovery;
+    let actor = oteryn_identity::mutation_actor::MutationActor::browser(
+        account,
+        s.csrf_token()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    );
+    let outcome = service
+        .manage(actor, input)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if recovery && matches!(outcome, Outcome::Cancelled | Outcome::BackupRemoved) {
+        session::rotate(&s, session::PrivilegeChange::Logout)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(redirect(&format!("/{}/login", l.code())));
+    }
+    finish(l, s, outcome, &path).await
 }
 async fn recover(
     State(service): State<Service>,

@@ -3,8 +3,8 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
-const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
+const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. Confirm the new address to finish. If delivery fails or the link expires, use the same key here to try again. You can retry up to three times within 30 days of the first request.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\npending-primary = Pending primary email change\npending-backup = Pending backup email change\npending-expired = The confirmation link has expired.\npending-confirmed = Confirmed. Waiting for the change to take effect.\npending-confirmation = Waiting for confirmation at the new address.\nverified-backup = Verified backup email\nremoval-explanation = Removing the backup also cancels any pending backup change.\ncancel-action = Cancel this change\nremove-backup-action = Remove backup email\nbackup-restored = The previous verified backup email was restored.\n";
+const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę. Jeśli wiadomość nie dotarła lub link wygasł, użyj tutaj tego samego klucza. Możesz ponowić próbę do trzech razy w ciągu 30 dni od pierwszego zgłoszenia.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\npending-primary = Oczekująca zmiana głównego adresu e-mail\npending-backup = Oczekująca zmiana zapasowego adresu e-mail\npending-expired = Link potwierdzający wygasł.\npending-confirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\npending-confirmation = Oczekuje na potwierdzenie pod nowym adresem.\nverified-backup = Zweryfikowany zapasowy adres e-mail\nremoval-explanation = Usunięcie zapasowego adresu anuluje także jego oczekującą zmianę.\ncancel-action = Anuluj tę zmianę\nremove-backup-action = Usuń zapasowy adres e-mail\nbackup-restored = Przywrócono poprzedni zweryfikowany zapasowy adres e-mail.\n";
 pub fn text(locale: &str, key: &str) -> Result<String, sqlx::Error> {
     let invalid = || sqlx::Error::Protocol("email translation unavailable".into());
     let source = match locale {
@@ -40,7 +40,8 @@ pub(super) async fn enqueue(
     url: &str,
 ) -> Result<(), sqlx::Error> {
     let body = format!("{}\n\n{url}", text(locale, key)?);
-    sqlx::query("INSERT INTO account_email_change_mail(change_id,recipient,subject,body) VALUES($1,$2,$3,$4)").bind(change).bind(recipient).bind(text(locale,"title")?).bind(body).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO account_email_change_mail(change_id,recipient,subject,body,purpose,recovery_attempt)
+                 SELECT id,$2,$3,$4,$5,recovery_retries FROM account_email_changes WHERE id=$1").bind(change).bind(recipient).bind(text(locale,"title")?).bind(body).bind(key).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -115,10 +116,12 @@ impl Worker {
         }
         // The outbox has 30 seconds for execution and acknowledgement.
         let deadline = Instant::now() + Duration::from_secs(25);
-        timeout_at(deadline, self.service.apply_due())
+        // Reserve most of the tick for delivery even if the application sweep
+        // encounters many locks or a slow database statement.
+        let application = tokio::time::timeout(Duration::from_secs(8), self.service.apply_due())
             .await
-            .map_err(|_| "email change application deadline exceeded".to_owned())?
-            .map_err(|_| "email change application failed".to_owned())?;
+            .map_err(|_| "email change application deadline exceeded".to_owned())
+            .and_then(|result| result.map_err(|_| "email change application failed".to_owned()));
         let last_send = deadline - Duration::from_secs(3);
         for _ in 0..100 {
             if Instant::now() >= last_send
@@ -129,7 +132,7 @@ impl Worker {
                 break;
             }
         }
-        Ok(())
+        application.map(|_| ())
     }
 
     /// At-least-once SMTP with a stable Message-ID. The row lock
@@ -153,6 +156,8 @@ impl Worker {
                WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
                  AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
                  AND (NOT proposal.pending OR (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
+                 AND (COALESCE(m.purpose='confirm', m.recipient=c.new_email) IS FALSE
+                      OR (m.recovery_attempt=c.recovery_retries AND c.expires_at>clock_timestamp() AND c.confirmed_at IS NULL))
                ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED"#,
         )
         .fetch_optional(&mut *tx)

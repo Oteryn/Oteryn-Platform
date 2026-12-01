@@ -33,7 +33,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "account_email_changes",
-        "id, kind, old_email, new_email, immediate, confirmed_at, apply_after, expires_at, revert_until, applied_at, cancelled_at, reverted_at, created_at, updated_at, next_attempt_at"
+        "id, kind, old_email, new_email, immediate, confirmed_at, apply_after, expires_at, revert_until, applied_at, cancelled_at, reverted_at, created_at, updated_at, next_attempt_at, prior_backup_email, prior_backup_verified_at, recovery_retries"
     ),
     rows!(
         "account_email_tokens",

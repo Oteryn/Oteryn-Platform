@@ -629,21 +629,47 @@ impl GameBoundary {
     /// Bounded independent reconciliation of terminal semantic decisions.
     pub async fn reconcile_resolutions(&self, pool: &PgPool, limit: i64) -> Result<()> {
         self.settings.ready()?;
-        let rows: Vec<Termination> = sqlx::query_as("SELECT t.* FROM account_terminations t JOIN plat3_closure_work w ON w.termination_id=t.id WHERE w.resolution IS NOT NULL AND NOT w.invalid AND EXISTS(SELECT 1 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) WHERE c.termination_id=t.id AND c.command='ResolveAccountClosure') ORDER BY w.next_resolution_attempt,t.id LIMIT $1").bind(limit.clamp(1,1000)).fetch_all(pool).await?;
+        let limit = limit.clamp(1, 1000);
+        let rows: Vec<Termination> = sqlx::query_as("SELECT t.* FROM account_terminations t JOIN plat3_closure_work w ON w.termination_id=t.id WHERE w.resolution IS NOT NULL AND NOT w.invalid AND EXISTS(SELECT 1 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) WHERE c.termination_id=t.id AND c.command='ResolveAccountClosure') ORDER BY w.next_resolution_attempt,t.id LIMIT $1 FOR UPDATE OF w SKIP LOCKED").bind(limit.max(100)).fetch_all(pool).await?;
+        let mut handled = 0;
         for termination in rows {
-            let mut tx = pool.begin().await?;
-            lock(&mut tx, termination.account_id)
-                .await?
-                .ok_or(Error::UnknownState)?;
-            let decision: String = sqlx::query_scalar("UPDATE plat3_closure_work SET next_resolution_attempt=clock_timestamp() WHERE termination_id=$1 RETURNING resolution").bind(termination.id).fetch_one(&mut *tx).await?;
-            match self.enqueue(&mut tx, &termination, Some(&decision)).await {
-                Ok(()) => tx.commit().await?,
-                Err(Error::UnknownState) => tx.commit().await?,
+            if handled == limit {
+                break;
+            }
+            match self.reconcile_resolution(pool, &termination).await {
+                Ok(()) => handled += 1,
+                Err(Error::Database(error)) if crate::worker_lock::contended(&error) => {
+                    // The work lock is independent of the account and feed locks.
+                    let mut tx = crate::worker_lock::begin(pool).await?;
+                    match rotate_resolution(&mut tx, termination.id).await {
+                        Ok(_) => tx.commit().await?,
+                        Err(error) if crate::worker_lock::contended(&error) => {
+                            tx.rollback().await?
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
         Ok(())
     }
+
+    async fn reconcile_resolution(&self, pool: &PgPool, termination: &Termination) -> Result<()> {
+        let mut tx = crate::worker_lock::begin(pool).await?;
+        lock(&mut tx, termination.account_id)
+            .await?
+            .ok_or(Error::UnknownState)?;
+        if let Some(decision) = rotate_resolution(&mut tx, termination.id).await? {
+            match self.enqueue(&mut tx, termination, Some(&decision)).await {
+                Ok(()) | Err(Error::UnknownState) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn proof(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -728,6 +754,20 @@ impl GameBoundary {
         Ok(())
     }
 }
+async fn rotate_resolution(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> std::result::Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE plat3_closure_work SET next_resolution_attempt=clock_timestamp()
+                        WHERE termination_id=$1 AND resolution IS NOT NULL AND NOT invalid
+                        RETURNING resolution",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 impl Boundary for GameBoundary {
     fn reconcile<'a>(&'a self, pool: &'a PgPool, limit: i64) -> BoundaryFuture<'a> {
         Box::pin(async move { self.reconcile_resolutions(pool, limit).await })
