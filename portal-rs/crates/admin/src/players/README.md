@@ -20,8 +20,12 @@ and revokes prior sessions and authorizations in the same transaction.
 
 The same route accepts `note`, `logout`, `request-reset` and `approve-reset` actions.
 The `kick` action needs the dedicated `account.security.kick` permission and
-staff MFA; it only advances the native security generation (security revocation
-stream cause 4) and audits actor, target, time and reason in one transaction.
+staff MFA, and is available with `PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED=true`.
+The form supplies `kick_request`, a UUID that identifies this submission. The
+native security generation advance (stream cause 4), audit row and request
+receipt commit together. After authorization, a retry with the same key, actor,
+target and trimmed reason reuses the committed generation. A mismatched retry
+returns HTTP 409. Forms opened before this field was added need a refresh.
 The `release-coin-hold` action needs the dedicated `payments.coin_hold.release`
 permission (platform admin built-in), staff MFA, a reason and the coin-native
 flag (`PORTAL_COIN_PURCHASES_ENABLED` as read by `CoinSettings`). It moves the

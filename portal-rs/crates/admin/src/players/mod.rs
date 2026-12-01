@@ -302,6 +302,9 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// and discloses nothing else about the account or its tickets.
     pub async fn kick_view(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
         self.check(context, Permission::KickAccountSessions).await?;
+        if !self.flags.game_revocation_export {
+            return Err(Error::NotFound);
+        }
         self.target(id).await?;
         self.record(context, "players.kick.view", id).await
     }
@@ -435,10 +438,21 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// Staff kick. Only the native security generation advances (published with
     /// cause 4 on the security revocation stream; device sessions are revoked by
     /// the existing trigger). No status, sanction or credential changes. The
-    /// audit row (actor, target, time, reason) commits in the same transaction.
-    pub async fn kick(&self, context: CheckContext, id: Uuid, reason: &str) -> Result<i64, Error> {
+    /// audit row and its request receipt commit with the generation change.
+    pub async fn kick(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        request: Uuid,
+        reason: &str,
+    ) -> Result<i64, Error> {
         self.check_kick(context, id).await?;
+        if request.get_variant() != uuid::Variant::RFC4122 || request.get_version_num() != 7 {
+            return Err(Error::BadInput);
+        }
         valid_text(reason, 500)?;
+        let reason = reason.trim();
+        let target = id.to_string();
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
@@ -452,6 +466,30 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         self.check_in(&mut tx, context, Permission::KickAccountSessions)
             .await?;
+        // The RBAC transaction fence serializes all staff kick writers, even
+        // for different targets. Only committed audit rows can satisfy a retry.
+        let receipt: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT CASE WHEN a.action = 'players.kick' AND a.actor = $2
+                              AND a.target = $3 AND a.after->>'reason' = $4
+                         THEN (a.after->>'native_security_generation')::bigint END
+             FROM player_kick_receipts r JOIN audit_log a ON a.id = r.audit_id
+             WHERE r.request_id = $1",
+        )
+        .bind(request)
+        .bind(context.account)
+        .bind(&target)
+        .bind(reason)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(receipt) = receipt {
+            let generation = receipt
+                .filter(|generation| *generation > 0)
+                .ok_or(Error::Conflict)?;
+            self.check_in(&mut tx, context, Permission::KickAccountSessions)
+                .await?;
+            tx.commit().await?;
+            return Ok(generation);
+        }
         // A self-kick intentionally advances the generation in the retained proof.
         let expiry = if id == context.account {
             Some(crate::rbac::SessionExpiry::capture(&mut tx, context).await?)
@@ -472,14 +510,25 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
             self.check_in(&mut tx, context, Permission::KickAccountSessions)
                 .await?;
         }
-        append(
+        let audit_id = audit::append(
             &mut tx,
-            context,
-            "players.kick",
-            id,
-            json!({"reason":reason.trim(),"native_security_generation":generation}),
+            Entry {
+                context: AuditContext {
+                    actor: Some(context.account),
+                    request_id: Uuid::now_v7(),
+                },
+                action: "players.kick",
+                target: &target,
+                before: json!(null),
+                after: json!({"reason":reason,"native_security_generation":generation}),
+            },
         )
         .await?;
+        sqlx::query("INSERT INTO player_kick_receipts (request_id,audit_id) VALUES ($1,$2)")
+            .bind(request)
+            .bind(audit_id)
+            .execute(&mut *tx)
+            .await?;
         if let Some(expiry) = expiry {
             expiry.check(&mut tx).await?;
         } else {

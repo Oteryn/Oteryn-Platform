@@ -111,6 +111,7 @@ struct Action {
     reason: String,
     evidence: Option<Uuid>,
     request: Option<Uuid>,
+    kick_request: Option<String>,
     hold: Option<Uuid>,
     ticket: Option<Uuid>,
     value: Option<String>,
@@ -162,7 +163,7 @@ struct Page {
     coin_hold: Option<CoinHold>,
     /// `Some(id)` when the viewer may only kick that account.
     kick_target: Option<String>,
-    can_kick: bool,
+    kick_request: Option<Uuid>,
     revocation_export: Option<bool>,
     game_revocations: Option<Vec<RecentRevocation>>,
 }
@@ -260,7 +261,7 @@ impl Page {
             coin_debt_label: text(lang, "coin-debt"),
             coin_hold: None,
             kick_target: None,
-            can_kick: false,
+            kick_request: None,
             revocation_export: None,
             game_revocations: None,
         }
@@ -338,7 +339,7 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         Err(Error::Authorization(crate::rbac::Error::Denied)) => {
             s.kick_view(context, id).await?;
             page.kick_target = Some(id.to_string());
-            page.can_kick = s.can_kick(context, id).await?;
+            page.kick_request = s.can_kick(context, id).await?.then(Uuid::now_v7);
             page.csrf = session.csrf_token().await?;
             return Ok(oteryn_web::render(&page));
         }
@@ -364,7 +365,7 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     }
     account.status = text(page.lang, &format!("status-{}", account.status));
     page.account = Some(account);
-    page.can_kick = s.can_kick(context, id).await?;
+    page.kick_request = s.can_kick(context, id).await?.then(Uuid::now_v7);
     page.game_revocations = match s.game_revocations(context, id).await {
         Ok(records) => Some(records),
         Err(Error::Storage(_)) => None,
@@ -456,7 +457,13 @@ async fn change<A: AccountStateReader, I: Accounts>(
         "note" => s.note(context, id, &form.body).await?,
         "logout" => s.logout_all(context, id, &form.reason).await?,
         "kick" => {
-            s.kick(context, id, &form.reason).await?;
+            let request = form
+                .kick_request
+                .as_deref()
+                .ok_or(Error::BadInput)?
+                .parse()
+                .map_err(|_| Error::BadInput)?;
+            s.kick(context, id, request, &form.reason).await?;
             location.push_str("#game-revocations");
         }
         "release-coin-hold" => {
@@ -537,10 +544,12 @@ mod tests {
             assert!(html.contains(&text(lang, "revocation-game-status")));
             assert!(html.contains(&text(lang, "unavailable")));
 
-            page.can_kick = true;
+            let request = Uuid::now_v7();
+            page.kick_request = Some(request);
             page.game_revocations = Some(Vec::new());
             let enabled = page.render()?;
             assert!(enabled.contains("value=\"kick\""));
+            assert!(enabled.contains(&format!("name=\"kick_request\" value=\"{request}\"")));
             assert!(enabled.contains("for=\"kick-reason\""));
             assert!(enabled.contains(&text(lang, "revocation-empty")));
 
