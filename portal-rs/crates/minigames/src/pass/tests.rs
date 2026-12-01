@@ -1240,6 +1240,35 @@ async fn postgres_overview_uses_one_snapshot_during_first_progress() -> TestResu
 }
 
 #[tokio::test]
+async fn postgres_overview_sheds_held_challenge_lock() -> TestResult {
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let service = db.service();
+    let mut writer = db.pool.begin().await?;
+    sqlx::query("LOCK TABLE pass_challenge_progress IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await?;
+    drop(db.pool.acquire().await?);
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        service.overview(db.account),
+    )
+    .await?;
+    match result {
+        Err(Error::Database(sqlx::Error::Database(error))) => {
+            assert_eq!(error.code().as_deref(), Some("55P03"));
+        }
+        other => return Err(format!("expected a PostgreSQL lock timeout, got {other:?}").into()),
+    }
+
+    writer.rollback().await?;
+    service.overview(db.account).await?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn puzzle_progress_uses_owned_season_facts_once() -> TestResult {
     let db = Db::required().await?;
     let service = Passes::new(

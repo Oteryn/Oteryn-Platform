@@ -144,7 +144,7 @@ impl Passkeys {
         proof: crate::login::Authorization,
     ) -> Result<Challenge, Error> {
         let account = proof.account;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         eligible(&mut tx, account).await?;
         mutation_authorized(&mut tx, binding, account, proof.generation).await?;
         let rows: Vec<(Value,)> =
@@ -197,7 +197,7 @@ impl Passkeys {
             .webauthn
             .finish_passkey_registration(&response, &state)
             .map_err(|_| Error::Refused)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         eligible(&mut tx, account).await?;
         live(&mut tx, expires_at).await?;
         mutation_authorized(&mut tx, binding, account, generation).await?;
@@ -247,7 +247,7 @@ impl Passkeys {
             .webauthn
             .identify_discoverable_authentication(&response)
             .map_err(|_| Error::Refused)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         eligible(&mut tx, account).await?;
         live(&mut tx, expires_at).await?;
         let value: Option<Value> = sqlx::query_scalar("SELECT credential FROM account_passkeys WHERE account_id=$1 AND credential_id=$2 FOR UPDATE")
@@ -301,7 +301,7 @@ impl Passkeys {
         id: Uuid,
     ) -> Result<(), Error> {
         let account = proof.account;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         eligible(&mut tx, account).await?;
         mutation_authorized(&mut tx, binding, account, proof.generation).await?;
         let deleted = sqlx::query("DELETE FROM account_passkeys WHERE account_id=$1 AND id=$2")

@@ -51,10 +51,19 @@ pub mod retry;
 pub mod transaction;
 
 /// Establish the shared three-second transaction-wide mutation lock deadline.
+/// Transaction-local `oteryn.mutation_lock_cap_ms` and
+/// `oteryn.mutation_statement_cap_ms` can retain stricter caller limits.
 pub async fn mutation_budget(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT set_config('oteryn.mutation_deadline', coalesce(nullif(current_setting('oteryn.mutation_deadline',true),''),(extract(epoch FROM clock_timestamp())+3)::text),true)")
         .execute(&mut *connection).await?;
-    sqlx::query("SELECT set_config('lock_timeout', greatest(1,ceil((current_setting('oteryn.mutation_deadline')::numeric-extract(epoch FROM clock_timestamp()))*1000))::bigint::text || 'ms',true), set_config('statement_timeout', greatest(1,ceil((current_setting('oteryn.mutation_deadline')::numeric-extract(epoch FROM clock_timestamp()))*1000))::bigint::text || 'ms',true)")
+    sqlx::query(
+        "SELECT set_config('lock_timeout',
+                    greatest(1, least(remaining, nullif(current_setting('oteryn.mutation_lock_cap_ms',true),'')::bigint))::text || 'ms',true),
+                set_config('statement_timeout',
+                    greatest(1, least(remaining, nullif(current_setting('oteryn.mutation_statement_cap_ms',true),'')::bigint))::text || 'ms',true)
+         FROM (SELECT greatest(1,ceil((current_setting('oteryn.mutation_deadline')::numeric
+                     -extract(epoch FROM clock_timestamp()))*1000))::bigint AS remaining) budget",
+    )
         .execute(connection).await?;
     Ok(())
 }

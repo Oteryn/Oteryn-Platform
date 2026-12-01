@@ -110,7 +110,7 @@ async fn request_with_policy(
     key: &DeliveryKey,
     replace_live: bool,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     if !valid_email(email) {
         audit(&mut tx, None, "identity.password_reset_bad_input").await?;
         return tx.commit().await;
@@ -235,7 +235,7 @@ pub async fn complete_with(
         .await
         .map_err(|_| unavailable())?
         .map_err(sqlx::Error::Protocol)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     let id = lock_reset_owner(&mut tx, &normalize_email(&input.email)).await?;
     let mut accepted = false;
     if let Some(id) = id {
@@ -339,7 +339,7 @@ pub async fn issue_key_reissue(
         return Err(Error::InvalidInput);
     }
     let email = normalize_email(email);
-    let mut tx = pool.begin().await?;
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     claim_lock(&mut tx, &email).await?;
     let id = lock_reset_owner(&mut tx, &email)
         .await?
@@ -394,7 +394,7 @@ pub async fn confirm_key_reissue(
     }
     recovery_key::validate_key(raw)?;
     let hash = reissue_grant_hash(grant, browser);
-    let mut tx = pool.begin().await?;
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     let owner: Option<(AccountId, String)> = sqlx::query_as(
         "SELECT account_id,recovery_email FROM account_password_resets
          WHERE key_reissue_grant_hash=$1 AND key_reissue_expires_at>clock_timestamp()",

@@ -52,11 +52,12 @@ impl Puzzles {
     }
     async fn visible_locked(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut Transaction<'_, Postgres>,
         definition: &Definition,
     ) -> Result<(), Error> {
         definition.validate()?;
         for choice in &definition.choices {
+            oteryn_db::mutation_budget(tx).await?;
             let entity = self
                 .world
                 .get_entity_locked(tx, &choice.source.kind, &choice.source.key)
