@@ -535,7 +535,7 @@ async fn verification_carries_only_valid_anonymous_native_return()
     let target = "/oauth/authorize?response_type=code&state=signup";
     let other = "/oauth/authorize?response_type=code&state=other-tab";
     for (index, saved, authenticated, expected) in [
-        (1, target, false, Some(target)),
+        (1, target, false, None),
         (
             2,
             "//other.example.test/oauth/authorize?state=signup",
@@ -544,7 +544,7 @@ async fn verification_carries_only_valid_anonymous_native_return()
         ),
         (3, target, true, None),
         (4, other, false, Some(target)),
-        (5, other, false, Some(other)),
+        (5, other, false, None),
     ] {
         let account: oteryn_identity::AccountId = sqlx::query_scalar(
             "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','en') RETURNING id",
@@ -630,9 +630,22 @@ async fn deployed_verification_offers_safe_native_restart_for_legacy_signups()
         ("pl", true, true, json!({"target": valid_target}), None),
         ("en", true, true, serde_json::Value::Null, None),
     ];
+    let older_cases = [
+        ("en", false, true, json!(valid_target), None),
+        ("pl", false, true, json!(valid_target), None),
+        ("en", true, true, json!(valid_target), Some(english_hint)),
+        ("pl", true, true, json!(valid_target), Some(polish_hint)),
+        ("pl", true, false, json!(valid_target), None),
+        ("en", true, true, json!("//other.example.test"), None),
+        ("pl", true, true, json!({"target": valid_target}), None),
+    ];
 
-    for (index, (locale, oauth_enabled, login_enabled, legacy, hint)) in
-        cases.into_iter().enumerate()
+    let cases = cases
+        .into_iter()
+        .map(|case| (false, case))
+        .chain(older_cases.into_iter().map(|case| (true, case)));
+    for (index, (oauth_return_only, (locale, oauth_enabled, login_enabled, legacy, hint))) in
+        cases.enumerate()
     {
         let account: AccountId = sqlx::query_scalar(
             "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused',$2) RETURNING id",
@@ -651,7 +664,9 @@ async fn deployed_verification_offers_safe_native_restart_for_legacy_signups()
         let raw = format!("{:064x}", index + 1);
         let old_hash = Sha256::digest(raw.as_bytes()).to_vec();
         let csrf = "a".repeat(64);
-        let mut data = if legacy.is_null() {
+        let mut data = if oauth_return_only {
+            json!({"oauth_return": legacy})
+        } else if legacy.is_null() {
             json!({})
         } else {
             json!({
@@ -752,13 +767,17 @@ async fn deployed_verification_offers_safe_native_restart_for_legacy_signups()
             .fetch_one(&db.pool)
             .await?
         );
-        let new_csrf: String = sqlx::query_scalar(
-            "SELECT csrf_token FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL
-             AND NOT (data ?| ARRAY['native_oauth_return', 'oauth_return', 'native_login_attempts'])",
+        let (new_csrf, has_stale_return): (String, bool) = sqlx::query_as(
+            "SELECT csrf_token, data ?| ARRAY['native_oauth_return', 'oauth_return', 'native_login_attempts']
+             FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL",
         )
         .bind(Sha256::digest(new_raw.as_bytes()).to_vec())
         .fetch_one(&db.pool)
         .await?;
+        assert!(
+            !has_stale_return,
+            "stale native request survived case {index}"
+        );
         let replay = app
             .clone()
             .oneshot(confirm(&new_cookie, &new_csrf)?)

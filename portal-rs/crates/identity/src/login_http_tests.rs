@@ -5,6 +5,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, header},
 };
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn request(
@@ -412,6 +413,153 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
     );
     database.close().await?;
     Ok(())
+}
+
+#[test]
+fn postgres_legacy_native_verification_allows_web_login_with_oauth_off() -> TestResult {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "login_http::tests::legacy_native_verification_child",
+            "--nocapture",
+        ])
+        .env("OTERYN_LEGACY_NATIVE_VERIFICATION_CHILD", "true")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("PORTAL_OAUTH_CONFIG", r#"{"enabled":false,"clients":[]}"#)
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_native_verification_child() -> TestResult {
+    if std::env::var_os("OTERYN_LEGACY_NATIVE_VERIFICATION_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = || {
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(configured_router(db.pool.clone()))
+    };
+    let stale = "/oauth/authorize?response_type=code&client_id=desktop&state=old";
+    let browser = app();
+    for locale in ["en", "pl"] {
+        let email = format!("legacy-{locale}@example.test");
+        let account: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,$2,$3) RETURNING id",
+        )
+        .bind(&email)
+        .bind(oteryn_identity::password::hash("test password")?)
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+        let token = format!("{:064x}", if locale == "en" { 1 } else { 2 });
+        sqlx::query(
+            "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+             VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+        )
+        .bind(account)
+        .bind(oteryn_identity::verify::token_hash(&token))
+        .execute(&db.pool)
+        .await?;
+
+        let verify_path = format!("/{locale}/verify-email?token={token}");
+        let confirmation = browser
+            .clone()
+            .oneshot(request("GET", &verify_path, "", "")?)
+            .await?;
+        assert_eq!(confirmation.status(), StatusCode::OK);
+        let guest = cookie(&confirmation)?;
+        let html = body(confirmation).await?;
+        let form = format!("_csrf={}", csrf(&html)?);
+        let (_, raw) = guest.split_once('=').ok_or("malformed guest cookie")?;
+        let seeded = sqlx::query(
+            "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$2::text)
+             WHERE id_hash=$1",
+        )
+        .bind(Sha256::digest(raw.as_bytes()).to_vec())
+        .bind(stale)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(seeded.rows_affected(), 1);
+        let verified = browser
+            .clone()
+            .oneshot(request("POST", &verify_path, &guest, &form)?)
+            .await?;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let verified_guest = cookie(&verified)?;
+        assert!(!body(verified).await?.contains("/oauth/authorize"));
+
+        let restarted = app();
+        let login_path = format!("/{locale}/login");
+        let page = restarted
+            .clone()
+            .oneshot(request("GET", &login_path, &verified_guest, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body(page).await?;
+        let form = format!("_csrf={}&email={email}", csrf(&html)?);
+        let refused = restarted
+            .clone()
+            .oneshot(request(
+                "POST",
+                &login_path,
+                &verified_guest,
+                &format!("{form}&password=wrong"),
+            )?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FOUND);
+        assert_eq!(refused.headers()[header::LOCATION], login_path);
+        let signed_in = restarted
+            .clone()
+            .oneshot(request(
+                "POST",
+                &login_path,
+                &verified_guest,
+                &format!("{form}&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        let destination = signed_in.headers()[header::LOCATION].to_str()?;
+        assert_eq!(destination, format!("/{locale}/"));
+        let signed_in_cookie = cookie(&signed_in)?;
+        let (_, raw) = signed_in_cookie
+            .split_once('=')
+            .ok_or("malformed signed-in cookie")?;
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+             WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
+               AND s.id_hash=$2
+               AND NOT (s.data ?| ARRAY['oauth_return', 'native_oauth_return']))",
+        )
+        .bind(account)
+        .bind(Sha256::digest(raw.as_bytes()).to_vec())
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(live);
+        let home = restarted
+            .clone()
+            .oneshot(request("GET", destination, &signed_in_cookie, "")?)
+            .await?;
+        assert_eq!(home.status(), StatusCode::OK);
+        let response = restarted
+            .oneshot(request("GET", stale, &signed_in_cookie, "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    db.close().await
 }
 
 /// The native login challenge page (OTERYN_NATIVE_LOGIN_CHALLENGE_V1) is a

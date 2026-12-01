@@ -201,50 +201,21 @@ async fn verification(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
-        // Carry the native continuation from an anonymous signup session only.
-        let oauth_key =
-            crate::session::SessionKey::<Option<String>>::new(oteryn_identity::login::RETURN_KEY);
-        let native_key = crate::session::SessionKey::<Option<String>>::new(
-            oteryn_identity::login::NATIVE_RETURN_KEY,
-        );
-        let (return_key, oauth, restart_native) = if session.account_id().await.is_none() {
+        // Only a native continuation bound to this signup can survive verification.
+        let (native, restart_native) = if session.account_id().await.is_none() {
             let native = session
                 .native_signup_target(id)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 .filter(|target| oteryn_identity::login::authorize_return(target));
-            if native.is_some() {
-                (native_key, native, false)
-            } else if session
-                .get(SessionKey::<serde_json::Value>::new(
-                    oteryn_identity::login::NATIVE_RETURN_KEY,
-                ))
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .is_some_and(|value| {
-                    value
-                        .as_str()
-                        .is_some_and(oteryn_identity::login::authorize_return)
-                })
-            {
-                // Older sessions recorded the last native request before signup.
-                // It has no account binding, so require a fresh client request.
-                (
-                    native_key,
-                    None,
-                    matches!(native_restart, Some(Extension(NativeRestartEnabled(true)))),
-                )
-            } else {
-                let legacy = session
-                    .get(oauth_key.clone())
+            let restart_native = native.is_none()
+                && matches!(native_restart, Some(Extension(NativeRestartEnabled(true))))
+                && has_legacy_native_return(&session)
                     .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                    .flatten()
-                    .filter(|target| oteryn_identity::login::authorize_return(target));
-                (oauth_key, legacy, false)
-            }
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (native, restart_native)
         } else {
-            (native_key, None, false)
+            (None, false)
         };
         let referral = session
             .get(REFERRAL)
@@ -262,9 +233,12 @@ async fn verification(
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
-        if oauth.is_some() {
+        if let Some(target) = native {
             session
-                .set(return_key, &oauth)
+                .set(
+                    SessionKey::new(oteryn_identity::login::NATIVE_RETURN_KEY),
+                    &target,
+                )
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
@@ -290,6 +264,24 @@ async fn verification(
         .await
     }
 }
+
+async fn has_legacy_native_return(session: &BrowserSession) -> Result<bool, sqlx::Error> {
+    use oteryn_identity::login::{NATIVE_RETURN_KEY, RETURN_KEY, authorize_return};
+
+    // These browser-wide values have no signup owner. They only identify a
+    // browser that may need to start a fresh request in the client.
+    for key in [NATIVE_RETURN_KEY, RETURN_KEY] {
+        if session
+            .get(SessionKey::<serde_json::Value>::new(key))
+            .await?
+            .is_some_and(|value| value.as_str().is_some_and(authorize_return))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Template)]
 #[template(
     ext = "html",
