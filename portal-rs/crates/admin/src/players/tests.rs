@@ -1377,12 +1377,10 @@ async fn postgres_http_coin_hold_release_csrf_permission_mfa_and_result() {
     let app = |account: Uuid, mfa: bool| {
         http::router(
             db.pool.clone(),
-            Flags {
-                players: true,
-                characters: false,
-                coin_holds: true,
-                ..Flags::default()
-            },
+            http::flags_from_lookup(&|key| match key {
+                "OTERYN_ADMIN_PLAYERS" | "OTERYN_STRIPE_ENABLED" => Some("true".into()),
+                _ => None,
+            }),
             PanelConfig {
                 admin_panel: true,
                 host: "staff.test".into(),

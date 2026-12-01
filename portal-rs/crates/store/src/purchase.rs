@@ -199,11 +199,15 @@ impl V2Capability {
         Ok(())
     }
 
+    pub(crate) fn delivery_world(&self) -> Result<Uuid, Error> {
+        uuid(&self.world_id)
+    }
+
     pub(crate) fn delivery_scope<'a>(
         &self,
         headers: &'a ::http::HeaderMap,
     ) -> Result<(Uuid, &'a str), Error> {
-        Ok((uuid(&self.world_id)?, self.header_catalog(headers)?))
+        Ok((self.delivery_world()?, self.header_catalog(headers)?))
     }
 
     fn verify_purchase_scope(&self, catalog: &str, quote: &PurchaseRequest) -> Result<(), Error> {
