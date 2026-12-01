@@ -1,10 +1,108 @@
 //! Composition boundary for the separate minigame publication routers.
 
-use axum::Router;
-use oteryn_admin::{rbac::Permission, web::configured_guard_from};
-use sqlx::PgPool;
+use axum::{Router, http::Extensions};
+use oteryn_admin::{
+    audit::{self, AuditContext, Entry},
+    rbac::{CheckContext, Error as RbacError, MutationAuthorization, Permission},
+    web::configured_guard_from,
+};
+use oteryn_minigames::puzzles::{self, Publication, PublicationAuthority, PublicationDirectories};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
 
 type StaffRoutes = (Router, Permission);
+const PUZZLE_PERMISSION: Permission = Permission::PublishWiki;
+
+struct PuzzlePublisher {
+    context: CheckContext,
+    authority: MutationAuthorization,
+}
+
+impl PuzzlePublisher {
+    fn from_guard(extensions: &Extensions) -> Option<Self> {
+        Some(Self {
+            context: *extensions.get::<CheckContext>()?,
+            authority: extensions.get::<MutationAuthorization>()?.clone(),
+        })
+    }
+}
+
+impl PublicationAuthority for PuzzlePublisher {
+    fn account(&self) -> Uuid {
+        self.context.account
+    }
+
+    async fn authorize_and_audit(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        publication: &Publication,
+    ) -> Result<(), puzzles::Error> {
+        self.authority
+            .check_in(tx, self.context, PUZZLE_PERMISSION)
+            .await
+            .map_err(|error| match error {
+                RbacError::Storage(error) => puzzles::Error::Database(error),
+                _ => puzzles::Error::Forbidden,
+            })?;
+        audit::append(
+            tx,
+            Entry {
+                context: AuditContext {
+                    actor: Some(self.context.account),
+                    request_id: Uuid::now_v7(),
+                },
+                action: "puzzles.daily.published",
+                target: &publication.id.to_string(),
+                before: serde_json::Value::Null,
+                after: serde_json::json!({
+                    "day": publication.day.to_string(),
+                    "kind": publication.kind,
+                    "world_version": publication.world_version,
+                }),
+            },
+        )
+        .await
+        .map_err(|_| puzzles::Error::Unavailable)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn mount_configured(
+    app: Router,
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let enabled = |key| lookup(key).as_deref() == Some("true");
+    let directory = |key| {
+        lookup(key)
+            .filter(|value| !value.is_empty())
+            .map(Into::into)
+    };
+    let puzzle_flags = puzzles::Flags {
+        daily_puzzles: enabled("OTERYN_DAILY_PUZZLES_ENABLED")
+            && oteryn_world::configured_world_enabled_from(lookup),
+    };
+    let puzzles = puzzle_flags.daily_puzzles.then(|| {
+        let world = oteryn_world::WorldStore::new(
+            pool.clone(),
+            oteryn_world::WorldOptions { enabled: true },
+        );
+        (
+            puzzles::publication_router(
+                pool.clone(),
+                world,
+                puzzle_flags,
+                PublicationDirectories {
+                    atlas: directory("OTERYN_ATLAS_DIRECTORY"),
+                    sprites: directory("OTERYN_PUZZLE_SPRITES_DIRECTORY"),
+                },
+                PuzzlePublisher::from_guard,
+            ),
+            PUZZLE_PERMISSION,
+        )
+    });
+    mount(app, pool, puzzles, None, lookup)
+}
 
 /// Each contribution supplies its staff-only routes and required permission.
 /// The panel guard supplies the session proof and mutation authorization that
@@ -32,4 +130,43 @@ pub(crate) fn mount(
         }
     }
     Ok(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn configured_staff_puzzle_route_requires_effective_world()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (primary, legacy, expected) in [
+            (Some("true"), Some("0"), StatusCode::NOT_FOUND),
+            (None, None, StatusCode::NOT_FOUND),
+            // The enabled route still refuses an unauthenticated POST without CSRF.
+            (None, Some("1"), StatusCode::FORBIDDEN),
+        ] {
+            let app = mount_configured(Router::new(), pool.clone(), &|key| match key {
+                "OTERYN_ADMIN_PANEL" | "OTERYN_DAILY_PUZZLES_ENABLED" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_WORLD_ENABLED" => primary.map(str::to_owned),
+                "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
+                _ => None,
+            })?;
+            let response = app
+                .oneshot(
+                    Request::post("/admin/puzzles/publish")
+                        .header("host", "staff.test")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        Ok(())
+    }
 }
