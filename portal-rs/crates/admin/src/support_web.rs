@@ -291,114 +291,14 @@ async fn list<A: AccountStateReader, B: Backend>(
     Query(paging): Query<Paging>,
     headers: HeaderMap,
 ) -> Response {
-    queue(
-        &s.backend,
-        area,
-        paging,
-        TicketFilter::default(),
-        language(&headers),
-    )
-    .await
-}
-async fn ticket_queue<A: AccountStateReader, B: Backend>(
-    State(s): State<Arc<Panel<A, B>>>,
-    paging: Result<Query<Paging>, QueryRejection>,
-    filter: Result<Query<TicketFilter>, QueryRejection>,
-    headers: HeaderMap,
-) -> Response {
     let lang = language(&headers);
-    let (Ok(Query(paging)), Ok(Query(filter))) = (paging, filter) else {
-        return QueuePage {
-            lang,
-            title: text(lang, "title"),
-            error: Some(text(lang, "error-queue-query")),
-            queue: None,
-        }
-        .response(StatusCode::BAD_REQUEST);
-    };
-    queue(&s.backend, Area::Tickets, paging, filter, lang).await
-}
-
-#[derive(Template)]
-#[template(path = "support_queue.html")]
-struct QueuePage<'a> {
-    lang: &'a str,
-    title: String,
-    error: Option<String>,
-    queue: Option<Queue>,
-}
-
-impl QueuePage<'_> {
-    fn response(&self, status: StatusCode) -> Response {
-        match self.render() {
-            Ok(html) => (status, axum::response::Html(html)).into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-    }
-}
-
-struct Queue {
-    heading: String,
-    base: &'static str,
-    filters: Option<QueueFilters>,
-    all: String,
-    filter: String,
-    previous: Option<String>,
-    previous_label: String,
-    next: Option<String>,
-    next_label: String,
-    enforcement: bool,
-    create: String,
-    rows: Vec<QueueRow>,
-}
-
-struct QueueRow {
-    id: Uuid,
-    title: String,
-    status: String,
-}
-
-struct QueueFilter {
-    label: String,
-    choices: Vec<QueueChoice>,
-}
-
-struct QueueFilters {
-    status: QueueFilter,
-    category: QueueFilter,
-}
-
-struct QueueChoice {
-    value: &'static str,
-    label: String,
-    selected: bool,
-}
-
-async fn queue<B: Backend>(
-    backend: &B,
-    area: Area,
-    paging: Paging,
-    filter: TicketFilter,
-    lang: &str,
-) -> Response {
-    let page = paging.page.unwrap_or(1);
-    if page == 0 || page > MAX_PAGE || !filter.valid() {
-        return status(Error::Invalid, lang);
-    }
-    let records = match backend.list_filtered(area, page, &filter).await {
-        Ok(v) => v,
-        Err(e) => return status(e, lang),
-    };
-    if records.len() > 30 || records.iter().any(|record| !valid_record(area, record)) {
-        return status(Error::Unavailable, lang);
-    }
-    let has_next = if records.len() == 30 && page < MAX_PAGE {
-        match backend.list_filtered(area, page + 1, &filter).await {
-            Ok(rows) => !rows.is_empty(),
-            Err(e) => return status(e, lang),
-        }
-    } else {
-        false
+    let QueueRecords {
+        page,
+        records,
+        has_next,
+    } = match load_queue(&s.backend, area, paging, &TicketFilter::default()).await {
+        Ok(queue) => queue,
+        Err(error) => return status(error, lang),
     };
     let mut body = format!(
         "<p><a href=\"/admin\">{}</a></p><h2>{}</h2><ul>",
@@ -437,6 +337,188 @@ async fn queue<B: Backend>(
         ));
     }
     shell(lang, body)
+}
+async fn ticket_queue<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
+    paging: Result<Query<Paging>, QueryRejection>,
+    filter: Result<Query<TicketFilter>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let lang = language(&headers);
+    let (Ok(Query(paging)), Ok(Query(filter))) = (paging, filter) else {
+        return QueuePage {
+            lang,
+            title: text(lang, "title"),
+            error: Some(text(lang, "error-queue-query")),
+            queue: None,
+        }
+        .response(StatusCode::BAD_REQUEST);
+    };
+    match load_queue(&s.backend, Area::Tickets, paging, &filter).await {
+        Ok(queue) => render_ticket_queue(lang, &filter, queue),
+        Err(error) => status(error, lang),
+    }
+}
+
+#[derive(Template)]
+#[template(path = "support_queue.html")]
+struct QueuePage<'a> {
+    lang: &'a str,
+    title: String,
+    error: Option<String>,
+    queue: Option<Queue>,
+}
+
+impl QueuePage<'_> {
+    fn response(&self, status: StatusCode) -> Response {
+        match self.render() {
+            Ok(html) => (status, axum::response::Html(html)).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+}
+
+struct Queue {
+    heading: String,
+    base: &'static str,
+    administration: String,
+    filters: QueueFilters,
+    all: String,
+    filter: String,
+    previous: Option<String>,
+    previous_label: String,
+    next: Option<String>,
+    next_label: String,
+    rows: Vec<QueueRow>,
+}
+
+struct QueueRow {
+    id: Uuid,
+    title: String,
+}
+
+struct QueueFilter {
+    label: String,
+    choices: Vec<QueueChoice>,
+}
+
+struct QueueFilters {
+    status: QueueFilter,
+    category: QueueFilter,
+}
+
+struct QueueChoice {
+    value: &'static str,
+    label: String,
+    selected: bool,
+}
+
+struct QueueRecords {
+    page: u32,
+    records: Vec<Record>,
+    has_next: bool,
+}
+
+async fn load_queue<B: Backend>(
+    backend: &B,
+    area: Area,
+    paging: Paging,
+    filter: &TicketFilter,
+) -> Result<QueueRecords, Error> {
+    let page = paging.page.unwrap_or(1);
+    if page == 0 || page > MAX_PAGE || !filter.valid() {
+        return Err(Error::Invalid);
+    }
+    let records = backend.list_filtered(area, page, filter).await?;
+    if records.len() > 30 || records.iter().any(|record| !valid_record(area, record)) {
+        return Err(Error::Unavailable);
+    }
+    let has_next = if records.len() == 30 && page < MAX_PAGE {
+        !backend
+            .list_filtered(area, page + 1, filter)
+            .await?
+            .is_empty()
+    } else {
+        false
+    };
+    Ok(QueueRecords {
+        page,
+        records,
+        has_next,
+    })
+}
+
+fn render_ticket_queue(
+    lang: &str,
+    filter: &TicketFilter,
+    QueueRecords {
+        page,
+        records,
+        has_next,
+    }: QueueRecords,
+) -> Response {
+    let path = base(Area::Tickets);
+    let page_url = |number| {
+        let mut url = format!("{path}?page={number}");
+        // Both values have already passed the ticket filter allowlist.
+        for (name, value) in [("status", &filter.status), ("category", &filter.category)] {
+            if !value.is_empty() {
+                url.push_str(&format!("&{name}={value}"));
+            }
+        }
+        url
+    };
+    let choices = |values: &[&'static str], selected: &str| {
+        values
+            .iter()
+            .map(|&value| QueueChoice {
+                value,
+                label: text(
+                    lang,
+                    if value == "character" {
+                        "ticket-category-character"
+                    } else {
+                        value
+                    },
+                ),
+                selected: value == selected,
+            })
+            .collect()
+    };
+    QueuePage {
+        lang,
+        title: text(lang, "title"),
+        error: None,
+        queue: Some(Queue {
+            heading: text(lang, area_key(Area::Tickets)),
+            base: path,
+            administration: text(lang, "administration"),
+            filters: QueueFilters {
+                status: QueueFilter {
+                    label: text(lang, "status"),
+                    choices: choices(TICKET_STATUSES, &filter.status),
+                },
+                category: QueueFilter {
+                    label: text(lang, "category"),
+                    choices: choices(TICKET_CATEGORIES, &filter.category),
+                },
+            },
+            all: text(lang, "all"),
+            filter: text(lang, "filter"),
+            previous: (page > 1).then(|| page_url(page - 1)),
+            previous_label: text(lang, "previous"),
+            next: has_next.then(|| page_url(page + 1)),
+            next_label: text(lang, "next"),
+            rows: records
+                .into_iter()
+                .map(|record| QueueRow {
+                    id: record.id,
+                    title: record.title,
+                })
+                .collect(),
+        }),
+    }
+    .response(StatusCode::OK)
 }
 
 #[derive(sqlx::FromRow)]
