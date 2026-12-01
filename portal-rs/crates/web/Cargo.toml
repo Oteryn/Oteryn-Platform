@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 http-body = "1"
 oteryn-ui = { path = "../ui" }
-oteryn-notify = { path = "../notify" }
 askama = "0.16.1"
 axum = "0.8.9"
 oteryn-db = { version = "0.1.0", path = "../db" }

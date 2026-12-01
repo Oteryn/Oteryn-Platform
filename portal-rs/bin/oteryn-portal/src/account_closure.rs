@@ -26,7 +26,7 @@ impl Runtime {
     }
 }
 pub fn configured(pool: PgPool) -> Result<Runtime, Box<dyn std::error::Error>> {
-    let termination = termination::Config::from_env()?;
+    let mut termination = termination::Config::from_env()?;
     let config = runtime::Config::from_env()?;
     // Continue receiving Game proof for accepted closures while intake is off.
     let game = config.boundary(
@@ -40,6 +40,7 @@ pub fn configured(pool: PgPool) -> Result<Runtime, Box<dyn std::error::Error>> {
         },
         |game| game.clone(),
     );
+    termination.enabled &= oteryn_identity::navigation::closure_enabled();
     let terminations = termination::Terminations::new(pool, termination, boundary)?;
     Ok(Runtime {
         terminations,

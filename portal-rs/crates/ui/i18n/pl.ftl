@@ -353,6 +353,7 @@ shell-account-closure-pending = Oczekujące zamknięcie konta
 shell-account-overview-back = Wróć do przeglądu konta
 shell-account-sudo = Potwierdź hasło
 shell-account-export-sudo = Potwierdź hasło, aby pobrać dane konta.
+shell-account-export-with-journal = Pobierz dane konta z dziennikiem gry
 # Instalacja klienta
 onboarding-guide = Jak zainstalować klienta
 onboarding-download-intro = Wybierz aktualnego klienta Oteryn dla swojego systemu operacyjnego i procesora.

@@ -25,6 +25,20 @@ pub fn game_closure_enabled() -> bool {
 pub fn closure_enabled() -> bool {
     game_closure_enabled()
         && crate::termination::Config::from_env().is_ok_and(|config| config.enabled)
+        && closure_intake_prerequisites(|key| std::env::var(key).ok())
+}
+
+pub(crate) fn closure_intake_prerequisites(get: impl Fn(&str) -> Option<String>) -> bool {
+    // The request revokes every web session and returns to password login.
+    // The closure ingress uses the LCFA publisher's default limits.
+    get("OTERYN_ACCOUNT_LOGIN").as_deref() == Some("true")
+        && get("OTERYN_LCFA_ENABLED").as_deref() == Some("true")
+        && matches!(
+            get("OTERYN_ENV").as_deref(),
+            Some("testing" | "preprod" | "production")
+        )
+        && get("OTERYN_LCFA_SOURCE_AUTHORITY")
+            .is_some_and(|authority| crate::termination::game_closure::valid_authority(&authority))
 }
 
 pub fn mfa_enabled() -> bool {
@@ -225,6 +239,37 @@ impl SudoReturn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closure_intake_requires_login_and_a_qualified_portfolio_publisher() {
+        let settings = [
+            ("OTERYN_ACCOUNT_LOGIN", "true"),
+            ("OTERYN_LCFA_ENABLED", "true"),
+            ("OTERYN_ENV", "testing"),
+            ("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:portfolio"),
+        ];
+        let qualified = |override_setting| {
+            closure_intake_prerequisites(|key| {
+                let (name, value) = settings.iter().copied().find(|(name, _)| *name == key)?;
+                Some(
+                    match override_setting {
+                        Some((changed, value)) if changed == name => value,
+                        _ => value,
+                    }
+                    .to_owned(),
+                )
+            })
+        };
+        assert!(qualified(None));
+        for setting in [
+            ("OTERYN_ACCOUNT_LOGIN", "false"),
+            ("OTERYN_LCFA_ENABLED", "false"),
+            ("OTERYN_ENV", "local"),
+            ("OTERYN_LCFA_SOURCE_AUTHORITY", "invalid authority"),
+        ] {
+            assert!(!qualified(Some(setting)), "{setting:?}");
+        }
+    }
 
     #[test]
     fn sudo_return_targets_are_localized() {
