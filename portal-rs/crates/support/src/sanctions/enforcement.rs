@@ -1127,6 +1127,7 @@ struct BrowserJournal {
 pub(crate) struct StaffIssuer {
     pub pool: PgPool,
     pub profiles: Profiles,
+    pub notifications: Arc<oteryn_notify::Notifications>,
 }
 
 async fn staff_password_confirmation(
@@ -1305,7 +1306,13 @@ impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
                 .await
                 .map_err(|_| StaffError::Unavailable)?;
             match record(tx, &self.profiles, &command).await {
-                Ok(Some(_)) => staff_password_confirmation(tx, actor).await,
+                Ok(Some(_)) => {
+                    crate::tickets::staff::notify(tx, &self.notifications, sanction.target, |_| {
+                        reason.to_owned()
+                    })
+                    .await?;
+                    staff_password_confirmation(tx, actor).await
+                }
                 Err(Error::Conflict | Error::Stale) => Err(StaffError::Conflict),
                 _ => Err(StaffError::Unavailable),
             }

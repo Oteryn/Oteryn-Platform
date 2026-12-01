@@ -151,10 +151,15 @@ fn compose_support_router(
     profiles: Option<crate::sanctions::enforcement::Profiles>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
-    staff.issuer = profiles.map(|profiles| crate::sanctions::enforcement::StaffIssuer {
-        pool: pool.clone(),
-        profiles,
-    });
+    staff.issuer = profiles
+        .zip(staff.notifications.clone())
+        .map(
+            |(profiles, notifications)| crate::sanctions::enforcement::StaffIssuer {
+                pool: pool.clone(),
+                profiles,
+                notifications,
+            },
+        );
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
