@@ -47,6 +47,7 @@ pub struct League<A> {
     pub(super) pool: PgPool,
     pub(super) flags: Flags,
     pub(super) authority: A,
+    invalid_owner_policy: bool,
     read_clock: fn() -> Result<u64>,
     #[cfg(test)]
     read_lock_timeout: Option<&'static str>,
@@ -57,9 +58,20 @@ impl<A: Authority> League<A> {
             pool,
             flags,
             authority,
+            invalid_owner_policy: false,
             read_clock: super::runtime::now,
             #[cfg(test)]
             read_lock_timeout: None,
+        }
+    }
+    pub(super) fn from_owner_policy(
+        pool: PgPool,
+        policy: config::OwnerPolicy,
+        authority: A,
+    ) -> Self {
+        Self {
+            invalid_owner_policy: policy.invalid,
+            ..Self::new(pool, policy.flags, authority)
         }
     }
     #[cfg(test)]
@@ -240,9 +252,7 @@ impl<A: Authority> League<A> {
             .map_err(|_| Error::Unavailable)?
     }
     async fn read_inner(&self) -> Result<Vec<Snapshot>> {
-        if !self.flags.ready() || !self.flags.public {
-            return Err(Error::Unavailable);
-        }
+        self.serving_policy()?;
         let mut tx = begin_read(&self.pool).await?;
         let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
         let snapshots = self.read_decisions(&mut tx, fence, watermarks, now).await?;
@@ -250,13 +260,24 @@ impl<A: Authority> League<A> {
         Ok(snapshots)
     }
 
+    pub(super) fn serving_policy(&self) -> Result<()> {
+        if !self.flags.enabled || !self.flags.public {
+            return Err(Error::Unavailable);
+        }
+        if self.invalid_owner_policy {
+            return Err(Error::InvalidPolicy);
+        }
+        if !self.flags.ready() {
+            return Err(Error::MissingGameData);
+        }
+        Ok(())
+    }
+
     pub(super) async fn serving_fence(
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(Fence, [u64; 2], u64)> {
-        if !self.flags.ready() || !self.flags.public {
-            return Err(Error::Unavailable);
-        }
+        self.serving_policy()?;
 
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
