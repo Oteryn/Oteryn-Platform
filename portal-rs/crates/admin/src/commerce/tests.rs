@@ -2874,104 +2874,172 @@ async fn reconcile_loads_charged_back_intent() {
         h.effects(),
         flags(),
     );
-    let response = app
-        .clone()
-        .oneshot(
-            HttpRequest::get("/admin/commerce")
-                .header("host", "staff.test")
-                .header("accept-language", "en")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let html = String::from_utf8(
-        to_bytes(response.into_body(), 200000)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    let token = html
-        .split("name=\"_csrf\" value=\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
     let payment = Uuid::now_v7();
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES ($1,$2,'test',$3,100,'PLN','chargeback')").bind(payment).bind(h.target).bind(payment.to_string()).execute(&h.pool).await.unwrap();
-    let op = Uuid::now_v7();
-    let detail = app
-        .clone()
-        .oneshot(
-            HttpRequest::get(format!("/admin/commerce/reconcile?id={payment}"))
-                .header("host", "staff.test")
-                .header("cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(detail.status(), StatusCode::OK);
-    let detail =
-        String::from_utf8(to_bytes(detail.into_body(), 200000).await.unwrap().to_vec()).unwrap();
-    let version = detail
-        .split_once("name=\"version\" value=\"")
-        .unwrap()
-        .1
-        .split('"')
-        .next()
-        .unwrap();
-    let post = |fields: String| {
-        HttpRequest::post("/admin/commerce/reconcile")
-            .header("host", "staff.test")
-            .header("origin", "https://staff.test")
-            .header("cookie", &cookie)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!(
-                "_csrf={token}&request_id={op}&reason=evidence_reviewed&{fields}"
-            )))
-            .unwrap()
-    };
-    assert_eq!(
-        app.clone()
-            .oneshot(post(format!("target={payment}")))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "legacy target-only reconciliation cannot record a review"
-    );
-    let response = app
-        .oneshot(post(format!("id={payment}&version={version}")))
-        .await
-        .unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::SEE_OTHER,
-        "chargeback reconciliation"
-    );
-    let state: String =
-        sqlx::query_scalar("SELECT result->>'state' FROM commerce_operations WHERE id=$1")
-            .bind(op)
-            .fetch_one(&h.pool)
+    for (lang, label) in [
+        ("en", "Review payment without changing its state"),
+        ("pl", "Sprawdź płatność bez zmiany jej stanu"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get("/admin/commerce")
+                    .header("host", "staff.test")
+                    .header("accept-language", lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-    assert_eq!(state, "chargeback");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let html = review_html(response).await;
+        let link = format!("/admin/commerce/reconcile?lang={lang}");
+        assert!(html.contains(&format!("href=\"{link}\">{label}</a>")));
+        assert!(!html.contains("action=\"/admin/commerce/reconcile\""));
+        let list = review_html(review_get(&app, &link).await).await;
+        assert!(list.contains(&format!("href=\"?lang={lang}&amp;id={payment}\"")));
+        let detail = review_get(&app, &format!("{link}&id={payment}")).await;
+        let cookie = review_cookie(&detail);
+        let detail = review_html(detail).await;
+        assert!(detail.contains(&format!("action=\"{link}\"")));
+        let token = review_field(&detail, "_csrf");
+        let version = review_field(&detail, "version");
+        let op = review_field(&detail, "request_id").parse::<Uuid>().unwrap();
+        let post = |fields: String| {
+            format!("_csrf={token}&request_id={op}&reason=evidence_reviewed&{fields}")
+        };
+        assert_eq!(
+            review_post(&app, &link, &cookie, post(format!("target={payment}"))).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "legacy target-only reconciliation cannot record a review"
+        );
+        assert_eq!(
+            review_post(
+                &app,
+                &link,
+                &cookie,
+                post(format!("id={payment}&version={version}"))
+            )
+            .await,
+            StatusCode::SEE_OTHER,
+            "chargeback reconciliation"
+        );
+        let state: String =
+            sqlx::query_scalar("SELECT result->>'state' FROM commerce_operations WHERE id=$1")
+                .bind(op)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "chargeback");
+    }
+
+    let detail = review_get(&app, &format!("/admin/commerce/reconcile?id={payment}")).await;
+    let cookie = review_cookie(&detail);
+    let detail = review_html(detail).await;
+    let csrf = review_field(&detail, "_csrf");
+    let version = review_field(&detail, "version");
+    let request_id = review_field(&detail, "request_id");
+    let valid_body = format!(
+        "_csrf={csrf}&id={payment}&request_id={request_id}&version={version}&reason=evidence_reviewed"
+    );
+    for flags in [
+        Flags {
+            payments: false,
+            ..flags()
+        },
+        Flags {
+            enabled: false,
+            ..flags()
+        },
+    ] {
+        let disabled = router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(h.actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            h.effects(),
+            flags,
+        );
+        let response = review_get(&disabled, "/admin/commerce").await;
+        if flags.enabled {
+            let html = review_html(response).await;
+            assert!(!html.contains("/admin/commerce/reconcile"));
+            assert!(html.contains("/admin/commerce/revoke"));
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            review_get(&disabled, "/admin/commerce/reconcile")
+                .await
+                .status(),
+            if flags.enabled {
+                StatusCode::METHOD_NOT_ALLOWED
+            } else {
+                StatusCode::NOT_FOUND
+            },
+        );
+        assert_eq!(
+            review_post(
+                &disabled,
+                "/admin/commerce/reconcile",
+                &cookie,
+                valid_body.clone()
+            )
+            .await,
+            if flags.enabled {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::NOT_FOUND
+            },
+        );
+    }
+    assert_eq!(h.count("commerce_operations").await, 2);
+    // A staff operator without the review permission can still use the legacy page.
+    sqlx::query("DELETE FROM role_permissions WHERE role_id=(SELECT id FROM roles WHERE key='platform_admin') AND permission='payments.reconcile'").execute(&h.pool).await.unwrap();
+    let unauthorized = router(
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.second, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    );
+    assert!(
+        !review_html(review_get(&unauthorized, "/admin/commerce").await)
+            .await
+            .contains("/admin/commerce/reconcile?")
+    );
+    assert_eq!(
+        review_get(&unauthorized, "/admin/commerce/reconcile")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        review_post(
+            &unauthorized,
+            "/admin/commerce/reconcile",
+            &cookie,
+            valid_body
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(review_audits(&h.pool).await, 2);
     h.close().await;
 }
 
 fn payment_review_app(h: &Harness) -> axum::Router {
+    payment_review_app_for(h, h.actor)
+}
+
+fn payment_review_app_for(h: &Harness, actor: Uuid) -> axum::Router {
     crate::web::guarded(
         panels::payments::routes(h.pool.clone()),
         h.pool.clone(),
@@ -2979,7 +3047,7 @@ fn payment_review_app(h: &Harness) -> axum::Router {
             admin_panel: true,
             host: "staff.test".into(),
         },
-        Session(h.actor, h.pool.clone()),
+        Session(actor, h.pool.clone()),
         Authority(h.pool.clone()),
         rbac::Permission::ReconcilePayments,
     )
@@ -3054,33 +3122,69 @@ async fn postgres_payment_review_panel_flag_controls_route_and_link() {
     h.close().await;
 }
 
-async fn payment_review_detail(app: &axum::Router, payment: Uuid) -> (String, String) {
-    let response = app
-        .clone()
+async fn review_get(app: &axum::Router, path: &str) -> axum::response::Response {
+    app.clone()
         .oneshot(
-            HttpRequest::get(format!("/admin/payment-review?lang=en&id={payment}"))
+            HttpRequest::get(path)
                 .header("host", "staff.test")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let cookie = response.headers()["set-cookie"]
+        .unwrap()
+}
+
+fn review_cookie(response: &axum::response::Response) -> String {
+    response.headers()["set-cookie"]
         .to_str()
         .unwrap()
         .split(';')
         .next()
         .unwrap()
-        .to_owned();
-    let html = String::from_utf8(
+        .to_owned()
+}
+
+async fn review_post(app: &axum::Router, path: &str, cookie: &str, body: String) -> StatusCode {
+    app.clone()
+        .oneshot(
+            HttpRequest::post(path)
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn review_html(response: axum::response::Response) -> String {
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
         to_bytes(response.into_body(), 200_000)
             .await
             .unwrap()
             .to_vec(),
     )
-    .unwrap();
-    (html, cookie)
+    .unwrap()
+}
+
+fn review_field(html: &str, name: &str) -> String {
+    html.split_once(&format!("name=\"{name}\" value=\""))
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+async fn payment_review_detail(app: &axum::Router, payment: Uuid) -> (String, String) {
+    let response = review_get(app, &format!("/admin/payment-review?lang=en&id={payment}")).await;
+    let cookie = review_cookie(&response);
+    (review_html(response).await, cookie)
 }
 
 #[tokio::test]
@@ -3211,18 +3315,17 @@ async fn add_review_capture_reversal(h: &Harness, order: Uuid, minor_units: i64,
     .unwrap();
 }
 
-#[tokio::test]
-async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes() {
-    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let h = Harness::new().await.expect("PostgreSQL required");
-    let (payment, order) = seed_native_payment_review(&h, 25).await;
+async fn historical_review_version(pool: &PgPool, payment: Uuid, aggregate: bool) -> String {
     // Hash the fixture as the previous release did, including its nullable scalar debt slot.
-    let legacy_version = || {
-        sqlx::query_scalar::<_, String>(
+    sqlx::query_scalar::<_, String>(
             "SELECT encode(sha256(convert_to(jsonb_build_array(
                 p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
                 extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
-                r.id,r.kind,r.outcome,d.owed,h.hold_id,h.order_id,NULL,
+                r.id,r.kind,r.outcome,
+                CASE WHEN $2 THEN jsonb_build_array(COALESCE(d.owed,0),
+                    jsonb_build_array(jsonb_build_array(r.id,COALESCE(d.owed,0))))
+                    ELSE to_jsonb(d.owed) END,
+                h.hold_id,h.order_id,NULL,
                 false,false,false,false,NULL,NULL,NULL,NULL,NULL,
                 NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
              )::text,'UTF8')),'hex')
@@ -3234,9 +3337,16 @@ async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes(
              WHERE p.id=$1",
         )
         .bind(payment)
-        .fetch_one(&h.pool)
-    };
-    let version = legacy_version().await.unwrap();
+        .bind(aggregate)
+        .fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (payment, order) = seed_native_payment_review(&h, 25).await;
+    let version = historical_review_version(&h.pool, payment, false).await;
     let recorded_request = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result)
@@ -3379,14 +3489,17 @@ async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes(
     );
     repay_review_debt(&h, 25).await;
     assert_eq!(
-        post(&panel, path, recorded_request, &version, &csrf, &cookie).await,
+        post(&panel, path, Uuid::now_v7(), &version, &csrf, &cookie).await,
         StatusCode::CONFLICT,
     );
     let (detail, cookie) = payment_review_detail(&panel, payment).await;
     assert!(detail.contains("Flagged for review."));
     assert!(detail.contains("<dd>0 COINS</dd>"));
     let zero_version = field(&detail, "version");
-    assert_eq!(zero_version, legacy_version().await.unwrap());
+    assert_eq!(
+        zero_version,
+        historical_review_version(&h.pool, payment, false).await
+    );
     let csrf = field(&detail, "_csrf");
     let zero_review = Uuid::now_v7();
     assert_eq!(
@@ -3400,7 +3513,7 @@ async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes(
         assert!(queue.contains(&payment.to_string()));
     }
     assert_eq!(
-        post(&panel, path, zero_review, &zero_version, &csrf, &cookie).await,
+        post(&panel, path, Uuid::now_v7(), &zero_version, &csrf, &cookie).await,
         StatusCode::CONFLICT,
     );
     let (detail, _) = payment_review_detail(&panel, payment).await;
@@ -3416,6 +3529,192 @@ async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes(
     .await
     .unwrap();
     assert_eq!((reviews, audits), (2, 1));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn postgres_payment_review_accepts_aggregate_single_reversal_version() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (payment, _) = seed_native_payment_review(&h, 25).await;
+    let app = payment_review_app(&h);
+    let path = "/admin/payment-review";
+    let mut previous_aggregate = None;
+    for debt in [25, 0] {
+        let scalar = historical_review_version(&h.pool, payment, false).await;
+        let aggregate = historical_review_version(&h.pool, payment, true).await;
+        let historical_request = Uuid::now_v7();
+        // A restored row written by the aggregate-only build has just the old digest.
+        sqlx::query(
+            "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result)
+             VALUES($1,$2,$3,'{\"kind\":\"reconcile\"}',encode(sha256('evidence_reviewed'::bytea),'hex'),false,
+                    jsonb_build_object('resolution_code','reviewed_no_payment_state_change',
+                        'state','succeeded','intent',$3::uuid,'review_version',$4::text))",
+        )
+        .bind(historical_request).bind(h.actor).bind(payment).bind(&aggregate)
+        .execute(&h.pool).await.unwrap();
+        let queue = review_html(review_get(&app, &format!("{path}?queue=true")).await).await;
+        let (detail, cookie) = payment_review_detail(&app, payment).await;
+        assert!(
+            !queue.contains(&payment.to_string()),
+            "the earlier aggregate review was reopened"
+        );
+        assert!(!detail.contains("Flagged for review."));
+        assert!(detail.contains(&format!("<dd>{debt} COINS</dd>")));
+        assert_eq!(review_field(&detail, "version"), scalar);
+        let csrf = review_field(&detail, "_csrf");
+        let new_request = review_field(&detail, "request_id");
+        let post = |request: &str, version: &str| {
+            review_post(
+                &app,
+                path,
+                &cookie,
+                format!(
+                    "_csrf={csrf}&id={payment}&request_id={request}&version={version}&reason=evidence_reviewed"
+                ),
+            )
+        };
+        if let Some(stale) = previous_aggregate.as_deref() {
+            assert_eq!(post(&new_request, stale).await, StatusCode::CONFLICT);
+        }
+        assert_eq!(
+            post(&historical_request.to_string(), &aggregate).await,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(post(&new_request, &aggregate).await, StatusCode::SEE_OTHER);
+        assert_eq!(post(&new_request, &aggregate).await, StatusCode::SEE_OTHER);
+        assert_eq!(post(&new_request, &scalar).await, StatusCode::CONFLICT);
+        let stored: String = sqlx::query_scalar(
+            "SELECT result->>'review_version' FROM commerce_operations WHERE id=$1",
+        )
+        .bind(new_request.parse::<Uuid>().unwrap())
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored, scalar,
+            "rollback to the scalar build can read new review rows"
+        );
+        previous_aggregate = Some(aggregate);
+        if debt > 0 {
+            repay_review_debt(&h, 25).await;
+        }
+    }
+    assert_eq!(h.count("commerce_operations").await, 4);
+    assert_eq!(review_audits(&h.pool).await, 2);
+    h.close().await;
+}
+
+async fn review_audits(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='commerce.payment.reviewed'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_payment_review_acknowledges_committed_retry_after_debt_changes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (payment, _) = seed_native_payment_review(&h, 25).await;
+    let app = payment_review_app(&h);
+    let path = "/admin/payment-review";
+    let (detail, cookie) = payment_review_detail(&app, payment).await;
+    let csrf = review_field(&detail, "_csrf");
+    let version = review_field(&detail, "version");
+    let request = review_field(&detail, "request_id");
+    let body = |request: &str, version: &str, csrf: &str| {
+        format!(
+            "_csrf={csrf}&id={payment}&request_id={request}&version={version}&reason=evidence_reviewed"
+        )
+    };
+    let original = body(&request, &version, &csrf);
+    let (first, retry) = tokio::join!(
+        review_post(&app, path, &cookie, original.clone()),
+        review_post(&app, path, &cookie, original.clone()),
+    );
+    assert_eq!(
+        (first, retry),
+        (StatusCode::SEE_OTHER, StatusCode::SEE_OTHER)
+    );
+    assert_eq!(review_audits(&h.pool).await, 1);
+    // A separate wallet transaction changes the evidence. Recreate the router
+    // to prove that the retry works from stored state with the original cookie.
+    drop(app);
+    repay_review_debt(&h, 25).await;
+    let app = payment_review_app(&h);
+    assert_eq!(
+        review_post(&app, path, &cookie, original).await,
+        StatusCode::SEE_OTHER
+    );
+    let queue = review_html(review_get(&app, &format!("{path}?queue=true")).await).await;
+    assert!(queue.contains(&payment.to_string()));
+    let (current, current_cookie) = payment_review_detail(&app, payment).await;
+    let fresh_version = review_field(&current, "version");
+    assert_ne!(fresh_version, version);
+    assert_eq!(
+        review_post(&app, path, &cookie, body(&request, &fresh_version, &csrf)).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        review_post(
+            &app,
+            path,
+            &cookie,
+            body(&Uuid::now_v7().to_string(), &version, &csrf)
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        review_post(&app, path, &cookie, body(&request, &version, "invalid")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        review_post(
+            &app,
+            path,
+            &cookie,
+            body(&request, &version, &csrf).replace("evidence_reviewed", "unapproved_reason")
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    let other = payment_review_app_for(&h, h.second);
+    let (detail, other_cookie) = payment_review_detail(&other, payment).await;
+    assert_eq!(
+        review_post(
+            &other,
+            path,
+            &other_cookie,
+            body(&request, &version, &review_field(&detail, "_csrf"))
+        )
+        .await,
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(h.count("commerce_operations").await, 1);
+    assert_eq!(review_audits(&h.pool).await, 1);
+    assert_eq!(
+        review_post(
+            &app,
+            path,
+            &current_cookie,
+            body(
+                &review_field(&current, "request_id"),
+                &fresh_version,
+                &review_field(&current, "_csrf")
+            )
+        )
+        .await,
+        StatusCode::SEE_OTHER,
+    );
+    assert!(
+        !review_html(review_get(&app, &format!("{path}?queue=true")).await)
+            .await
+            .contains(&payment.to_string())
+    );
+    assert_eq!(h.count("commerce_operations").await, 2);
+    assert_eq!(review_audits(&h.pool).await, 2);
     h.close().await;
 }
 

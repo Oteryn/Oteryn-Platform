@@ -64,6 +64,7 @@ struct Payment {
     refund_refused: bool,
     updated_at: String,
     review_version: String,
+    alternate_review_version: Option<String>,
     refund_state: Option<String>,
     refund_delivery: Option<String>,
     refund_attempts: Option<i32>,
@@ -179,7 +180,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     SELECT p.id,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,
         evidence.refund_settled,evidence.refund_refused,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
-        version.observed AS review_version,
+        version.observed AS review_version, version.alternate AS alternate_review_version,
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
         COALESCE(coin_job.state, job.state) AS refund_delivery,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
@@ -241,21 +242,31 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             EXISTS(SELECT 1 FROM wallet_operations WHERE id=p.id AND kind='top_up') AS credited
     ) evidence
     CROSS JOIN LATERAL (
-        SELECT encode(sha256(convert_to(jsonb_build_array(
+        SELECT jsonb_build_array(
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
             extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
-            r.id,r.kind,r.outcome,
-            -- The digest already includes r.id. Keep the legacy nullable debt scalar
-            -- for that evidence alone and hash the full set for additional reversals.
-            CASE WHEN debt.additional_reversal THEN jsonb_build_array(debt.owed,debt.reversals)
-                 ELSE to_jsonb(debt.native_owed) END,
+            r.id,r.kind,r.outcome
+        ) AS prefix, jsonb_build_array(
             h.hold_id,h.order_id,release.id,
             evidence.refund_settled,evidence.refund_refused,evidence.refund_requested,evidence.credited,
             refund_request.id,extract(epoch FROM refund_request.updated_at),
             f.operation_id,f.state,extract(epoch FROM f.updated_at),
             job.id,job.state,job.attempts,extract(epoch FROM job.updated_at),
             coin_job.id,coin_job.state,coin_job.attempts,extract(epoch FROM coin_job.updated_at)
-        )::text,'UTF8')),'hex') AS observed
+        ) AS suffix,
+        jsonb_build_array(debt.owed,debt.reversals) AS aggregate_debt
+    ) facts
+    CROSS JOIN LATERAL (
+        SELECT encode(sha256(convert_to((facts.prefix || jsonb_build_array(
+            CASE WHEN debt.additional_reversal THEN facts.aggregate_debt
+                 ELSE to_jsonb(debt.native_owed) END
+        ) || facts.suffix)::text,'UTF8')),'hex') AS observed,
+        -- The first aggregate build encoded the native-only reversal as a
+        -- debt array too. Accept that encoding only for the same current facts.
+        CASE WHEN debt.reversals IS NOT NULL AND NOT debt.additional_reversal
+             THEN encode(sha256(convert_to((facts.prefix || jsonb_build_array(
+                 facts.aggregate_debt
+             ) || facts.suffix)::text,'UTF8')),'hex') END AS alternate
     ) version
     LEFT JOIN LATERAL (
         SELECT updated_at,result->>'review_version' AS observed FROM commerce_operations
@@ -265,7 +276,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     CROSS JOIN LATERAL (
         SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead'
             OR coin_job.state IS NOT DISTINCT FROM 'dead')
-            AND review.observed IS DISTINCT FROM version.observed AS pending
+            AND NOT COALESCE(review.observed IN (version.observed, version.alternate),false) AS pending
     ) needs_review
     WHERE ($1::uuid IS NULL OR p.id=$1) AND ($2::uuid IS NULL OR p.account_id=$2)
       AND (NOT $3 OR needs_review.pending)
@@ -436,31 +447,43 @@ pub(in crate::commerce) async fn record_review(
         Action { permission: Permission::ReconcilePayments, reason: &reason, reason_codes: &[REVIEWED], step_up: StepUp::SessionMfa },
         || Ok((vec![payer], (hash, version))),
         |conn, (hash, version)| Box::pin(async move {
+            // The payer lock serializes reviews of this intent. A committed
+            // request still has the same outcome when the evidence later changes.
+            crate::rbac::mutation_budget(conn).await?;
+            let replay: Option<bool> = sqlx::query_scalar(
+                "SELECT COALESCE(actor_id=$2 AND target_id=$3 AND reason_sha256=$4
+                    AND command->>'kind'='reconcile'
+                    AND result->>'resolution_code'='reviewed_no_payment_state_change'
+                    AND COALESCE(result->>'review_request_version', result->>'review_version')=$5, false)
+                 FROM commerce_operations WHERE id=$1",
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(&version)
+                .fetch_optional(&mut *conn).await?;
+            if let Some(exact) = replay {
+                return if exact { Ok(None) } else { Err(Error::Conflict) };
+            }
+
             lock_evidence(conn, id, payer).await?;
             let observed: Payment = sqlx::query_as(PAYMENTS)
                 .bind(id).bind(payer).bind(false).bind(None::<Uuid>)
                 .fetch_optional(&mut *conn).await?.ok_or(Error::Conflict)?;
-            if observed.review_version != version {
+            if observed.review_version != version
+                && observed.alternate_review_version.as_deref() != Some(version.as_str())
+            {
                 return Err(Error::Conflict);
             }
             let state: IntentState = serde_json::from_value(serde_json::Value::String(observed.state.clone()))
                 .map_err(|_| Error::Unavailable)?;
-            let inserted = sqlx::query(
+            // Write the canonical digest for queue readers on the scalar build.
+            // Keep the submitted encoding when it differs to bind exact retries.
+            sqlx::query(
                 "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result,created_at,updated_at)
                  VALUES($1,$2,$3,'{\"kind\":\"reconcile\"}',$4,false,
-                        jsonb_build_object('resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,'review_version',$6::text),statement_timestamp(),statement_timestamp())
-                 ON CONFLICT DO NOTHING"
-            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version)
-                .execute(&mut *conn).await?.rows_affected();
-            if inserted == 0 {
-                let replay: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM commerce_operations
-                     WHERE id=$1 AND actor_id=$2 AND target_id=$3 AND reason_sha256=$4
-                       AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
-                       AND result->>'review_version'=$5)"
-                ).bind(request_id).bind(actor.account).bind(id).bind(hash).bind(version).fetch_one(&mut *conn).await?;
-                return if replay { Ok(None) } else { Err(Error::Conflict) };
-            }
+                        jsonb_build_object('resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,'review_version',$6::text)
+                        || CASE WHEN $6=$7 THEN '{}'::jsonb ELSE jsonb_build_object('review_request_version',$7::text) END,
+                        statement_timestamp(),statement_timestamp())"
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state)
+                .bind(observed.review_version).bind(version)
+                .execute(&mut *conn).await?;
             Ok(Some(CommerceAudit::PaymentReview { id: request_id, intent: id, state }.into()))
         }),
     ).await;

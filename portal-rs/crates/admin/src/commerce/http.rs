@@ -270,6 +270,7 @@ struct Page {
     locale: Locale,
     qualification: Option<qualification::Qualification>,
     reconciliation: bool,
+    payment_review: bool,
     lang: &'static str,
     title: String,
     note: String,
@@ -399,7 +400,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ),
         ("unfreeze-outgoing", Command::UnfreezeOutgoing),
         ("reverse-transfer", Command::ReverseTransfer),
-        ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
         ("refund-coins", Command::RefundCoins { coins: 1 }),
     ] {
@@ -441,9 +441,9 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     } else {
         None
     };
-    let operation_status = match s.authorize(context, &Command::Reconcile).await {
-        Ok(()) => Some(locale.text("status-title")),
-        Err(Error::Denied) => None,
+    let can_reconcile = match s.authorize(context, &Command::Reconcile).await {
+        Ok(()) => true,
+        Err(Error::Denied) => false,
         Err(error) => return failure(locale, error),
     };
     // Apply permission predicates in SQL before exposing any queue entries.
@@ -513,6 +513,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     oteryn_web::render(&Page {
         locale,
         reconciliation: s.flags.payments && qualification.is_some(),
+        payment_review: s.flags.payments && can_reconcile,
         qualification,
         lang: locale.0,
         title: locale.text("title"),
@@ -532,7 +533,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         next_label: locale.text("next"),
         next,
         csrf,
-        operation_status,
+        operation_status: can_reconcile.then(|| locale.text("status-title")),
         actions,
         pending,
         wallet_lookup,
@@ -566,7 +567,6 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         ("grant", Some(days), None, None) => Command::Grant { days },
         ("revoke", None, None, None) => Command::Revoke,
         ("adjust", None, Some(amount), None) => Command::Adjust { amount },
-        ("reconcile", None, None, None) => Command::Reconcile,
         ("refund", None, None, None) => Command::Refund,
         ("refund-coins", None, Some(coins), None) => Command::RefundCoins { coins },
         ("freeze-outgoing", None, None, Some(reason_code)) => {
