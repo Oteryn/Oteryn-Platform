@@ -44,7 +44,7 @@ importing = Importowanie
 ready = Gotowa
 failed = Nieudana
 rollback = Przywróć tę migawkę wiki
-rollback_paused = Automatyczna publikacja wiki jest wstrzymana, gdy obowiązuje wybór operatora.
+rollback_paused = Automatyczna publikacja wiki jest wstrzymana. Aby wznowić ją przy następnym odświeżeniu, zatwierdź nowego kandydata wskazanego w konfiguracji.
 
 review = Porównaj z aktywną migawką
 active_snapshot = Aktywna migawka

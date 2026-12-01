@@ -46,6 +46,7 @@
 <input type="hidden" name="content_profile_id" value="{{ review.candidate.pin.content_profile_id }}">
 <input type="hidden" name="active" value="{% if let Some(active) = review.cut.active %}{{ active }}{% endif %}">
 <input type="hidden" name="configured" value="{% if let Some(configured) = review.cut.configured %}{{ configured }}{% endif %}">
+<input type="hidden" name="rollback_generation" value="{{ review.cut.rollback_generation }}">
 <button class="op-button" type="submit">{{ self.label("authorize_candidate") }}</button>
 </form>
 {% endif %}

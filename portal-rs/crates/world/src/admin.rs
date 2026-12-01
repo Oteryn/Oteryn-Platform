@@ -189,6 +189,8 @@ struct Page {
     candidates: Vec<Candidate>,
     can_publish: bool,
     rollback_target: Option<String>,
+    rollback_from: String,
+    rollback_generation: i64,
     rollback_paused: bool,
     can_change_visibility: bool,
     can_change_names: bool,
@@ -437,8 +439,14 @@ async fn load_page<A: AccountStateReader>(
         .active_version_id()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let (catalog_active, rollback_paused): (Option<Uuid>, bool) = sqlx::query_as(
-        "SELECT v.version_id,p.rollback_selected AND p.snapshot_id IS NOT NULL
+    let (catalog_active, rollback_from, rollback_generation, rollback_paused): (
+        Option<Uuid>,
+        Option<String>,
+        i64,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT v.version_id,p.snapshot_id,p.rollback_generation,
+                p.rollback_selected AND p.snapshot_id IS NOT NULL
          FROM world_catalog_publication p LEFT JOIN world_catalog_versions v USING(snapshot_id)
          WHERE p.singleton",
     )
@@ -616,6 +624,8 @@ async fn load_page<A: AccountStateReader>(
         candidates,
         can_publish,
         rollback_target,
+        rollback_from: rollback_from.unwrap_or_default(),
+        rollback_generation,
         rollback_paused: rollback_paused && rollback_source.is_some(),
         can_change_visibility,
         can_change_names,
@@ -632,6 +642,8 @@ async fn load_page<A: AccountStateReader>(
 struct ChangeForm {
     action: String,
     version: Uuid,
+    rollback_from: Option<String>,
+    rollback_generation: Option<i64>,
     kind: Option<String>,
     key: Option<String>,
     allowed: Option<String>,
@@ -666,6 +678,8 @@ struct AuthorizationForm {
     pin: review::Pin,
     active: String,
     configured: String,
+    #[serde(default)]
+    rollback_generation: Option<String>,
 }
 async fn authorize_candidate<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
@@ -697,6 +711,13 @@ async fn record_authorization<A: AccountStateReader>(
     if form.pin != pin
         || cut.active.as_deref().unwrap_or_default() != form.active
         || cut.configured.as_deref().unwrap_or_default() != form.configured
+        || form
+            .rollback_generation
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<i64>()
+            .ok()
+            != Some(cut.rollback_generation)
         || cut.active.as_deref() == Some(pin.snapshot_id.as_str())
     {
         return Err(StatusCode::CONFLICT);
@@ -882,15 +903,21 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         {
             return Err(StatusCode::CONFLICT);
         }
-        sqlx::query(
+        let changed = sqlx::query(
             "UPDATE world_catalog_publication
              SET configured_snapshot_id=COALESCE(configured_snapshot_id,snapshot_id),
-                 snapshot_id=$1,rollback_selected=true WHERE singleton",
+                 snapshot_id=$1,rollback_selected=true,rollback_generation=rollback_generation+1
+             WHERE singleton AND snapshot_id=$2 AND rollback_generation=$3",
         )
         .bind(&target)
+        .bind(&form.rollback_from)
+        .bind(form.rollback_generation)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        if changed.rows_affected() != 1 {
+            return Err(StatusCode::CONFLICT);
+        }
         let after = json!({"snapshot_id":target});
         (target, json!({"snapshot_id":catalog_active}), after)
     } else if form.action == "publish" {

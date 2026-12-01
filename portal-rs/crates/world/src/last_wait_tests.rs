@@ -129,6 +129,8 @@ async fn postgres_last_wait_grant_expiry_rolls_back_world() -> TestResult {
             super::ChangeForm {
                 action: "publish".into(),
                 version,
+                rollback_from: None,
+                rollback_generation: None,
                 kind: None,
                 key: None,
                 allowed: None,
