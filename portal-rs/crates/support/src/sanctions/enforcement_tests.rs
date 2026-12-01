@@ -632,6 +632,23 @@ impl Database {
         Ok(db)
     }
     async fn legacy() -> TestResult<Option<Self>> {
+        let Some(db) = Self::isolated().await? else {
+            return Ok(None);
+        };
+        sqlx::raw_sql(concat!(
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ))
+        .execute(&db.pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+        Ok(Some(db))
+    }
+    async fn isolated() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -659,17 +676,6 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        sqlx::raw_sql(concat!(
-            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        ))
-        .execute(&pool)
-        .await?;
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
-        ))
-        .execute(&pool)
-        .await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -758,6 +764,269 @@ fn result_with(from: &str, to: &str) -> String {
     let applied = String::from_utf8_lossy(RESULT_APPLIED);
     assert!(applied.contains(from), "{from}");
     applied.replacen(from, to, 1)
+}
+
+// The existing APPLY fixture is already due. Stage its Platform decision and
+// leave the timer for the real Game receipt route to arm.
+async fn stage_typed_apply(db: &Database, command: &Command) -> TestResult {
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale) VALUES
+            ($1,'target@example.invalid','fixture','active','en'),
+            ($2,'actor@example.invalid','fixture','active','en') ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(command.account_id)
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(
+        persist_platform_sanction(&mut tx, command, id(1), None)
+            .await
+            .map_err(|error| format!("{error:?}"))?,
+        1
+    );
+    persist_typed_decision(&mut tx, command).await?;
+    assert!(record(&mut tx, &mute(), command).await?.is_some());
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn confirmation(
+    app: &Router,
+    command: &[u8],
+    state: &str,
+    generation: u64,
+) -> TestResult<StatusCode> {
+    let decision: serde_json::Value = serde_json::from_slice(command)?;
+    let mut receipt: serde_json::Value = serde_json::from_slice(RESULT_APPLIED)?;
+    receipt["operation_id"] = decision["operation_id"].clone();
+    receipt["sanction_stream_id"] = decision["sanction_stream_id"].clone();
+    receipt["command_digest"] = serde_json::json!(digest(command));
+    receipt["state"] = serde_json::json!(state);
+    receipt["recovery_generation"] = serde_json::json!(generation);
+    receipt["accepted_decision_revision"] = decision["decision_revision"].clone();
+    receipt["effective_until_ms"] = decision["expires_at_ms"].clone();
+    let Shape::Object(fields) = RESULT_SHAPE else {
+        return Err("expected receipt object".into());
+    };
+    let ordered = fields
+        .iter()
+        .map(|(key, _)| {
+            Ok((
+                (*key).to_owned(),
+                serde_json::from_value(receipt[*key].take())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+    let bytes = canonical::encode(&Value::Object(ordered)).map_err(|_| "receipt encoding")?;
+    status(app, request(RESULTS_PATH, bytes, Some(RESULTS))).await
+}
+
+#[tokio::test]
+async fn typed_expiry_keeps_the_confirmed_policy_revision_on_postgres() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated().await?.ok_or("PostgreSQL required")?;
+    oteryn_db::migrate(&db.pool).await?;
+    let game = router(db.pool.clone(), on(60), identities()?);
+    for policy_revision in [1, 9] {
+        let command = Command {
+            operation_id: Uuid::now_v7(),
+            sanction_stream_id: Uuid::now_v7(),
+            character_id: Uuid::now_v7(),
+            policy_revision,
+            ..apply()
+        };
+        stage_typed_apply(&db, &command).await?;
+        let expiry_commands = || {
+            sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT command FROM support_enforcement_commands
+                 WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+            )
+            .bind(command.sanction_stream_id)
+            .fetch_all(&db.pool)
+        };
+        Expiry::new(db.pool.clone(), mute()).clean().await?;
+        assert!(expiry_commands().await?.is_empty());
+        let apply_bytes = command.encode()?;
+        assert_eq!(
+            confirmation(&game, &apply_bytes, "APPLIED", 1).await?,
+            StatusCode::OK
+        );
+        let generation = if policy_revision == 9 {
+            let event = Uuid::now_v7();
+            let mut tx = db.pool.begin().await?;
+            insert_restore_notice(&mut tx, event, 1, 2).await?;
+            assert_eq!(reopen_in_tx(&mut tx, event, 1, 2).await?, 2);
+            tx.commit().await?;
+            Expiry::new(db.pool.clone(), mute()).clean().await?;
+            assert!(expiry_commands().await?.is_empty());
+            assert_eq!(
+                confirmation(&game, &apply_bytes, "APPLIED", 1).await?,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                confirmation(&game, &apply_bytes, "APPLIED", 2).await?,
+                StatusCode::OK
+            );
+            2
+        } else {
+            1
+        };
+        Expiry::new(db.pool.clone(), Profiles::default())
+            .clean()
+            .await?;
+        assert!(expiry_commands().await?.is_empty());
+
+        Expiry::new(db.pool.clone(), mute()).clean().await?;
+        assert_eq!(
+            confirmation(&game, &apply_bytes, "APPLIED", generation).await?,
+            StatusCode::OK
+        );
+        Expiry::new(db.pool.clone(), mute()).clean().await?;
+        let rows = expiry_commands().await?;
+        assert_eq!(rows.len(), 1);
+        let expired: serde_json::Value = serde_json::from_slice(&rows[0])?;
+        assert_eq!(expired["decision_revision"], command.decision_revision);
+        assert_eq!(expired["policy_revision"], policy_revision);
+        let (_, bytes, _) = send(&game, request(STREAM_PATH, STREAM_REQUEST, Some(READER))).await?;
+        let page: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert!(
+            page["items"]
+                .as_array()
+                .ok_or("missing stream items")?
+                .contains(&expired)
+        );
+        let id = expired["operation_id"].as_str().ok_or("operation id")?;
+        let query = format!(
+            r#"{{"schema":"oteryn.enforcement_command_read_request.v1","operation_id":"{id}"}}"#
+        );
+        assert_eq!(
+            send(&game, request(COMMAND_PATH, query, Some(READER)))
+                .await?
+                .1,
+            rows[0]
+        );
+    }
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn console_decisions_use_configured_policy_revision_on_postgres() -> TestResult {
+    use oteryn_admin::console::enforcement::Reason;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated().await?.ok_or("PostgreSQL required")?;
+    oteryn_db::migrate(&db.pool).await?;
+    let prior = apply();
+    stage_typed_apply(&db, &prior).await?;
+    let game = router(db.pool.clone(), on(60), identities()?);
+    assert_eq!(
+        confirmation(&game, &prior.encode()?, "APPLIED", 1).await?,
+        StatusCode::OK
+    );
+    let target = Target {
+        account: prior.account_id,
+        character: prior.character_id,
+        name: "Fixture".into(),
+    };
+    let journal = |profiles, policy_revision| BrowserJournal {
+        profiles,
+        policy_revision,
+        authority: None,
+    };
+    let replacement = || Decision {
+        actor: id(1),
+        profile: BrowserProfile::Mute,
+        action: Action::Replace,
+        operation: id(0x801),
+        version: 1,
+        minutes: Some(15),
+        reason: Reason::RuleViolation,
+    };
+    for unavailable in [journal(mute(), None), journal(Profiles::default(), Some(9))] {
+        let mut tx = db.pool.begin().await?;
+        assert!(
+            unavailable
+                .restrictions(&mut tx, &target)
+                .await
+                .map_err(|error| format!("{error:?}"))?[0]
+                .actions
+                .is_empty()
+        );
+        assert!(matches!(
+            unavailable.submit(&mut tx, &target, replacement()).await,
+            Err(BrowserError::Unavailable)
+        ));
+        tx.commit().await?;
+    }
+    assert!(
+        read_command(&db.pool, replacement().operation)
+            .await?
+            .is_none()
+    );
+
+    let active = journal(mute(), Some(9));
+    let mut tx = db.pool.begin().await?;
+    active
+        .submit(&mut tx, &target, replacement())
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    tx.commit().await?;
+    let replace_bytes = read_command(&db.pool, replacement().operation)
+        .await?
+        .ok_or("missing replacement")?;
+    let replaced: serde_json::Value = serde_json::from_slice(&replace_bytes)?;
+    assert_eq!(replaced["policy_revision"], 9);
+    assert_eq!(replaced["prior_decision_revision"], 1);
+    assert_eq!(
+        confirmation(&game, &replace_bytes, "REPLACED", 1).await?,
+        StatusCode::OK
+    );
+
+    let restarted = journal(mute(), Some(10));
+    let revoke = Decision {
+        action: Action::Revoke,
+        operation: id(0x802),
+        version: 2,
+        minutes: None,
+        ..replacement()
+    };
+    let mut tx = db.pool.begin().await?;
+    restarted
+        .submit(&mut tx, &target, replacement())
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    assert!(matches!(
+        restarted
+            .submit(
+                &mut tx,
+                &target,
+                Decision {
+                    minutes: Some(16),
+                    ..replacement()
+                }
+            )
+            .await,
+        Err(BrowserError::Conflict)
+    ));
+    active
+        .submit(&mut tx, &target, revoke)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    tx.commit().await?;
+    assert_eq!(
+        read_command(&db.pool, replacement().operation).await?,
+        Some(replace_bytes)
+    );
+    let bytes = read_command(&db.pool, id(0x802))
+        .await?
+        .ok_or("missing revoke")?;
+    let revoked: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(revoked["policy_revision"], 9);
+    assert_eq!(revoked["prior_decision_revision"], 2);
+    db.cleanup().await
 }
 
 #[tokio::test]

@@ -1106,7 +1106,7 @@ pub fn configured_browser(
         pool,
         BrowserJournal {
             profiles,
-            exchange_available: profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail),
+            policy_revision: configured_policy_revision(&|key| std::env::var(key).ok()),
             authority,
         },
     )
@@ -1119,8 +1119,15 @@ use oteryn_admin::console::enforcement::{
 
 struct BrowserJournal {
     profiles: Profiles,
-    exchange_available: bool,
+    policy_revision: Option<i64>,
     authority: Option<String>,
+}
+
+fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
+    lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
+        .parse::<i64>()
+        .ok()
+        .filter(|revision| *revision > 0)
 }
 
 #[derive(Debug, Clone)]
@@ -1136,10 +1143,7 @@ impl StaffIssuer {
         profiles: Profiles,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Option<Self> {
-        let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
-            .parse::<i64>()
-            .ok()
-            .filter(|revision| *revision > 0)?;
+        let policy_revision = configured_policy_revision(lookup)?;
         Some(Self {
             pool,
             profiles,
@@ -1721,7 +1725,7 @@ impl Backend for BrowserJournal {
         let mut restrictions = Vec::new();
         for profile in BrowserProfile::ALL {
             let mut actions: &'static [Action] = &[];
-            if self.exchange_available && self.profiles.enabled(profile.into()) {
+            if self.policy_revision.is_some() && self.profiles.enabled(profile.into()) {
                 actions = &[Action::Apply];
             }
             let mut row = Restriction {
@@ -1773,7 +1777,7 @@ impl Backend for BrowserJournal {
         use serde_json::json;
 
         let profile = input.profile.into();
-        if !self.exchange_available || !self.profiles.enabled(profile) {
+        if !self.profiles.enabled(profile) {
             return Err(BrowserError::Unavailable);
         }
         // The shared issuance path takes N009 before the command counter.
@@ -1811,6 +1815,7 @@ impl Backend for BrowserJournal {
             };
         }
 
+        let policy_revision = self.policy_revision.ok_or(BrowserError::Unavailable)?;
         let previous = latest(tx, target.account, target.character, input.profile).await?;
         let actions = previous
             .as_ref()
@@ -1837,7 +1842,7 @@ impl Backend for BrowserJournal {
             profile,
             decision_revision: 1,
             prior_decision_revision: prior,
-            policy_revision: 1,
+            policy_revision,
             account_id: target.account,
             character_id: target.character,
             effective_at_ms: expires.map(|_| now_ms),
@@ -2018,6 +2023,7 @@ pub(super) async fn persist_typed_decision(
 struct DueExpiry {
     sanction_id: Uuid,
     decision_revision: i64,
+    policy_revision: i64,
     profile: String,
     account_id: Uuid,
     character_id: Uuid,
@@ -2090,6 +2096,7 @@ impl Expiry {
             .unzip();
         let due = sqlx::query_as::<_, DueExpiry>(
             "SELECT d.sanction_id,d.decision_revision,d.profile,c.account_id,d.character_id,
+                    (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint AS policy_revision,
                     c.operation_id,head.operation_id AS head_operation,head.decision_revision AS head_revision,
                     terminal.state AS head_state
              FROM unnest($1::uuid[], $2::bigint[]) AS page(sanction_id,decision_revision)
@@ -2156,7 +2163,7 @@ impl Expiry {
                 profile,
                 decision_revision: revision,
                 prior_decision_revision: None,
-                policy_revision: 1,
+                policy_revision: item.policy_revision,
                 account_id: item.account_id,
                 character_id: item.character_id,
                 effective_at_ms: None,

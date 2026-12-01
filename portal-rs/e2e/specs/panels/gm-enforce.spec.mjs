@@ -37,6 +37,7 @@ const messages = {
   en: {
     heading: 'Character enforcement', none: 'None', pending: 'Pending in Game',
     unconfirmed: 'No confirmed state', applied: 'Applied in Game', refused: 'Refused by Game', revoked: 'Revoked in Game',
+    expired: 'Expired in Game',
     invalid: 'Invalid input', missing: 'Character not found',
     conflict: 'Enforcement state changed. Reload the dossier.', denied: 'Permission denied',
     stepUp: 'Confirm with a fresh TOTP code', platformRevoked: 'Revoked',
@@ -44,6 +45,7 @@ const messages = {
   pl: {
     heading: 'Sankcje postaci', none: 'Brak', pending: 'Oczekuje na grę',
     unconfirmed: 'Brak potwierdzonego stanu', applied: 'Nałożona w grze', refused: 'Gra odmówiła', revoked: 'Cofnięta w grze',
+    expired: 'Wygasła w grze',
     invalid: 'Nieprawidłowe dane', missing: 'Nie znaleziono postaci',
     conflict: 'Stan sankcji się zmienił. Odśwież widok.', denied: 'Brak uprawnień',
     stepUp: 'Potwierdź działanie kodem TOTP', platformRevoked: 'Cofnięta',
@@ -371,7 +373,7 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
     expect((await postFresh(page, first.target, { ...first.fields, ...valid })).status()).toBe(303);
     await refused(await postFresh(page, first.target, { ...first.fields, ...valid, minutes: '16' }), 409, text.conflict);
     await refused(await postFresh(page, early.target, { ...early.fields, ...valid }), 409, text.conflict);
-    const common = { account_id: target.id, character_id: character, profile };
+    const common = { account_id: target.id, character_id: character, profile, policy_revision: 9 };
     const initial = await readGame(first.fields.operation, {
       ...common, intent: 'APPLY', decision_revision: 1, prior_decision_revision: null, reason_code: 7,
     });
@@ -497,7 +499,7 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
   await expectAccountEligible(false);
 });
 
-test('Staff moderation publishes a password-confirmed Game sanction once', async ({ page }, info) => {
+test('Staff moderation publishes a password-confirmed Game sanction once and the worker keeps its policy', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
   const staff = await staffActor(page, lang, 'game_master_senior');
   expect(await query(
@@ -517,21 +519,28 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
     projection_revision: '1', source_observed_at: sourceTime(),
     characters: [{ character_id: character, world_id: world, name: 'Staff sanction fixture', availability: 'AVAILABLE' }],
   });
-  const at = sourceTime();
-  await gameJson(lcfa, `${portfolio}/watermark`, {
-    ...binding, operation: 'PublishProjectionWatermarkV1', complete_through: at, observed_at: at,
-  });
+  async function refreshProjection() {
+    const at = sourceTime();
+    await gameJson(lcfa, `${portfolio}/watermark`, {
+      ...binding, operation: 'PublishProjectionWatermarkV1', complete_through: at, observed_at: at,
+    });
+  }
+  await refreshProjection();
 
   const create = '/admin/moderation/enforcement/create';
   expect((await page.goto(create)).status()).toBe(200);
   const form = page.locator('form').filter({ has: page.locator('[value=issue_game_sanction]') });
   const { target, fields } = await formPayload(form);
-  const effective = Math.floor(Date.now() / 1000);
   const input = {
-    ...fields, target: owner.id, character, profile: 'JAIL', effective_at: String(effective),
-    expires_at: String(effective + 15 * 60), reason_code: '42',
+    ...fields, target: owner.id, character, profile: 'JAIL', reason_code: '42',
     public_reason: 'Rule violation fixture', moderator_notes: 'Private investigation evidence',
   };
+  const setTerm = (duration) => {
+    const effective = Math.floor(Date.now() / 1000);
+    input.effective_at = String(effective);
+    input.expires_at = String(effective + duration);
+  };
+  setTerm(15 * 60);
   const operation = target.split('/').at(-1);
   expect((await post(page, target, input)).status()).toBe(403);
   expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
@@ -546,6 +555,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   expect(confirmed.headers()['location']).toBe(`/${lang}/account/security`);
   expect((await page.goto(create)).status()).toBe(200);
   input._csrf = (await formPayload(form)).fields._csrf;
+  setTerm(45);
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);
   expect((await post(page, target, input)).status()).toBe(303);
   expect((await post(page, target, input)).status()).toBe(303);
@@ -554,6 +564,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   const readGame = enforcementGame();
   const applied = await readGame(operation, {
     account_id: owner.id, character_id: character, profile: 'JAIL', intent: 'APPLY', decision_revision: 1,
+    policy_revision: 9,
   });
   const stream = applied.command.sanction_stream_id;
   expect(await query('SELECT operation_id FROM support_enforcement_commands WHERE sanction_stream_id=$1', [stream]))
@@ -563,6 +574,23 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   await applied.publish({ state: 'APPLIED' });
   expect((await page.goto(`${path}?lang=${lang}&character=${character}`)).status()).toBe(200);
   await expect(page.locator('[data-profile=JAIL]')).toContainText(messages[lang].applied);
+
+  let expire;
+  await expect.poll(async () => {
+    [expire] = await query(
+      "SELECT operation_id FROM support_enforcement_commands WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+      [stream],
+    );
+    return expire?.operation_id;
+  }, { timeout: 65_000 }).toBeTruthy();
+  const expired = await readGame(expire.operation_id, {
+    account_id: owner.id, character_id: character, profile: 'JAIL', intent: 'EXPIRE',
+    sanction_stream_id: stream, decision_revision: 1, policy_revision: 9,
+  });
+  await expired.publish({ state: 'EXPIRED', stream_state: 'EXPIRED' });
+  await refreshProjection();
+  expect((await page.reload()).status()).toBe(200);
+  await expect(page.locator('[data-profile=JAIL]')).toContainText(messages[lang].expired);
 });
 
 test('An accepted appeal needs fresh step-up through the Game revoke audit write', async ({ page }, info) => {
