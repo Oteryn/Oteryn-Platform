@@ -1102,6 +1102,8 @@ struct QualifiedRemote {
     fail_first: Option<Timeout>,
     refund_conflict: bool,
     lose_refund_response: bool,
+    replay_refund_response: bool,
+    refund_readback_timeout: AtomicBool,
     empty_refund_list: bool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
@@ -1148,7 +1150,18 @@ impl Transport for QualifiedRemote {
                         .ok_or(Error::InvalidInput)?
                         .to_owned();
                     let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+                    let same_post = state.refunds.last() == Some(&(key.clone(), amount))
+                        && state.refund_body.as_ref() == Some(request.body());
                     state.refunds.push((key, amount));
+                    if self.replay_refund_response
+                        && let Some(refund) = &state.successful_refund
+                    {
+                        assert!(
+                            same_post,
+                            "Stripe replay must use the original key and body"
+                        );
+                        return serde_json::to_vec(refund).map_err(|_| Error::Unavailable);
+                    }
                     state.refund_tag = form.get("metadata[oteryn_refund]").map(ToString::to_string);
                     state.refund_body = Some(request.body().clone());
                     if self.refund_conflict {
@@ -1156,11 +1169,13 @@ impl Transport for QualifiedRemote {
                     }
                     let refund = json!({"id":"re_qualified","status":"succeeded","amount":amount,
                                        "currency":"pln","payment_intent":form.get("payment_intent")});
-                    if self.lose_refund_response {
-                        let mut refund = refund.clone();
-                        refund["metadata"] =
+                    if self.lose_refund_response || self.replay_refund_response {
+                        let mut listed = refund.clone();
+                        listed["metadata"] =
                             json!({"oteryn_refund":form.get("metadata[oteryn_refund]")});
-                        state.successful_refund = Some(refund);
+                        state.successful_refund = Some(listed);
+                    }
+                    if self.lose_refund_response {
                         return Err(Error::Unavailable);
                     }
                     refund
@@ -1169,10 +1184,14 @@ impl Transport for QualifiedRemote {
                     if request.method() == "GET"
                         && (self.refund_conflict
                             || self.lose_refund_response
+                            || self.replay_refund_response
                             || self.empty_refund_list) =>
                 {
                     let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
                     state.refund_reads += 1;
+                    if self.refund_readback_timeout.load(Ordering::SeqCst) {
+                        return Err(Error::Unavailable);
+                    }
                     let query: BTreeMap<_, _> = form_urlencoded::parse(
                         request.uri().query().ok_or(Error::InvalidInput)?.as_bytes(),
                     )
@@ -1188,7 +1207,8 @@ impl Transport for QualifiedRemote {
                     } else {
                         Vec::new()
                     };
-                    if self.external_refunded.load(Ordering::SeqCst)
+                    if (self.external_refunded.load(Ordering::SeqCst)
+                        || self.replay_refund_response)
                         && let Some(mut refund) = state.successful_refund.clone()
                     {
                         refund["charge"] = json!(charge);
@@ -2942,7 +2962,7 @@ async fn postgres_stripe_dead_refund_retries_after_merchant_timeout() -> TestRes
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let remote = Arc::new(QualifiedRemote {
-        empty_refund_list: true,
+        replay_refund_response: true,
         ..Default::default()
     });
     let (h, provider) = Harness::qualified(remote.clone()).await?;
@@ -3147,7 +3167,7 @@ async fn postgres_stripe_dead_refund_retries_after_merchant_timeout() -> TestRes
                 booking.request_id,
             ))
         );
-        assert_eq!(state.refund_reads, 1);
+        assert_eq!(state.refund_reads, 2);
     }
     h.close().await
 }
@@ -3398,6 +3418,108 @@ async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() 
             "ignored"
         );
         h.assert_state(&order, OrderState::Paid, 50).await?;
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_stripe_recovery_replay_reconciles_cumulative_refunds() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    for replay_readback_unavailable in [false, true] {
+        let remote = Arc::new(QualifiedRemote {
+            lose_refund_response: true,
+            replay_refund_response: true,
+            refund_readback_timeout: AtomicBool::new(true),
+            external_refunded: AtomicBool::new(true),
+            external_refund_amount: Some(50),
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        let timestamp = webhook::now()?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        h.deliver(
+            &charge_capture(&order, "replayed_refund", timestamp, authenticated_card()),
+            StatusCode::OK,
+        )
+        .await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        let job: Uuid = sqlx::query_scalar(
+            "UPDATE outbox SET state='dead',attempts=max_attempts,run_after=now()
+             WHERE kind=$1 RETURNING id",
+        )
+        .bind(crate::refund_policy::JOB_KIND)
+        .fetch_one(&h.pool)
+        .await?;
+        let worker = || {
+            crate::refund_policy::Dispatch::for_checkout(
+                h.pool.clone(),
+                provider.environment.clone(),
+                Some(provider.clone()),
+            )
+            .with_recovery_flags(|key| (key == "OTERYN_REFUNDS_ENABLED").then(|| "true".into()))
+        };
+        let due = || {
+            sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+                .bind(job)
+                .execute(&h.pool)
+        };
+        let disposition = || {
+            sqlx::query_as::<_, (String, bool, i64, i64)>(
+                "SELECT state, EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                        (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_attempted'),
+                        (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_dispatched')
+                 FROM outbox WHERE id=$1",
+            )
+            .bind(job)
+            .bind(booking.request_id)
+            .fetch_one(&h.pool)
+        };
+
+        assert_eq!(worker().clean().await, Err(Error::Unavailable.to_string()));
+        assert_eq!(disposition().await?, ("dead".into(), true, 1, 0));
+        if replay_readback_unavailable {
+            due().await?;
+            assert_eq!(worker().clean().await, Err(Error::Unavailable.to_string()));
+            assert_eq!(disposition().await?, ("dead".into(), true, 1, 0));
+            h.assert_state(&order, OrderState::Paid, 60).await?;
+        }
+        remote
+            .refund_readback_timeout
+            .store(false, Ordering::SeqCst);
+        due().await?;
+        worker().clean().await?;
+        assert_eq!(disposition().await?, ("done".into(), false, 1, 1));
+        h.assert_state(&order, OrderState::Paid, 50).await?;
+        let reversal: (i64, i64) = sqlx::query_as(
+            "SELECT minor_units,coins FROM coin_capture_reversals WHERE order_id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(reversal, (249, 10));
+
+        let mut notice = partial_reversal(&order, "replay_independent", false, timestamp, true);
+        notice["data"]["object"]["amount_refunded"] = json!(50);
+        assert_eq!(
+            h.deliver(&notice, StatusCode::OK).await?["outcome"],
+            "ignored"
+        );
+        worker().clean().await?;
+        h.assert_state(&order, OrderState::Paid, 50).await?;
+        {
+            let state = remote.state.lock().map_err(|_| "remote fixture lock")?;
+            let post = (format!("refund:{}", booking.intent), 199);
+            let attempts = if replay_readback_unavailable { 3 } else { 2 };
+            assert_eq!(state.refunds, vec![post; attempts]);
+            assert_eq!(state.refund_reads, attempts);
+        }
         h.close().await?;
     }
     Ok(())

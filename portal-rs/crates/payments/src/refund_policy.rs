@@ -313,6 +313,7 @@ impl Dispatch {
         let send = purchase.state == "paid" && !purchase.review_required;
         let mut tagged = true;
         let mut may_post = send && !matches!(post, StripePost::ReadOnly);
+        let mut recovery_replay = false;
         if self.stripe.is_some() {
             // Recovery can retry attempts it started within the original key
             // window. Older audit rows lack that provenance. Preserve the
@@ -332,6 +333,7 @@ impl Dispatch {
                         && (matches!(post, StripePost::Retry)
                             || (matches!(post, StripePost::Recovery) && recovery_started));
                     tagged = recorded_tag;
+                    recovery_replay = may_post && matches!(post, StripePost::Recovery);
                 }
                 None if may_post => {
                     audit_order(
@@ -360,11 +362,18 @@ impl Dispatch {
                     )
                     .await
                 {
+                    // A cached success proves only this payout. Reconcile the
+                    // capture before closing a replayed recovery.
+                    Ok(RefundOutcome::Paid(reference)) if recovery_replay => {
+                        return self
+                            .recover_stripe(stripe, refund, tagged, Some(&reference))
+                            .await;
+                    }
                     Ok(outcome) => outcome,
-                    Err(_) => return self.recover_stripe(stripe, refund, tagged).await,
+                    Err(_) => return self.recover_stripe(stripe, refund, tagged, None).await,
                 }
             }
-            Some(stripe) => return self.recover_stripe(stripe, refund, tagged).await,
+            Some(stripe) => return self.recover_stripe(stripe, refund, tagged, None).await,
             None if send => RefundOutcome::Paid(crate::TestProvider::refund_reference(
                 refund.intent,
                 &refund.amount,
@@ -379,6 +388,7 @@ impl Dispatch {
         stripe: &StripeProvider,
         refund: &Refund,
         tagged: bool,
+        expected_paid: Option<&str>,
     ) -> Result<(), Error> {
         let capture: RefundReadback = sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
@@ -399,6 +409,11 @@ impl Dispatch {
         .await?
         .ok_or(Error::Unavailable)?;
         let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
+        if let Some(expected) = expected_paid
+            && !matches!(&outcome, RefundOutcome::Paid(reference) if reference == expected)
+        {
+            return Err(Error::Unavailable);
+        }
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
         } else {
