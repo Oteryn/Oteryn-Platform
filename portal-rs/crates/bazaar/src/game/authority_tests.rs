@@ -6147,6 +6147,33 @@ async fn postgres_coin_bid_replays_share_listing_lock_and_recheck_policy() {
     assert!(matches!(conflict, Err(Error::Conflict)));
     reader.rollback().await.unwrap();
 
+    let seller = uid("11");
+    sqlx::query(
+        "UPDATE accounts SET email_change_blocked_until=now()+interval '1 hour' WHERE id=$1",
+    )
+    .bind(seller)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        db.runtime
+            .bid(buyer, listing, 15000, destination, request)
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        db.runtime
+            .bid(buyer, listing, 16000, destination, Uuid::now_v7())
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        db.runtime
+            .bid(buyer, listing, 15000, Uuid::now_v7(), request)
+            .await,
+        Err(Error::Conflict)
+    ));
+
     let mut suspension = db.pool.begin().await.unwrap();
     let suspension_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *suspension)

@@ -89,12 +89,10 @@ test('reporting documents unavailable moderation account authority without inven
   const seller=await actor(browser,info,{mfa:true});actors.push(seller);
   const reporter=await actor(browser,info);actors.push(reporter);
   const lot=await listing(seller,reporter,lang);
-  // moderation_web::configured_router injects PendingIntegration for Accounts
-  // and PublicViews. Bazaar transport does not implement those adapters.
-  await reporter.page.goto(`/${lang}/account/bazaar/${lot.id}/report`);
-  const form=reporter.page.locator('main form');
-  const fields=await form.evaluate(f=>Object.fromEntries(new FormData(f)));
-  expect((await post(reporter.page,new URL(reporter.page.url()).pathname,{...fields,category:'fraud',detail:'Synthetic report with sufficient evidence'})).status(),'PendingIntegration must refuse report authority').toBe(403);
+  const reportPath=`/${lang}/account/bazaar/${lot.id}/report`;
+  expect((await reporter.page.goto(reportPath)).status(),'report form requires production account and visibility authority').toBe(404);
+  await expect(reporter.page.locator('main form')).toHaveCount(0);
+  expect((await post(reporter.page,reportPath,{category:'fraud',detail:'Synthetic report with sufficient evidence'})).status(),'report submission requires production authority').toBe(404);
   const db=pool();try{expect((await db.query('SELECT id FROM bazaar_reports WHERE listing_id=$1',[lot.id])).rows).toEqual([]);}finally{await db.end();}
  }finally{for(const a of actors)await a.context.close();}
 });

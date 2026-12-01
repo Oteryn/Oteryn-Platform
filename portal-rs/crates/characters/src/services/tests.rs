@@ -1133,6 +1133,57 @@ async fn http(app: axum::Router, path: &str, body: &str, peer: u8) -> (StatusCod
     let body = String::from_utf8(to_bytes(r.into_body(), 8192).await.unwrap().to_vec()).unwrap();
     (status, body)
 }
+#[tokio::test]
+async fn v2_polling_cannot_exhaust_publication_budget() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    let peers = Arc::new(
+        IdentityMap::new(vec![
+            Binding {
+                identity: Identity::spki_sha256([1; 32]),
+                group: commands::GROUP.into(),
+            },
+            Binding {
+                identity: Identity::spki_sha256([2; 32]),
+                group: super::transport::PROJECTION_GROUP.into(),
+            },
+            Binding {
+                identity: Identity::spki_sha256([3; 32]),
+                group: commands::GROUP.into(),
+            },
+        ])
+        .unwrap(),
+    );
+    let app = super::transport::router(Services::new(pool, settings()), peers);
+    let pending = "/internal/v2/game-auth/character-commands/pending";
+    let receipt = "/internal/v2/game-auth/character-commands/receipt";
+    let state = "/internal/v2/game-auth/character-services/state";
+    // Invalid JSON objects exercise admission without touching PostgreSQL.
+    for _ in 0..120 {
+        assert_eq!(
+            http(app.clone(), pending, "{}", 1).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        http(app.clone(), pending, "{}", 1).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        http(app.clone(), pending, "{}", 3).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http(app.clone(), receipt, "{}", 1).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http(app.clone(), state, "{}", 1).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(http(app, state, "{}", 2).await.0, StatusCode::BAD_REQUEST);
+}
+
 fn list(version: u8) -> String {
     format!(
         "{{\"contract_version\":{version},\"operation\":\"ListPendingCharacterCommandsV{version}\",\"source_authority\":\"{COMMAND_AUTHORITY}\",\"after_source_revision\":\"0\",\"after_operation_id\":\"00000000-0000-0000-0000-000000000000\",\"max_entries\":32}}"

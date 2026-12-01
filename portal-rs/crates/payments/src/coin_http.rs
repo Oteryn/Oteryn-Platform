@@ -32,7 +32,11 @@ type Service = Option<Arc<CoinPurchases>>;
 
 pub fn router(pool: PgPool, service: Service) -> Router {
     let api = Router::new()
-        .route(&format!("{API}/catalogue"), get(catalogue))
+        .route(
+            &format!("{API}/catalogue"),
+            get(catalogue)
+                .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
+        )
         .route(&format!("{API}/balance"), get(balance))
         .route(&format!("{API}/orders"), post(create))
         .route(&format!("{API}/requests/{{request_id}}"), get(status))
@@ -298,9 +302,9 @@ async fn page(
     };
     let stripe = !service.sandbox_enabled();
     let returned = stripe && matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
-    let result = if returned {
-        // A browser return only displays the local state. Stripe's signed
-        // webhook is the authority for both payment and failure.
+    let result = if !stripe || returned {
+        // Sandbox starts payment only on POST. Stripe returns display the
+        // local state, which is advanced by signed payment evidence.
         service.checkout_status(account, order).await
     } else {
         service.checkout(account, order).await
@@ -400,6 +404,26 @@ fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Respo
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn catalogue_head_never_enters_quote_issuance() -> Result<(), axum::http::Error> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let app = router(pool, None);
+        for (method, status) in [
+            ("HEAD", StatusCode::METHOD_NOT_ALLOWED),
+            ("GET", StatusCode::SERVICE_UNAVAILABLE),
+            ("POST", StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("{API}/catalogue"))
+                .body(Body::empty())?;
+            let Ok(response) = app.clone().oneshot(request).await;
+            assert_eq!(response.status(), status);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn checkout_form_retains_the_same_origin_for_csrf() -> Result<(), axum::http::Error> {

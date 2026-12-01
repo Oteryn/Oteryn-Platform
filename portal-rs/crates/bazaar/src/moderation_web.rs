@@ -58,20 +58,36 @@ pub fn status(error: Error) -> StatusCode {
         Error::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
-pub fn configured_router(pool: PgPool) -> Router {
-    // Proposed Game producers are not shipped. No runtime adapter grants authority.
-    router(
-        pool,
-        PendingIntegration,
-        PendingIntegration,
-        PendingIntegration,
-        Flags {
-            enabled: std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true"),
-            public_profiles: std::env::var("OTERYN_BAZAAR_PROFILES").as_deref() == Ok("true"),
-            promotions: std::env::var("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Ok("true"),
-        },
-    )
+pub fn configured_router(_pool: PgPool) -> Router {
+    // Browser routes require account, public evidence and ledger adapters.
+    // The separately configured staff moderation router has its own authority.
+    Router::new()
 }
+#[cfg(test)]
+mod configured_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn unqualified_browser_moderation_routes_are_absent() -> Result<(), axum::http::Error> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let app = configured_router(pool);
+        let id = Uuid::now_v7();
+        for action in ["report", "promote"] {
+            for method in ["GET", "POST"] {
+                let request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(format!("/en/account/bazaar/{id}/{action}"))
+                    .body(axum::body::Body::empty())?;
+                let Ok(response) = app.clone().oneshot(request).await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(
     pool: PgPool,
     accounts: A,

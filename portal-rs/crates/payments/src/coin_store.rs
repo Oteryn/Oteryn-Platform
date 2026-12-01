@@ -838,7 +838,7 @@ impl CoinPurchases {
             .collect()
     }
 
-    /// Reservations are not available; review comes from the payer's orders.
+    /// Reservations are excluded. Review tracks unresolved processing and active holds.
     pub async fn balance(&self, payer: Uuid) -> Result<CoinBalance, CoinError> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
@@ -848,15 +848,20 @@ impl CoinPurchases {
         let wallet = self.host.wallet_in(&mut tx, payer).await?;
         // Orders are retained and every review transition advances their revision.
         // A hold contributes one on creation and two after its audited release.
+        // A historical review adds a revision so clients that cached the old
+        // balance flag can accept the changed projection after deployment.
         let (review_required, purchase_revision): (bool, i64) = sqlx::query_as(
             "WITH orders AS (
-                SELECT COALESCE(bool_or(review_required), false) AS needs_review,
-                       COALESCE(sum(revision), 0) AS revision
+                SELECT COALESCE(bool_or(review_required) FILTER (WHERE state='processing'), false)
+                           AS processing_review,
+                       COALESCE(sum(revision), 0)
+                           + count(*) FILTER (WHERE review_required AND state<>'processing')
+                           AS revision
                 FROM coin_purchase_orders WHERE payer_account_id=$1
              ), hold AS (
                 SELECT EXISTS(SELECT 1 FROM coin_purchase_holds WHERE account_id=$1) AS present
              )
-             SELECT orders.needs_review OR hold.present,
+             SELECT orders.processing_review OR hold.present,
                     (orders.revision + hold.present::integer + 2 * (
                         SELECT count(*) FROM coin_purchase_hold_releases WHERE account_id=$1
                     ))::bigint
@@ -1066,6 +1071,7 @@ impl CoinPurchases {
         request: &CoinOrderRequest,
     ) -> Result<Created, CoinError> {
         let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         if let Some(reason) = self.restriction(&mut tx, payer).await? {
             tx.rollback().await?;
             self.refused(payer, request.request_id, "order", &reason)
@@ -1077,6 +1083,24 @@ impl CoinPurchases {
             .bind(payer)
             .execute(&mut *tx)
             .await?;
+        let prior = sqlx::query(concat!(
+            "SELECT ",
+            order_columns!(),
+            " FROM coin_purchase_orders WHERE payer_account_id=$1 AND request_id=$2"
+        ))
+        .bind(payer)
+        .bind(request.request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(prior) = prior {
+            return Ok(Created::Existing(order_row(&prior)?));
+        }
+        if request.character_id.is_some() {
+            // Character services take the issuance fence before wallet locks.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+                .execute(&mut *tx)
+                .await?;
+        }
         // A reversal records its hold under the wallet row lock: share it, then
         // recheck, so a hold committed while this create waited is not missed.
         sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR SHARE")
@@ -1094,18 +1118,6 @@ impl CoinPurchases {
             self.refused(payer, request.request_id, "order", "coin_purchase_hold")
                 .await?;
             return Err(CoinError::Conflict);
-        }
-        let prior = sqlx::query(concat!(
-            "SELECT ",
-            order_columns!(),
-            " FROM coin_purchase_orders WHERE payer_account_id=$1 AND request_id=$2"
-        ))
-        .bind(payer)
-        .bind(request.request_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(prior) = prior {
-            return Ok(Created::Existing(order_row(&prior)?));
         }
         let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,
                 maturity_policy->>'stripe_merchant' AS stripe_merchant,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
@@ -2348,6 +2360,130 @@ pub(super) mod cutover_tests {
             OrderState::Processing
         );
         assert_eq!(fixture.service.balance(payer).await?.available_coins, 0);
+        fixture.close().await
+    }
+
+    #[tokio::test]
+    async fn sandbox_checkout_get_does_not_create_missing_payment_intent() -> TestResult {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode, header},
+        };
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        let fixture = Fixture::open().await?;
+        let payer = fixture.payer;
+        let request = fixture.request().await?;
+        let Created::Inserted(row) = fixture.service.insert_order(payer, &request).await? else {
+            return Err("expected a fresh order".into());
+        };
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(payer).execute(&fixture.pool).await?;
+        let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+        let path = crate::coin::checkout_path(row.order.order_id);
+        let has_intent = || {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM payment_intents WHERE id=$1)")
+                .bind(row.intent)
+                .fetch_one(&fixture.pool)
+        };
+        let origin = fixture.service.settings.origin.clone();
+        let service = crate::coin_store::CoinPurchases::new(
+            fixture.pool.clone(),
+            fixture.service.settings.clone(),
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(fixture.pool.clone())),
+        );
+        let app = crate::coin_http::router(fixture.pool.clone(), Some(Arc::new(service)));
+        let get = Request::get(&path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())?;
+        assert_eq!(app.clone().oneshot(get).await?.status(), StatusCode::OK);
+        assert!(!has_intent().await?);
+        for (token, action, status) in [
+            ("bad", "pay", StatusCode::FORBIDDEN),
+            (csrf.as_str(), "unknown", StatusCode::BAD_REQUEST),
+            (csrf.as_str(), "pay", StatusCode::SEE_OTHER),
+        ] {
+            let post = Request::post(&path)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, &origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(oteryn_web::csrf::CsrfConfig {
+                    trusted_origins: vec![origin.clone()],
+                    ..Default::default()
+                })
+                .body(Body::from(format!("_csrf={token}&action={action}")))?;
+            assert_eq!(app.clone().oneshot(post).await?.status(), status);
+            assert_eq!(has_intent().await?, status == StatusCode::SEE_OTHER);
+        }
+        assert_eq!(fixture.service.balance(payer).await?.available_coins, 100);
+        drop(app);
+        fixture.close().await
+    }
+
+    #[tokio::test]
+    async fn balance_review_tracks_processing_and_active_holds() -> TestResult {
+        let fixture = Fixture::open().await?;
+        let payer = fixture.payer;
+        let request = fixture.request().await?;
+        let order = fixture.service.create_order(payer, &request).await?;
+        assert!(!fixture.service.balance(payer).await?.review_required);
+        sqlx::query("UPDATE coin_purchase_orders SET state='processing',review_required=true,revision=revision+1,checkout_url=NULL,code=$2 WHERE id=$1")
+            .bind(order.order_id).bind(REVIEW_CODE).execute(&fixture.pool).await?;
+        assert!(fixture.service.balance(payer).await?.review_required);
+        sqlx::query(
+            "WITH receipt AS (
+                 INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+                 SELECT uuidv7(),payment_intent_id,payer_account_id,minor_units,currency
+                 FROM coin_purchase_orders WHERE id=$1 RETURNING id
+             )
+             UPDATE coin_purchase_orders SET state='refunded',revision=revision+1,code='refunded',
+                 receipt_id=(SELECT id FROM receipt) WHERE id=$1",
+        )
+        .bind(order.order_id)
+        .execute(&fixture.pool)
+        .await?;
+        sqlx::query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance')")
+            .bind(payer).bind(order.order_id).execute(&fixture.pool).await?;
+        let held = fixture.service.balance(payer).await?;
+        assert!(held.review_required);
+        let request_for_new_order = fixture.request().await?;
+        assert!(matches!(
+            fixture
+                .service
+                .create_order(payer, &request_for_new_order)
+                .await,
+            Err(CoinError::Conflict)
+        ));
+        sqlx::query("WITH released AS (DELETE FROM coin_purchase_holds WHERE account_id=$1 RETURNING *) INSERT INTO coin_purchase_hold_releases(id,account_id,order_id,reason,held_at,released_by,release_reason) SELECT uuidv7(),account_id,order_id,reason,created_at,$2,'review completed' FROM released")
+            .bind(payer).bind(Uuid::now_v7()).execute(&fixture.pool).await?;
+        let released = fixture.service.balance(payer).await?;
+        assert!(!released.review_required);
+        assert!(released.revision > held.revision);
+        let legacy_revision: i64 =
+            sqlx::query_scalar("SELECT revision+2 FROM coin_purchase_orders WHERE id=$1")
+                .bind(order.order_id)
+                .fetch_one(&fixture.pool)
+                .await?;
+        let wallet_revision = fixture.service.host.wallet(payer).await?.revision;
+        assert_eq!(released.revision, wallet_revision + legacy_revision + 1);
+        assert!(
+            fixture
+                .service
+                .order(payer, request.request_id)
+                .await?
+                .review_required
+        );
+        assert!(
+            fixture
+                .service
+                .create_order(payer, &request_for_new_order)
+                .await
+                .is_ok()
+        );
         fixture.close().await
     }
 
