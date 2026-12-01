@@ -200,7 +200,7 @@ test('sanction action aliases require the owner and persist acknowledgment and a
     expect((await page.reload()).status()).toBe(200);
     const appeal = await fields('submit');
     await csrfRejected(page, `${detail}/appeal`, {...appeal, message});
-    expect((await post(page, 'appeal', {...appeal, message: '  '})).status()).toBe(422);
+    expect((await post(page, 'appeal', {...appeal, version: 'invalid', message})).status()).toBe(422);
     expect(await workflow()).toEqual([{acknowledged: true, status: 'none', message: null}]);
     const submitted = await post(page, 'appeal', {...appeal, message});
     expect(submitted.status()).toBe(303);
@@ -230,9 +230,14 @@ test('sanction action aliases require the owner and persist acknowledgment and a
     expect((await page.goto(legacyAppeal)).status()).toBe(200);
     await expect(page.locator('main')).toContainText(decision);
     const revision = `Appeal with further evidence ${unique()}`;
-    await submit(page, 'main form', {message: revision});
-    expect(await workflow()).toEqual([{acknowledged: true, status: 'requested', message: revision}]);
+    const [resubmitted] = await Promise.all([
+      page.waitForResponse(response => response.request().isNavigationRequest()
+        && response.request().method() === 'POST' && new URL(response.url()).pathname === legacyAppeal),
+      submit(page, 'main form', {message: revision}),
+    ]);
+    expect(resubmitted.status()).toBe(303);
     await expect(page.locator('main')).toContainText(revision);
+    expect(await workflow()).toEqual([{acknowledged: true, status: 'requested', message: revision}]);
   } finally {
     await staffContext.close();
   }

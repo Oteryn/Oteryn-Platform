@@ -2987,7 +2987,7 @@
       {
         "method": "POST",
         "status": 422,
-        "reason": "blank appeal is refused"
+        "reason": "invalid appeal version is refused"
       },
       {
         "method": "POST",
