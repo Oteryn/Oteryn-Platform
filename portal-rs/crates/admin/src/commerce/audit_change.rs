@@ -14,15 +14,28 @@ pub enum CommerceAudit {
         before: i64,
         after: i64,
     },
+    CatalogActivationRequested {
+        id: Uuid,
+        before: Option<String>,
+        after: String,
+        generation: i64,
+    },
     CatalogActivation {
         id: Uuid,
         before: Option<String>,
         after: String,
+        generation: i64,
+        requester: Uuid,
     },
     PaymentReview {
         id: Uuid,
         intent: Uuid,
         state: IntentState,
+    },
+    CheckoutReview {
+        id: Uuid,
+        order: Uuid,
+        version: String,
     },
     RefundApproval {
         id: Uuid,
@@ -80,7 +93,10 @@ impl From<CommerceAudit> for AuditChange {
 impl CommerceAudit {
     pub(crate) fn request_id(&self) -> Uuid {
         match self {
-            Self::PaymentReview { id, .. }
+            Self::CatalogActivationRequested { id, .. }
+            | Self::CatalogActivation { id, .. }
+            | Self::PaymentReview { id, .. }
+            | Self::CheckoutReview { id, .. }
             | Self::RefundApproval { id, .. }
             | Self::RefundCancellation { id, .. }
             | Self::RefundRequest { id, .. }
@@ -103,17 +119,40 @@ impl CommerceAudit {
                 json!({"revision": base, "unit_price": before}),
                 json!({"revision": proposal, "unit_price": after}),
             ),
-            Self::CatalogActivation { id, before, after } => (
+            Self::CatalogActivationRequested {
+                id,
+                before,
+                after,
+                generation,
+            } => (
+                "store.catalog.activation_requested",
+                id,
+                json!({"revision": before, "generation": generation}),
+                json!({"requested_revision": after}),
+            ),
+            Self::CatalogActivation {
+                id,
+                before,
+                after,
+                generation,
+                requester,
+            } => (
                 "store.catalog.activated",
                 id,
-                json!({"revision": before}),
-                json!({"revision": after}),
+                json!({"revision": before, "generation": generation}),
+                json!({"revision": after, "requested_by": requester}),
             ),
             Self::PaymentReview { id, intent, state } => (
                 "commerce.payment.reviewed",
                 intent,
                 json!({"payment_state": state}),
                 json!({"payment_state": state, "review": id}),
+            ),
+            Self::CheckoutReview { id, order, version } => (
+                "commerce.checkout.reviewed",
+                order,
+                json!({"payment_intent_bound": false}),
+                json!({"payment_intent_bound": false, "review": id, "review_version": version}),
             ),
             Self::RefundApproval {
                 id,

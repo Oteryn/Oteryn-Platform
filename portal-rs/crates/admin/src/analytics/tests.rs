@@ -401,6 +401,57 @@ async fn staff(pool: &PgPool, role: &str) -> crate::web::StaffIdentity {
     }
 }
 #[tokio::test]
+async fn postgres_economy_routes_and_navigation_require_platform_analytics() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, root, name) = database().await.expect("PostgreSQL required");
+    let analyst = staff(&pool, "game_analyst").await;
+    let admin = staff(&pool, "platform_admin").await;
+    let economy_link = r#"href="/admin/analytics/economy""#;
+
+    for path in ["/admin/analytics/economy", "/admin/analytics/economy/data"] {
+        let denied = get(panel(pool.clone(), Some(analyst), true), path).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+        let request_id: Uuid = denied.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let audit: (Uuid, String, String) =
+            sqlx::query_as("SELECT actor, action, target FROM audit_log WHERE request_id=$1")
+                .bind(request_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            audit,
+            (
+                analyst.account,
+                "admin.analytics.denied".into(),
+                path.into()
+            )
+        );
+
+        let app = panel(pool.clone(), Some(admin), true);
+        assert_eq!(get(app.clone(), path).await.status(), StatusCode::OK);
+        assert_eq!(
+            get(app, &format!("{path}?invalid=1")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    for (actor, show_link) in [(analyst, false), (admin, true)] {
+        let overview = get(panel(pool.clone(), Some(actor), true), "/admin/analytics").await;
+        assert_eq!(overview.status(), StatusCode::OK);
+        let body = to_bytes(overview.into_body(), 200000).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body).contains(economy_link),
+            show_link
+        );
+    }
+    clean(pool, root, name).await;
+}
+
+#[tokio::test]
 async fn postgres_audit_before_read_outage_and_rbac_denials() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some((pool, root, name)) = database().await else {

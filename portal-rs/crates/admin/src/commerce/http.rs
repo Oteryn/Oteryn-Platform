@@ -168,13 +168,19 @@ pub(super) fn configured_routes(
     flags: Flags,
     payments: Option<TestPaymentAdapter>,
 ) -> Router {
+    let effects = domain_effects(pool.clone(), flags, payments);
+    let native_refunds = effects.payments.coin_refunds.clone();
     let service = Arc::new(Commerce::new(
         pool.clone(),
-        web::PortalIdentity::configured(pool.clone()),
-        domain_effects(pool, flags, payments),
+        web::PortalIdentity::configured(pool),
+        effects,
         flags,
     ));
-    routes(service)
+    let router = routes(service);
+    match native_refunds.filter(|_| flags.enabled && flags.payments && flags.refunds) {
+        Some(policy) => router.layer(Extension(policy)),
+        None => router,
+    }
 }
 
 fn enabled(name: &str) -> bool {
@@ -399,7 +405,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ),
         ("unfreeze-outgoing", Command::UnfreezeOutgoing),
         ("reverse-transfer", Command::ReverseTransfer),
-        ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
         ("refund-coins", Command::RefundCoins { coins: 1 }),
     ] {

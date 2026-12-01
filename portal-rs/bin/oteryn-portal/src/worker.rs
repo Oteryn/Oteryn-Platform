@@ -136,6 +136,9 @@ impl EnforcementExpiry {
     async fn expire(&self) -> Result<(), enforcement::Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        if !enforcement::lock_expiry_publication(&mut tx).await? {
+            return Ok(());
+        }
         // The receipt and command writers share this fence. An older typed
         // stream may expire only from its current, confirmed receipt.
         sqlx::query("SELECT 1 FROM support_enforcement_counter WHERE singleton FOR UPDATE")
@@ -776,7 +779,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         std::env::var(key).ok()
     });
     if enforcement.reader_enabled {
-        let profiles = crate::game_routes::Configuration::from_env()?.enforcement_profiles()?;
+        // Worker publication uses the wire flag and profiles. Staff routes
+        // have their own listener and restore configuration requirements.
+        let profiles = enforcement.profiles;
         let character_expiry = (profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail))
             .then(|| enforcement::Expiry::new(pool.clone(), profiles));
         registry.cleanup(
