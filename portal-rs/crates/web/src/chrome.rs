@@ -2,10 +2,10 @@
 use crate::session::SessionLayer;
 use axum::{
     body::Body,
-    extract::{Request, State},
-    http::header,
+    extract::{MatchedPath, Request, State},
+    http::{Method, StatusCode, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Redirect, Response},
 };
 use oteryn_ui::Registry;
 
@@ -86,8 +86,9 @@ pub async fn with_chrome(
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
-    if request.method() == axum::http::Method::GET
-        && matches!(account, oteryn_ui::Account::Anonymous)
+    // Let the router handle unmounted paths, including disabled features.
+    let matched = request.extensions().get::<MatchedPath>().is_some();
+    let protected_get = request.method() == Method::GET
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
         && (local == "account"
@@ -95,16 +96,28 @@ pub async fn with_chrome(
             || local.starts_with("panel/")
             || local.starts_with("support/tickets")
             || local.starts_with("support/reports")
-            || matches!(local, "pass" | "atlas/places"))
-    {
-        use axum::response::IntoResponse;
-        return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
+            || matches!(local, "pass" | "atlas/places"));
+    let requires_authentication =
+        protected_get && matched && matches!(account, oteryn_ui::Account::Anonymous);
+    if requires_authentication && shell.registry.login {
+        return Redirect::to(&format!("/{lang}/login")).into_response();
     }
     let mut chrome = shell.registry.chrome(lang, &path, account);
     customize(&mut chrome);
+    if protected_get && !matched {
+        chrome.alternate_url = format!("/language/{}", chrome.alternate_lang);
+    }
     request.extensions_mut().insert(chrome.clone());
     let browser = accepts_html(&request);
-    let mut response = next.run(request).await;
+    let mut response = if requires_authentication {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response()
+    } else {
+        next.run(request).await
+    };
     // Range offsets describe the original representation.
     if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
         || response.headers().contains_key(header::CONTENT_RANGE)
@@ -581,6 +594,69 @@ mod response_tests {
         routing::get,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn protected_gets_require_authentication_without_disabled_login_redirects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        for login in [false, true] {
+            let mut registry = Registry::default();
+            registry.login = login;
+            let protected = [
+                "account",
+                "account/privacy",
+                "account/journal/reports/notes/export",
+                "panel/items/world/character",
+                "support/tickets",
+                "support/tickets/42",
+                "support/reports",
+                "support/reports/42",
+                "atlas/places",
+            ];
+            let mut app = Router::new();
+            for path in protected {
+                app = app.route(
+                    &format!("/{{lang}}/{path}"),
+                    get(|| async { StatusCode::OK }),
+                );
+            }
+            let app = app.layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry,
+                    sessions: SessionLayer::new(pool.clone()),
+                },
+                middleware,
+            ));
+            for lang in ["pl", "en"] {
+                for path in protected {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::get(format!("/{lang}/{path}")).body(Body::empty())?)
+                        .await?;
+                    if login {
+                        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{lang}/{path}");
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/login")
+                        );
+                    } else {
+                        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{lang}/{path}");
+                        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                        assert!(!response.headers().contains_key(header::LOCATION));
+                        assert!(!response.headers().contains_key(header::SET_COOKIE));
+                    }
+                }
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(format!("/{lang}/pass")).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert!(!response.headers().contains_key(header::LOCATION));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn partial_html_preserves_payload_and_range() -> Result<(), Box<dyn std::error::Error>> {
         const PAGE: &str = "<html><body><main>Feature</main></body></html>";
@@ -723,6 +799,8 @@ mod response_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let pool =
             sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let mut registry = Registry::default();
+        registry.login = true;
         let app = Router::new()
             .route(
                 "/{lang}/cold",
@@ -747,7 +825,7 @@ mod response_tests {
             .route("/{lang}/account/passkeys", get(|| async { StatusCode::OK }))
             .layer(axum::middleware::from_fn_with_state(
                 Shell {
-                    registry: Registry::default(),
+                    registry,
                     sessions: SessionLayer::new(pool),
                 },
                 middleware,

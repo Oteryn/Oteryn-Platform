@@ -630,8 +630,9 @@ async fn postgres_real_wallet_debit_replay_and_disabled_wallet() -> TestResult {
     db.close().await
 }
 
-#[tokio::test]
-async fn postgres_browser_session_csrf_purchase_and_claim() -> TestResult {
+async fn browser_login(
+    db: &Db,
+) -> std::result::Result<(String, String), Box<dyn std::error::Error>> {
     use axum::{
         Extension, Router,
         body::{Body, to_bytes},
@@ -639,14 +640,8 @@ async fn postgres_browser_session_csrf_purchase_and_claim() -> TestResult {
         http::{Request, StatusCode, header},
         routing::get,
     };
-    use oteryn_web::{
-        csrf::CsrfConfig,
-        session::{self, BrowserSession, PrivilegeChange, SessionLayer},
-    };
+    use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
     use tower::ServiceExt;
-    let Some(db) = Db::new().await? else {
-        return Ok(());
-    };
     async fn login(
         State(account): State<Uuid>,
         Extension(session): Extension<BrowserSession>,
@@ -677,6 +672,172 @@ async fn postgres_browser_session_csrf_purchase_and_claim() -> TestResult {
         .ok_or("missing session cookie")?
         .to_owned();
     let csrf = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
+    Ok((cookie, csrf))
+}
+
+#[tokio::test]
+async fn postgres_pass_get_respects_login_and_pass_flags_after_session_expiry() -> TestResult {
+    use axum::{
+        Extension, Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+        routing::get,
+    };
+    use oteryn_web::{
+        chrome::{self, Shell},
+        csrf::CsrfConfig,
+        session::SessionLayer,
+    };
+    use tower::ServiceExt;
+
+    let db = Db::required().await?;
+    let (cookie, _) = browser_login(&db).await?;
+    let session_snapshot = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT row_to_json(s)::text FROM web_sessions s WHERE account_id=$1",
+        )
+        .bind(db.account)
+        .fetch_one(&db.pool)
+    };
+    for expired in [false, true] {
+        if expired {
+            sqlx::query("UPDATE web_sessions SET idle_expires_at=now() WHERE account_id=$1")
+                .bind(db.account)
+                .execute(&db.pool)
+                .await?;
+        }
+        let before = session_snapshot().await?;
+        for (enabled, login) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut registry = oteryn_ui::Registry::default();
+            registry.login = login;
+            registry.section(
+                enabled,
+                "pass",
+                "shell-pass",
+                "pass",
+                oteryn_ui::Group::Play,
+                false,
+            );
+            let app = Router::new()
+                .route(
+                    "/{lang}/",
+                    get(
+                        |Extension(chrome): Extension<oteryn_ui::Chrome>| async move {
+                            oteryn_ui::home(&chrome, &oteryn_ui::HomeData::default())
+                        },
+                    ),
+                )
+                .merge(web::router(
+                    db.pool.clone(),
+                    db.service(),
+                    Flags {
+                        enabled,
+                        paid: false,
+                        rewards: false,
+                    },
+                    CsrfConfig::default(),
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    Shell {
+                        registry,
+                        sessions: SessionLayer::new(db.pool.clone()),
+                    },
+                    chrome::middleware,
+                ));
+            for lang in ["pl", "en"] {
+                let path = format!("/{lang}/pass");
+                let home = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/{lang}/"))
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(home.status(), StatusCode::OK);
+                let html = String::from_utf8(to_bytes(home.into_body(), 100_000).await?.to_vec())?;
+                assert_eq!(
+                    html.contains(&format!("href=\"{path}\"")),
+                    enabled && !expired
+                );
+
+                for session in [None, Some(cookie.as_str())] {
+                    let mut request = Request::get(&path).header(header::ACCEPT, "text/html");
+                    if let Some(session) = session {
+                        request = request.header(header::COOKIE, session);
+                    }
+                    let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+                    let expected = match (enabled, session.is_some() && !expired, login) {
+                        (false, _, _) => StatusCode::NOT_FOUND,
+                        (true, true, _) => StatusCode::OK,
+                        (true, false, true) => StatusCode::SEE_OTHER,
+                        (true, false, false) => StatusCode::UNAUTHORIZED,
+                    };
+                    assert_eq!(
+                        response.status(),
+                        expected,
+                        "{path}, pass={enabled}, login={login}, expired={expired}, cookie={}",
+                        session.is_some()
+                    );
+                    assert!(!response.headers().contains_key(header::SET_COOKIE));
+                    if expected == StatusCode::SEE_OTHER {
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/login")
+                        );
+                    } else {
+                        assert!(!response.headers().contains_key(header::LOCATION));
+                    }
+                    if expected == StatusCode::UNAUTHORIZED {
+                        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    }
+                    if expected != StatusCode::SEE_OTHER {
+                        let html = String::from_utf8(
+                            to_bytes(response.into_body(), 100_000).await?.to_vec(),
+                        )?;
+                        assert!(html.contains(&format!("lang=\"{lang}\"")));
+                        if !enabled {
+                            for disabled_lang in ["pl", "en"] {
+                                assert!(!html.contains(&format!("href=\"/{disabled_lang}/pass\"")));
+                            }
+                            continue;
+                        }
+                        let title = if expected == StatusCode::OK {
+                            web::text(lang, "title")
+                        } else if lang == "pl" {
+                            "Wymagane logowanie".to_owned()
+                        } else {
+                            "Authentication required".to_owned()
+                        };
+                        assert!(html.contains(&title));
+                        if !login {
+                            assert!(!html.contains(&format!("href=\"/{lang}/login\"")));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(session_snapshot().await?, before);
+    }
+    assert_eq!(
+        db.service().progress(db.account, db.season.id).await?,
+        Progress { xp: 0, paid: false }
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_browser_session_csrf_purchase_and_claim() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_web::csrf::CsrfConfig;
+    use tower::ServiceExt;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let (cookie, csrf) = browser_login(&db).await?;
     let ledger = oteryn_wallet::Ledger::new(
         db.pool.clone(),
         oteryn_wallet::WalletFlags { enabled: true },
