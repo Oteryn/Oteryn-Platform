@@ -11,9 +11,18 @@ payments. Apply the portal migrations before enabling the provider.
    - `checkout.session.async_payment_succeeded`
    - `checkout.session.async_payment_failed`
    - `checkout.session.expired`
+   - `charge.succeeded`
+   - `charge.captured`
    - `charge.refunded`
    - `charge.dispute.created`
+   - `charge.dispute.updated`
    - `charge.dispute.closed`
+   - `charge.dispute.funds_withdrawn`
+   - `charge.dispute.funds_reinstated`
+
+   Follow the [Stripe evidence and recovery rehearsal](../crates/payments/PAYMENT_PROVIDER_QUALIFICATION.md#stripe-evidence-and-recovery-rehearsal).
+   Checkout completion needs matching charge capture evidence before it can
+   credit the wallet.
 
 2. Mount the owner's two secret files read-only, readable by the portal process.
    For example, set `OTERYN_STRIPE_SECRET_KEY_FILE=/run/secrets/stripe_secret_key`
@@ -29,11 +38,13 @@ payments. Apply the portal migrations before enabling the provider.
    test credentials and test events. The existing sandbox takes precedence when
    enabled in either environment. Its account-only browser checkout stays scoped
    to that sandbox.
-4. After owner approval, set `OTERYN_STRIPE_ENABLED=true` and restart the portal.
+4. Set `OTERYN_STRIPE_MERCHANT_ACCOUNT` to the exact Stripe account ID.
+   Enable `OTERYN_COIN_MATURITY_ENABLED` and configure
+   `OTERYN_COIN_MATURITY_METHOD_HOLDS` as described in the rehearsal.
+5. After owner approval, set `OTERYN_STRIPE_ENABLED=true` and restart the portal.
    The native coin order URL leads to Stripe Checkout after payer sign-in.
    Success and cancel return to the portal's order status. Wallet credit and
-   maturity follow the verified paid event. The maturity policy uses
-   `stripe:checkout` with the existing hold configuration and no trust shortcut.
+   maturity follow verified capture evidence and the configured method hold.
 
 ## Reconciliation
 
@@ -48,12 +59,11 @@ payments. Apply the portal migrations before enabling the provider.
   dispute whose PaymentIntent is still unbound gets a retryable response.
   Use a Stripe account dedicated to portal Checkout so unrelated charges
   do not produce unresolved deliveries.
-- Amount or currency mismatches and partial refunds or disputes require review.
-  The portal's existing reversal operates on a full purchase only. An opened
-  chargeback and a lost closure use that existing reversal, once per purchase.
-  A won closure is audited for review and suppresses a late opening of the same
-  dispute. If a reversal already occurred, staff must reconcile the recovered
-  funds because the existing purchase flow has no automatic reinstatement.
+- Review amount or currency mismatches and overlapping provider movements
+  whose principal cannot be verified. An open dispute blocks new voluntary
+  refund bookings for that capture. A verified late win compensates the
+  recorded dispute clawback while preserving any separate refund. Staff
+  retain the existing authority to review and release purchase holds.
 - Keep the configured endpoint active while outstanding sessions, refunds, or
   disputes still need processing. Disabling the Stripe flag stops both Checkout
   and Stripe webhook intake. Resume deliveries after restoring configuration.

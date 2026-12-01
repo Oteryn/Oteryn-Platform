@@ -170,6 +170,56 @@ pub async fn credit_sale_in(
     snapshot(db, capture, seller, Some(as_of)).await
 }
 
+/// A verified provider reinstatement returns the original debit's allocations
+/// through the Wallet debt and maturity rules. Repaid debt without a debit
+/// allocation returns through the ordinary credit path.
+pub async fn restore_chargeback_in(
+    db: &mut PgConnection,
+    account: Uuid,
+    source: Uuid,
+    debit: Option<Uuid>,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 {
+        return Err(Refusal::InvalidAmount.into());
+    }
+    ledger::lock(db, account).await?;
+    if let Some(debit) = debit {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT FROM wallet_operations WHERE id=$1 AND account_id=$2 AND kind='adjustment'
+                   AND reason IN ('coin-purchase-reversal','bazaar-seller-chargeback') AND amount<=-$3
+             )",
+        )
+        .bind(debit)
+        .bind(account)
+        .bind(coins)
+        .fetch_one(&mut *db)
+        .await?;
+        if !valid {
+            return Err(Refusal::TransferStateUnknown.into());
+        }
+    }
+    let operation = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'adjustment',$2,$3,$4,'stripe-dispute-reinstatement')",
+    )
+    .bind(operation)
+    .bind(account)
+    .bind(coins)
+    .bind(source)
+    .execute(&mut *db)
+    .await?;
+    let as_of = clock(db).await?;
+    if let Some(debit) = debit {
+        crate::maturity::restore(db, account, operation, debit, coins, 0, as_of).await?;
+    } else {
+        ledger::credit(db, operation, account, coins).await?;
+    }
+    snapshot(db, operation, account, Some(as_of)).await
+}
+
 /// Charge a seller only from the identified tranche. The caller records
 /// the remaining liability as coin debt in the same transaction.
 pub async fn claw_back_in(

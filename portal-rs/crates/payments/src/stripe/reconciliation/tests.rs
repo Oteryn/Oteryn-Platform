@@ -15,12 +15,22 @@ const MERCHANT: &str = "acct_fixture";
 struct StripeMock {
     calls: AtomicUsize,
     bad_merchant: AtomicBool,
+    fail_verification: AtomicBool,
+    transition_at: Option<i64>,
+    late_settled: AtomicBool,
+    wrong_refund_binding: AtomicBool,
+    oversized_continuation: bool,
+    require_single: bool,
     prevented: AtomicBool,
+    late_dispute: bool,
     unavailable: AtomicBool,
     fail_charge_continuation: AtomicBool,
     refuse_charge_restart: AtomicBool,
     charge_count: usize,
+    gap_capture_at: Option<i64>,
     repeat_page: bool,
+    late_created_at: Option<i64>,
+    late_terminal: AtomicBool,
 }
 
 fn charge(id: &str, amount: i64, refunded: i64) -> Value {
@@ -42,6 +52,9 @@ impl Transport for StripeMock {
                 form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
             let list = |data| json!({"data": data, "has_more": false});
             let reply = match request.uri().path() {
+                "/v1/account" if self.fail_verification.load(Ordering::Relaxed) => {
+                    return Err(Error::Unavailable);
+                }
                 "/v1/account" => {
                     json!({"id": if self.bad_merchant.load(Ordering::Relaxed) { "acct_other" } else { MERCHANT }})
                 }
@@ -50,12 +63,32 @@ impl Transport for StripeMock {
                         query.contains_key("created[gte]") && query.contains_key("created[lt]")
                     );
                     let continued = query.contains_key("starting_after");
+                    let limit = query["limit"]
+                        .parse::<usize>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    if (self.oversized_continuation && continued && limit > 12)
+                        || self.require_single
+                    {
+                        return Err(Error::ProviderResponseTooLarge);
+                    }
                     if (continued && self.fail_charge_continuation.load(Ordering::Relaxed))
                         || (!continued && self.refuse_charge_restart.load(Ordering::Relaxed))
                     {
                         return Err(Error::Unavailable);
                     }
-                    if self.charge_count > 0 {
+                    if let Some(captured_at) = self.gap_capture_at {
+                        let first: i64 = query["created[gte]"]
+                            .parse()
+                            .map_err(|_| Error::InvalidInput)?;
+                        let end: i64 = query["created[lt]"]
+                            .parse()
+                            .map_err(|_| Error::InvalidInput)?;
+                        list(if (first..end).contains(&captured_at) {
+                            vec![charge("outage_capture", 499, 0)]
+                        } else {
+                            vec![]
+                        })
+                    } else if self.charge_count > 0 {
                         let offset = if let Some(cursor) = query.get("starting_after") {
                             cursor
                                 .strip_prefix("ch_bulk_")
@@ -66,7 +99,7 @@ impl Transport for StripeMock {
                             0
                         };
                         let start = if self.repeat_page { 0 } else { offset };
-                        let end = (start + 50).min(self.charge_count);
+                        let end = (start + limit).min(self.charge_count);
                         let rows: Vec<_> = (start..end)
                             .map(|i| charge(&format!("bulk_{i}"), 499, 0))
                             .collect();
@@ -78,14 +111,98 @@ impl Transport for StripeMock {
                         json!({"data":[charge("match", 499, 0), charge("mismatch", 699, 0)], "has_more":true})
                     }
                 }
+                "/v1/refunds" | "/v1/disputes" if self.transition_at.is_some() => {
+                    assert!(query.contains_key("created[gte]"));
+                    let start = query["created[gte]"]
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    list(if Some(start) == self.transition_at {
+                        if request.uri().path() == "/v1/refunds" {
+                            vec![json!({"id":"re_late","charge":"ch_older","status":"pending"})]
+                        } else {
+                            vec![
+                                json!({"id":"dp_match","charge":"ch_match","amount":499,
+                                    "currency":"pln","status":"needs_response","livemode":false}),
+                                json!({"id":"dp_pending","charge":"ch_mismatch","amount":499,
+                                    "currency":"pln","status":"lost","livemode":false}),
+                            ]
+                        }
+                    } else {
+                        vec![]
+                    })
+                }
+                "/v1/refunds/re_late" if self.transition_at.is_some() => json!({
+                    "id":"re_late","status":"succeeded",
+                    "charge":if self.wrong_refund_binding.load(Ordering::Relaxed) {
+                        "ch_wrong"
+                    } else {
+                        "ch_older"
+                    }
+                }),
+                "/v1/disputes/dp_match" if self.transition_at.is_some() => json!({
+                    "id":"dp_match","charge":"ch_match","amount":499,
+                    "currency":"pln","status":"lost","livemode":false
+                }),
+                "/v1/charges/ch_mismatch" => charge("mismatch", 499, 0),
+                "/v1/payouts" if self.transition_at.is_some() => list(vec![]),
+                "/v1/charges/ch_older" if self.transition_at.is_some() => charge(
+                    "older",
+                    499,
+                    if self.late_settled.load(Ordering::Relaxed) {
+                        250
+                    } else {
+                        200
+                    },
+                ),
                 "/v1/refunds" if self.unavailable.load(Ordering::Relaxed) => {
                     return Err(Error::Unavailable);
                 }
+                "/v1/refunds" if self.late_created_at.is_some() => {
+                    let start = query["created[gte]"]
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    let end = query["created[lt]"]
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    list(
+                        if self
+                            .late_created_at
+                            .is_some_and(|created| (start..end).contains(&created))
+                        {
+                            vec![json!({"id":"re_late","charge":"ch_match","status":"pending"})]
+                        } else {
+                            vec![]
+                        },
+                    )
+                }
+                "/v1/refunds/re_late" if self.late_created_at.is_some() => json!({
+                    "id":"re_late","charge":"ch_match","status":
+                        if self.late_terminal.load(Ordering::Relaxed) { "succeeded" } else { "pending" }
+                }),
+                "/v1/charges/ch_match" if self.late_created_at.is_some() => {
+                    charge("match", 499, 126)
+                }
+                "/v1/charges/ch_match" => charge("match", 499, 0),
+                "/v1/disputes/dp_match" if self.late_created_at.is_some() => json!({
+                    "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln",
+                    "status":if self.late_terminal.load(Ordering::Relaxed) { "lost" } else { "needs_response" },
+                    "livemode":false
+                }),
+                "/v1/disputes/dp_pending" if self.late_created_at.is_some() => json!({
+                    "id":"dp_pending","charge":"ch_mismatch","amount":499,"currency":"pln",
+                    "status":"lost","livemode":false
+                }),
+                "/v1/disputes" if self.late_created_at.is_some() => list(vec![]),
                 "/v1/refunds" => list(vec![
                     json!({"id":"re_match","charge":"ch_older","status":"succeeded"}),
                 ]),
                 "/v1/charges/ch_missing" => return Err(Error::NotFound),
                 "/v1/charges/ch_older" => charge("older", 499, 200),
+                "/v1/disputes" if self.late_dispute => list(vec![]),
+                "/v1/disputes/dp_match" if self.late_dispute => json!({
+                    "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln",
+                    "status":"lost","livemode":false,
+                }),
                 "/v1/disputes" => list(vec![
                     json!({
                         "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln","status":if self.prevented.load(Ordering::Relaxed) { "prevented" } else { "needs_response" },"livemode":false,
@@ -196,6 +313,22 @@ async fn fixture(pool: &PgPool, window: Window) -> TestResult {
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'fixture',499,'PLN')",
             ).bind(ENVIRONMENT).bind(MERCHANT).bind(&event).bind(dispute).bind(order).bind(payer)
              .bind(format!("ch_{name}")).bind(date).bind(status).execute(pool).await?;
+            if name == "mismatch" {
+                // The older state arrived in the same provider second and
+                // has an event ID that sorts after the terminal revision.
+                sqlx::query(
+                    "INSERT INTO stripe_verified_events(environment,merchant,event_id,kind,body_sha256)
+                     VALUES ($1,$2,'evt_z_open','charge.dispute.updated',decode(repeat('00',32),'hex'))",
+                )
+                .bind(ENVIRONMENT).bind(MERCHANT).execute(pool).await?;
+                sqlx::query(
+                    "INSERT INTO stripe_dispute_revisions (environment,merchant,event_id,dispute_id,
+                        order_id,payer,capture_id,provider_time,status,reason,minor_units,currency)
+                     VALUES ($1,$2,'evt_z_open',$3,$4,$5,'ch_mismatch',$6,'open','fixture',499,'PLN')",
+                )
+                .bind(ENVIRONMENT).bind(MERCHANT).bind(dispute).bind(order).bind(payer).bind(date)
+                .execute(pool).await?;
+            }
         }
         if name == "older" {
             sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES ($1)")
@@ -221,11 +354,8 @@ async fn fixture(pool: &PgPool, window: Window) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_replay() -> TestResult
-{
+async fn reconciliation_database() -> TestResult<(PgPool, PgPool, String)> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("stripe_reconciliation_{}", Uuid::now_v7().simple());
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
@@ -245,6 +375,14 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    Ok((root, pool, schema))
+}
+
+#[tokio::test]
+async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_replay() -> TestResult
+{
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
     let end: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&pool)
         .await?;
@@ -444,7 +582,7 @@ async fn reconciliation_reads_past_twenty_pages_and_refuses_a_repeated_cursor() 
         start: end - Duration::days(3),
         end,
     };
-    let records = provider.list_facts(window, None).await?;
+    let records = provider.list_facts(window, None).await?.facts;
     assert_eq!(records.keys().filter(|key| key.0 == "charge").count(), 1001);
     assert!(records.contains_key(&("charge", "ch_bulk_1000".into())));
     provider.transport = Arc::new(StripeMock {
@@ -457,4 +595,325 @@ async fn reconciliation_reads_past_twenty_pages_and_refuses_a_repeated_cursor() 
         Err(Error::Unavailable)
     ));
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_round_two_reconciliation_bridges_outage_from_completed_window() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let end: OffsetDateTime =
+        sqlx::query_scalar("SELECT date_trunc('hour',clock_timestamp(),'UTC') - interval '5 days'")
+            .fetch_one(&pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO payment_reconciliation_runs(environment,merchant,window_start,window_end)
+         VALUES ($1,$2,$3,$4),
+                ($1,'acct_other',$3 + interval '4 days',$4 + interval '4 days')",
+    )
+    .bind(ENVIRONMENT)
+    .bind(MERCHANT)
+    .bind(end - Duration::days(3))
+    .bind(end)
+    .execute(&pool)
+    .await?;
+    let job = Reconciliation(StripeProvider {
+        pool: pool.clone(),
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport: Arc::new(StripeMock {
+            gap_capture_at: Some((end + Duration::days(1)).unix_timestamp()),
+            ..StripeMock::default()
+        }),
+    });
+
+    job.run().await?;
+    let bridged: (OffsetDateTime, OffsetDateTime, String) = sqlx::query_as(
+        "SELECT run.window_start,run.window_end,d.reason
+         FROM payment_reconciliation_discrepancies d JOIN payment_reconciliation_runs run
+             ON run.id=d.first_run_id WHERE d.reference='ch_outage_capture' AND d.merchant=$1",
+    )
+    .bind(MERCHANT)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        bridged,
+        (end, end + Duration::days(3), "missing_local".into())
+    );
+    job.run().await?;
+    let following: (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "SELECT window_start,window_end FROM payment_reconciliation_runs
+         WHERE environment=$1 AND merchant=$2 ORDER BY window_end DESC LIMIT 1",
+    )
+    .bind(ENVIRONMENT)
+    .bind(MERCHANT)
+    .fetch_one(&pool)
+    .await?;
+    assert!(following.0 <= bridged.1 && following.1 > bridged.1);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_round_three_reconciliation_rechecks_old_open_disputes_and_pending_refunds()
+-> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let end: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let old = Window {
+        start: end - Duration::days(17),
+        end: end - Duration::days(14),
+    };
+    fixture(&pool, old).await?;
+    let mock = Arc::new(StripeMock {
+        late_created_at: Some((old.end - Duration::hours(2)).unix_timestamp()),
+        ..StripeMock::default()
+    });
+    let job = Reconciliation(StripeProvider {
+        pool: pool.clone(),
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport: mock.clone(),
+    });
+    job.scan(old).await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stripe_reconciliation_pending_refunds")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(count, 1);
+    let late_findings = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT reference,reason FROM payment_reconciliation_discrepancies
+         WHERE (kind, reference) IN (('dispute','dp_match'),('refund','ch_match'))
+         ORDER BY reference",
+        )
+        .fetch_all(&pool)
+    };
+    assert!(late_findings().await?.is_empty());
+    mock.late_terminal.store(true, Ordering::Relaxed);
+    job.scan(Window {
+        start: end - Duration::days(3),
+        end,
+    })
+    .await?;
+    assert_eq!(
+        late_findings().await?,
+        [
+            ("ch_match".into(), "missing_local".into()),
+            ("dp_match".into(), "status_mismatch".into()),
+        ]
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stripe_reconciliation_pending_refunds")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(count, 0);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn round_three_reconciliation_reduces_oversized_pages_without_skipping_the_cursor()
+-> TestResult {
+    let mut provider = mock_provider(
+        PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?,
+        Arc::new(StripeMock {
+            charge_count: 83,
+            oversized_continuation: true,
+            ..StripeMock::default()
+        }),
+    );
+    let window = Window {
+        start: OffsetDateTime::UNIX_EPOCH,
+        end: OffsetDateTime::UNIX_EPOCH + Duration::days(3),
+    };
+    let facts = provider.list_facts(window, None).await?.facts;
+    for i in 0..83 {
+        assert!(facts.contains_key(&("charge", format!("ch_bulk_{i}"))));
+    }
+    assert_eq!(facts.keys().filter(|key| key.0 == "charge").count(), 83);
+    provider.transport = Arc::new(StripeMock {
+        require_single: true,
+        ..StripeMock::default()
+    });
+    assert!(matches!(
+        provider.list_facts(window, None).await,
+        Err(Error::Unavailable)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_round_three_reconciliation_resumes_before_first_provider_page() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let original: OffsetDateTime =
+        sqlx::query_scalar("SELECT date_trunc('hour',clock_timestamp(),'UTC') - interval '7 days'")
+            .fetch_one(&pool)
+            .await?;
+    let remote = Arc::new(StripeMock {
+        fail_verification: AtomicBool::new(true),
+        gap_capture_at: Some((original + Duration::hours(1)).unix_timestamp()),
+        ..StripeMock::default()
+    });
+    let job = Reconciliation(mock_provider(pool.clone(), remote.clone()));
+    assert!(matches!(
+        job.scan(Window {
+            start: original,
+            end: original + Duration::days(3)
+        })
+        .await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(remote.calls.load(Ordering::Relaxed), 1);
+    remote.fail_verification.store(false, Ordering::Relaxed);
+    job.run().await?;
+    let start: OffsetDateTime = sqlx::query_scalar(
+        "SELECT r.window_start FROM payment_reconciliation_runs r
+         JOIN payment_reconciliation_discrepancies d ON d.first_run_id=r.id
+         WHERE d.reference='ch_outage_capture' AND d.reason='missing_local'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(start, original);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_round_three_reconciliation_revisits_old_open_disputes_and_pending_refunds()
+-> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let first = Window {
+        start: OffsetDateTime::UNIX_EPOCH + Duration::days(60),
+        end: OffsetDateTime::UNIX_EPOCH + Duration::days(63),
+    };
+    let later = Window {
+        start: first.start + Duration::days(7),
+        end: first.end + Duration::days(7),
+    };
+    fixture(&pool, first).await?;
+    let remote = Arc::new(StripeMock {
+        transition_at: Some(first.start.unix_timestamp()),
+        ..StripeMock::default()
+    });
+    let job = Reconciliation(mock_provider(pool.clone(), remote.clone()));
+    job.scan(first).await?;
+    remote.late_settled.store(true, Ordering::Relaxed);
+    remote.wrong_refund_binding.store(true, Ordering::Relaxed);
+    assert!(matches!(job.scan(later).await, Err(Error::Unavailable)));
+    remote.wrong_refund_binding.store(false, Ordering::Relaxed);
+    job.scan(later).await?;
+    let results: Vec<(String, String)> = sqlx::query_as(
+        "SELECT d.reference,d.reason FROM payment_reconciliation_discrepancies d
+         JOIN payment_reconciliation_runs r ON r.id=d.first_run_id WHERE r.window_start=$1
+         ORDER BY d.reference",
+    )
+    .bind(later.start)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        results,
+        [
+            ("ch_older".into(), "amount_mismatch".into()),
+            ("dp_match".into(), "status_mismatch".into()),
+        ],
+    );
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stripe_reconciliation_pending_refunds")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pending, 0);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_revisits_old_open_dispute_by_id() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let now = OffsetDateTime::now_utc();
+    fixture(
+        &pool,
+        Window {
+            start: now - Duration::days(33),
+            end: now - Duration::days(30),
+        },
+    )
+    .await?;
+    let mock = Arc::new(StripeMock {
+        late_dispute: true,
+        ..StripeMock::default()
+    });
+    let job = Reconciliation(StripeProvider {
+        pool: pool.clone(),
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport: mock.clone(),
+    });
+    let window = Window {
+        start: now - Duration::days(3),
+        end: now,
+    };
+    let discrepancy = || {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT reason,local_evidence->'fact'->>'status',provider_evidence->'fact'->>'status'
+         FROM payment_reconciliation_discrepancies WHERE reference='dp_match'",
+        )
+        .fetch_optional(&pool)
+    };
+    mock.bad_merchant.store(true, Ordering::Relaxed);
+    assert!(matches!(job.scan(window).await, Err(Error::InvalidInput)));
+    assert!(discrepancy().await?.is_none());
+    mock.bad_merchant.store(false, Ordering::Relaxed);
+    job.scan(window).await?;
+    assert_eq!(
+        discrepancy().await?,
+        Some(("status_mismatch".into(), "open".into(), "lost".into()))
+    );
+    job.scan(window).await?;
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+fn mock_provider(pool: PgPool, transport: Arc<StripeMock>) -> StripeProvider {
+    StripeProvider {
+        pool,
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport,
+    }
 }

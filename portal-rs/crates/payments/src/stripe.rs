@@ -25,6 +25,8 @@ use transport::{HttpTransport, Transport};
 
 pub(crate) const NAME: &str = "stripe";
 pub(crate) const METHOD: &str = "stripe:checkout";
+/// BLIK and PLN-settled Stripe charges require at least 2.00 PLN.
+pub(crate) const MIN_PLN_MINOR_UNITS: i64 = 200;
 
 #[derive(Clone)]
 pub struct StripeProvider {
@@ -73,20 +75,50 @@ struct Session {
 impl StripeProvider {
     /// The caller gives the configured sandbox precedence. Stripe requires an
     /// explicit flag, both secret files, an HTTPS origin and a PLN catalogue.
-    /// Checkout admission and the provider-to-ledger scan share the same gates.
+    /// This configures new checkout issuance.
     pub fn configured_checkout(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<(CoinSettings, Self)> {
-        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true")
-            || CoinSettings::from_lookup(&lookup).enabled
-        {
+        if !Self::selected(&lookup) {
             return None;
         }
         Self::configured(pool, lookup)
     }
 
+    fn selected(lookup: impl Fn(&str) -> Option<String>) -> bool {
+        lookup("OTERYN_PAYMENTS_ENABLED").as_deref() == Some("true")
+            && !CoinSettings::from_lookup(lookup).enabled
+    }
+
     pub fn configured(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<(CoinSettings, Self)> {
+        let packages = Self::sale_packages(&lookup)?;
+        let (mut settings, provider) = Self::configured_settlement(pool, lookup)?;
+        settings.packages = packages;
+        Some((settings, provider))
+    }
+
+    fn sale_packages(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Vec<crate::coin::PackageDef>> {
+        let packages = parse_packages(&lookup("PORTAL_COIN_PACKAGES")?)?;
+        if packages.is_empty()
+            || packages.iter().any(|p| {
+                p.price.currency != "PLN"
+                    || p.price.exponent != 2
+                    || p.price.minor_units < MIN_PLN_MINOR_UNITS
+            })
+        {
+            return None;
+        }
+        Some(packages)
+    }
+
+    /// Authenticate ongoing Stripe obligations independently of the sale catalogue.
+    pub fn configured_settlement(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<(CoinSettings, Self)> {
@@ -116,19 +148,11 @@ impl StripeProvider {
         }
         let origin = lookup("OTERYN_PUBLIC_ORIGIN")
             .filter(|origin| origin.starts_with("https://") && valid_origin(origin))?;
-        let packages = parse_packages(&lookup("PORTAL_COIN_PACKAGES")?)?;
-        if packages.is_empty()
-            || packages
-                .iter()
-                .any(|p| p.price.currency != "PLN" || p.price.exponent != 2)
-        {
-            return None;
-        }
         let environment = format!("stripe:{environment}");
         Some((
             CoinSettings {
                 enabled: true,
-                packages,
+                packages: Vec::new(),
                 origin: origin.clone(),
                 environment: environment.clone(),
             },
@@ -143,6 +167,22 @@ impl StripeProvider {
                 transport: Arc::new(HttpTransport::new().ok()?),
             },
         ))
+    }
+
+    /// Keep existing orders accessible with settlement credentials when sales
+    /// are paused. Live issuance remains closed pending method-bound quotes.
+    pub fn configured_coin_purchases(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<(CoinSettings, Self)> {
+        if !Self::selected(&lookup) {
+            return None;
+        }
+        let (mut settings, provider) = Self::configured_settlement(pool, &lookup)?;
+        if !provider.live {
+            settings.packages = Self::sale_packages(lookup).unwrap_or_default();
+        }
+        Some((settings, provider))
     }
 
     pub(crate) fn merchant(&self) -> Option<&str> {
@@ -234,7 +274,7 @@ impl StripeProvider {
         self.request_with_status(method, resource, operation, body)
             .await
             .map_err(|error| match error {
-                Error::NotFound => Error::Unavailable,
+                Error::NotFound | Error::ProviderResponseTooLarge => Error::Unavailable,
                 other => other,
             })
     }
@@ -396,7 +436,7 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        match self.refund_outcome(intent_id, amount, None).await? {
+        match self.refund_outcome(intent_id, amount, None, false).await? {
             RefundOutcome::Paid(reference) => Ok(reference),
             RefundOutcome::Refused(_) | RefundOutcome::Superseded(_) => {
                 Err(Error::IllegalTransition)
@@ -418,6 +458,7 @@ impl StripeProvider {
         intent_id: Uuid,
         amount: &Amount,
         request: Option<Uuid>,
+        tagged: bool,
     ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
@@ -429,7 +470,15 @@ impl StripeProvider {
                    SELECT FROM wallet_lot_allocations a
                    JOIN wallet_operations w ON w.id=a.operation_id AND w.reference_id=o.id
                       AND w.account_id=o.payer_account_id AND w.reason='coin-purchase-refund'
-                   WHERE a.purchase_id=o.id AND floor(i.amount::numeric * (-w.amount) / o.coins)=$2
+                   WHERE a.purchase_id=o.id AND w.amount=-a.coins
+                     AND (($6::uuid IS NULL AND floor(i.amount::numeric * a.coins / o.coins)=$2)
+                          OR (w.id=$6 AND EXISTS (
+                              SELECT FROM audit_log a WHERE a.request_id=w.id AND a.target=o.id::text
+                                AND a.action='coin_purchase.refund_queued'
+                                AND (a.after->>'coins')::bigint=-w.amount
+                                AND (a.after->'amount'->>'minor_units')::bigint=$2
+                                AND a.after->'amount'->>'currency'=$3
+                          )))
                ) OR ($5::text IS NOT NULL AND i.amount=$2 AND EXISTS (
                    SELECT FROM stripe_pre_credit_refunds p
                    WHERE p.order_id=o.id AND p.request_id=$6 AND p.outcome IS NULL
@@ -458,7 +507,7 @@ impl StripeProvider {
             fields
                 .append_pair("payment_intent", &intent)
                 .append_pair("amount", &amount.minor_units.to_string());
-            if let Some(request) = request {
+            if let Some(request) = request.filter(|_| tagged) {
                 fields.append_pair("metadata[oteryn_refund]", &request.to_string());
             }
             fields.finish()
@@ -491,7 +540,7 @@ impl StripeProvider {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Deserialize)]
 struct Refund {
@@ -511,7 +560,8 @@ impl StripeProvider {
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-    ) -> Result<(i64, RefundOutcome), Error> {
+        closed_dispute: Option<String>,
+    ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -566,8 +616,8 @@ impl StripeProvider {
                         "failed" | "canceled" => RefundOutcome::Refused(row.id.clone()),
                         _ => return Err(Error::Unavailable),
                     });
-                } else if !tagged
-                    && row.amount == refund.amount.minor_units
+                } else if ((!tagged || closed_dispute.is_some())
+                    && row.amount == refund.amount.minor_units)
                     && !matches!(row.status.as_str(), "failed" | "canceled")
                 {
                     ambiguous = true;
@@ -586,16 +636,20 @@ impl StripeProvider {
                 let full = succeeded == capture.principal;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {
-                        RefundOutcome::Superseded(reference)
+                        Some(RefundOutcome::Superseded(reference))
                     }
-                    (Some(outcome), _, _) => outcome,
-                    (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (Some(outcome), _, _) => Some(outcome),
+                    (None, true, _) => return Err(Error::Unavailable),
+                    (None, false, Some(reference)) if full => {
+                        Some(RefundOutcome::Superseded(reference))
+                    }
                     (None, false, Some(reference))
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
-                        RefundOutcome::Refused(reference)
+                        Some(RefundOutcome::Refused(reference))
                     }
-                    _ => return Err(Error::Unavailable),
+                    (None, false, None) => closed_dispute.map(RefundOutcome::Refused),
+                    _ => None,
                 };
                 return Ok((succeeded, outcome));
             }

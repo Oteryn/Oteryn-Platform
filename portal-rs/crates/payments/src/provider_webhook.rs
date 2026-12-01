@@ -404,9 +404,10 @@ impl ProviderWebhook {
         envelope: &Envelope,
         reversal: &Reversal,
     ) -> Result<Option<Outcome>, Error> {
-        let intent: Option<Uuid> = sqlx::query_scalar("SELECT i.id FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id WHERE i.provider=$1 AND i.provider_reference=$2")
+        let intent: Option<Uuid> = sqlx::query_scalar("SELECT i.id FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id WHERE i.provider=$1 AND i.provider_reference=$2 AND o.environment=$3")
             .bind(self.signer.name())
             .bind(&reversal.order_reference)
+            .bind(self.coins.environment())
             .fetch_optional(&mut **tx)
             .await?;
         let Some(intent_id) = intent else {

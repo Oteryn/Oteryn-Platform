@@ -249,6 +249,7 @@ struct CheckoutPage {
     locale: Locale,
     browser: bool,
     review: bool,
+    retry_credit: bool,
     csrf: String,
     order_id: Uuid,
     coins: i64,
@@ -256,7 +257,7 @@ struct CheckoutPage {
     state: String,
     awaiting: bool,
     sandbox: bool,
-    refundable: bool,
+    refundable_coins: i64,
     refund_request: Uuid,
 }
 
@@ -328,17 +329,11 @@ async fn page(
             .into_response();
     };
     let returned = query.return_mode(stripe).is_some();
-    let result = if returned {
-        // A browser return only displays the local state. Stripe's signed
-        // webhook is the authority for both payment and failure.
-        service.checkout_status(account, order).await
-    } else {
-        service.checkout(account, order).await
-    };
-    let order = match result {
-        Ok(order) => order,
-        Err(error) => return refusal(error),
-    };
+    let (order, same_environment) =
+        match service.checkout_for_browser(account, order, returned).await {
+            Ok(order) => order,
+            Err(error) => return refusal(error),
+        };
     if stripe
         && !returned
         && let Some(url) = &order.checkout_url
@@ -349,21 +344,30 @@ async fn page(
     let Ok(csrf) = session.csrf_token().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let sandbox = !stripe && order.sandbox;
+    let sandbox = !stripe && same_environment;
+    let refundable_coins = if same_environment {
+        match service.refundable_coins(account, order.order_id).await {
+            Ok(coins) => coins,
+            Err(error) => return refusal(error),
+        }
+    } else {
+        0
+    };
     oteryn_web::render(&CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
+        retry_credit: sandbox
+            && order.state == OrderState::Processing
+            && order.review_required
+            && order.receipt_id.is_none(),
         csrf,
         order_id: order.order_id,
         coins: order.coins,
         price: order.price.display_in(locale.0),
         state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
-        refundable: service.refunds_enabled()
-            && order.state == OrderState::Paid
-            && order.code == OrderState::Paid.code()
-            && !order.review_required,
+        refundable_coins,
         refund_request: oteryn_core::new_id(),
         sandbox,
     })
@@ -403,12 +407,15 @@ async fn act(
             Err(error) => refund_refusal(locale, error),
         };
     }
-    let paid = match decision.action.as_str() {
-        "pay" => true,
-        "fail" => false,
+    let result = match decision.action.as_str() {
+        "pay" | "fail" => service
+            .sandbox_complete(account, order, decision.action == "pay")
+            .await
+            .map(|_| ()),
+        "retry_credit" => service.sandbox_reconcile(account, order).await,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    match service.sandbox_complete(account, order, paid).await {
+    match result {
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
         Err(error) => refusal(error),
     }

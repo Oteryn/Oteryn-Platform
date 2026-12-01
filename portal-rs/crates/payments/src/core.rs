@@ -18,6 +18,8 @@ pub enum Error {
     /// Account authority could not be read (timeout, storage error); retryable, never a denial.
     #[error("account state unavailable")]
     Unavailable,
+    #[error("provider response exceeded the size limit")]
+    ProviderResponseTooLarge,
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
 }

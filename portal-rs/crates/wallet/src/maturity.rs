@@ -582,11 +582,14 @@ pub(crate) async fn disposition(
              RETURNING position,purchase_id,coins
          )
          SELECT d.purchase_id,d.coins,
-                (COALESCE(i.state IN ('refunded','chargeback'),false) OR (r.id IS NOT NULL AND NOT r.partial)) AS reversed,
+                (COALESCE(i.state IN ('refunded','chargeback'),false) OR (r.id IS NOT NULL AND NOT r.partial AND reinstated.order_id IS NULL)) AS reversed,
                 COALESCE(r.outcome IN ('debited','held'),false) AS recovery_recorded
          FROM disposition d LEFT JOIN wallet_purchase_lots l USING (purchase_id)
          LEFT JOIN payment_intents i ON i.id=l.credit_operation_id
          LEFT JOIN coin_purchase_reversals r ON r.order_id=l.purchase_id
+         LEFT JOIN LATERAL (
+             SELECT order_id FROM stripe_dispute_reinstatements WHERE order_id=l.purchase_id LIMIT 1
+         ) reinstated ON true
          ORDER BY l.matures_at>$4 DESC NULLS LAST,d.position",
     )
     .bind(source)

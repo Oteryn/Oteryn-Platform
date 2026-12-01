@@ -35,6 +35,13 @@ pub struct Flags {
 
 /// Route construction keeps the feature absent by default, including receipts.
 pub fn router(pool: PgPool, flags: Flags) -> Router {
+    let refunds = refund_surface(&pool, |key| std::env::var(key).ok());
+    router_with_refunds(pool, flags, refunds)
+}
+
+type RefundSurface = Option<(String, &'static str)>;
+
+fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
@@ -47,6 +54,7 @@ pub fn router(pool: PgPool, flags: Flags) -> Router {
             oteryn_web::session::middleware,
         ))
         .layer(middleware::from_fn(private_response))
+        .layer(Extension(refunds))
         .with_state(pool)
 }
 
@@ -348,25 +356,39 @@ struct Entry {
     payment: Option<Uuid>,
     refund_checkout: Option<String>,
 }
+fn refund_surface(pool: &PgPool, lookup: impl Fn(&str) -> Option<String>) -> RefundSurface {
+    if lookup("OTERYN_REFUNDS_ENABLED").as_deref() != Some("true") {
+        return None;
+    }
+    let sandbox = crate::coin::CoinSettings::from_lookup(&lookup);
+    if sandbox.enabled {
+        return Some((sandbox.environment, "test"));
+    }
+    let (settings, _) = crate::stripe::StripeProvider::configured_checkout(pool.clone(), lookup)?;
+    Some((settings.environment, "stripe"))
+}
+
 async fn entries(
     pool: &PgPool,
     account: Uuid,
     page: u32,
     locale: Locale,
+    refunds: Option<(&str, &str)>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let show_refunds = std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true");
+    let (environment, provider) = refunds.unzip();
     let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
         CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
              WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
-        CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
-             THEN o.id END AS refund_order
+        (SELECT l.order_id FROM refundable_coin_purchase_lots l
+         WHERE l.order_id=o.id AND l.environment=$3 AND l.provider=$4) AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
-        .bind(account).bind(i64::from(page - 1) * 20).fetch_all(pool).await?;
+        .bind(account).bind(i64::from(page - 1) * 20)
+        .bind(environment).bind(provider).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
             Ok(Entry {
@@ -381,12 +403,9 @@ async fn entries(
                 date: row.try_get::<OffsetDateTime, _>("created_at")?.to_string(),
                 receipt: row.try_get("receipt")?,
                 payment: None,
-                refund_checkout: if show_refunds {
-                    row.try_get::<Option<Uuid>, _>("refund_order")?
-                        .map(crate::coin::checkout_path)
-                } else {
-                    None
-                },
+                refund_checkout: row
+                    .try_get::<Option<Uuid>, _>("refund_order")?
+                    .map(|id| format!("{}?lang={}", crate::coin::checkout_path(id), locale.0)),
             })
         })
         .collect()
@@ -394,6 +413,7 @@ async fn entries(
 async fn history(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
+    Extension(refunds): Extension<RefundSurface>,
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
 ) -> Result<Response, StatusCode> {
@@ -405,9 +425,17 @@ async fn history(
     let number = paging(query.as_deref())?;
     let mut page = Page::new(locale, "payments");
     page.sandbox_label = crate::coin_http::browser::enabled().then(|| locale.text("sandbox-title"));
-    page.rows = entries(&pool, account, number, locale)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    page.rows = entries(
+        &pool,
+        account,
+        number,
+        locale,
+        refunds
+            .as_ref()
+            .map(|(environment, provider)| (environment.as_str(), *provider)),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if page.rows.len() > 20 {
         page.rows.truncate(20);
         page.next = next_page(number);
@@ -473,3 +501,6 @@ async fn receipt(
 #[cfg(test)]
 #[path = "account_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::cookie as test_session_cookie;

@@ -35,8 +35,9 @@ pub(crate) async fn check_provider_loss(db: &mut PgConnection, account: Uuid) ->
               AND e.outcome IN ('pending','review','rejected','illegal_transition')
               AND e.effect->>'payment_intent'=c.payment_intent
               AND e.effect->'amount'->>'currency'=c.currency
-              AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND c.minor_units
+              AND (e.effect->'amount'->>'minor_units')::bigint > 0
               AND ((e.effect->'action'->'Refund'->>'capture'=c.capture_id
+                    AND (e.effect->'amount'->>'minor_units')::bigint <= c.minor_units
                     AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=c.minor_units)
                 OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                     AND e.effect->'action'->'Dispute'->>'status'='lost'))
