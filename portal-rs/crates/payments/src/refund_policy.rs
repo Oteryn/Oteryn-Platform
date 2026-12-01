@@ -82,6 +82,12 @@ pub struct Dispatch {
     stripe: Option<StripeProvider>,
 }
 
+#[derive(Debug)]
+struct Recovery {
+    dispatch: Dispatch,
+    refunds_enabled: bool,
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct Purchase {
     id: Uuid,
@@ -140,7 +146,15 @@ impl Dispatch {
         if CoinSettings::from_lookup(&lookup).enabled {
             return None;
         }
-        Self::configured_stripe(pool, lookup)
+        let refunds_enabled = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
+        Some(Self::configured_stripe(pool, lookup)?.recovery(refunds_enabled))
+    }
+
+    pub(crate) fn recovery(self, refunds_enabled: bool) -> impl outbox::Cleanup {
+        Recovery {
+            dispatch: self,
+            refunds_enabled,
+        }
     }
 
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
@@ -666,10 +680,11 @@ pub(crate) async fn resolve_reversal_refund_in(
     Ok(true)
 }
 
-impl outbox::Cleanup for Dispatch {
+impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
-            self.recover_exhausted()
+            self.dispatch
+                .recover_due(!self.refunds_enabled)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -677,20 +692,22 @@ impl outbox::Cleanup for Dispatch {
 }
 
 impl Dispatch {
-    async fn recover_exhausted(&self) -> Result<(), Error> {
+    async fn recover_due(&self, delivery_disabled: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // The worker leaves disabled refund leases alone. Recover expired final
-        // leases with an existing disposition, and allow readback for dead jobs.
-        let job: Option<(Uuid, String, bool)> = sqlx::query_as(
+        // With delivery disabled, the worker never claims due retries or expired
+        // leases. An attempt audit makes those bookings eligible for readback.
+        // When delivery is enabled, ordinary retries retain their own schedule.
+        let job: Option<(Uuid, String, i32, outbox::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
-                   AND (j.state='dead' OR (j.state='running' AND j.attempts>=j.max_attempts
-                                           AND j.leased_until<=statement_timestamp()))
+                   AND (j.state='dead' OR ($5 AND j.state='pending')
+                        OR (j.state='running' AND j.leased_until<=statement_timestamp()
+                            AND ($5 OR j.attempts>=j.max_attempts)))
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (
                        (j.state='dead' AND EXISTS (
@@ -704,21 +721,25 @@ impl Dispatch {
                                WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
                                THEN (j.payload->>'request_id')::uuid
                            END
-                             AND a.target=j.idempotency_key AND a.action=ANY($4)
+                             AND a.target=j.idempotency_key
+                             AND (a.action='coin_purchase.refund_attempted'
+                                  OR (a.action=ANY($4) AND (j.state='dead'
+                                      OR (j.state='running' AND j.attempts>=j.max_attempts))))
                        )
                    )
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text,j.state='dead'",
+             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text,j.attempts,j.run_after",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
         .bind(DISPOSITION_ACTIONS)
+        .bind(delivery_disabled)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, payload, readback_allowed)) = job else {
+        let Some((job, payload, attempts, recovery_delay)) = job else {
             return Ok(());
         };
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
@@ -736,17 +757,19 @@ impl Dispatch {
         let settled = payout_in(&mut tx, refund.request_id).await?.is_some();
         tx.commit().await?;
         if !settled {
-            if !readback_allowed {
-                return Err(Error::Unavailable);
-            }
             self.recover_stripe(stripe, &refund, tagged).await?;
         }
+        // A restart with delivery enabled can advance the ordinary claim.
+        // Acknowledge only the job version selected before provider I/O.
         sqlx::query(
             "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
-             WHERE id=$1 AND (state='dead' OR (state='running' AND attempts>=max_attempts
-                                              AND leased_until<=statement_timestamp()))",
+             WHERE id=$1 AND attempts=$2 AND run_after=$3
+               AND (state IN ('dead','pending')
+                    OR (state='running' AND leased_until<=statement_timestamp()))",
         )
         .bind(job)
+        .bind(attempts)
+        .bind(recovery_delay)
         .execute(&self.pool)
         .await?;
         Ok(())
