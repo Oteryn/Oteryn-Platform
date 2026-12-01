@@ -462,7 +462,22 @@ impl Mfa {
         seconds: i32,
     ) -> Result<String, sqlx::Error> {
         let token = random_token()?;
-        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,statement_timestamp()+make_interval(secs=>$7),statement_timestamp())").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
+        sqlx::query(
+            "INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at)
+             SELECT $1,$2,$3,$4,$5,$6,
+                    (CASE WHEN $5='email' THEN issued.at ELSE now() END) + make_interval(secs=>$7),
+                    issued.at
+             FROM (SELECT clock_timestamp() AS at) issued",
+        )
+        .bind(digest(&token))
+        .bind(id)
+        .bind(state.generation)
+        .bind(digest(hash))
+        .bind(purpose)
+        .bind(parent.map(digest))
+        .bind(f64::from(seconds))
+        .execute(&mut **tx)
+        .await?;
         Ok(token)
     }
     /// Password validation never creates an authenticated session. Unknown accounts do equal-cost hashing.
