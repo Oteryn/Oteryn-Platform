@@ -270,15 +270,41 @@ fn numeric_extremes_and_envelopes() {
         .is_err()
     );
 }
+#[test]
+fn delivery_navigation_follows_flag() {
+    let mut navigation = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut navigation);
+    let enabled = crate::config::Flags::configured().delivery;
+    for lang in ["en", "pl"] {
+        let chrome = navigation.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+        let delivery = chrome
+            .entries
+            .iter()
+            .find(|entry| entry.section == "delivery");
+        assert_eq!(
+            delivery.map(|entry| entry.url.clone()),
+            enabled.then(|| format!("/{lang}/atlas/delivery"))
+        );
+        assert!(
+            chrome
+                .entries
+                .iter()
+                .any(|entry| entry.section == "atlas-bestiary")
+        );
+    }
+}
+
 #[tokio::test]
 async fn http_disabled_and_bad_filters() {
-    use axum::{body::Body, http::Request};
+    use axum::{body::Body, body::to_bytes, http::Request};
     use tower::ServiceExt;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://localhost/test")
         .unwrap();
     for (enabled, path, status) in [
         (false, "/en/atlas/delivery", 404),
+        (false, "/pl/atlas/delivery?item=item%3Aore", 404),
+        (false, "/atlas/delivery.css", 404),
         (true, "/pl/atlas/delivery?count=no", 400),
         (true, "/en/atlas/delivery?unknown=1", 400),
     ] {
@@ -291,6 +317,10 @@ async fn http_disabled_and_bad_filters() {
         .await
         .unwrap();
         assert_eq!(response.status().as_u16(), status);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(!body.contains("class=\"delivery-map\""));
+        assert!(!body.contains("<a href="));
     }
 }
 
@@ -438,6 +468,7 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
+    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
     let Some((pool, schema)) = database().await else {
         return;
@@ -491,7 +522,9 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     let directory = tempfile::tempdir().unwrap();
     let commit = "a".repeat(40);
     let target = directory.path().join(&commit).join("7");
-    std::fs::create_dir_all(&target).unwrap();
+    let bytes = b"test-tile";
+    std::fs::create_dir_all(target.join("0/0")).unwrap();
+    std::fs::write(target.join("0/0/0.webp"), bytes).unwrap();
     let manifest = crate::tiles::Manifest {
         format_version: 1,
         world_version: commit,
@@ -510,7 +543,10 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             columns: 1,
             rows: 1,
         }],
-        tiles: vec![],
+        tiles: vec![crate::tiles::Tile {
+            path: "0/0/0.webp".into(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        }],
     };
     std::fs::write(
         target.join("manifest.json"),
@@ -631,17 +667,113 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         assert!(body.contains("P95:"));
         assert!(body.contains(&format!("lang=\"{lang}\"")));
     }
+    #[cfg(unix)]
+    assert_map_suppressed_after_rollback(&app, &pool, version, &target.join("manifest.json")).await;
     cleanup(pool, schema).await;
     eprintln!(
         "postgres_http_delivery_map_link_reaches_viewer duration: {:?}",
         started.elapsed()
     );
 }
+
+#[cfg(unix)]
+async fn assert_map_suppressed_after_rollback(
+    app: &axum::Router,
+    pool: &sqlx::PgPool,
+    version: Uuid,
+    manifest: &std::path::Path,
+) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use std::{process::Command, time::Duration};
+    use tokio::{io::AsyncWriteExt, net::unix::pipe::OpenOptions, time};
+    use tower::ServiceExt;
+
+    let previous = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(previous)
+        .bind("b".repeat(40))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE world_active_version SET previous_version_id=$1 WHERE version_id=$2")
+        .bind(previous)
+        .bind(version)
+        .execute(pool)
+        .await
+        .unwrap();
+    let store = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true });
+    let ready = manifest.with_extension("ready");
+    let second = manifest.with_extension("second");
+    let bytes = std::fs::read(manifest).unwrap();
+
+    for lang in ["en", "pl"] {
+        std::fs::rename(manifest, &ready).unwrap();
+        for path in [manifest, &second] {
+            assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+        }
+        let path = format!("/{lang}/atlas/delivery?item=item%3Aore&count=10");
+        let get = |path: &str| {
+            app.clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        };
+        let rollback = async {
+            for replacement in [&second, &ready] {
+                let mut writer = time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Ok(writer) = OpenOptions::new().open_sender(manifest) {
+                            break writer;
+                        }
+                        time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("Delivery should open each floor manifest");
+                std::fs::rename(replacement, manifest).unwrap();
+                // The second open is the viewer bounds read, after the overlay was rendered.
+                if replacement == &ready {
+                    assert_eq!(store.rollback().await.unwrap(), previous);
+                }
+                writer.write_all(&bytes).await.unwrap();
+            }
+        };
+        let (response, ()) = tokio::join!(get(&path), rollback);
+        let response = response.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(
+            !body.contains(&format!("href=\"/{lang}/atlas?")),
+            "Delivery linked a superseded map publication"
+        );
+        assert!(body.contains("<li>(10, 20, 7)</li>"));
+        assert!(!body.contains("class=\"delivery-map\""));
+        assert!(body.contains("creature:rat"));
+        assert!(body.contains("P95:"));
+        assert_eq!(store.active_version_id().await.unwrap(), Some(previous));
+
+        let stale_link = format!("/{lang}/atlas?x=10&y=20&z=7&version={version}");
+        assert_eq!(
+            get(&stale_link).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(store.rollback().await.unwrap(), version);
+        let retry = get(&path).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        let body = to_bytes(retry.into_body(), 1_000_000).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("class=\"delivery-map\""));
+        assert!(body.contains(&stale_link.replace('&', "&amp;")));
+    }
+}
+
 #[tokio::test]
 async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     use axum::{
         body::{Body, to_bytes},
-        http::Request,
+        http::{Request, StatusCode, header},
     };
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
@@ -740,16 +872,12 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         directory: directory.path().into(),
         world: store.clone(),
     }));
-    let get_delivery = |query: &str| {
-        let query = query.to_owned();
+    let get_localized_delivery = |lang: &str, query: &str| {
+        let path = format!("/{lang}/atlas/delivery?{query}");
         let app = app.clone();
         async move {
             let response = app
-                .oneshot(
-                    Request::get(format!("/en/atlas/delivery?{query}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(response.status(), 200);
@@ -762,7 +890,9 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
             .unwrap()
         }
     };
+    let get_delivery = |query: &str| get_localized_delivery("en", query);
     let body = get_delivery("item=item%3Aore").await;
+    let polish = get_localized_delivery("pl", "item=item%3Aore").await;
     let filtered = get_delivery("item=item%3Aore&floor=8").await;
 
     let tab_page = get_delivery(
@@ -798,12 +928,29 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     let unselected = get_delivery("").await;
     let mut tiles = Vec::new();
     for floor in [7, 8] {
-        let url = format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp");
+        let path = format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp");
+        let url = body
+            .split("<image href=\"")
+            .skip(1)
+            .filter_map(|part| part.split_once('"').map(|(url, _)| url))
+            .find(|url| url.starts_with(&path))
+            .unwrap();
+        assert!(polish.contains(&format!("<image href=\"{url}\"")));
         let tile = app
             .clone()
-            .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+            .oneshot(Request::get(url).body(Body::empty()).unwrap())
             .await
             .unwrap();
+        let malformed = app
+            .clone()
+            .oneshot(
+                Request::get(format!("{path}?publication=bad"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
         tiles.push((url, tile.status()));
     }
 
@@ -816,19 +963,37 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         .unwrap()
         .discover(Options { enabled: true }, &filters())
         .unwrap();
-    let next = Uuid::now_v7();
-    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
-        .bind(next)
-        .bind(&commit)
-        .execute(&pool)
+    let reimport = store
+        .import_directory(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../world/tests/fixtures/valid"),
+            &commit,
+            vec![oteryn_world::ImportMapping {
+                path_glob: "content/synthetic/*.json".into(),
+                schema_file: "tools/content-schema/envelope.schema.json".into(),
+                kind: "synthetic-entry".into(),
+                key_field: "code".into(),
+                records_pointer: "/payload".into(),
+                schema_scope: oteryn_world::SchemaScope::Document,
+                hidden_when_true: Vec::new(),
+            }],
+        )
         .await
         .unwrap();
-    sqlx::query("UPDATE world_active_version SET version_id=$1")
-        .bind(next)
-        .execute(&pool)
-        .await
-        .unwrap();
+    assert_ne!(reimport.version_id, version);
+    assert_eq!(
+        store.active_version_id().await.unwrap(),
+        Some(reimport.version_id)
+    );
     let stale = overlay::render(&store, directory.path(), &selected, "Map", "Floor").await;
+    for (url, _) in &tiles {
+        let response = app
+            .clone()
+            .oneshot(Request::get(*url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
     cleanup(pool, schema).await;
 
     assert_eq!(body.matches("class=\"delivery-map\"").count(), 2);
@@ -836,8 +1001,11 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     assert!(body.contains("<circle cx=\"30\" cy=\"40\""));
     assert!(!body.contains("<circle cx=\"50\" cy=\"60\""));
     assert!(body.find(">creature:rat</a>").unwrap() < body.find(">creature:weaker</a>").unwrap());
-    for (url, status) in tiles {
-        assert!(body.contains(&url));
+    for ((url, status), floor) in tiles.into_iter().zip([7, 8]) {
+        assert_eq!(
+            url,
+            format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp?publication={version}")
+        );
         assert_eq!(status, 200);
     }
     assert_eq!(filtered.matches("class=\"delivery-map\"").count(), 1);
