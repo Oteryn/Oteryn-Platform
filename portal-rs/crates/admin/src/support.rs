@@ -275,6 +275,7 @@ impl Command {
                 moderator_notes,
                 clear_moderator_notes,
             } => {
+                let closing = status == "closed";
                 matches!(
                     status.as_str(),
                     "submitted" | "reviewing" | "actioned" | "rejected" | "closed"
@@ -282,8 +283,8 @@ impl Command {
                     public_outcome,
                     4000,
                     matches!(status.as_str(), "actioned" | "rejected" | "closed"),
-                ) && text(moderator_notes, 8000, false)
-                    && (!clear_moderator_notes || moderator_notes.trim().is_empty())
+                ) && text(moderator_notes, 8000, !closing)
+                    && (!clear_moderator_notes || (closing && moderator_notes.trim().is_empty()))
             }
             Self::Sanction {
                 status,

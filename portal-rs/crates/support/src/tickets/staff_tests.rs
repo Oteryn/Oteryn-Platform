@@ -49,6 +49,15 @@ async fn postgres_configured_character_issuance_and_typed_appeals() -> TestResul
 }
 
 #[tokio::test]
+async fn postgres_closing_report_preserves_private_notes() -> TestResult {
+    configured_staff_fixture(
+        "postgres_closing_report_preserves_private_notes",
+        Some("report_close"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_message_pagination() -> TestResult {
     configured_staff_fixture("postgres_staff_message_pagination", Some("messages")).await
 }
@@ -65,11 +74,34 @@ async fn postgres_permanent_sanction_expiry_conflict() -> TestResult {
     .await
 }
 
+#[tokio::test]
+async fn postgres_staff_game_sanction_notifies_once() -> TestResult {
+    configured_staff_fixture(
+        "postgres_staff_game_sanction_notifies_once",
+        Some("game_sanction_notice"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_staff_game_sanction_requires_configured_policy_revision() -> TestResult {
+    configured_staff_fixture(
+        "postgres_staff_game_sanction_requires_configured_policy_revision",
+        Some("game_sanction"),
+    )
+    .await
+}
+
 async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> TestResult {
     // Exercise the configured production composition with an isolated, explicit
     // fixture environment; never mutate process-global environment in the suite.
     if std::env::var("OTERYN_LK_STAFF_SUPPORT_FIXTURE").as_deref() != Ok("1") {
         let mut child = std::process::Command::new(std::env::current_exe()?);
+        if scenario == Some("game_sanction_notice") {
+            child
+                .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+                .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9");
+        }
         child
             .args([
                 "--exact",
@@ -91,7 +123,8 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             child
                 .env("PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED", "true")
                 .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
-                .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#);
+                .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+                .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9");
         }
         let status = child.status()?;
         assert!(
@@ -132,6 +165,10 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
     }
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('support','moderator')").bind(staff).execute(&pool).await?;
+    if scenario == Some("game_sanction") {
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(staff).execute(&pool).await?;
+    }
     let grant = oteryn_identity::mfa::random_token()?;
     let generation: Uuid = sqlx::query_scalar("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('01','hex'),true) RETURNING generation").bind(staff).fetch_one(&pool).await?;
     sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
@@ -141,6 +178,12 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,data,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,$4,(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(oteryn_identity::mfa::digest(&bearer)).bind(staff).bind(&csrf).bind(serde_json::json!({"mfa_grant":grant})).execute(&pool).await?;
     let cookie = format!("__Host-oteryn_session={bearer}");
+    if scenario == Some("game_sanction_notice") {
+        let result = game_sanction_notice(&pool, staff, owner, &cookie, &csrf).await;
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        return result;
+    }
     let ticket: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,$2,'account','Existing ticket') RETURNING id").bind(owner).bind(Uuid::now_v7()).fetch_one(&pool).await?;
     let report: Uuid = sqlx::query_scalar("INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference) VALUES($1,$2,'player','conduct','Existing report') RETURNING id").bind(owner).bind(Uuid::now_v7()).fetch_one(&pool).await?;
     let sanction: Uuid = sqlx::query_scalar("INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by) VALUES($1,'warning','active','Existing sanction',to_timestamp(1794000000),to_timestamp(1894000000),$2) RETURNING id").bind(owner).bind(staff).fetch_one(&pool).await?;
@@ -159,6 +202,80 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".to_owned()),
         _ => None,
     };
+    if scenario == Some("game_sanction") {
+        let result = async {
+            sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1")
+                .bind(staff).execute(&pool).await?;
+            let character = Uuid::now_v7();
+            let world = Uuid::now_v7();
+            let now: i64 =
+                sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+                    .fetch_one(&pool)
+                    .await?;
+            sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
+                .bind(now).execute(&pool).await?;
+            sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$2,decode(repeat('00',32),'hex'))")
+                .bind(owner).bind(now).execute(&pool).await?;
+            sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Fixture','AVAILABLE')")
+                .bind(owner).bind(character).bind(world).execute(&pool).await?;
+            sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation) VALUES($1,$2,$3,1,1,1,1,1)")
+                .bind(character).bind(owner).bind(world).execute(&pool).await?;
+
+            let profiles = crate::sanctions::enforcement::Profiles::parse(Some(r#"["MUTE"]"#))?;
+            let form = format!(
+                "lock_version=1&action=issue_game_sanction&target={owner}&character={character}&profile=MUTE&reason_code=42&public_reason=Repeated+disruption&moderator_notes=&effective_at={now}&expires_at={}",
+                now + 3600,
+            );
+            for (revision, status) in [
+                (None, StatusCode::NOT_FOUND),
+                (Some("9"), StatusCode::SEE_OTHER),
+            ] {
+                let app = staff::compose_support_router(
+                    pool.clone(),
+                    "https://portal.test",
+                    &|key| match key {
+                        "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
+                        "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE"]"#.into()),
+                        "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => revision.map(str::to_owned),
+                        _ => lookup(key),
+                    },
+                    Some(profiles),
+                )
+                .map_err(|error| error.to_string())?;
+                let page = app.clone().oneshot(
+                    Request::get("/admin/moderation/enforcement/create")
+                        .header("host", &host)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                ).await?;
+                assert_eq!(page.status(), StatusCode::OK);
+                let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+                assert_eq!(html.contains("value=\"issue_game_sanction\""), revision.is_some());
+
+                let request = Uuid::now_v7();
+                assert_eq!(
+                    staff_post(app, &host, &cookie, &csrf, "moderation/enforcement", request, &form).await?,
+                    status
+                );
+                let bytes = crate::sanctions::enforcement::read_command(&pool, request).await?;
+                if revision.is_some() {
+                    let command: serde_json::Value =
+                        serde_json::from_slice(&bytes.ok_or("missing Apply command")?)?;
+                    assert_eq!(command["intent"], "APPLY");
+                    assert_eq!(command["policy_revision"], 9);
+                } else {
+                    assert!(bytes.is_none());
+                }
+            }
+            Ok(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return result;
+    }
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
     if scenario == Some("game-issuance") {
@@ -195,6 +312,14 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     }
     if scenario == Some("character_issuance") {
         let result = character_issuance(&pool, staff, owner, &cookie, &csrf).await;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return result;
+    }
+    if scenario == Some("report_close") {
+        let result = close_reports(&pool, app, owner, (&host, &cookie, &csrf)).await;
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&root)
@@ -1067,6 +1192,240 @@ async fn check_timed_sanction(
             "support.enforcement_sanction_revoked"
         ]
     );
+    Ok(())
+}
+
+async fn close_reports(
+    pool: &PgPool,
+    app: Router,
+    owner: Uuid,
+    (host, cookie, csrf): (&str, &str, &str),
+) -> TestResult {
+    let area = "moderation/reports";
+    for atlas in [false, true] {
+        for (notes_fields, expected_notes) in [
+            ("moderator_notes=", Some("Existing private note")),
+            ("moderator_notes=+%09%0A", Some("Existing private note")),
+            ("moderator_notes=+%09&clear_moderator_notes=true", None),
+            ("moderator_notes=++New+note++", Some("New note")),
+        ] {
+            let id: Uuid = if atlas {
+                sqlx::query_scalar(
+                    "INSERT INTO atlas_map_reports(account_id,x,y,floor,description)
+                     VALUES($1,123,456,7,'Correct the trail marker') RETURNING id",
+                )
+                .bind(owner)
+                .fetch_one(pool)
+                .await?
+            } else {
+                sqlx::query_scalar(
+                    "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference)
+                     VALUES($1,$2,'player','conduct','Existing report') RETURNING id",
+                )
+                .bind(owner)
+                .bind(Uuid::now_v7())
+                .fetch_one(pool)
+                .await?
+            };
+            assert_eq!(
+                staff_post(app.clone(), host, cookie, csrf, area, id,
+                    "lock_version=1&action=moderate&status=rejected&public_outcome=Reviewed&moderator_notes=Existing+private+note",
+                ).await?,
+                StatusCode::SEE_OTHER
+            );
+            let page = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/{area}/{id}"))
+                        .header("host", host)
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+            let close = "lock_version=2&action=moderate&status=closed&public_outcome=Closed";
+            for (token, fields, status) in [
+                ("invalid", notes_fields, StatusCode::FORBIDDEN),
+                (
+                    csrf,
+                    "moderator_notes=Replacement&clear_moderator_notes=true",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                (csrf, notes_fields, StatusCode::SEE_OTHER),
+            ] {
+                assert_eq!(
+                    staff_post(
+                        app.clone(),
+                        host,
+                        cookie,
+                        token,
+                        area,
+                        id,
+                        &format!("{close}&{fields}")
+                    )
+                    .await?,
+                    status,
+                    "atlas={atlas}, fields={fields}"
+                );
+            }
+            assert!(
+                html.contains("type=\"checkbox\" name=\"clear_moderator_notes\" value=\"true\"")
+            );
+            let (status, version, stored_notes): (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT status,lock_version,moderator_notes FROM support_report_queue WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(
+                (status.as_str(), version, stored_notes.as_deref()),
+                ("closed", 3, expected_notes)
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn game_sanction_notice(
+    pool: &PgPool,
+    staff: Uuid,
+    owner: Uuid,
+    cookie: &str,
+    csrf: &str,
+) -> TestResult {
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                 source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_character_snapshots(account_id,source_authority,
+                 projection_epoch,projection_revision,source_observed_at,content_digest)
+                 VALUES($1,'fixture','1','1',$2,decode(repeat('00',32),'hex'))",
+    )
+    .bind(owner)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+                 VALUES($1,$2,$3,'Sanction Fixture','AVAILABLE')",
+    )
+    .bind(owner)
+    .bind(character)
+    .bind(world)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,
+                 character_revision,from_projection_revision,to_projection_revision,
+                 projection_epoch,recovery_generation,accepted_at)
+                 VALUES($1,$2,$3,1,1,1,1,1,now()-interval '1 hour')",
+    )
+    .bind(character)
+    .bind(owner)
+    .bind(world)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(staff)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled)
+                 VALUES($1,'support',true,true)",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+
+    let profiles = crate::sanctions::enforcement::Profiles::parse(Some(r#"["MUTE"]"#))?;
+    let app = configured_support_router_with_enforcement(
+        pool.clone(),
+        "https://portal.example.test",
+        profiles,
+    )
+    .map_err(|error| error.to_string())?;
+    let key = Uuid::now_v7();
+    let form = format!(
+        "lock_version=1&action=issue_game_sanction&profile=MUTE&target={owner}&character={character}&reason_code=7&public_reason=Chat+conduct&moderator_notes=Private+staff+note&effective_at={now}&expires_at={}",
+        now + 3600
+    );
+    let submit = |form| {
+        staff_post(
+            app.clone(),
+            "staff.test",
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            key,
+            form,
+        )
+    };
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM support_enforcement_commands),
+                    (SELECT count(*) FROM notifications), (SELECT count(*) FROM email_outbox)",
+        )
+        .fetch_one(pool)
+    };
+    assert_eq!(submit(&form).await?, StatusCode::FORBIDDEN);
+    assert_eq!(
+        counts().await?,
+        (0, 0, 0),
+        "missing sudo must leave no effects"
+    );
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+    )
+    .bind(staff)
+    .execute(pool)
+    .await?;
+
+    assert_eq!(submit(&form).await?, StatusCode::SEE_OTHER);
+    assert_eq!(
+        counts().await?,
+        (1, 1, 1),
+        "fresh Apply must publish one command and enqueue one Support notice and email"
+    );
+    assert_eq!(submit(&form).await?, StatusCode::SEE_OTHER);
+    let conflicting = form.replace("Chat+conduct", "Changed+reason");
+    assert_eq!(submit(&conflicting).await?, StatusCode::CONFLICT);
+
+    let commands: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT operation_id,intent FROM support_enforcement_commands")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(commands, [(key, "APPLY".to_owned())]);
+    let notices: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT account_id,body FROM notifications WHERE category='support'")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, owner);
+    assert!(notices[0].1.contains("Chat conduct"));
+    assert!(!notices[0].1.contains("Private staff note"));
+    let emails: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT account_id,text_body FROM email_outbox WHERE template_kind='support'",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0].0, owner);
+    assert!(emails[0].1.contains("Chat conduct"));
+    assert!(!emails[0].1.contains("Private staff note"));
     Ok(())
 }
 

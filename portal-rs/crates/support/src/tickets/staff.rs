@@ -128,6 +128,8 @@ pub fn configured_support_router(
     configured_support_router_from(pool, origin, &|key| std::env::var(key).ok())
 }
 
+/// The staff game-sanction form and submissions require a positive
+/// `PORTAL_GAME_ENFORCEMENT_POLICY_REVISION` in addition to qualified profiles.
 pub fn configured_support_router_with_enforcement(
     pool: PgPool,
     origin: &str,
@@ -151,19 +153,17 @@ pub(super) fn compose_support_router(
     profiles: Option<crate::sanctions::enforcement::Profiles>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
-    let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")
-        .and_then(|raw| raw.parse::<i64>().ok())
-        .filter(|revision| *revision > 0);
-    if let (Some(profiles), Some(policy_revision), Some(notifications)) =
-        (profiles, policy_revision, staff.notifications.clone())
-    {
-        staff.issuer = Some(crate::sanctions::enforcement::StaffIssuer {
-            pool: pool.clone(),
-            profiles,
-            policy_revision,
-            notifications,
-        });
-    }
+    staff.issuer =
+        profiles
+            .zip(staff.notifications.clone())
+            .and_then(|(profiles, notifications)| {
+                crate::sanctions::enforcement::StaffIssuer::configured_from(
+                    pool.clone(),
+                    profiles,
+                    notifications,
+                    lookup,
+                )
+            });
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();

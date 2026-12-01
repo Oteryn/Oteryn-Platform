@@ -532,6 +532,7 @@ async fn postgres_staff_game_enforcement_confirmation_and_issuance() -> TestResu
             )
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9")
             .status()?;
         assert!(status.success());
         return Ok(());

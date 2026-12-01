@@ -189,5 +189,6 @@ sanction-inactive = Nieaktywna
 query-failed = Zapytanie nie powiodło się
 query-rejected = Zapytanie odrzucone
 query-expired = Zapytanie wygasło
+query-superseded = Zapytanie dostarczono w poprzedniej sesji agenta
 query-cancelled = Zapytanie anulowane
 retry-query = Ponów zapytanie

@@ -1125,10 +1125,30 @@ struct BrowserJournal {
 
 #[derive(Debug, Clone)]
 pub(crate) struct StaffIssuer {
-    pub pool: PgPool,
-    pub profiles: Profiles,
-    pub policy_revision: i64,
-    pub notifications: Arc<oteryn_notify::Notifications>,
+    pool: PgPool,
+    profiles: Profiles,
+    policy_revision: i64,
+    notifications: Arc<oteryn_notify::Notifications>,
+}
+
+impl StaffIssuer {
+    pub(crate) fn configured_from(
+        pool: PgPool,
+        profiles: Profiles,
+        notifications: Arc<oteryn_notify::Notifications>,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
+            .parse::<i64>()
+            .ok()
+            .filter(|revision| *revision > 0)?;
+        Some(Self {
+            pool,
+            profiles,
+            policy_revision,
+            notifications,
+        })
+    }
 }
 
 async fn staff_password_confirmation(
