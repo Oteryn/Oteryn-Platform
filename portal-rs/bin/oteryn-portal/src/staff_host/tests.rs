@@ -274,14 +274,69 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         ))
         .merge(crate::login_http::configured_router(pool.clone()));
     let app = crate::mfa_http::configured(app, pool.clone())?;
-    let app = app.layer(middleware::from_fn_with_state(
-        Shell {
-            registry: oteryn_ui::Registry::default(),
-            sessions: SessionLayer::new(pool.clone()),
-        },
-        shell,
-    ));
-    let app = configured(oteryn_web::register::configured(app))?;
+    // Supply delivery readiness directly and wire it as the serve path does.
+    let with_delivery = |delivery| {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = oteryn_identity::login::enabled();
+        let signup = delivery && registry.login;
+        registry.registration = signup;
+        let app = app.clone().layer(middleware::from_fn_with_state(
+            Shell {
+                registry,
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            shell,
+        ));
+        let app = oteryn_web::register::configured(app);
+        configured(crate::registration_delivery::admission(
+            app, delivery, signup,
+        ))
+    };
+    let app = with_delivery(true)?;
+    let signup_off = with_delivery(false)?;
+
+    for (router, signup) in [(&app, true), (&signup_off, false)] {
+        for host in [PUBLIC, STAFF] {
+            for (path, lang) in [
+                ("/login", "en"),
+                ("/en/login", "en"),
+                ("/pl/login", "pl"),
+                ("/mfa/login", "en"),
+                ("/en/mfa/login", "en"),
+                ("/pl/mfa/login", "pl"),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(browser_request(path, host).body(Body::empty())?)
+                    .await?;
+                let (_, _, html) = form_page(response).await?;
+                assert!(html.contains(&format!("action=\"/{lang}/login\"")));
+                let link = format!("href=\"/{lang}/register\"");
+                if signup && host == PUBLIC {
+                    assert!(
+                        html.contains(&format!("class=\"op-button\" {link}")),
+                        "{host}{path} is missing the signup button"
+                    );
+                } else {
+                    assert!(!html.contains(&link), "{host}{path} offers signup");
+                }
+            }
+            if host == STAFF || !signup {
+                let expected = if host == STAFF {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                for path in ["/en/register", "/pl/register"] {
+                    let response = router
+                        .clone()
+                        .oneshot(browser_request(path, host).body(Body::empty())?)
+                        .await?;
+                    assert_eq!(response.status(), expected, "{host}{path}");
+                }
+            }
+        }
+    }
 
     let response = app
         .clone()
@@ -328,7 +383,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         )
         .await?;
     }
-    finish_mfa(
+    let cookie = finish_mfa(
         &app,
         PUBLIC,
         "/en/login?next=%2Fadmin",
@@ -336,6 +391,17 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         "/en/",
     )
     .await?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request("/en/mfa", PUBLIC)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(html.contains("<h1>Account security</h1>"));
     for (host, admin, news) in [
         (STAFF, StatusCode::SEE_OTHER, StatusCode::NOT_FOUND),
         (PUBLIC, StatusCode::NOT_FOUND, StatusCode::OK),
